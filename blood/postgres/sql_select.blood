@@ -1627,7 +1627,7 @@ fn numeric_multiply_text(left: str, right: str) -> str {
     format_numeric_result(left_negative != right_negative, product, left_scale + right_scale)
 }
 
-fn numeric_negate_text(text: str) -> str {
+pub fn numeric_negate_text(text: str) -> str {
     let (negative, digits, scale) = numeric_parts(text)
     format_numeric_result(!negative, digits, scale)
 }
@@ -7158,6 +7158,9 @@ pub fn clone_value(value: view Value) -> Value {
 }
 
 pub fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+    if left is .Null || right is .Null {
+        return Value.Null
+    }
     if left is .Interval(_, _, _) || right is .Interval(_, _, _) {
         let result = match (left, right) {
             (.Interval(am, ad, au), .Interval(bm, bd, bu)) => {
