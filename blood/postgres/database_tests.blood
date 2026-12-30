@@ -1226,6 +1226,48 @@ test "WITH ORDINALITY and joins against table functions" {
     assert(value_text(func_func.rows[1][1]) == .Some("2"))
 }
 
+test "LATERAL and correlated table function joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE lt (id int PRIMARY KEY, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO lt VALUES (1, 2), (2, 3), (3, 0)", empty_params())?
+    let cross = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt CROSS JOIN LATERAL generate_series(lt.id * 10, lt.id * 10 + lt.n - 1) AS gs(x) ORDER BY gs.x", empty_params())?)
+    assert(cross.rows.len() == 5)
+    assert(value_text(cross.rows[0][0]) == .Some("1"))
+    assert(value_text(cross.rows[0][1]) == .Some("10"))
+    assert(value_text(cross.rows[1][1]) == .Some("11"))
+    assert(value_text(cross.rows[2][0]) == .Some("2"))
+    assert(value_text(cross.rows[4][1]) == .Some("22"))
+    let left_true = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt LEFT JOIN LATERAL generate_series(lt.id * 10, lt.id * 10 + lt.n - 1) AS gs(x) ON true ORDER BY gs.x", empty_params())?)
+    assert(left_true.rows.len() == 6)
+    assert(value_text(left_true.rows[5][0]) == .Some("3"))
+    assert(value_text(left_true.rows[5][1]) is .None)
+    let join_on = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt JOIN LATERAL generate_series(1, lt.n) AS gs(x) ON gs.x = lt.id ORDER BY gs.x", empty_params())?)
+    assert(join_on.rows.len() == 2)
+    assert(value_text(join_on.rows[0][0]) == .Some("1"))
+    assert(value_text(join_on.rows[0][1]) == .Some("1"))
+    assert(value_text(join_on.rows[1][0]) == .Some("2"))
+    let comma = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt, LATERAL generate_series(lt.id * 10, lt.id * 10 + lt.n - 1) AS gs(x) ORDER BY gs.x", empty_params())?)
+    assert(comma.rows.len() == 5)
+    assert(value_text(comma.rows[4][1]) == .Some("22"))
+    let implicit = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt, generate_series(lt.id * 10, lt.id * 10 + lt.n - 1) AS gs(x) ORDER BY gs.x", empty_params())?)
+    assert(implicit.rows.len() == 5)
+    assert(value_text(implicit.rows[0][1]) == .Some("10"))
+    let ord = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x, gs.o FROM lt CROSS JOIN LATERAL unnest(ARRAY[lt.id * 10, lt.id * 10 + 1]) WITH ORDINALITY AS gs(x, o) ORDER BY gs.x", empty_params())?)
+    assert(ord.rows.len() == 6)
+    assert(value_text(ord.rows[0][1]) == .Some("10"))
+    assert(value_text(ord.rows[0][2]) == .Some("1"))
+    assert(value_text(ord.rows[5][0]) == .Some("3"))
+    assert(value_text(ord.rows[5][1]) == .Some("31"))
+    assert(value_text(ord.rows[5][2]) == .Some("2"))
+    let left_on = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt LEFT JOIN LATERAL generate_series(1, lt.n) AS gs(x) ON gs.x = lt.id ORDER BY gs.x", empty_params())?)
+    assert(left_on.rows.len() == 3)
+    assert(value_text(left_on.rows[0][1]) == .Some("1"))
+    assert(value_text(left_on.rows[2][1]) is .None)
+    let filtered = require_rows(execute_statement(mut db, "SELECT lt.id, gs.x FROM lt CROSS JOIN LATERAL generate_series(lt.id * 10, lt.id * 10 + lt.n - 1) AS gs(x) WHERE gs.x > 11 ORDER BY gs.x", empty_params())?)
+    assert(filtered.rows.len() == 3)
+    assert(value_text(filtered.rows[0][1]) == .Some("20"))
+}
+
 test "string functions support unicode slicing and trimming" {
     let values = eval_select("SELECT substring('hello', 2), substring('hello', 2, 3), substring('hello', 0, 2), substring('héllo', 2, 2), left('héllo', 2), right('héllo', 2), left('hello', -2), right('hello', -2), replace('a-b-a', 'a', 'x'), strpos('héllo', 'l'), split_part('a,b,c', ',', -1), repeat('ab', 3), reverse('héllo'), initcap('hELLO-bIG'), lpad('hi', 5, 'xy'), rpad('hi', 5, 'xy'), starts_with('hello', 'he'), btrim('  hi  '), ltrim('xxhixx', 'x'), rtrim('xxhixx', 'x'), ascii('é'), chr(233), substr('hello', 0, 2)")?
     assert(value_text(values[0].value) == .Some("ello"))
