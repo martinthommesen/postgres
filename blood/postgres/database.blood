@@ -5891,8 +5891,8 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
         at = parsed_source.1
         columns = source.columns
         rows = source.rows
-        source_table = source.table
-        source_alias = source.alias
+        source_table = source.table.clone()
+        source_alias = source.alias.clone()
     } else {
         let parsed_source = parse_table_function_source(tokens, at, params)?
         let source = parsed_source.0
@@ -7104,6 +7104,118 @@ struct AggregateSpec {
     pub name: str
     pub type_oid: u32
     pub type_size: i16
+    pub filter_tokens: Option<Vec<Token>>
+}
+
+fn parse_aggregate_filter(tokens: [Token], at: u64) -> (Option<Vec<Token>>, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("filter") {
+        return (.None, at)
+    }
+    if tokens[at + 1].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after FILTER", position: tokens[at + 1].start }
+    }
+    let open_index = at + 1
+    let close_index = find_matching_paren(tokens, open_index)?
+    let where_index = open_index + 1
+    if tokens[where_index].kind != .Ident("where") {
+        fail .Syntax { message: "expected WHERE in FILTER", position: tokens[where_index].start }
+    }
+    let filter_start = where_index + 1
+    if filter_start >= close_index {
+        fail .Syntax { message: "expected predicate in FILTER", position: tokens[close_index].start }
+    }
+    let filter = Vec.new<Token>()
+    let end_position = tokens[close_index].start
+    for j in filter_start..close_index {
+        filter.push(clone_token(tokens[j]))
+    }
+    filter.push(Token { kind: .End, start: end_position, end: end_position })
+    (.Some(filter), close_index + 1)
+}
+
+fn clone_optional_filter(filter: Option<Vec<Token>>) -> Option<Vec<Token>> {
+    match filter {
+        .Some(tokens) => {
+            let out = Vec.with_capacity<Token>(tokens.len())
+            for i in 0..tokens.len() {
+                out.push(clone_token(tokens[i]))
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+fn aggregate_filter_matches(filter: [Token], params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> bool fails { SqlError } {
+    let end = filter.len() - 1
+    let (result, after_predicate) = eval_row_predicate_or(filter, 0, params, source, row)?
+    if after_predicate != end {
+        fail .Unsupported { feature: "aggregate FILTER predicate", position: filter[after_predicate].start }
+    }
+    match result {
+        .Some(true) => true,
+        _ => false,
+    }
+}
+
+fn compute_aggregate_value(kind: u8, distinct: bool, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    let distinct_rows = if distinct {
+        distinct_rows_by_column(column, rows)
+    } else {
+        Vec.new<Vec<Value>>()
+    }
+    if kind == 0 {
+        return .Int(rows.len().to_i64())
+    }
+    if kind == 1 {
+        if distinct {
+            return .Int(distinct_rows.len().to_i64())
+        }
+        let count: u64 = 0
+        for row in rows {
+            if !(row[column] is .Null) {
+                count += 1
+            }
+        }
+        return .Int(count.to_i64())
+    }
+    if kind == 2 {
+        if distinct {
+            return compute_sum(column, distinct_rows)?
+        }
+        return compute_sum(column, rows)?
+    }
+    if kind == 5 {
+        if distinct {
+            return compute_average(column, distinct_rows)?
+        }
+        return compute_average(column, rows)?
+    }
+    let best: Value = Value.Null
+    let seen = false
+    for row in rows {
+        let cell = row[column]
+        if cell is .Null {
+            continue
+        }
+        if !seen {
+            best = clone_value(cell)
+            seen = true
+        } else {
+            let ordering = match compare_same_type(cell, best) {
+                .Some(value) => value,
+                .None => 0,
+            }
+            if (kind == 3 && ordering < 0) || (kind == 4 && ordering > 0) {
+                best = clone_value(cell)
+            }
+        }
+    }
+    if seen {
+        best
+    } else {
+        .Null
+    }
 }
 
 fn distinct_rows_by_column(column: u64, rows: [Vec<Value>]) -> Vec<Vec<Value>> {
@@ -7180,6 +7292,9 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
             fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
         }
         at += 1
+        let parsed_filter = parse_aggregate_filter(tokens, at)?
+        let filter_tokens = parsed_filter.0
+        at = parsed_filter.1
         let label = function_name.clone()
         if tokens[at].kind == .Ident("as") {
             let (alias, after_alias) = read_name(tokens, at + 1)?
@@ -7194,6 +7309,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
             name: label
             type_oid: 20
             type_size: 8
+            filter_tokens
         })
         if tokens[at].kind == .Symbol(44) {
             at += 1
@@ -7209,10 +7325,14 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     let derived_rows = Vec.new<Vec<Value>>()
     let is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
     let table_index: u64 = 0
+    let source_table = ""
+    let source_alias = ""
     if is_derived {
         let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
         let source = parsed_source.0
         at = parsed_source.1
+        source_table = source.table.clone()
+        source_alias = source.alias.clone()
         for i in 0..source.columns.len() {
             table_columns.push(clone_column_def(source.columns[i]))
         }
@@ -7222,6 +7342,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     } else {
         let (table_name, after_table) = read_name(tokens, at)?
         at = after_table
+        source_table = table_name.clone()
         let found = find_table(db.tables, table_name)
         table_index = match found {
             .Some(index) => index,
@@ -7247,6 +7368,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
             name: source.name.clone()
             type_oid: source.type_oid
             type_size: source.type_size
+            filter_tokens: clone_optional_filter(source.filter_tokens)
         }
         if spec.kind != 0 {
             let found_column = find_column(table_columns, spec.column_name)
@@ -7420,66 +7542,33 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     } else {
         rows = collect_matching_rows(db, db.tables[table_index], conditions, snapshot, xid)
     }
+    let filter_source_columns = Vec.new<ColumnDef>()
+    for column in table_columns {
+        filter_source_columns.push(clone_column_def(column))
+    }
+    let filter_source = JoinSourceData {
+        table: source_table.clone()
+        alias: source_alias.clone()
+        columns: filter_source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+    }
     let values = Vec.new<Value>()
     let columns = Vec.new<ResultColumnInfo>()
     for i in 0..specs.len() {
         let spec = specs[i]
-        let computed: Value = Value.Null
-        let distinct_rows = if spec.distinct {
-            distinct_rows_by_column(spec.column, rows)
-        } else {
-            Vec.new<Vec<Value>>()
-        }
-        if spec.kind == 0 {
-            computed = .Int(rows.len().to_i64())
-        } else if spec.kind == 1 {
-            if spec.distinct {
-                computed = .Int(distinct_rows.len().to_i64())
-            } else {
-                let count: u64 = 0
-                for row in rows {
-                    if !(row[spec.column] is .Null) {
-                        count += 1
-                    }
-                }
-                computed = .Int(count.to_i64())
-            }
-        } else if spec.kind == 2 {
-            if spec.distinct {
-                computed = compute_sum(spec.column, distinct_rows)?
-            } else {
-                computed = compute_sum(spec.column, rows)?
-            }
-        } else if spec.kind == 5 {
-            if spec.distinct {
-                computed = compute_average(spec.column, distinct_rows)?
-            } else {
-                computed = compute_average(spec.column, rows)?
-            }
-        } else {
-            let best: Value = Value.Null
-            let seen = false
+        let computed: Value = if spec.filter_tokens is .Some(filter) {
+            let filtered = Vec.new<Vec<Value>>()
             for row in rows {
-                let cell = row[spec.column]
-                if cell is .Null {
-                    continue
-                }
-                if !seen {
-                    best = clone_value(cell)
-                    seen = true
-                } else {
-                    let ordering = match compare_same_type(cell, best) {
-                        .Some(value) => value,
-                        .None => 0,
-                    }
-                    if (spec.kind == 3 && ordering < 0) || (spec.kind == 4 && ordering > 0) {
-                        best = clone_value(cell)
-                    }
+                if aggregate_filter_matches(filter, params, filter_source, row)? {
+                    filtered.push(clone_row_values(row))
                 }
             }
-            if seen {
-                computed = best
-            }
+            compute_aggregate_value(spec.kind, spec.distinct, spec.column, filtered)?
+        } else {
+            compute_aggregate_value(spec.kind, spec.distinct, spec.column, rows)?
         }
         values.push(computed)
         columns.push(ResultColumnInfo { name: spec.name.clone(), type_oid: spec.type_oid, type_size: spec.type_size, type_modifier: -1 })
@@ -10347,6 +10436,7 @@ struct GroupItem {
     pub agg_kind: u8
     pub distinct: bool
     pub subscripts: Vec<ArraySubscript>
+    pub filter_tokens: Option<Vec<Token>>
 }
 
 struct GroupBucket {
@@ -10474,6 +10564,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         let agg_kind: u8 = 0
         let distinct = false
         let subscripts = Vec.new<ArraySubscript>()
+        let filter_tokens: Option<Vec<Token>> = .None
         if tokens[at].kind == .Symbol(40) {
             kind = 1
             at += 1
@@ -10511,6 +10602,9 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                 fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
             }
             at += 1
+            let parsed_filter = parse_aggregate_filter(tokens, at)?
+            filter_tokens = parsed_filter.0
+            at = parsed_filter.1
         } else {
             let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
             subscripts = parsed_subscripts.0
@@ -10531,6 +10625,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             agg_kind
             distinct
             subscripts
+            filter_tokens
         })
         if tokens[at].kind == .Symbol(44) {
             at += 1
@@ -10557,6 +10652,8 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                 source_names.push(arg_name)
                 cursor = after_arg + 1
             }
+            let skipped_filter = parse_aggregate_filter(tokens, cursor)?
+            cursor = skipped_filter.1
         } else {
             source_names.push(name)
             let skipped_subscripts = parse_array_subscripts(tokens, cursor, params)?
@@ -10577,10 +10674,14 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     let derived_rows = Vec.new<Vec<Value>>()
     let is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
     let table_index: u64 = 0
+    let source_table = ""
+    let source_alias = ""
     if is_derived {
         let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
         let source = parsed_source.0
         at = parsed_source.1
+        source_table = source.table.clone()
+        source_alias = source.alias.clone()
         for i in 0..source.columns.len() {
             table_columns.push(clone_column_def(source.columns[i]))
         }
@@ -10590,6 +10691,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     } else {
         let (table_name, after_table) = read_name(tokens, at)?
         at = after_table
+        source_table = table_name.clone()
         let found = find_table(db.tables, table_name)
         table_index = match found {
             .Some(index) => index,
@@ -10616,6 +10718,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             agg_kind: source.agg_kind
             distinct: source.distinct
             subscripts: clone_subscripts(source.subscripts)
+            filter_tokens: clone_optional_filter(source.filter_tokens)
         }
         if item.kind == 0 {
             let found_column = find_column(table_columns, source_names[i])
@@ -10893,6 +10996,19 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     } else {
         matching = collect_matching_rows(db, db.tables[table_index], conditions, snapshot, xid)
     }
+    let filter_source_columns = Vec.new<ColumnDef>()
+    for column in table_columns {
+        filter_source_columns.push(clone_column_def(column))
+    }
+    let filter_source = JoinSourceData {
+        table: source_table.clone()
+        alias: source_alias.clone()
+        columns: filter_source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+    }
     let groups = Vec.new<GroupBucket>()
     for row in move matching {
         let key = Vec.with_capacity<Value>(group_columns.len())
@@ -10951,11 +11067,16 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                 } else {
                     output.push(clone_value(base_value))
                 }
-            } else if item.distinct {
-                let distinct_rows = distinct_rows_by_column(item.column, group.rows)
-                output.push(compute_group_aggregate(item.agg_kind, item.column, distinct_rows)?)
+            } else if item.filter_tokens is .Some(filter) {
+                let filtered = Vec.new<Vec<Value>>()
+                for row in group.rows {
+                    if aggregate_filter_matches(filter, params, filter_source, row)? {
+                        filtered.push(clone_row_values(row))
+                    }
+                }
+                output.push(compute_aggregate_value(item.agg_kind, item.distinct, item.column, filtered)?)
             } else {
-                output.push(compute_group_aggregate(item.agg_kind, item.column, group.rows)?)
+                output.push(compute_aggregate_value(item.agg_kind, item.distinct, item.column, group.rows)?)
             }
         }
         result_rows.push(output)

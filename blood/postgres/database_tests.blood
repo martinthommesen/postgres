@@ -2957,6 +2957,31 @@ test "CREATE VIEW DROP VIEW and view expansion" {
     let _ = execute_statement(mut db, "DROP VIEW IF EXISTS vchained", empty_params())?
 }
 
+test "aggregate FILTER clauses" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE af (id int PRIMARY KEY, grp text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO af VALUES (1,'a',10),(2,'a',20),(3,'a',30),(4,'b',5),(5,'b',NULL),(6,'b',15)", empty_params())?
+    let overall = require_rows(execute_statement(mut db, "SELECT count(*) FILTER (WHERE v > 10), sum(v) FILTER (WHERE grp = 'a'), avg(v) FILTER (WHERE v IS NOT NULL), min(v) FILTER (WHERE v > 5), max(v) FILTER (WHERE grp = 'b') FROM af", empty_params())?)
+    assert(value_text(overall.rows[0][0]) == .Some("3"))
+    assert(value_text(overall.rows[0][1]) == .Some("60"))
+    assert(value_text(overall.rows[0][2]) == .Some("16.0000000000000000"))
+    assert(value_text(overall.rows[0][3]) == .Some("10"))
+    assert(value_text(overall.rows[0][4]) == .Some("15"))
+    let grouped = require_rows(execute_statement(mut db, "SELECT grp, count(*) FILTER (WHERE v > 10) AS high, sum(v) FILTER (WHERE v <= 10) AS low FROM af GROUP BY grp ORDER BY grp", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][1]) == .Some("2"))
+    assert(value_text(grouped.rows[0][2]) == .Some("10"))
+    assert(value_text(grouped.rows[1][1]) == .Some("1"))
+    assert(value_text(grouped.rows[1][2]) == .Some("5"))
+    let distinct_filter = require_rows(execute_statement(mut db, "SELECT count(DISTINCT v) FILTER (WHERE v >= 10) FROM af", empty_params())?)
+    assert(value_text(distinct_filter.rows[0][0]) == .Some("4"))
+    let derived = require_rows(execute_statement(mut db, "SELECT count(*) FILTER (WHERE v > 10) FROM (SELECT v FROM af WHERE grp = 'a') AS d", empty_params())?)
+    assert(value_text(derived.rows[0][0]) == .Some("2"))
+    let zero = require_rows(execute_statement(mut db, "SELECT count(*) FILTER (WHERE v > 100), sum(v) FILTER (WHERE v > 100) FROM af", empty_params())?)
+    assert(value_text(zero.rows[0][0]) == .Some("0"))
+    assert(value_text(zero.rows[0][1]) is .None)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

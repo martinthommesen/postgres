@@ -114,7 +114,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   qualified columns,
   `CREATE [UNIQUE] INDEX`,
   `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`AVG`/
-  `MIN`/`MAX` aggregates, `COUNT(DISTINCT ...)`/`SUM(DISTINCT ...)`/`AVG(DISTINCT ...)`,
+  `MIN`/`MAX` aggregates, aggregate `FILTER (WHERE ...)` clauses,
+  `COUNT(DISTINCT ...)`/`SUM(DISTINCT ...)`/`AVG(DISTINCT ...)`,
   multi-column `GROUP BY`, multi-key `ORDER BY`, and
   boolean `HAVING` expressions over aggregates (`AND`/`OR`/`NOT`, parentheses,
   aggregate arithmetic, aggregate-to-aggregate comparisons),
