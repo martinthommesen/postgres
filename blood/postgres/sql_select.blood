@@ -2243,9 +2243,9 @@ fn json_trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
     (left, right)
 }
 
-pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value) -> Value {
+pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value, args: [Value]) -> Value {
     if json_op >= 8 {
-        return jsonb_function_value(left, json_op)
+        return jsonb_function_value(left, json_op, args)
     }
     let text = match left {
         .Json(value) => value,
@@ -2520,6 +2520,12 @@ pub fn jsonb_function_code(name: str) -> u8 {
         9
     } else if name == "jsonb_strip_nulls" {
         10
+    } else if name == "jsonb_pretty" {
+        11
+    } else if name == "jsonb_set" {
+        12
+    } else if name == "jsonb_insert" {
+        13
     } else {
         0
     }
@@ -2593,7 +2599,295 @@ fn jsonb_strip_nulls_range(text: str, start: u64, end: u64) -> str {
     jsonb_substring(text, trimmed.0, trimmed.1)
 }
 
-pub fn jsonb_function_value(left: view Value, function_code: u8) -> Value {
+fn jsonb_indent(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth {
+        out.push("    ")
+    }
+    out
+}
+
+fn jsonb_pretty_range(text: str, start: u64, end: u64, depth: u64) -> str {
+    let trimmed = json_trim_range(text, start, end)
+    if trimmed.1 <= trimmed.0 {
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    let byte = text.byte(trimmed.0)
+    if byte == 123 {
+        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let out = "{"
+        if members.len() == 0 {
+            out.push("\n")
+            out.push(jsonb_indent(depth))
+            out.push("}")
+            return out
+        }
+        out.push("\n")
+        for i in 0..members.len() {
+            if i > 0 {
+                out.push(",\n")
+            }
+            out.push(jsonb_indent(depth + 1))
+            out.push(text[members[i].key_start..members[i].key_end])
+            out.push(": ")
+            out.push(jsonb_pretty_range(text, members[i].value_start, members[i].value_end, depth + 1))
+        }
+        out.push("\n")
+        out.push(jsonb_indent(depth))
+        out.push("}")
+        return out
+    }
+    if byte == 91 {
+        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let out = "["
+        if elements.len() == 0 {
+            out.push("\n")
+            out.push(jsonb_indent(depth))
+            out.push("]")
+            return out
+        }
+        out.push("\n")
+        for i in 0..elements.len() {
+            if i > 0 {
+                out.push(",\n")
+            }
+            out.push(jsonb_indent(depth + 1))
+            out.push(jsonb_pretty_range(text, elements[i].0, elements[i].1, depth + 1))
+        }
+        out.push("\n")
+        out.push(jsonb_indent(depth))
+        out.push("]")
+        return out
+    }
+    jsonb_substring(text, trimmed.0, trimmed.1)
+}
+
+fn jsonb_text_arg(value: view Value) -> Option<str> {
+    match value {
+        .Jsonb(text) => .Some(text.clone()),
+        .Json(text) => .Some(text.clone()),
+        .Text(text) => parse_jsonb_text(text),
+        _ => .None,
+    }
+}
+
+fn jsonb_path_steps(value: view Value) -> Option<Vec<str>> {
+    let steps = Vec.new<str>()
+    match value {
+        .Array(elements, _) => {
+            for i in 0..elements.len() {
+                match elements[i] {
+                    .Text(item) => steps.push(item.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(steps)
+        },
+        .Text(path) => {
+            let parsed = match parse_array_text(path, 25) {
+                .Some(parsed_steps) => parsed_steps,
+                .None => return .None,
+            }
+            for i in 0..parsed.len() {
+                match parsed[i] {
+                    .Text(item) => steps.push(item.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(steps)
+        },
+        _ => .None,
+    }
+}
+
+fn jsonb_bool_arg(value: view Value, default_value: bool) -> bool {
+    match value {
+        .Bool(flag) => flag,
+        .Null => default_value,
+        _ => default_value,
+    }
+}
+
+fn jsonb_make_nested_object(steps: [str], index: u64, new_value: str) -> str {
+    let raw = "{"
+    format_jsonb_string(mut raw, steps[index])
+    raw.push(": ")
+    if index + 1 == steps.len() {
+        raw.push(new_value)
+    } else {
+        raw.push(jsonb_make_nested_object(steps, index + 1, new_value))
+    }
+    raw.push("}")
+    match parse_jsonb_text(raw) {
+        .Some(value) => value,
+        .None => raw,
+    }
+}
+
+fn jsonb_insert_member_raw(text: str, start: u64, end: u64, key: str, value: str) -> str {
+    let trimmed = json_trim_range(text, start, end)
+    let inner_nonempty = json_trim_range(text, trimmed.0 + 1, trimmed.1 - 1).1 > json_trim_range(text, trimmed.0 + 1, trimmed.1 - 1).0
+    let raw = "{"
+    if inner_nonempty {
+        raw.push(text[trimmed.0 + 1..trimmed.1 - 1])
+        raw.push(",")
+    }
+    format_jsonb_string(mut raw, key)
+    raw.push(":")
+    raw.push(value)
+    raw.push("}")
+    match parse_jsonb_text(raw) {
+        .Some(result) => result,
+        .None => jsonb_substring(text, trimmed.0, trimmed.1),
+    }
+}
+
+fn jsonb_array_insert_raw(text: str, elements: [(u64, u64)], position: u64, new_value: str) -> str {
+    let out = "["
+    let total = elements.len() + 1
+    for i in 0..total {
+        if i > 0 {
+            out.push(", ")
+        }
+        if i == position {
+            out.push(new_value)
+        } else {
+            let element_index = if i > position { i - 1 } else { i }
+            out.push(text[elements[element_index].0..elements[element_index].1])
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn jsonb_set_steps(text: str, start: u64, end: u64, steps: [str], step_index: u64, new_value: str, create_missing: bool) -> str {
+    let trimmed = json_trim_range(text, start, end)
+    if trimmed.1 <= trimmed.0 {
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    if step_index >= steps.len() {
+        return new_value.clone()
+    }
+    let byte = text.byte(trimmed.0)
+    if byte == 123 {
+        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let target: i64 = -1
+        for i in 0..members.len() {
+            if members[i].key == steps[step_index] {
+                target = i.to_i64()
+                break
+            }
+        }
+        if target >= 0 {
+            let target_index = target.to_u64()
+            let child_new = if step_index + 1 == steps.len() {
+                new_value.clone()
+            } else {
+                jsonb_set_steps(text, members[target_index].value_start, members[target_index].value_end, steps, step_index + 1, new_value, create_missing)
+            }
+            return jsonb_rebuild_object(text, members, -1, target, child_new)
+        }
+        if !create_missing {
+            return jsonb_substring(text, trimmed.0, trimmed.1)
+        }
+        let inserted = if step_index + 1 == steps.len() {
+            new_value.clone()
+        } else {
+            jsonb_make_nested_object(steps, step_index + 1, new_value)
+        }
+        return jsonb_insert_member_raw(text, trimmed.0, trimmed.1, steps[step_index], inserted)
+    }
+    if byte == 91 {
+        let index = std.num.parse_u64(steps[step_index]) catch {
+            std.Malformed { .. } => return jsonb_substring(text, trimmed.0, trimmed.1),
+            std.Overflow => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        if index < elements.len() {
+            let child_new = if step_index + 1 == steps.len() {
+                new_value.clone()
+            } else {
+                jsonb_set_steps(text, elements[index].0, elements[index].1, steps, step_index + 1, new_value, create_missing)
+            }
+            return jsonb_rebuild_array(text, elements, -1, index.to_i64(), child_new)
+        }
+        if index == elements.len() {
+            if !create_missing {
+                return jsonb_substring(text, trimmed.0, trimmed.1)
+            }
+            let inserted = if step_index + 1 == steps.len() {
+                new_value.clone()
+            } else {
+                jsonb_make_nested_object(steps, step_index + 1, new_value)
+            }
+            return jsonb_array_insert_raw(text, elements, elements.len(), inserted)
+        }
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    jsonb_substring(text, trimmed.0, trimmed.1)
+}
+
+fn jsonb_insert_steps(text: str, start: u64, end: u64, steps: [str], step_index: u64, new_value: str, insert_after: bool) -> str {
+    let trimmed = json_trim_range(text, start, end)
+    if trimmed.1 <= trimmed.0 {
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    if step_index >= steps.len() {
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    let byte = text.byte(trimmed.0)
+    if byte == 123 {
+        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        for i in 0..members.len() {
+            if members[i].key == steps[step_index] {
+                return jsonb_substring(text, trimmed.0, trimmed.1)
+            }
+        }
+        let inserted = if step_index + 1 == steps.len() {
+            new_value.clone()
+        } else {
+            jsonb_make_nested_object(steps, step_index + 1, new_value)
+        }
+        return jsonb_insert_member_raw(text, trimmed.0, trimmed.1, steps[step_index], inserted)
+    }
+    if byte == 91 {
+        let index = std.num.parse_u64(steps[step_index]) catch {
+            std.Malformed { .. } => return jsonb_substring(text, trimmed.0, trimmed.1),
+            std.Overflow => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        if index < elements.len() && step_index + 1 < steps.len() {
+            let child_new = jsonb_insert_steps(text, elements[index].0, elements[index].1, steps, step_index + 1, new_value, insert_after)
+            return jsonb_rebuild_array(text, elements, -1, index.to_i64(), child_new)
+        }
+        let mut_position = if insert_after { index + 1 } else { index }
+        if mut_position > elements.len() {
+            mut_position = elements.len()
+        }
+        return jsonb_array_insert_raw(text, elements, mut_position, new_value)
+    }
+    jsonb_substring(text, trimmed.0, trimmed.1)
+}
+
+pub fn jsonb_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
     let text = match left {
         .Json(value) => value,
         .Jsonb(value) => value,
@@ -2615,6 +2909,28 @@ pub fn jsonb_function_value(left: view Value, function_code: u8) -> Value {
     }
     if function_code == 10 {
         return Value.Jsonb(jsonb_strip_nulls_range(text, 0, text.len()))
+    }
+    if function_code == 11 {
+        return Value.Text(jsonb_pretty_range(text, 0, text.len(), 0))
+    }
+    if function_code == 12 || function_code == 13 {
+        if args.len() < 2 {
+            return Value.Null
+        }
+        let steps = match jsonb_path_steps(args[0]) {
+            .Some(value) => value,
+            .None => return Value.Jsonb(text.clone()),
+        }
+        let new_value = match jsonb_text_arg(args[1]) {
+            .Some(value) => value,
+            .None => return Value.Jsonb(text.clone()),
+        }
+        if function_code == 12 {
+            let create_missing = if args.len() >= 3 { jsonb_bool_arg(args[2], true) } else { true }
+            return Value.Jsonb(jsonb_set_steps(text, 0, text.len(), steps, 0, new_value, create_missing))
+        }
+        let insert_after = if args.len() >= 3 { jsonb_bool_arg(args[2], false) } else { false }
+        return Value.Jsonb(jsonb_insert_steps(text, 0, text.len(), steps, 0, new_value, insert_after))
     }
     Value.Null
 }
