@@ -2002,6 +2002,34 @@ test "UPDATE and DELETE boolean predicate expressions" {
     assert(value_text(remaining.rows[0][3]) == .Some("d"))
 }
 
+test "SELECT boolean WHERE predicates and row expressions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE selp (id int PRIMARY KEY, n int, label text, note text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO selp VALUES (1,10,'Alpha',NULL),(2,20,'beta','x'),(3,30,'Gamma',NULL),(4,40,'delta','y')", empty_params())?
+    let either = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE n = 10 OR n = 30 ORDER BY id", empty_params())?)
+    assert(either.rows.len() == 2)
+    assert(value_text(either.rows[0][0]) == .Some("1"))
+    assert(value_text(either.rows[1][0]) == .Some("3"))
+    let grouped = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE NOT (id = 2) AND (label ILIKE 'a%' OR label IN ('Gamma','delta')) ORDER BY id", empty_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(value_text(grouped.rows[0][0]) == .Some("1"))
+    assert(value_text(grouped.rows[1][0]) == .Some("3"))
+    assert(value_text(grouped.rows[2][0]) == .Some("4"))
+    let ranged = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE n BETWEEN 20 AND 40 AND label NOT LIKE 'b%' ORDER BY id", empty_params())?)
+    assert(ranged.rows.len() == 2)
+    assert(value_text(ranged.rows[0][0]) == .Some("3"))
+    assert(value_text(ranged.rows[1][0]) == .Some("4"))
+    let expressions = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE length(label) > 5 OR n + 1 = 21 ORDER BY id", empty_params())?)
+    assert(expressions.rows.len() == 1)
+    assert(value_text(expressions.rows[0][0]) == .Some("2"))
+    let distinct = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE note IS DISTINCT FROM 'x' ORDER BY id", empty_params())?)
+    assert(distinct.rows.len() == 3)
+    let all_rows = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE true ORDER BY id", empty_params())?)
+    assert(all_rows.rows.len() == 4)
+    let no_rows = require_rows(execute_statement(mut db, "SELECT id FROM selp WHERE false ORDER BY id", empty_params())?)
+    assert(no_rows.rows.len() == 0)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

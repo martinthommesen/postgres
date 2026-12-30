@@ -1,0 +1,10 @@
+CREATE TABLE diff_selp (id integer PRIMARY KEY, n integer, label text, note text);
+INSERT INTO diff_selp VALUES (1,10,'Alpha',NULL),(2,20,'beta','x'),(3,30,'Gamma',NULL),(4,40,'delta','y');
+SELECT id FROM diff_selp WHERE n = 10 OR n = 30 ORDER BY id;
+SELECT id FROM diff_selp WHERE NOT (id = 2) AND (label ILIKE 'a%' OR label IN ('Gamma','delta')) ORDER BY id;
+SELECT id FROM diff_selp WHERE n BETWEEN 20 AND 40 AND label NOT LIKE 'b%' ORDER BY id;
+SELECT id FROM diff_selp WHERE length(label) > 5 OR n + 1 = 21 ORDER BY id;
+SELECT id FROM diff_selp WHERE note IS DISTINCT FROM 'x' ORDER BY id;
+SELECT id FROM diff_selp WHERE label IS NOT NULL AND (n >= 30 OR note = 'x') ORDER BY id;
+SELECT id FROM diff_selp WHERE true ORDER BY id;
+SELECT id FROM diff_selp WHERE false ORDER BY id;

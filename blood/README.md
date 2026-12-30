@@ -62,7 +62,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   numeric arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
-  `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
+  `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`
+  with boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, row
+  expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`, typed
+  literals),
   `UPDATE` with row-referencing `SET` expressions, `UPDATE`/`DELETE` with
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
   left-hand expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`),
