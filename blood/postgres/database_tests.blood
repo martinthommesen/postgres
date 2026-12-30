@@ -1519,6 +1519,39 @@ test "INSERT INTO SELECT supports columns defaults filters and set operations" {
     assert(value_text(union_rows.rows[1][0]) == .Some("3"))
 }
 
+test "CREATE TABLE AS SELECT creates and populates tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE csrc (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO csrc VALUES (1,'a'),(2,'b'),(3,'c')", empty_params())?
+    let created = execute_statement(mut db, "CREATE TABLE cdst AS SELECT id, v FROM csrc WHERE id > 1 ORDER BY id", empty_params())?
+    match created {
+        .Command(tag) => assert(tag == "SELECT 2"),
+        _ => assert(false),
+    }
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM cdst ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][0]) == .Some("2"))
+    assert(value_text(rows.rows[0][1]) == .Some("b"))
+    assert(value_text(rows.rows[1][1]) == .Some("c"))
+    let _ = execute_statement(mut db, "CREATE TABLE cdst2 (a, b) AS SELECT id, v FROM csrc WHERE id = 1", empty_params())?
+    let aliased = require_rows(execute_statement(mut db, "SELECT * FROM cdst2", empty_params())?)
+    assert(aliased.columns[0].name == "a")
+    assert(aliased.columns[1].name == "b")
+    assert(value_text(aliased.rows[0][0]) == .Some("1"))
+    let _ = execute_statement(mut db, "CREATE TABLE cdst3 AS SELECT 10 AS x, 'z' AS y", empty_params())?
+    let constant = require_rows(execute_statement(mut db, "SELECT * FROM cdst3", empty_params())?)
+    assert(constant.rows.len() == 1)
+    assert(value_text(constant.rows[0][0]) == .Some("10"))
+    assert(value_text(constant.rows[0][1]) == .Some("z"))
+    let _ = execute_statement(mut db, "CREATE TABLE cdst4 AS SELECT id AS ident, v FROM csrc WHERE id = 1 UNION ALL SELECT id, v FROM csrc WHERE id = 2 ORDER BY ident", empty_params())?
+    let union_rows = require_rows(execute_statement(mut db, "SELECT * FROM cdst4 ORDER BY ident", empty_params())?)
+    assert(union_rows.rows.len() == 2)
+    assert(value_text(union_rows.rows[0][0]) == .Some("1"))
+    assert(value_text(union_rows.rows[1][1]) == .Some("b"))
+    let duplicate = try execute_statement(mut db, "CREATE TABLE cdst AS SELECT 1", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

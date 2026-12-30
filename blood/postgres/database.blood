@@ -275,7 +275,7 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
     }
     if keyword == "create" {
         if tokens[1].kind == .Ident("table") {
-            return execute_create_table(mut db, tokens)?
+            return execute_create_table(mut db, tokens, params, xid, snapshot)?
         }
         return execute_create_index(mut db, tokens, xid, snapshot)?
     }
@@ -395,7 +395,7 @@ fn row_visible(db: view Database, row: view RowVersion, snapshot: view Snapshot,
     !xid_visible(db, row.xmax, snapshot, own_xid)
 }
 
-fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+fn execute_create_table(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("table") {
         fail .Syntax { message: "expected TABLE", position: tokens[at].start }
@@ -407,6 +407,140 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
     }
     let (name, after_name) = read_name(tokens, at)?
     at = after_name
+    let ctas_columns = Vec.new<str>()
+    let is_ctas = tokens[at].kind == .Ident("as")
+    if tokens[at].kind == .Symbol(40) {
+        let close_index = find_matching_paren(tokens, at)?
+        if tokens[close_index + 1].kind == .Ident("as") {
+            let cursor = at + 1
+            while cursor < close_index {
+                let (column_name, after_column) = read_name(tokens, cursor)?
+                ctas_columns.push(column_name)
+                cursor = after_column
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if cursor != close_index {
+                    fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[cursor].start }
+                }
+            }
+            at = close_index + 1
+            let _ = is_ctas
+            if tokens[at].kind == .Ident("as") {
+                let existing = find_table(db.tables, name)
+                if existing is .Some(_) {
+                    if if_not_exists {
+                        return .Command("CREATE TABLE")
+                    }
+                    let message = "relation \"${name}\" already exists"
+                    fail .Runtime { code: "42P07", message }
+                }
+                at += 1
+                if tokens[at].kind != .Ident("select") {
+                    fail .Syntax { message: "expected SELECT after AS", position: tokens[at].start }
+                }
+                let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
+                for i in at..tokens.len() {
+                    select_tokens.push(clone_token(tokens[i]))
+                }
+                let result = execute_subquery_tokens(db, select_tokens, params, xid, snapshot)?
+                let result_set = match result {
+                    .Rows(set) => set,
+                    _ => fail .Unsupported { feature: "CREATE TABLE AS result", position: tokens[at].start },
+                }
+                if ctas_columns.len() > 0 && ctas_columns.len() != result_set.columns.len() {
+                    fail .Runtime { code: "42601", message: "CREATE TABLE AS has mismatched column count" }
+                }
+                let columns = Vec.with_capacity<ColumnDef>(result_set.columns.len())
+                for i in 0..result_set.columns.len() {
+                    let info = result_set.columns[i]
+                    let column_name = if ctas_columns.len() > 0 { ctas_columns[i].clone() } else { info.name.clone() }
+                    columns.push(ColumnDef {
+                        name: column_name
+                        type_oid: info.type_oid
+                        type_size: info.type_size
+                        typmod: info.type_modifier
+                        nullable: true
+                        unique: false
+                        primary_key: false
+                        default_value: .None
+                        check_op: .None
+                        check_value: .None
+                        references: .None
+                    })
+                }
+                let rows = Vec.with_capacity<RowVersion>(result_set.rows.len())
+                for i in 0..result_set.rows.len() {
+                    rows.push(RowVersion { xmin: xid, xmax: 0, values: clone_row_values(result_set.rows[i]) })
+                }
+                let row_count = rows.len()
+                db.tables.push(Table {
+                    name
+                    columns
+                    rows
+                    indexes: Vec.new<Index>()
+                    composite_uniques: Vec.new<CompositeUnique>()
+                    foreign_keys: Vec.new<TableForeignKey>()
+                })
+                return .Command("SELECT ${row_count}")
+            }
+        }
+    }
+    if is_ctas {
+        let existing = find_table(db.tables, name)
+        if existing is .Some(_) {
+            if if_not_exists {
+                return .Command("CREATE TABLE")
+            }
+            let message = "relation \"${name}\" already exists"
+            fail .Runtime { code: "42P07", message }
+        }
+        at += 1
+        if tokens[at].kind != .Ident("select") {
+            fail .Syntax { message: "expected SELECT after AS", position: tokens[at].start }
+        }
+        let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
+        for i in at..tokens.len() {
+            select_tokens.push(clone_token(tokens[i]))
+        }
+        let result = execute_subquery_tokens(db, select_tokens, params, xid, snapshot)?
+        let result_set = match result {
+            .Rows(set) => set,
+            _ => fail .Unsupported { feature: "CREATE TABLE AS result", position: tokens[at].start },
+        }
+        let columns = Vec.with_capacity<ColumnDef>(result_set.columns.len())
+        for i in 0..result_set.columns.len() {
+            let info = result_set.columns[i]
+            columns.push(ColumnDef {
+                name: info.name.clone()
+                type_oid: info.type_oid
+                type_size: info.type_size
+                typmod: info.type_modifier
+                nullable: true
+                unique: false
+                primary_key: false
+                default_value: .None
+                check_op: .None
+                check_value: .None
+                references: .None
+            })
+        }
+        let rows = Vec.with_capacity<RowVersion>(result_set.rows.len())
+        for i in 0..result_set.rows.len() {
+            rows.push(RowVersion { xmin: xid, xmax: 0, values: clone_row_values(result_set.rows[i]) })
+        }
+        let row_count = rows.len()
+        db.tables.push(Table {
+            name
+            columns
+            rows
+            indexes: Vec.new<Index>()
+            composite_uniques: Vec.new<CompositeUnique>()
+            foreign_keys: Vec.new<TableForeignKey>()
+        })
+        return .Command("SELECT ${row_count}")
+    }
     if tokens[at].kind != .Symbol(40) {
         fail .Syntax { message: "expected column list", position: tokens[at].start }
     }

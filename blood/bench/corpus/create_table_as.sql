@@ -1,0 +1,10 @@
+CREATE TABLE diff_csrc (id integer PRIMARY KEY, v text);
+INSERT INTO diff_csrc VALUES (1,'a'),(2,'b'),(3,'c');
+CREATE TABLE diff_cdst AS SELECT id, v FROM diff_csrc WHERE id > 1 ORDER BY id;
+SELECT * FROM diff_cdst ORDER BY id;
+CREATE TABLE diff_cdst2 (a, b) AS SELECT id, v FROM diff_csrc WHERE id = 1;
+SELECT * FROM diff_cdst2;
+CREATE TABLE diff_cdst3 AS SELECT 10 AS x, 'z' AS y;
+SELECT * FROM diff_cdst3;
+CREATE TABLE diff_cdst4 AS SELECT id AS ident, v FROM diff_csrc WHERE id = 1 UNION ALL SELECT id, v FROM diff_csrc WHERE id = 2 ORDER BY ident;
+SELECT * FROM diff_cdst4 ORDER BY ident;
