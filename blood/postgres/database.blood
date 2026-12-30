@@ -3894,10 +3894,14 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 out_oid = 16
                 out_size = 1
                 out_typmod = -1
-            } else if function_code == 45 || function_code == 46 || function_code == 70 || function_code == 71 || function_code == 72 {
+            } else if function_code == 45 || function_code == 46 || function_code == 70 || function_code == 71 || function_code == 72 || (function_code >= 73 && function_code <= 77) || function_code == 81 {
                 out_oid = column.type_oid
                 out_size = column.type_size
                 out_typmod = column.typmod
+            } else if (function_code >= 78 && function_code <= 80) || (function_code >= 82 && function_code <= 84) {
+                out_oid = 701
+                out_size = 8
+                out_typmod = -1
             } else if subscripts.len() > 0 {
                 if has_slice {
                     out_oid = column.type_oid
@@ -7985,9 +7989,25 @@ fn like_match(text: str, pattern: str, case_insensitive: bool) -> bool {
     pi == pattern.len()
 }
 
+fn compare_f64_order(left: f64, right: f64) -> i64 {
+    if left < right {
+        -1
+    } else if left > right {
+        1
+    } else {
+        0
+    }
+}
+
 fn compare_same_type(left: view Value, right: view Value) -> Option<i64> {
     match (left, right) {
         (.Int(a), .Int(b)) => .Some(compare_i64(a, b)),
+        (.Int(a), .Float(b)) => .Some(compare_f64_order(a.to_f64(), b)),
+        (.Float(a), .Int(b)) => .Some(compare_f64_order(a, b.to_f64())),
+        (.Numeric(a), .Int(b)) => .Some(compare_numeric_text(a, std.text.show(b))),
+        (.Int(a), .Numeric(b)) => .Some(-compare_numeric_text(b, std.text.show(a))),
+        (.Numeric(a), .Float(b)) => .Some(compare_numeric_text(a, format_float(b))),
+        (.Float(a), .Numeric(b)) => .Some(-compare_numeric_text(b, format_float(a))),
         (.Float(a), .Float(b)) => {
             if a < b {
                 .Some(-1)

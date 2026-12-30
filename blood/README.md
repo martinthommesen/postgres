@@ -53,7 +53,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,
   `left`, `right`, `replace`, `strpos`, `split_part`, `repeat`, `reverse`,
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
-  `ascii`, `chr`, `nullif`, `greatest`, `least`) on arbitrary expressions,
+  `ascii`, `chr`, `nullif`, `greatest`, `least`, `round`, `ceil`/`ceiling`,
+  `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`) on
+  arbitrary expressions, mixed int/float/numeric comparisons,
   projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed

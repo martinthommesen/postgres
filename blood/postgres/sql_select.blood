@@ -2990,6 +2990,28 @@ pub fn scalar_function_code(name: str) -> u8 {
         71
     } else if name == "least" {
         72
+    } else if name == "round" {
+        73
+    } else if name == "ceil" || name == "ceiling" {
+        74
+    } else if name == "floor" {
+        76
+    } else if name == "trunc" {
+        77
+    } else if name == "sqrt" {
+        78
+    } else if name == "power" {
+        79
+    } else if name == "mod" {
+        80
+    } else if name == "sign" {
+        81
+    } else if name == "ln" {
+        82
+    } else if name == "log10" {
+        83
+    } else if name == "exp" {
+        84
     } else {
         0
     }
@@ -3719,6 +3741,135 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
         }
         if seen {
             best
+        } else {
+            Value.Null
+        }
+    } else if function_code >= 73 && function_code <= 84 {
+        let numeric_arg: Option<f64> = match left {
+            .Int(number) => .Some(number.to_f64()),
+            .Float(number) => .Some(number),
+            .Numeric(text) => .Some(std.num.parse_f64(text) catch {
+                std.Malformed { .. } => return Value.Null,
+            }),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let number = match numeric_arg {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        if function_code == 73 {
+            let rounded = if args.len() >= 1 {
+                match args[0] {
+                    .Int(digits) => {
+                        let factor = std.f64.pow(10.0, digits.to_f64())
+                        std.f64.round(number * factor) / factor
+                    },
+                    _ => std.f64.round(number),
+                }
+            } else if left is .Float(_) {
+                std.f64.round_ties_even(number)
+            } else {
+                std.f64.round(number)
+            }
+            if left is .Int(_) && args.len() == 0 {
+                Value.Int(std.f64.to_i64(rounded))
+            } else {
+                Value.Float(rounded)
+            }
+        } else if function_code == 74 {
+            if left is .Int(_) {
+                clone_value(left)
+            } else {
+                Value.Float(std.f64.ceil(number))
+            }
+        } else if function_code == 76 {
+            if left is .Int(_) {
+                clone_value(left)
+            } else {
+                Value.Float(std.f64.floor(number))
+            }
+        } else if function_code == 77 {
+            if left is .Int(_) {
+                clone_value(left)
+            } else {
+                Value.Float(std.f64.trunc(number))
+            }
+        } else if function_code == 78 {
+            if number < 0.0 {
+                Value.Null
+            } else {
+                Value.Float(std.f64.sqrt(number))
+            }
+        } else if function_code == 79 {
+            if args.len() < 1 {
+                Value.Null
+            } else {
+                let exponent = match args[0] {
+                    .Int(value) => value.to_f64(),
+                    .Float(value) => value,
+                    .Numeric(text) => std.num.parse_f64(text) catch {
+                        std.Malformed { .. } => return Value.Null,
+                    },
+                    _ => return Value.Null,
+                }
+                Value.Float(std.f64.pow(number, exponent))
+            }
+        } else if function_code == 80 {
+            if args.len() < 1 {
+                Value.Null
+            } else {
+                let divisor = match args[0] {
+                    .Int(value) => value.to_f64(),
+                    .Float(value) => value,
+                    .Numeric(text) => std.num.parse_f64(text) catch {
+                        std.Malformed { .. } => return Value.Null,
+                    },
+                    _ => return Value.Null,
+                }
+                if divisor == 0.0 {
+                    Value.Null
+                } else if left is .Int(_) && args[0] is .Int(_) {
+                    let a = match left {
+                        .Int(value) => value,
+                        _ => 0,
+                    }
+                    let b = match args[0] {
+                        .Int(value) => value,
+                        _ => 1,
+                    }
+                    Value.Int(a % b)
+                } else {
+                    Value.Float(number - divisor * std.f64.trunc(number / divisor))
+                }
+            }
+        } else if function_code == 81 {
+            let signed = if number < 0.0 {
+                -1.0
+            } else if number > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+            if left is .Int(_) {
+                Value.Int(std.f64.to_i64(signed))
+            } else {
+                Value.Float(signed)
+            }
+        } else if function_code == 82 {
+            if number <= 0.0 {
+                Value.Null
+            } else {
+                Value.Float(std.f64.ln(number))
+            }
+        } else if function_code == 83 {
+            if number <= 0.0 {
+                Value.Null
+            } else {
+                Value.Float(std.f64.log10(number))
+            }
+        } else if function_code == 84 {
+            Value.Float(std.f64.exp(number))
         } else {
             Value.Null
         }

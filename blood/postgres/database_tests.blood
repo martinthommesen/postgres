@@ -1884,6 +1884,40 @@ test "ALTER TABLE DROP COLUMN and RENAME TO" {
     assert(old_name is .Err(.Runtime { code: "42P01", .. }))
 }
 
+test "math scalar functions" {
+    let values = eval_select("SELECT round(1.7), round(1.234,2), ceil(1.2), ceiling(-1.2), floor(1.8), trunc(1.9), sqrt(9), power(2,3), mod(7,3), sign(-5), ln(1), log10(100), exp(0)")?
+    assert(value_text(values[0].value) == .Some("2"))
+    assert(value_text(values[1].value) == .Some("1.23"))
+    assert(value_text(values[2].value) == .Some("2"))
+    assert(value_text(values[3].value) == .Some("-1"))
+    assert(value_text(values[4].value) == .Some("1"))
+    assert(value_text(values[5].value) == .Some("1"))
+    assert(value_text(values[6].value) == .Some("3"))
+    assert(value_text(values[7].value) == .Some("8"))
+    assert(value_text(values[8].value) == .Some("1"))
+    assert(value_text(values[9].value) == .Some("-1"))
+    assert(value_text(values[10].value) == .Some("0"))
+    assert(value_text(values[11].value) == .Some("2"))
+    assert(value_text(values[12].value) == .Some("1"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE math_t (id int PRIMARY KEY, v int, f double precision)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO math_t VALUES (1,10,2.5),(2,0,9.0),(3,9,4.0),(4,16,2.0)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, sqrt(v), power(f,2), mod(v,3), sign(v), round(f) FROM math_t ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[1][1]) == .Some("0"))
+    assert(value_text(rows.rows[2][1]) == .Some("3"))
+    assert(value_text(rows.rows[0][2]) == .Some("6.25"))
+    assert(value_text(rows.rows[0][3]) == .Some("1"))
+    assert(value_text(rows.rows[1][4]) == .Some("0"))
+    assert(value_text(rows.rows[0][5]) == .Some("2"))
+    let by_sqrt = require_rows(execute_statement(mut db, "SELECT id FROM math_t WHERE sqrt(v) = 3 ORDER BY id", empty_params())?)
+    assert(by_sqrt.rows.len() == 1)
+    assert(value_text(by_sqrt.rows[0][0]) == .Some("3"))
+    let by_power = require_rows(execute_statement(mut db, "SELECT id FROM math_t WHERE power(f,2) = 4 ORDER BY id", empty_params())?)
+    assert(by_power.rows.len() == 1)
+    assert(value_text(by_power.rows[0][0]) == .Some("4"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
