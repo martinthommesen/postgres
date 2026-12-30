@@ -2220,7 +2220,7 @@ struct HavingSpec {
 }
 
 struct GroupBucket {
-    pub key: Value
+    pub key: Vec<Value>
     pub rows: Vec<Vec<Value>>
 }
 
@@ -2497,21 +2497,27 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         fail .Syntax { message: "expected GROUP BY", position: tokens[at].start }
     }
     at += 2
-    let (group_name, after_group) = read_name(tokens, at)?
-    at = after_group
-    if tokens[at].kind == .Symbol(44) {
-        fail .Unsupported { feature: "GROUP BY multiple columns", position: tokens[at].start }
-    }
-    let found_group = find_column(table.columns, group_name)
-    let group_column = match found_group {
-        .Some(index) => index,
-        .None => {
-            let message = "column \"${group_name}\" does not exist"
-            fail .Runtime { code: "42703", message }
-        },
+    let group_columns = Vec.new<u64>()
+    loop {
+        let (group_name, after_group) = read_name(tokens, at)?
+        at = after_group
+        let found_group = find_column(table.columns, group_name)
+        let group_column = match found_group {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${group_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        group_columns.push(group_column)
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
     }
     for i in 0..items.len() {
-        if items[i].kind == 0 && items[i].column != group_column {
+        if items[i].kind == 0 && find_group_position(group_columns, items[i].column) is .None {
             let message = "column \"${items[i].name}\" must appear in the GROUP BY clause or be used in an aggregate function"
             fail .Runtime { code: "42803", message }
         }
@@ -2577,29 +2583,37 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         }
     }
 
-    let order_output: Option<u64> = .None
-    let order_desc = false
+    let order_specs = Vec.new<(u64, bool)>()
     if tokens[at].kind == .Ident("order") {
         at += 1
         if tokens[at].kind != .Ident("by") {
             fail .Syntax { message: "expected BY", position: tokens[at].start }
         }
         at += 1
-        let (order_name, after_order) = read_name(tokens, at)?
-        at = after_order
-        let found_output = find_output_column(items, order_name)
-        order_output = match found_output {
-            .Some(index) => .Some(index),
-            .None => {
-                let message = "column \"${order_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-        if tokens[at].kind == .Ident("desc") {
-            order_desc = true
-            at += 1
-        } else if tokens[at].kind == .Ident("asc") {
-            at += 1
+        loop {
+            let (order_name, after_order) = read_name(tokens, at)?
+            at = after_order
+            let found_output = find_output_column(items, order_name)
+            let output_index = match found_output {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${order_name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let desc = false
+            if tokens[at].kind == .Ident("desc") {
+                desc = true
+                at += 1
+            } else if tokens[at].kind == .Ident("asc") {
+                at += 1
+            }
+            order_specs.push((output_index, desc))
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
         }
     }
     let limit: Option<u64> = .None
@@ -2640,10 +2654,13 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     let matching = collect_matching_rows(db, table, conditions, snapshot, xid)
     let groups = Vec.new<GroupBucket>()
     for row in move matching {
-        let key = clone_value(row[group_column])
+        let key = Vec.with_capacity<Value>(group_columns.len())
+        for i in 0..group_columns.len() {
+            key.push(clone_value(row[group_columns[i]]))
+        }
         let found_group_index: Option<u64> = .None
         for i in 0..groups.len() {
-            if compare_order(groups[i].key, key, false) == 0 {
+            if group_keys_equal(groups[i].key, key) {
                 found_group_index = .Some(i)
                 break
             }
@@ -2679,17 +2696,21 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         for i in 0..items.len() {
             let item = items[i]
             if item.kind == 0 {
-                output.push(clone_value(group.key))
+                let position = match find_group_position(group_columns, item.column) {
+                    .Some(value) => value,
+                    .None => 0,
+                }
+                output.push(clone_value(group.key[position]))
             } else {
                 output.push(compute_group_aggregate(item.agg_kind, item.column, group.rows)?)
             }
         }
         result_rows.push(output)
     }
-    if order_output is .Some(column_index) {
+    if order_specs.len() > 0 {
         for i in 1..result_rows.len() {
             let cursor = i
-            while cursor > 0 && compare_order(result_rows[cursor - 1][column_index], result_rows[cursor][column_index], order_desc) > 0 {
+            while cursor > 0 && compare_group_rows(result_rows[cursor - 1], result_rows[cursor], order_specs) > 0 {
                 std.Vec.swap(mut result_rows, cursor - 1, cursor)
                 cursor -= 1
             }
@@ -2712,6 +2733,39 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         rows.push(row)
     }
     .Rows(ResultSet { columns, rows })
+}
+
+fn compare_group_rows(left: [Value], right: [Value], specs: [(u64, bool)]) -> i64 {
+    for i in 0..specs.len() {
+        let column_index = specs[i].0
+        let desc = specs[i].1
+        let ordering = compare_order(left[column_index], right[column_index], desc)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    0
+}
+
+fn find_group_position(columns: [u64], column: u64) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i] == column {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn group_keys_equal(left: [Value], right: [Value]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if compare_order(left[i], right[i], false) != 0 {
+            return false
+        }
+    }
+    true
 }
 
 fn find_output_column(items: [GroupItem], name: str) -> Option<u64> {

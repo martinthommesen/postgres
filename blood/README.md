@@ -21,7 +21,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   qualified columns,
   `CREATE [UNIQUE] INDEX`,
   `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`AVG`/
-  `MIN`/`MAX` aggregates, single-column `GROUP BY` and aggregate `HAVING`,
+  `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and aggregate `HAVING`,
   `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol, `BEGIN`,
   `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
@@ -49,8 +49,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
-expressions, self joins and joins combined with grouping, multi-column grouping
-and wider HAVING expressions, remaining types (numeric/decimal, date/time,
+expressions, self joins and joins combined with grouping, wider HAVING
+expressions, remaining types (numeric/decimal, date/time,
 JSON, arrays, bytea) and SQL features, TLS 1.2, replication, and broader
 performance benchmarking against the C server are still pending.
 

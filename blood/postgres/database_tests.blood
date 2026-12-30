@@ -481,6 +481,26 @@ test "IS NULL and IS NOT NULL predicates work in SELECT and outer joins" {
     assert(value_text(unmatched.rows[0][0]) == .Some("empty"))
 }
 
+test "multi-column GROUP BY groups by composite keys" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE sales (region text, product text, amount int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO sales VALUES ('east', 'a', 10), ('east', 'a', 5), ('east', 'b', 7), ('west', 'a', 3), ('west', 'b', NULL)", empty_params())?
+    let grouped = require_rows(move execute_statement(mut db, "SELECT region, product, count(*), sum(amount) FROM sales GROUP BY region, product", empty_params())?)
+    assert(grouped.rows.len() == 4)
+    assert(value_text(grouped.rows[0][0]) == .Some("east"))
+    assert(value_text(grouped.rows[0][1]) == .Some("a"))
+    assert(value_text(grouped.rows[0][2]) == .Some("2"))
+    assert(value_text(grouped.rows[0][3]) == .Some("15"))
+    assert(value_text(grouped.rows[2][0]) == .Some("west"))
+    assert(value_text(grouped.rows[2][1]) == .Some("a"))
+    let having = require_rows(move execute_statement(mut db, "SELECT region, product, count(*) AS n FROM sales GROUP BY region, product HAVING count(*) > 1 ORDER BY n", empty_params())?)
+    assert(having.rows.len() == 1)
+    assert(value_text(having.rows[0][0]) == .Some("east"))
+    assert(value_text(having.rows[0][1]) == .Some("a"))
+    let bad = try execute_statement(mut db, "SELECT amount FROM sales GROUP BY region, product", empty_params())
+    assert(bad is .Err(.Runtime { code: "42803", .. }))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
