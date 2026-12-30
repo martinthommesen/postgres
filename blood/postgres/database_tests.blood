@@ -2617,6 +2617,29 @@ test "jsonb_path_query_first and jsonb_path_query_array" {
     assert(value_text(from_filtered.rows[0][0]) == .Some("15"))
 }
 
+test "format and concat_ws string functions" {
+    let constants = eval_select("SELECT format('Hello %s', 'world'), format('%s-%s', 1, 2), format('100%%'), format('%I', 'a b'), format('%L', 'O''Brien'), concat_ws('-', 'a', NULL, 'b', 1)")?
+    assert(value_text(constants[0].value) == .Some("Hello world"))
+    assert(value_text(constants[1].value) == .Some("1-2"))
+    assert(value_text(constants[2].value) == .Some("100%"))
+    assert(value_text(constants[3].value) == .Some("\"a b\""))
+    assert(value_text(constants[4].value) == .Some("'O''Brien'"))
+    assert(value_text(constants[5].value) == .Some("a-b-1"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE fmt (id int PRIMARY KEY, name text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO fmt VALUES (1,'Alice',10),(2,NULL,20)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, format('name=%s n=%s', name, n), concat_ws('-', name, n), format('%s', name) FROM fmt ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("name=Alice n=10"))
+    assert(value_text(rows.rows[0][2]) == .Some("Alice-10"))
+    assert(value_text(rows.rows[0][3]) == .Some("Alice"))
+    assert(value_text(rows.rows[1][1]) == .Some("name= n=20"))
+    assert(value_text(rows.rows[1][2]) == .Some("20"))
+    assert(value_text(rows.rows[1][3]) == .Some(""))
+    let filtered = require_rows(execute_statement(mut db, "SELECT id FROM fmt WHERE format('%s', id) = '1' ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

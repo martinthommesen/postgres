@@ -3034,6 +3034,10 @@ pub fn scalar_function_code(name: str) -> u8 {
         94
     } else if name == "jsonb_path_query" {
         95
+    } else if name == "format" {
+        96
+    } else if name == "concat_ws" {
+        97
     } else {
         0
     }
@@ -3313,7 +3317,135 @@ fn substring_string_value(text: str, start: i64, count: Option<i64>) -> Value {
     Value.Text(utf8_slice_chars(text, begin_index, length))
 }
 
+fn sql_quote_literal(text: str) -> str {
+    let out = "'"
+    let chunk: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 39 {
+            out.push(text[chunk..i])
+            out.push("''")
+            chunk = i + 1
+        }
+    }
+    out.push(text[chunk..text.len()])
+    out.push("'")
+    out
+}
+
+fn sql_quote_ident(text: str) -> str {
+    let needs_quote = text.len() == 0
+    if !needs_quote {
+        let first = text.byte(0)
+        if !((first >= 97 && first <= 122) || first == 95) {
+            needs_quote = true
+        }
+    }
+    if !needs_quote {
+        for i in 0..text.len() {
+            let byte = text.byte(i)
+            let valid = (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 || byte == 36
+            if !valid {
+                needs_quote = true
+                break
+            }
+        }
+    }
+    if !needs_quote {
+        return text.clone()
+    }
+    let out = "\""
+    let chunk: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 34 {
+            out.push(text[chunk..i])
+            out.push("\"\"")
+            chunk = i + 1
+        }
+    }
+    out.push(text[chunk..text.len()])
+    out.push("\"")
+    out
+}
+
+fn sql_format_text(format_text: str, args: [Value]) -> str {
+    let out = ""
+    let i: u64 = 0
+    let arg_index: u64 = 0
+    while i < format_text.len() {
+        let byte = format_text.byte(i)
+        if byte == 37 && i + 1 < format_text.len() {
+            let spec = format_text.byte(i + 1)
+            if spec == 37 {
+                out.push("%")
+                i += 2
+                continue
+            }
+            if spec == 115 || spec == 73 || spec == 76 {
+                let text = if arg_index < args.len() {
+                    match value_text(args[arg_index]) {
+                        .Some(value) => value,
+                        .None => "",
+                    }
+                } else {
+                    ""
+                }
+                arg_index += 1
+                if spec == 115 {
+                    out.push(text)
+                } else if spec == 73 {
+                    out.push(sql_quote_ident(text))
+                } else {
+                    out.push(sql_quote_literal(text))
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push(format_text[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+fn sql_concat_ws(separator: view Value, args: [Value]) -> Value {
+    if separator is .Null {
+        return Value.Null
+    }
+    let separator_text = match value_text(separator) {
+        .Some(text) => text,
+        .None => return Value.Null,
+    }
+    let out = ""
+    let first = true
+    for i in 0..args.len() {
+        if args[i] is .Null {
+            continue
+        }
+        let text = match value_text(args[i]) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if !first {
+            out.push(separator_text)
+        }
+        out.push(text)
+        first = false
+    }
+    Value.Text(out)
+}
+
 fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 96 {
+        let format_text = match left {
+            .Text(text) => text.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        return Value.Text(sql_format_text(format_text, args))
+    }
+    if function_code == 97 {
+        return sql_concat_ws(left, args)
+    }
     if function_code == 93 || function_code == 94 {
         if args.len() < 1 {
             return Value.Null
