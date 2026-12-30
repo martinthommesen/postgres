@@ -273,6 +273,37 @@ test "column defaults fill omitted values and checks reject invalid rows" {
     assert(value_text(updated.rows[0][0]) == .Some("5"))
 }
 
+test "GROUP BY and HAVING group rows and filter aggregate results" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE sales (region text, amount int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO sales VALUES ('east', 10), ('west', 20), ('east', 5), ('west', NULL), ('north', 7)", empty_params())?
+    let grouped = require_rows(move execute_statement(mut db, "SELECT region, count(*), sum(amount), min(amount), max(amount) FROM sales GROUP BY region ORDER BY region", empty_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(value_text(grouped.rows[0][0]) == .Some("east"))
+    assert(value_text(grouped.rows[0][1]) == .Some("2"))
+    assert(value_text(grouped.rows[0][2]) == .Some("15"))
+    assert(value_text(grouped.rows[0][3]) == .Some("5"))
+    assert(value_text(grouped.rows[0][4]) == .Some("10"))
+    assert(value_text(grouped.rows[1][0]) == .Some("north"))
+    assert(value_text(grouped.rows[2][0]) == .Some("west"))
+    assert(value_text(grouped.rows[2][2]) == .Some("20"))
+
+    let having = require_rows(move execute_statement(mut db, "SELECT region, sum(amount) AS total FROM sales GROUP BY region HAVING count(*) > 1 AND sum(amount) >= 15 ORDER BY total DESC", empty_params())?)
+    assert(having.rows.len() == 2)
+    assert(value_text(having.rows[0][0]) == .Some("west"))
+    assert(value_text(having.rows[0][1]) == .Some("20"))
+    assert(value_text(having.rows[1][0]) == .Some("east"))
+    assert(value_text(having.rows[1][1]) == .Some("15"))
+
+    let filtered = require_rows(move execute_statement(mut db, "SELECT region, count(*) FROM sales WHERE amount >= 5 GROUP BY region ORDER BY region LIMIT 2", empty_params())?)
+    assert(filtered.rows.len() == 2)
+    assert(value_text(filtered.rows[0][0]) == .Some("east"))
+    assert(value_text(filtered.rows[1][0]) == .Some("north"))
+
+    let bad_group = try execute_statement(mut db, "SELECT amount FROM sales GROUP BY region", empty_params())
+    assert(bad_group is .Err(.Runtime { code: "42803", .. }))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
