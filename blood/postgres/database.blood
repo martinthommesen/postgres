@@ -1964,11 +1964,25 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         loop {
             let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
             at = after_where_column
-            let (op, after_op) = parse_comparison(tokens, at)?
-            at = after_op
-            let (value, after_value) = eval_expression(tokens, at, params)?
-            at = after_value
-            conditions.push(Condition { column: column_index, op, value })
+            if tokens[at].kind == .Ident("is") {
+                at += 1
+                let negated = tokens[at].kind == .Ident("not")
+                if negated {
+                    at += 1
+                }
+                if tokens[at].kind != .Ident("null") {
+                    fail .Syntax { message: "expected NULL after IS", position: tokens[at].start }
+                }
+                at += 1
+                let op: u8 = if negated { 7 } else { 6 }
+                conditions.push(Condition { column: column_index, op, value: Value.Null })
+            } else {
+                let (op, after_op) = parse_comparison(tokens, at)?
+                at = after_op
+                let (value, after_value) = eval_expression(tokens, at, params)?
+                at = after_value
+                conditions.push(Condition { column: column_index, op, value })
+            }
             if tokens[at].kind == .Ident("and") {
                 at += 1
                 continue
@@ -2712,7 +2726,7 @@ fn find_output_column(items: [GroupItem], name: str) -> Option<u64> {
 fn choose_index_condition(table: view Table, conditions: [Condition]) -> Option<(u64, u64)> {
     for condition_index in 0..conditions.len() {
         let condition = conditions[condition_index]
-        if condition.op == 1 || condition.value is .Null {
+        if condition.op == 1 || condition.op >= 6 || condition.value is .Null {
             continue
         }
         for index_index in 0..table.indexes.len() {
@@ -2748,8 +2762,6 @@ fn select_row_matches(db: view Database, table: view Table, row_index: u64, cond
 
 fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [ColumnDef]) -> (Condition, u64) fails { SqlError } {
     let (column_name, after_name) = read_name(tokens, at)?
-    let (op, after_op) = parse_comparison(tokens, after_name)?
-    let (value, next) = eval_expression(tokens, after_op, params)?
     let found_column = find_column(columns, column_name)
     let column = match found_column {
         .Some(index) => index,
@@ -2758,6 +2770,20 @@ fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [
             fail .Runtime { code: "42703", message }
         },
     }
+    if tokens[after_name].kind == .Ident("is") {
+        let cursor = after_name + 1
+        let negated = tokens[cursor].kind == .Ident("not")
+        if negated {
+            cursor += 1
+        }
+        if tokens[cursor].kind != .Ident("null") {
+            fail .Syntax { message: "expected NULL after IS", position: tokens[cursor].start }
+        }
+        let op: u8 = if negated { 7 } else { 6 }
+        return (Condition { column, op, value: Value.Null }, cursor + 1)
+    }
+    let (op, after_op) = parse_comparison(tokens, after_name)?
+    let (value, next) = eval_expression(tokens, after_op, params)?
     (Condition { column, op, value }, next)
 }
 
@@ -2792,6 +2818,12 @@ fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
 }
 
 fn compare_values(left: view Value, op: u8, right: view Value) -> bool {
+    if op == 6 {
+        return left is .Null
+    }
+    if op == 7 {
+        return !(left is .Null)
+    }
     let ordering = compare_same_type(left, right)
     let matched = match ordering {
         .None => return false,

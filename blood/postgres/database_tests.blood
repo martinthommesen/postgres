@@ -459,6 +459,28 @@ test "AVG works over float and grouped integer columns" {
     assert(value_text(empty.rows[0][0]) is .None)
 }
 
+test "IS NULL and IS NOT NULL predicates work in SELECT and outer joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'a'), (2, NULL), (3, NULL)", empty_params())?
+    let nulls = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label IS NULL ORDER BY id", empty_params())?)
+    assert(nulls.rows.len() == 2)
+    assert(value_text(nulls.rows[0][0]) == .Some("2"))
+    assert(value_text(nulls.rows[1][0]) == .Some("3"))
+    let present = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label IS NOT NULL", empty_params())?)
+    assert(present.rows.len() == 1)
+    assert(value_text(present.rows[0][0]) == .Some("1"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE d (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO d VALUES (1, 'eng'), (2, 'empty')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (10, 'e')", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE e (id int PRIMARY KEY, dept_id int, name text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO e VALUES (1, 1, 'alice')", empty_params())?
+    let unmatched = require_rows(move execute_statement(mut db, "SELECT d.name FROM d LEFT JOIN e ON d.id = e.dept_id WHERE e.name IS NULL ORDER BY d.name", empty_params())?)
+    assert(unmatched.rows.len() == 1)
+    assert(value_text(unmatched.rows[0][0]) == .Some("empty"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

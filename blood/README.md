@@ -14,7 +14,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
-  comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), column `NOT NULL`,
+  comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
+  `IS NOT NULL`, column `NOT NULL`,
   `UNIQUE`, `PRIMARY KEY`, `DEFAULT`, `CHECK`, and column `REFERENCES`
   foreign-key constraints, inner/`LEFT`/`RIGHT`/`FULL` `JOIN ... ON` with
   qualified columns,
