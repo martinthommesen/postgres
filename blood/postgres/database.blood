@@ -6006,11 +6006,18 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         },
         .None => projected.len(),
     }
-    let rows = Vec.new<Vec<Value>>()
-    for i in start..end {
-        rows.push(clone_row_values(projected[i]))
+    if start > 0 {
+        let removed: u64 = 0
+        while removed < start && projected.len() > 0 {
+            let _ = std.Vec.try_remove(mut projected, 0)
+            removed += 1
+        }
     }
-    .Rows(ResultSet { columns, rows })
+    let max_len = if end > start { end - start } else { 0 }
+    while projected.len() > max_len {
+        let _ = std.Vec.try_remove(mut projected, projected.len() - 1)
+    }
+    .Rows(ResultSet { columns, rows: projected })
 }
 
 fn collect_matching_rows(db: view Database, table: view Table, conditions: [Condition], snapshot: view Snapshot, xid: u64) -> Vec<Vec<Value>> {
@@ -8759,15 +8766,18 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         },
         .None => result_rows.len(),
     }
-    let rows = Vec.new<Vec<Value>>()
-    for i in start..end {
-        let row = Vec.with_capacity<Value>(result_rows[i].len())
-        for value in result_rows[i] {
-            row.push(clone_value(value))
+    if start > 0 {
+        let removed: u64 = 0
+        while removed < start && result_rows.len() > 0 {
+            let _ = std.Vec.try_remove(mut result_rows, 0)
+            removed += 1
         }
-        rows.push(row)
     }
-    .Rows(ResultSet { columns: output_columns, rows })
+    let max_len = if end > start { end - start } else { 0 }
+    while result_rows.len() > max_len {
+        let _ = std.Vec.try_remove(mut result_rows, result_rows.len() - 1)
+    }
+    .Rows(ResultSet { columns: output_columns, rows: result_rows })
 }
 
 fn find_output_info(columns: [ResultColumnInfo], name: str) -> Option<u64> {
