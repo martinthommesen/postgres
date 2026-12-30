@@ -20,11 +20,48 @@ pub struct Wal {
     pub next_lsn: u64
 }
 
+pub struct ReplicationSlot {
+    pub name: str
+    pub logical: bool
+    pub plugin: str
+    pub lsn: u64
+    pub temporary: bool
+}
+
 pub struct PersistentDb {
     pub db: Database
     pub wal: Wal
     pub pending: Vec<PendingWrite>
     pub dir: str
+    pub slots: Vec<ReplicationSlot>
+}
+
+pub fn replication_slot_index(db: view PersistentDb, name: str) -> Option<u64> {
+    for i in 0..db.slots.len() {
+        if db.slots[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn replication_slot_add(mut db: PersistentDb, move slot: ReplicationSlot) -> bool {
+    if replication_slot_index(db, slot.name) is .Some(_) {
+        return false
+    }
+    db.slots.push(slot)
+    true
+}
+
+pub fn replication_slot_remove(mut db: PersistentDb, name: str) -> bool {
+    let found = replication_slot_index(db, name)
+    match found {
+        .Some(index) => {
+            let removed = std.Vec.try_remove(mut db.slots, index)
+            removed is .Some(_)
+        },
+        .None => false,
+    }
 }
 
 pub struct DbSession {
@@ -127,6 +164,7 @@ pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { 
         wal: Wal { path, next_lsn }
         pending: Vec.new<PendingWrite>()
         dir: owned_dir
+        slots: Vec.new<ReplicationSlot>()
     }
 }
 

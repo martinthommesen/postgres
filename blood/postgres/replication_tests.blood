@@ -9,6 +9,63 @@ fn repl_frame(frames: [Vec<u8>], index: u64) -> Frame {
     }
 }
 
+test "replication slot protocol frames and slot management" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+
+        let logical = parse_create_replication_slot("CREATE_REPLICATION_SLOT s1 LOGICAL pgoutput")?
+        match logical {
+            .Some(spec) => {
+                assert(spec.name == "s1")
+                assert(spec.logical)
+                assert(!spec.temporary)
+                assert(spec.plugin == "pgoutput")
+            },
+            .None => assert(false),
+        }
+        let physical = parse_create_replication_slot("CREATE_REPLICATION_SLOT s2 TEMPORARY PHYSICAL")?
+        match physical {
+            .Some(spec) => {
+                assert(spec.name == "s2")
+                assert(!spec.logical)
+                assert(spec.temporary)
+                assert(spec.plugin == "")
+            },
+            .None => assert(false),
+        }
+        let dropped = parse_drop_replication_slot("DROP_REPLICATION_SLOT s1 WAIT")?
+        assert(dropped is .Some("s1"))
+
+        let logical_frames = replication_create_slot_frames("s1", "0/00000001", .Some("00000001-00000001-1"), .Some("pgoutput"))?
+        assert(logical_frames.len() == 4)
+        assert(repl_frame(logical_frames, 0).tag == MSG_ROW_DESCRIPTION)
+        assert(repl_frame(logical_frames, 1).tag == MSG_DATA_ROW)
+        assert(repl_frame(logical_frames, 2).tag == MSG_COMMAND_COMPLETE)
+        assert(repl_frame(logical_frames, 3).tag == MSG_READY_FOR_QUERY)
+        let physical_frames = replication_create_slot_frames("s2", "0/00000000", .None, .None)?
+        assert(physical_frames.len() == 4)
+        let drop_frames = replication_drop_slot_frames()?
+        assert(drop_frames.len() == 2)
+        assert(repl_frame(drop_frames, 0).tag == MSG_COMMAND_COMPLETE)
+        let error_frames = replication_error_frames("42710", "slot exists")?
+        assert(error_frames.len() == 2)
+        assert(repl_frame(error_frames, 0).tag == MSG_ERROR_RESPONSE)
+
+        assert(format_lsn(0) == "0/00000000")
+        assert(format_lsn(0x100000005) == "1/00000005")
+
+        let slot = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 7, temporary: false }
+        assert(postgres.sql.replication_slot_add(mut pdb, move slot))
+        assert(postgres.sql.replication_slot_index(pdb, "s1") is .Some(0))
+        let duplicate = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 8, temporary: false }
+        assert(!postgres.sql.replication_slot_add(mut pdb, move duplicate))
+        assert(postgres.sql.replication_slot_remove(mut pdb, "s1"))
+        assert(!postgres.sql.replication_slot_remove(mut pdb, "s1"))
+    }
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

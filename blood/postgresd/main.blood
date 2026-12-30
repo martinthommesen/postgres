@@ -307,6 +307,81 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     send_frames(mut transport, frames)?
                     continue
                 }
+                if lowered.starts_with("create_replication_slot") {
+                    let parsed = postgres.protocol.parse_create_replication_slot(sql)?
+                    let spec = match parsed {
+                        .Some(value) => value,
+                        .None => {
+                            let frames = postgres.protocol.replication_error_frames("42601", "syntax error in CREATE_REPLICATION_SLOT")?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    if spec.logical && spec.plugin != "pgoutput" {
+                        let message = "could not access file \"${spec.plugin}\": No such file or directory"
+                        let frames = postgres.protocol.replication_error_frames("58P01", message)?
+                        send_frames(mut transport, frames)?
+                        continue
+                    }
+                    let created_lsn = shared.with_mutex { mut db =>
+                        if postgres.sql.replication_slot_index(db, spec.name) is .Some(_) {
+                            Option.None
+                        } else {
+                            let lsn = db.wal.next_lsn
+                            let slot = postgres.sql.ReplicationSlot {
+                                name: spec.name.clone()
+                                logical: spec.logical
+                                plugin: spec.plugin.clone()
+                                lsn
+                                temporary: spec.temporary
+                            }
+                            let _ = postgres.sql.replication_slot_add(mut db, move slot)
+                            Option.Some(lsn)
+                        }
+                    }
+                    let lsn = match created_lsn {
+                        .Some(value) => value,
+                        .None => {
+                            let message = "replication slot \"${spec.name}\" already exists"
+                            let frames = postgres.protocol.replication_error_frames("42710", message)?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    let consistent_point = if spec.logical {
+                        postgres.protocol.format_lsn(lsn)
+                    } else {
+                        "0/00000000"
+                    }
+                    let snapshot_name: Option<str> = if spec.logical { .Some("00000001-00000001-1") } else { .None }
+                    let output_plugin: Option<str> = if spec.logical { .Some(spec.plugin.clone()) } else { .None }
+                    let frames = postgres.protocol.replication_create_slot_frames(spec.name, consistent_point, snapshot_name, output_plugin)?
+                    send_frames(mut transport, frames)?
+                    continue
+                }
+                if lowered.starts_with("drop_replication_slot") {
+                    let parsed = postgres.protocol.parse_drop_replication_slot(sql)?
+                    let slot_name = match parsed {
+                        .Some(value) => value,
+                        .None => {
+                            let frames = postgres.protocol.replication_error_frames("42601", "syntax error in DROP_REPLICATION_SLOT")?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    let removed = shared.with_mutex { mut db =>
+                        postgres.sql.replication_slot_remove(mut db, slot_name)
+                    }
+                    if removed {
+                        let frames = postgres.protocol.replication_drop_slot_frames()?
+                        send_frames(mut transport, frames)?
+                    } else {
+                        let message = "replication slot \"${slot_name}\" does not exist"
+                        let frames = postgres.protocol.replication_error_frames("42704", message)?
+                        send_frames(mut transport, frames)?
+                    }
+                    continue
+                }
                 if lowered.starts_with("start_replication") {
                     let start_payload = postgres.protocol.encode_copy_response(0, Vec.new<u16>())?
                     let start_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_COPY_BOTH_RESPONSE, start_payload)

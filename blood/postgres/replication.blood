@@ -16,6 +16,150 @@ pub fn replication_identify_frames(database: str) -> Vec<Vec<u8>> fails { Protoc
     frames
 }
 
+fn format_hex_width(value: u64, width: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let divisor: u64 = 1
+    for _ in 0..width - 1 {
+        divisor *= 16
+    }
+    let remaining = value
+    for _ in 0..width {
+        let digit = remaining / divisor
+        remaining = remaining % divisor
+        let index = digit
+        out.push(digits[index..index + 1])
+        if divisor > 1 {
+            divisor /= 16
+        }
+    }
+    out
+}
+
+pub fn format_lsn(lsn: u64) -> str {
+    let high = lsn / 4_294_967_296
+    let low = lsn % 4_294_967_296
+    let high_raw = format_hex_width(high, 8)
+    let high_trimmed = ""
+    let started = false
+    for i in 0..high_raw.len() {
+        if !started && high_raw.byte(i) == 48 && i + 1 < high_raw.len() {
+            continue
+        }
+        started = true
+        high_trimmed.push(high_raw[i..i + 1])
+    }
+    let out = high_trimmed
+    out.push("/")
+    out.push(format_hex_width(low, 8))
+    out
+}
+
+pub fn replication_create_slot_frames(slot_name: str, consistent_point: str, snapshot_name: Option<str>, output_plugin: Option<str>) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let columns = [
+        Column { name: "slot_name", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "consistent_point", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "snapshot_name", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "output_plugin", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+    ]
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, encode_row_description(columns)?))
+    let snapshot_copy: Option<str> = match snapshot_name {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    let plugin_copy: Option<str> = match output_plugin {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    let values = [Option.Some(slot_name.clone()), Option.Some(consistent_point.clone()), snapshot_copy, plugin_copy]
+    frames.push(encode_frame(MSG_DATA_ROW, encode_data_row(values)?))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("CREATE_REPLICATION_SLOT")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn replication_drop_slot_frames() -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("DROP_REPLICATION_SLOT")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn replication_error_frames(move code: str, move message: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(error_response(code, message, 0)?)
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub struct CreateSlotCommand {
+    pub name: str
+    pub temporary: bool
+    pub logical: bool
+    pub plugin: str
+}
+
+pub fn parse_create_replication_slot(sql: str) -> Option<CreateSlotCommand> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    let temporary = false
+    let logical = false
+    let plugin = ""
+    let i: u64 = 2
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Ident(raw) => {
+                let word = std.text.ascii_lower_str(raw)
+                if word == "temporary" {
+                    temporary = true
+                } else if word == "logical" {
+                    logical = true
+                    if i + 1 < tokens.len() {
+                        let next = tokens[i + 1].kind
+                        match next {
+                            .Ident(value) => plugin = value.clone(),
+                            .QuotedIdent(value) => plugin = value.clone(),
+                            .String(value) => plugin = value.clone(),
+                            _ => (),
+                        }
+                        i += 1
+                    }
+                } else if word == "physical" {
+                    logical = false
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    if logical && plugin == "" {
+        return .None
+    }
+    .Some(CreateSlotCommand { name, temporary, logical, plugin })
+}
+
+pub fn parse_drop_replication_slot(sql: str) -> Option<str> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    .Some(name)
+}
+
 pub struct ReplicationBatch {
     pub frames: Vec<Vec<u8>>
     pub next_lsn: u64
