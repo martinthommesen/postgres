@@ -304,6 +304,29 @@ test "WAL and checkpoint snapshots preserve interval values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve array values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE arrs (id int PRIMARY KEY, nums int[], words text[])", no_params())?
+        let nums = [Value.Int(1), Value.Int(2), Value.Null].to_vec()
+        let words = [Value.Text("a b"), Value.Text("c")].to_vec()
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Array(nums, 23)), Option.Some(Value.Array(words, 25))]
+        let _ = pdb.execute("INSERT INTO arrs VALUES ($1, $2, $3)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO arrs VALUES (2, ARRAY[3,4], ARRAY['x','NULL'])", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, nums, words FROM arrs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("{1,2,NULL}"))
+        assert(value_text(rows.rows[0][2]) == .Some("{\"a b\",c}"))
+        assert(value_text(rows.rows[1][1]) == .Some("{3,4}"))
+        assert(value_text(rows.rows[1][2]) == .Some("{x,\"NULL\"}"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

@@ -587,6 +587,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
         let (months, days, micros) = parsed
         return .Some(.Interval(months, days, micros))
     }
+    if postgres.sql.element_oid_for_array(oid) is .Some(element_oid) {
+        let elements = match postgres.sql.parse_array_text(text, element_oid) {
+            .Some(parsed_elements) => parsed_elements,
+            .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
+        }
+        return .Some(.Array(elements, element_oid))
+    }
     .Some(.Text(text))
 }
 

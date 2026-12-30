@@ -14,6 +14,7 @@ pub enum Value {
     Numeric(str)
     Jsonb(str)
     Interval(i64, i64, i64)
+    Array(Vec<Value>, u32)
 }
 
 pub struct ResultColumn {
@@ -83,6 +84,66 @@ pub fn eval_select_tokens(tokens: [Token], params: [Option<Value>]) -> Vec<Resul
     results
 }
 
+pub fn array_oid_for_element(element_oid: u32) -> Option<u32> {
+    if element_oid == 16 {
+        .Some(1000)
+    } else if element_oid == 17 {
+        .Some(1001)
+    } else if element_oid == 20 {
+        .Some(1016)
+    } else if element_oid == 23 {
+        .Some(1007)
+    } else if element_oid == 25 {
+        .Some(1009)
+    } else if element_oid == 114 {
+        .Some(199)
+    } else if element_oid == 1082 {
+        .Some(1182)
+    } else if element_oid == 1083 {
+        .Some(1183)
+    } else if element_oid == 1114 {
+        .Some(1115)
+    } else if element_oid == 1186 {
+        .Some(1187)
+    } else if element_oid == 1700 {
+        .Some(1231)
+    } else if element_oid == 3802 {
+        .Some(3807)
+    } else {
+        .None
+    }
+}
+
+pub fn element_oid_for_array(array_oid: u32) -> Option<u32> {
+    if array_oid == 1000 {
+        .Some(16)
+    } else if array_oid == 1001 {
+        .Some(17)
+    } else if array_oid == 1016 {
+        .Some(20)
+    } else if array_oid == 1007 {
+        .Some(23)
+    } else if array_oid == 1009 {
+        .Some(25)
+    } else if array_oid == 199 {
+        .Some(114)
+    } else if array_oid == 1182 {
+        .Some(1082)
+    } else if array_oid == 1183 {
+        .Some(1083)
+    } else if array_oid == 1115 {
+        .Some(1114)
+    } else if array_oid == 1187 {
+        .Some(1186)
+    } else if array_oid == 1231 {
+        .Some(1700)
+    } else if array_oid == 3807 {
+        .Some(3802)
+    } else {
+        .None
+    }
+}
+
 pub fn value_type_oid(value: view Value) -> u32 {
     match value {
         .Null => 25,
@@ -104,6 +165,10 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Numeric(_) => 1700,
         .Jsonb(_) => 3802,
         .Interval(_, _, _) => 1186,
+        .Array(_, element_oid) => match array_oid_for_element(element_oid) {
+            .Some(oid) => oid,
+            .None => 1009,
+        },
     }
 }
 
@@ -128,6 +193,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Numeric(_) => -1,
         .Jsonb(_) => -1,
         .Interval(_, _, _) => 16,
+        .Array(_, _) => -1,
     }
 }
 
@@ -146,6 +212,167 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Numeric(text) => .Some(text.clone()),
         .Jsonb(text) => .Some(text.clone()),
         .Interval(months, days, micros) => .Some(format_interval(months, days, micros)),
+        .Array(elements, _) => .Some(format_array(elements)),
+    }
+}
+
+fn array_equals_null_ci(text: str) -> bool {
+    if text.len() != 4 {
+        return false
+    }
+    let b0 = text.byte(0)
+    let b1 = text.byte(1)
+    let b2 = text.byte(2)
+    let b3 = text.byte(3)
+    (b0 == 78 || b0 == 110) && (b1 == 85 || b1 == 117) && (b2 == 76 || b2 == 108) && (b3 == 76 || b3 == 108)
+}
+
+fn array_element_needs_quotes(text: str) -> bool {
+    if text.len() == 0 || array_equals_null_ci(text) {
+        return true
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 44 || byte == 123 || byte == 125 || byte == 34 || byte == 92 || byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_array(elements: [Value]) -> str {
+    let out = "{"
+    for i in 0..elements.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let element = elements[i]
+        if element is .Null {
+            out.push("NULL")
+        } else {
+            let text = match value_text(element) {
+                .Some(value) => value,
+                .None => "",
+            }
+            if array_element_needs_quotes(text) {
+                out.push("\"")
+                let chunk: u64 = 0
+                for j in 0..text.len() {
+                    let byte = text.byte(j)
+                    if byte == 34 || byte == 92 {
+                        out.push(text[chunk..j])
+                        out.push("\\")
+                        out.push(text[j..j + 1])
+                        chunk = j + 1
+                    }
+                }
+                out.push(text[chunk..text.len()])
+                out.push("\"")
+            } else {
+                out.push(text)
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_array_text(text: str, element_oid: u32) -> Option<Vec<Value>> {
+    let start: u64 = 0
+    while start < text.len() && interval_whitespace(text.byte(start)) {
+        start += 1
+    }
+    let end: u64 = text.len()
+    while end > start && interval_whitespace(text.byte(end - 1)) {
+        end -= 1
+    }
+    if end < start + 2 || text.byte(start) != 123 || text.byte(end - 1) != 125 {
+        return .None
+    }
+    let elements = Vec.new<Value>()
+    let i = start + 1
+    if i == end - 1 {
+        return .Some(elements)
+    }
+    let cursor = i
+    loop {
+        while cursor < end - 1 && interval_whitespace(text.byte(cursor)) {
+            cursor += 1
+        }
+        if cursor >= end - 1 {
+            return .None
+        }
+        let quoted = text.byte(cursor) == 34
+        let raw = ""
+        if quoted {
+            cursor += 1
+            let chunk = cursor
+            let closed = false
+            while cursor < end - 1 {
+                let byte = text.byte(cursor)
+                if byte == 92 {
+                    if cursor + 1 >= end - 1 {
+                        return .None
+                    }
+                    raw.push(text[chunk..cursor])
+                    let escaped = text.byte(cursor + 1)
+                    if escaped < 128 {
+                        raw.push_byte(escaped)
+                        cursor += 2
+                    } else {
+                        let width = utf8_char_width(escaped)
+                        if cursor + 1 + width > end - 1 {
+                            return .None
+                        }
+                        raw.push(text[cursor + 1..cursor + 1 + width])
+                        cursor += 1 + width
+                    }
+                    chunk = cursor
+                } else if byte == 34 {
+                    raw.push(text[chunk..cursor])
+                    cursor += 1
+                    closed = true
+                    break
+                } else {
+                    cursor += 1
+                }
+            }
+            if !closed {
+                return .None
+            }
+        } else {
+            let element_start = cursor
+            while cursor < end - 1 && text.byte(cursor) != 44 {
+                cursor += 1
+            }
+            let mut_end = cursor
+            while mut_end > element_start && interval_whitespace(text.byte(mut_end - 1)) {
+                mut_end -= 1
+            }
+            if mut_end == element_start {
+                return .None
+            }
+            raw.push(text[element_start..mut_end])
+        }
+        if !quoted && array_equals_null_ci(raw) {
+            elements.push(Value.Null)
+        } else {
+            let converted = copy_convert_value(.Some(raw), element_oid) catch {
+                SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return .None,
+            }
+            elements.push(converted)
+        }
+        while cursor < end - 1 && interval_whitespace(text.byte(cursor)) {
+            cursor += 1
+        }
+        if cursor < end - 1 && text.byte(cursor) == 44 {
+            cursor += 1
+            continue
+        }
+        if cursor == end - 1 {
+            return .Some(elements)
+        }
+        return .None
     }
 }
 
@@ -1944,7 +2171,37 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
         },
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
-            if name == "date" && tokens[at + 1].kind is .String(literal) {
+            if name == "array" && tokens[at + 1].kind == .Symbol(91) {
+                let elements = Vec.new<Value>()
+                let cursor = at + 2
+                let element_oid: u32 = 0
+                if tokens[cursor].kind == .Symbol(93) {
+                    return (.Array(Vec.new<Value>(), 25), cursor + 1)
+                }
+                loop {
+                    let parsed = parse_expr(tokens, cursor, params)?
+                    let (value, next) = parsed
+                    if !(value is .Null) && element_oid == 0 {
+                        if value is .Array(_, _) {
+                            fail .Unsupported { feature: "nested arrays", position: tokens[cursor].start }
+                        }
+                        element_oid = value_type_oid(value)
+                    }
+                    elements.push(value)
+                    cursor = next
+                    if tokens[cursor].kind == .Symbol(44) {
+                        cursor += 1
+                        continue
+                    }
+                    if tokens[cursor].kind == .Symbol(93) {
+                        cursor += 1
+                        break
+                    }
+                    fail .Syntax { message: "expected comma or ] in ARRAY", position: tokens[cursor].start }
+                }
+                let final_oid = if element_oid == 0 { 25 } else { element_oid }
+                (.Array(elements, final_oid), cursor)
+            } else if name == "date" && tokens[at + 1].kind is .String(literal) {
                 let days = match parse_date_text(literal) {
                     .Some(value) => value,
                     .None => {
@@ -2060,6 +2317,13 @@ pub fn clone_value(value: view Value) -> Value {
         .Numeric(text) => .Numeric(text.clone()),
         .Jsonb(text) => .Jsonb(text.clone()),
         .Interval(months, days, micros) => .Interval(months, days, micros),
+        .Array(elements, element_oid) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(clone_value(elements[i]))
+            }
+            .Array(out, element_oid)
+        },
     }
 }
 

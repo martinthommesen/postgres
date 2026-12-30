@@ -377,6 +377,47 @@ test "interval parsing, formatting, comparisons, indexes, and validation" {
     assert(invalid is .Err(.Runtime { code: "22007", .. }))
 }
 
+test "array types, literals, formatting, comparisons, indexes, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE arrs (id int PRIMARY KEY, nums int[], words text[], flags bool[], days date[])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO arrs VALUES (1, '{1,2,3}', '{\"a\",\"b c\",NULL}', '{true,false,NULL}', '{2024-01-02,2023-12-31}'), (2, ARRAY[4,5], ARRAY['x','NULL',''], ARRAY[true], ARRAY[DATE '2024-02-29']), (3, '{}', '{}', '{}', '{}'), (4, NULL, NULL, NULL, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, nums, words, flags, days FROM arrs ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[0][1]) == .Some("{1,2,3}"))
+    assert(value_text(rows.rows[0][2]) == .Some("{a,\"b c\",NULL}"))
+    assert(value_text(rows.rows[0][3]) == .Some("{t,f,NULL}"))
+    assert(value_text(rows.rows[0][4]) == .Some("{2024-01-02,2023-12-31}"))
+    assert(value_text(rows.rows[1][1]) == .Some("{4,5}"))
+    assert(value_text(rows.rows[1][2]) == .Some("{x,\"NULL\",\"\"}"))
+    assert(value_text(rows.rows[1][3]) == .Some("{t}"))
+    assert(value_text(rows.rows[1][4]) == .Some("{2024-02-29}"))
+    assert(value_text(rows.rows[2][1]) == .Some("{}"))
+    assert(value_text(rows.rows[3][1]) is .None)
+    assert(rows.columns[1].type_oid == 1007)
+    assert(rows.columns[2].type_oid == 1009)
+    assert(rows.columns[3].type_oid == 1000)
+    assert(rows.columns[4].type_oid == 1182)
+    assert(rows.columns[1].type_size == -1)
+    let equal = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums = ARRAY[4,5]", empty_params())?)
+    assert(equal.rows.len() == 1)
+    assert(value_text(equal.rows[0][0]) == .Some("2"))
+    let greater = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums > ARRAY[1,2,3] ORDER BY nums", empty_params())?)
+    assert(greater.rows.len() == 1)
+    assert(value_text(greater.rows[0][0]) == .Some("2"))
+    let _ = execute_statement(mut db, "CREATE INDEX idx_arrs_nums ON arrs (nums)", empty_params())?
+    let indexed = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums = '{1,2,3}'", empty_params())?)
+    assert(indexed.rows.len() == 1)
+    assert(value_text(indexed.rows[0][0]) == .Some("1"))
+    let constant = eval_select("SELECT ARRAY[1,2,3]")?
+    assert(value_text(constant[0].value) == .Some("{1,2,3}"))
+    assert(value_type_oid(constant[0].value) == 1007)
+    let text_constant = eval_select("SELECT ARRAY['a','b c']")?
+    assert(value_text(text_constant[0].value) == .Some("{a,\"b c\"}"))
+    assert(value_type_oid(text_constant[0].value) == 1009)
+    let invalid = try execute_statement(mut db, "INSERT INTO arrs VALUES (5, '{1,abc}', '{}', '{}', '{}')", empty_params())
+    assert(invalid is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

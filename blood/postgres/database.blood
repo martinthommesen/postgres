@@ -515,6 +515,13 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             at += 1
         }
         let type_oid = type_oid_for(type_name, tokens[at - 1].start)?
+        if tokens[at].kind == .Symbol(91) && tokens[at + 1].kind == .Symbol(93) {
+            type_oid = match array_oid_for_element(type_oid) {
+                .Some(oid) => oid,
+                .None => fail .Unsupported { feature: "array type", position: tokens[at].start },
+            }
+            at += 2
+        }
         let type_size: i16 = if type_oid == 16 { 1 } else if type_oid == 1186 { 16 } else if type_oid == 20 || type_oid == 701 || type_oid == 1114 || type_oid == 1083 { 8 } else if type_oid == 23 || type_oid == 1082 { 4 } else { -1 }
         let nullable = true
         let unique = false
@@ -1976,6 +1983,13 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
         .None => return .Null,
         .Some(value) => value,
     }
+    if element_oid_for_array(type_oid) is .Some(element_oid) {
+        let elements = match parse_array_text(text, element_oid) {
+            .Some(parsed_elements) => parsed_elements,
+            .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
+        }
+        return .Array(elements, element_oid)
+    }
     if type_oid == 23 || type_oid == 20 {
         let number = std.num.parse_i64(text) catch {
             _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" }
@@ -2356,7 +2370,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         loop {
             let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
             at = after_where_column
-            let (condition, after_condition) = parse_column_condition(tokens, at, params, column_index)?
+            let (condition, after_condition) = parse_column_condition(tokens, at, params, column_index, combined_columns[column_index].type_oid)?
             at = after_condition
             conditions.push(condition)
             if tokens[at].kind == .Ident("and") {
@@ -3275,14 +3289,24 @@ fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [
             fail .Runtime { code: "42703", message }
         },
     }
-    parse_column_condition(tokens, after_name, params, column)?
+    parse_column_condition(tokens, after_name, params, column, columns[column].type_oid)?
 }
 
 fn make_condition(column: u64, op: u8, move value: Value) -> Condition {
     Condition { column, op, value, second: Value.Null, values: Vec.new<Value>() }
 }
 
-fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Value>], column: u64) -> (Condition, u64) fails { SqlError } {
+fn coerce_predicate_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
+    if value is .Text(_) {
+        let special = element_oid_for_array(type_oid) is .Some(_) || type_oid == 1082 || type_oid == 1083 || type_oid == 1114 || type_oid == 17 || type_oid == 114 || type_oid == 1700 || type_oid == 3802 || type_oid == 1186
+        if special {
+            return coerce_value(value, type_oid)?
+        }
+    }
+    value
+}
+
+fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Value>], column: u64, column_oid: u32) -> (Condition, u64) fails { SqlError } {
     if tokens[after_column].kind == .Ident("is") {
         let cursor = after_column + 1
         let negated = tokens[cursor].kind == .Ident("not")
@@ -3295,8 +3319,9 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         }
         if tokens[cursor].kind == .Ident("distinct") && tokens[cursor + 1].kind == .Ident("from") {
             let (value, next) = eval_expression(tokens, cursor + 2, params)?
+            let coerced = coerce_predicate_value(value, column_oid)?
             let op: u8 = if negated { 17 } else { 16 }
-            return (make_condition(column, op, value), next)
+            return (make_condition(column, op, coerced), next)
         }
         fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[cursor].start }
     }
@@ -3323,8 +3348,10 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
             fail .Syntax { message: "expected AND in BETWEEN", position: tokens[after_lower].start }
         }
         let (upper, next) = eval_expression(tokens, after_lower + 1, params)?
+        let coerced_lower = coerce_predicate_value(lower, column_oid)?
+        let coerced_upper = coerce_predicate_value(upper, column_oid)?
         let op: u8 = if negated { 13 } else { 12 }
-        return (Condition { column, op, value: lower, second: upper, values: Vec.new<Value>() }, next)
+        return (Condition { column, op, value: coerced_lower, second: coerced_upper, values: Vec.new<Value>() }, next)
     }
     if tokens[cursor].kind == .Ident("in") {
         if tokens[cursor + 1].kind != .Symbol(40) {
@@ -3338,7 +3365,8 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let at = item_cursor
         loop {
             let (value, next) = eval_expression(tokens, at, params)?
-            list.push(value)
+            let coerced = coerce_predicate_value(value, column_oid)?
+            list.push(coerced)
             at = next
             if tokens[at].kind == .Symbol(44) {
                 at += 1
@@ -3355,7 +3383,8 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
     }
     let (op, after_op) = parse_comparison(tokens, after_column)?
     let (value, next) = eval_expression(tokens, after_op, params)?
-    (make_condition(column, op, value), next)
+    let coerced = coerce_predicate_value(value, column_oid)?
+    (make_condition(column, op, coerced), next)
 }
 
 fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
@@ -3621,7 +3650,31 @@ fn compare_same_type(left: view Value, right: view Value) -> Option<i64> {
             let right_total = (bm * 30 + bd) * 86_400_000_000 + bu
             .Some(compare_i64(left_total, right_total))
         },
+        (.Array(a, ae), .Array(b, be)) => {
+            if ae != be {
+                .None
+            } else {
+                .Some(compare_array_values(a, b))
+            }
+        },
         _ => .None,
+    }
+}
+
+fn compare_array_values(left: [Value], right: [Value]) -> i64 {
+    let limit = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..limit {
+        let ordering = compare_order(left[i], right[i], false)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    if left.len() < right.len() {
+        -1
+    } else if left.len() > right.len() {
+        1
+    } else {
+        0
     }
 }
 
@@ -3649,6 +3702,7 @@ fn values_equal(left: view Value, right: view Value) -> bool {
         (.Numeric(a), .Numeric(b)) => compare_numeric_text(a, b) == 0,
         (.Jsonb(a), .Jsonb(b)) => a == b,
         (.Interval(am, ad, au), .Interval(bm, bd, bu)) => (am * 30 + ad) * 86_400_000_000 + au == (bm * 30 + bd) * 86_400_000_000 + bu,
+        (.Array(a, ae), .Array(b, be)) => ae == be && compare_array_values(a, b) == 0,
         _ => false,
     }
 }
@@ -4297,6 +4351,12 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                 }
                 let (months, days, micros) = parsed
                 .Interval(months, days, micros)
+            } else if element_oid_for_array(type_oid) is .Some(element_oid) {
+                let elements = match parse_array_text(text, element_oid) {
+                    .Some(parsed_elements) => parsed_elements,
+                    .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
+                }
+                .Array(elements, element_oid)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4355,6 +4415,25 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                 .Interval(months, days, micros)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+        },
+        .Array(elements, element_oid) => {
+            let matches = match array_oid_for_element(element_oid) {
+                .Some(oid) => oid == type_oid,
+                .None => false,
+            }
+            if matches {
+                .Array(elements, element_oid)
+            } else {
+                let target_oid = match element_oid_for_array(type_oid) {
+                    .Some(oid) => oid,
+                    .None => fail .Runtime { code: "42804", message: "column type mismatch" },
+                }
+                let converted = Vec.with_capacity<Value>(elements.len())
+                for i in 0..elements.len() {
+                    converted.push(coerce_value(clone_value(elements[i]), target_oid)?)
+                }
+                .Array(converted, target_oid)
             }
         },
     }
