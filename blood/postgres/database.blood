@@ -3825,6 +3825,60 @@ pub struct OrderKey {
     pub expr_end: u64
 }
 
+pub struct ArithmeticPredicate {
+    pub column: u64
+    pub arith_op: u8
+    pub arith_value: Value
+    pub compare_op: u8
+    pub compare_value: Value
+}
+
+fn literal_value_from_token(token: Token) -> Option<Value> {
+    match token.kind {
+        .Int(number) => .Some(Value.Int(number)),
+        .Float(number) => .Some(Value.Float(number)),
+        .String(text) => .Some(Value.Text(text.clone())),
+        _ => .None,
+    }
+}
+
+fn parse_arithmetic_predicate(tokens: [Token], start: u64, end: u64, columns: [ColumnDef]) -> Option<ArithmeticPredicate> {
+    if end != start + 5 {
+        return .None
+    }
+    let column_name = match tokens[start].kind {
+        .Ident(name) => name.clone(),
+        .QuotedIdent(name) => name.clone(),
+        _ => return .None,
+    }
+    let column = match find_column(columns, column_name) {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    let arith_op = match tokens[start + 1].kind {
+        .Symbol(byte) => byte,
+        _ => return .None,
+    }
+    if arith_op != 43 && arith_op != 45 && arith_op != 42 && arith_op != 47 && arith_op != 37 {
+        return .None
+    }
+    let arith_value = match literal_value_from_token(tokens[start + 2]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let compare_op = match tokens[start + 3].kind {
+        .Symbol(61) => 0,
+        .Symbol(60) => 2,
+        .Symbol(62) => 4,
+        _ => return .None,
+    }
+    let compare_value = match literal_value_from_token(tokens[start + 4]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(ArithmeticPredicate { column, arith_op, arith_value, compare_op, compare_value })
+}
+
 fn find_order_item_end(tokens: [Token], start: u64) -> u64 {
     let depth: u64 = 0
     let i = start
@@ -5624,34 +5678,48 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
 
     let filtered = Vec.new<Vec<Value>>()
     if use_row_predicate {
-        let source_columns = Vec.new<ColumnDef>()
-        for column in table.columns {
-            source_columns.push(clone_column_def(column))
-        }
-        let source = JoinSourceData {
-            table: table.name.clone()
-            alias: ""
-            columns: source_columns
-            rows: Vec.new<Vec<Value>>()
-            extra_table: ""
-            extra_alias: ""
-            extra_columns: empty_extra_columns()
-        }
-        for row_index in 0..table.rows.len() {
-            let row = table.rows[row_index]
-            if !row_visible(db, row, snapshot, xid) {
-                continue
+        let arithmetic_predicate = parse_arithmetic_predicate(tokens, where_start, where_end, table.columns)
+        if arithmetic_predicate is .Some(predicate) {
+            for row_index in 0..table.rows.len() {
+                let row = table.rows[row_index]
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                let computed = arithmetic(row.values[predicate.column], predicate.arith_op, predicate.arith_value)?
+                if compare_values(computed, predicate.compare_op, predicate.compare_value) {
+                    filtered.push(clone_row_values(row.values))
+                }
             }
-            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
-            if after_predicate != where_end {
-                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+        } else {
+            let source_columns = Vec.new<ColumnDef>()
+            for column in table.columns {
+                source_columns.push(clone_column_def(column))
             }
-            let matched = match result {
-                .Some(true) => true,
-                _ => false,
+            let source = JoinSourceData {
+                table: table.name.clone()
+                alias: ""
+                columns: source_columns
+                rows: Vec.new<Vec<Value>>()
+                extra_table: ""
+                extra_alias: ""
+                extra_columns: empty_extra_columns()
             }
-            if matched {
-                filtered.push(clone_row_values(row.values))
+            for row_index in 0..table.rows.len() {
+                let row = table.rows[row_index]
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                let matched = match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+                if matched {
+                    filtered.push(clone_row_values(row.values))
+                }
             }
         }
     } else {

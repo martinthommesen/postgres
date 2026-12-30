@@ -8,3 +8,5 @@ SELECT id FROM diff_selp WHERE note IS DISTINCT FROM 'x' ORDER BY id;
 SELECT id FROM diff_selp WHERE label IS NOT NULL AND (n >= 30 OR note = 'x') ORDER BY id;
 SELECT id FROM diff_selp WHERE true ORDER BY id;
 SELECT id FROM diff_selp WHERE false ORDER BY id;
+SELECT id FROM diff_selp WHERE n % 2 = 0 ORDER BY id;
+SELECT id FROM diff_selp WHERE n + 1 > 21 ORDER BY id;
