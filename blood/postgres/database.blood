@@ -163,9 +163,15 @@ pub fn abort_transaction(mut db: Database, tx: Transaction) -> () fails { SqlErr
     db.tx_status[tx.xid] = TX_ABORTED
 }
 
-fn find_cte_definition(ctes: [(str, Vec<Token>)], name: str) -> Option<u64> {
+struct CteDefinition {
+    pub name: str
+    pub tokens: Vec<Token>
+    pub columns: Vec<str>
+}
+
+fn find_cte_definition(ctes: [CteDefinition], name: str) -> Option<u64> {
     for i in 0..ctes.len() {
-        if ctes[i].0 == name {
+        if ctes[i].name == name {
             return .Some(i)
         }
     }
@@ -187,7 +193,7 @@ fn cte_followed_by_alias(tokens: [Token], at: u64) -> bool {
     }
 }
 
-fn substitute_cte_references(tokens: [Token], ctes: [(str, Vec<Token>)]) -> Vec<Token> {
+fn substitute_cte_references(tokens: [Token], ctes: [CteDefinition]) -> Vec<Token> {
     let out = Vec.new<Token>()
     let depth: u64 = 0
     let in_from = false
@@ -226,7 +232,8 @@ fn substitute_cte_references(tokens: [Token], ctes: [(str, Vec<Token>)]) -> Vec<
             if prev_is_table_position {
                 let found = find_cte_definition(ctes, lowered)
                 if found is .Some(index) {
-                    let definition = ctes[index].1
+                    let definition = ctes[index].tokens
+                    let definition_columns = ctes[index].columns
                     out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
                     for j in 0..definition.len() {
                         if definition[j].kind != .End {
@@ -234,9 +241,19 @@ fn substitute_cte_references(tokens: [Token], ctes: [(str, Vec<Token>)]) -> Vec<
                         }
                     }
                     out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
-                    if !cte_followed_by_alias(tokens, i + 1) {
+                    if !cte_followed_by_alias(tokens, i + 1) || definition_columns.len() > 0 {
                         out.push(Token { kind: .Ident("as"), start: token.end, end: token.end })
                         out.push(Token { kind: .Ident(lowered), start: token.end, end: token.end })
+                        if definition_columns.len() > 0 {
+                            out.push(Token { kind: .Symbol(40), start: token.end, end: token.end })
+                            for j in 0..definition_columns.len() {
+                                if j > 0 {
+                                    out.push(Token { kind: .Symbol(44), start: token.end, end: token.end })
+                                }
+                                out.push(Token { kind: .Ident(definition_columns[j].clone()), start: token.end, end: token.end })
+                            }
+                            out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                        }
                     }
                     continue
                 }
@@ -252,12 +269,27 @@ fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } 
         return .None
     }
     let cursor: u64 = 1
-    let ctes = Vec.new<(str, Vec<Token>)>()
+    let ctes = Vec.new<CteDefinition>()
     loop {
         let (name, after_name) = read_name(tokens, cursor)?
         cursor = after_name
+        let columns = Vec.new<str>()
         if tokens[cursor].kind == .Symbol(40) {
-            fail .Unsupported { feature: "WITH column list", position: tokens[cursor].start }
+            cursor += 1
+            loop {
+                let (column_name, after_column) = read_name(tokens, cursor)?
+                columns.push(column_name)
+                cursor = after_column
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in WITH column list", position: tokens[cursor].start }
+            }
         }
         if tokens[cursor].kind != .Ident("as") {
             fail .Syntax { message: "expected AS in WITH clause", position: tokens[cursor].start }
@@ -269,7 +301,7 @@ fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } 
         let close_index = find_matching_paren(tokens, cursor)?
         let inner = copy_subquery_tokens(tokens, cursor, close_index)
         let expanded_inner = substitute_cte_references(inner, ctes)
-        ctes.push((std.text.ascii_lower_str(name), expanded_inner))
+        ctes.push(CteDefinition { name: std.text.ascii_lower_str(name), tokens: expanded_inner, columns })
         cursor = close_index + 1
         if tokens[cursor].kind == .Symbol(44) {
             cursor += 1
