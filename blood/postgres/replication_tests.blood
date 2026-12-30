@@ -85,6 +85,8 @@ test "pgoutput logical decoding emits begin relation insert commit" {
         let pdb = postgres.sql.PersistentDb.open(temp.path())?
         let _ = pdb.execute("CREATE TABLE pg_t (id int PRIMARY KEY, name text)", Vec.new<Option<postgres.sql.Value>>())?
         let _ = pdb.execute("INSERT INTO pg_t VALUES (1, 'a'), (2, 'b')", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("UPDATE pg_t SET name = 'bb' WHERE id = 2", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("DELETE FROM pg_t WHERE id = 1", Vec.new<Option<postgres.sql.Value>>())?
 
         let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0")?
         match start {
@@ -104,8 +106,8 @@ test "pgoutput logical decoding emits begin relation insert commit" {
         }
 
         let batch = replication_logical_batch(pdb, 1)?
-        assert(batch.frames.len() == 5)
-        assert(batch.next_lsn == 3)
+        assert(batch.frames.len() == 13)
+        assert(batch.next_lsn == 5)
         let begin_frame = repl_frame(batch.frames, 0)
         assert(begin_frame.tag == MSG_COPY_DATA)
         assert(begin_frame.payload[0] == 119)
@@ -114,14 +116,33 @@ test "pgoutput logical decoding emits begin relation insert commit" {
         assert(relation_frame.payload[25] == 82)
         let insert_one = repl_frame(batch.frames, 2)
         assert(insert_one.payload[25] == 73)
+        assert(insert_one.payload[30] == 78)
         assert(insert_one.payload.len() > 40)
         let insert_two = repl_frame(batch.frames, 3)
         assert(insert_two.payload[25] == 73)
         let commit_frame = repl_frame(batch.frames, 4)
         assert(commit_frame.payload[25] == 67)
-        let empty = replication_logical_batch(pdb, 3)?
+        let update_begin = repl_frame(batch.frames, 5)
+        assert(update_begin.payload[25] == 66)
+        let update_relation = repl_frame(batch.frames, 6)
+        assert(update_relation.payload[25] == 82)
+        let update_frame = repl_frame(batch.frames, 7)
+        assert(update_frame.payload[25] == 85)
+        assert(update_frame.payload[30] == 78)
+        let update_commit = repl_frame(batch.frames, 8)
+        assert(update_commit.payload[25] == 67)
+        let delete_begin = repl_frame(batch.frames, 9)
+        assert(delete_begin.payload[25] == 66)
+        let delete_relation = repl_frame(batch.frames, 10)
+        assert(delete_relation.payload[25] == 82)
+        let delete_frame = repl_frame(batch.frames, 11)
+        assert(delete_frame.payload[25] == 68)
+        assert(delete_frame.payload[30] == 75)
+        let delete_commit = repl_frame(batch.frames, 12)
+        assert(delete_commit.payload[25] == 67)
+        let empty = replication_logical_batch(pdb, 5)?
         assert(empty.frames.len() == 0)
-        assert(empty.next_lsn == 3)
+        assert(empty.next_lsn == 5)
     }
 }
 
