@@ -3495,7 +3495,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 out_oid = 16
                 out_size = 1
                 out_typmod = -1
-            } else if function_code == 45 || function_code == 46 {
+            } else if function_code == 45 || function_code == 46 || function_code == 70 || function_code == 71 || function_code == 72 {
                 out_oid = column.type_oid
                 out_size = column.type_size
                 out_typmod = column.typmod

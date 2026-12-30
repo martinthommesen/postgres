@@ -53,8 +53,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,
   `left`, `right`, `replace`, `strpos`, `split_part`, `repeat`, `reverse`,
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
-  `ascii`, `chr`) on arbitrary expressions, projections, predicates, and
-  INSERT expressions, ordering,
+  `ascii`, `chr`, `nullif`, `greatest`, `least`) on arbitrary expressions,
+  projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
   numeric arithmetic, constant

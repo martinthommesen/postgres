@@ -2984,6 +2984,12 @@ pub fn scalar_function_code(name: str) -> u8 {
         66
     } else if name == "chr" {
         67
+    } else if name == "nullif" {
+        70
+    } else if name == "greatest" {
+        71
+    } else if name == "least" {
+        72
     } else {
         0
     }
@@ -3675,7 +3681,50 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
             _ => Value.Null,
         }
     }
-    Value.Null
+    if function_code == 70 {
+        if left is .Null {
+            return Value.Null
+        }
+        if args.len() < 1 {
+            return clone_value(left)
+        }
+        if args[0] is .Null {
+            return clone_value(left)
+        }
+        match compare_same_type(left, args[0]) {
+            .Some(0) => Value.Null,
+            _ => clone_value(left),
+        }
+    } else if function_code == 71 || function_code == 72 {
+        let best = Value.Null
+        let seen = false
+        if !(left is .Null) {
+            best = clone_value(left)
+            seen = true
+        }
+        for i in 0..args.len() {
+            let candidate = args[i]
+            if candidate is .Null {
+                continue
+            }
+            if !seen {
+                best = clone_value(candidate)
+                seen = true
+                continue
+            }
+            let ordering = compare_order(candidate, best, false)
+            if (function_code == 71 && ordering > 0) || (function_code == 72 && ordering < 0) {
+                best = clone_value(candidate)
+            }
+        }
+        if seen {
+            best
+        } else {
+            Value.Null
+        }
+    } else {
+        Value.Null
+    }
 }
 
 fn jsonb_type_name(text: str) -> str {
