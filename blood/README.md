@@ -85,7 +85,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE`
   `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` defaults/nullability,
   `RENAME COLUMN`, and `RENAME TO`,
-  `RETURNING *`/column projections on INSERT/UPDATE/DELETE,
+  `RETURNING *`/column projections and row expressions with aliases on
+  INSERT/UPDATE/DELETE,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
   `IS NOT NULL`, `LIKE`/`ILIKE` with `NOT` and `%`/`_`/backslash escapes,
   `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `IS [NOT] DISTINCT FROM`, bare
@@ -142,7 +143,7 @@ but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `ON CONFLICT` conflict `WHERE`/
-`ON CONSTRAINT`/exclusion constraints, expression `RETURNING`,
+`ON CONSTRAINT`/exclusion constraints,
 `CREATE TABLE AS` constraints/options, `ALTER TABLE` type/constraint actions,
 mixed
 explicit-JOIN and comma join trees, broader set-returning functions,

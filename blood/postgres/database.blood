@@ -1676,6 +1676,9 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
 struct ReturningSpec {
     pub columns: Vec<u64>
     pub labels: Vec<str>
+    pub expr_is: Vec<bool>
+    pub expr_starts: Vec<u64>
+    pub expr_ends: Vec<u64>
 }
 
 fn parse_returning_clause(tokens: [Token], at: u64, table_columns: [ColumnDef]) -> (Option<ReturningSpec>, u64) fails { SqlError } {
@@ -1685,57 +1688,137 @@ fn parse_returning_clause(tokens: [Token], at: u64, table_columns: [ColumnDef]) 
     let cursor = at + 1
     let columns = Vec.new<u64>()
     let labels = Vec.new<str>()
+    let expr_is = Vec.new<bool>()
+    let expr_starts = Vec.new<u64>()
+    let expr_ends = Vec.new<u64>()
     if tokens[cursor].kind == .Symbol(42) {
         for i in 0..table_columns.len() {
             columns.push(i)
             labels.push(table_columns[i].name.clone())
+            expr_is.push(false)
+            expr_starts.push(0)
+            expr_ends.push(0)
         }
-        return (.Some(ReturningSpec { columns, labels }), cursor + 1)
+        return (.Some(ReturningSpec { columns, labels, expr_is, expr_starts, expr_ends }), cursor + 1)
     }
     loop {
-        let (column_name, after_column) = read_name(tokens, cursor)?
-        let found = find_column(table_columns, column_name)
-        let column_index = match found {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${column_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
+        let item_start = cursor
+        let mut_is_expression = true
+        let is_name_start = match tokens[item_start].kind {
+            .Ident(_) => true,
+            .QuotedIdent(_) => true,
+            _ => false,
         }
-        let label = column_name.clone()
-        cursor = after_column
-        if tokens[cursor].kind == .Ident("as") {
-            let (alias, after_alias) = read_name(tokens, cursor + 1)?
-            label = alias
-            cursor = after_alias
+        if is_name_start {
+            let (column_name, after_column) = read_name(tokens, item_start)?
+            let next_kind_is_boundary = tokens[after_column].kind == .Symbol(44) || tokens[after_column].kind == .Symbol(59) || tokens[after_column].kind == .End || tokens[after_column].kind == .Ident("as")
+            if next_kind_is_boundary {
+                let found = find_column(table_columns, column_name)
+                let column_index = match found {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${column_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+                let label = column_name.clone()
+                cursor = after_column
+                if tokens[cursor].kind == .Ident("as") {
+                    let (alias, after_alias) = read_name(tokens, cursor + 1)?
+                    label = alias
+                    cursor = after_alias
+                }
+                columns.push(column_index)
+                labels.push(label)
+                expr_is.push(false)
+                expr_starts.push(0)
+                expr_ends.push(0)
+                mut_is_expression = false
+            }
         }
-        columns.push(column_index)
-        labels.push(label)
+        if mut_is_expression {
+            let expr_start = item_start
+            let expr_end = find_select_item_end(tokens, expr_start)
+            if expr_end == expr_start {
+                fail .Syntax { message: "expected RETURNING expression", position: tokens[expr_start].start }
+            }
+            let label = "?column?"
+            cursor = expr_end
+            if tokens[cursor].kind == .Ident("as") {
+                let (alias, after_alias) = read_name(tokens, cursor + 1)?
+                label = alias
+                cursor = after_alias
+            }
+            columns.push(0)
+            labels.push(label)
+            expr_is.push(true)
+            expr_starts.push(expr_start)
+            expr_ends.push(expr_end)
+        }
         if tokens[cursor].kind == .Symbol(44) {
             cursor += 1
             continue
         }
         break
     }
-    (.Some(ReturningSpec { columns, labels }), cursor)
+    (.Some(ReturningSpec { columns, labels, expr_is, expr_starts, expr_ends }), cursor)
 }
 
-fn build_returning_result(table_columns: [ColumnDef], spec: view ReturningSpec, rows: [Vec<Value>]) -> ResultSet {
+fn build_returning_result(tokens: [Token], params: [Option<Value>], table_name: str, table_columns: [ColumnDef], spec: view ReturningSpec, rows: [Vec<Value>]) -> ResultSet fails { SqlError } {
+    let source_columns = Vec.new<ColumnDef>()
+    for column in table_columns {
+        source_columns.push(clone_column_def(column))
+    }
+    let source = JoinSourceData {
+        table: table_name.clone()
+        alias: ""
+        columns: source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+    }
     let columns = Vec.with_capacity<ResultColumnInfo>(spec.columns.len())
     for i in 0..spec.columns.len() {
-        let column = table_columns[spec.columns[i]]
-        columns.push(ResultColumnInfo {
-            name: spec.labels[i].clone()
-            type_oid: column.type_oid
-            type_size: column.type_size
-            type_modifier: column.typmod
-        })
+        if spec.expr_is[i] {
+            let sample_row = if rows.len() > 0 {
+                clone_row_values(rows[0])
+            } else {
+                make_lateral_sample_row(table_columns)
+            }
+            let evaluated = eval_correlated_expr(tokens, spec.expr_starts[i], params, source, sample_row)?
+            if evaluated.1 != spec.expr_ends[i] {
+                fail .Unsupported { feature: "RETURNING expression", position: tokens[evaluated.1].start }
+            }
+            columns.push(ResultColumnInfo {
+                name: spec.labels[i].clone()
+                type_oid: value_type_oid(evaluated.0)
+                type_size: value_type_size(evaluated.0)
+                type_modifier: -1
+            })
+        } else {
+            let column = table_columns[spec.columns[i]]
+            columns.push(ResultColumnInfo {
+                name: spec.labels[i].clone()
+                type_oid: column.type_oid
+                type_size: column.type_size
+                type_modifier: column.typmod
+            })
+        }
     }
     let out_rows = Vec.with_capacity<Vec<Value>>(rows.len())
     for r in 0..rows.len() {
         let output = Vec.with_capacity<Value>(spec.columns.len())
         for i in 0..spec.columns.len() {
-            output.push(clone_value(rows[r][spec.columns[i]]))
+            if spec.expr_is[i] {
+                let evaluated = eval_correlated_expr(tokens, spec.expr_starts[i], params, source, rows[r])?
+                if evaluated.1 != spec.expr_ends[i] {
+                    fail .Unsupported { feature: "RETURNING expression", position: tokens[evaluated.1].start }
+                }
+                output.push(evaluated.0)
+            } else {
+                output.push(clone_value(rows[r][spec.columns[i]]))
+            }
         }
         out_rows.push(output)
     }
@@ -2143,7 +2226,7 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
     }
     if returning is .Some(spec) {
-        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        let result = build_returning_result(tokens, params, table_name, db.tables[table_index].columns, spec, returned_rows)?
         return .Rows(result)
     }
     let tag = "INSERT 0 ${affected_count}"
@@ -3002,7 +3085,7 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         for k in 0..updated {
             returned_rows.push(clone_row_values(db.tables[table_index].rows[new_base + k].values))
         }
-        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        let result = build_returning_result(tokens, params, table_name, db.tables[table_index].columns, spec, returned_rows)?
         return .Rows(result)
     }
     .Command("UPDATE ${updated}")
@@ -3160,7 +3243,7 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         for row_index in targets {
             returned_rows.push(clone_row_values(db.tables[table_index].rows[row_index].values))
         }
-        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        let result = build_returning_result(tokens, params, table_name, db.tables[table_index].columns, spec, returned_rows)?
         return .Rows(result)
     }
     .Command("DELETE ${removed}")

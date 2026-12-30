@@ -2317,6 +2317,29 @@ test "IS TRUE FALSE UNKNOWN ISNULL NOTNULL and BETWEEN SYMMETRIC" {
     assert(value_text(not_symmetric.rows[0][0]) == .Some("3"))
 }
 
+test "RETURNING supports expressions and aliases" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE retx (id int PRIMARY KEY, n int, label text)", empty_params())?
+    let inserted = require_rows(execute_statement(mut db, "INSERT INTO retx VALUES (1,10,'a'),(2,20,'b') RETURNING id, n + 1 AS next_n, upper(label) AS up, n * 2 AS doubled", empty_params())?)
+    assert(inserted.rows.len() == 2)
+    assert(value_text(inserted.rows[0][1]) == .Some("11"))
+    assert(value_text(inserted.rows[0][2]) == .Some("A"))
+    assert(value_text(inserted.rows[0][3]) == .Some("20"))
+    assert(value_text(inserted.rows[1][1]) == .Some("21"))
+    let updated = require_rows(execute_statement(mut db, "UPDATE retx SET n = n + 5 WHERE id = 1 RETURNING id, n, n - 10 AS delta, label || '!' AS tagged", empty_params())?)
+    assert(updated.rows.len() == 1)
+    assert(value_text(updated.rows[0][1]) == .Some("15"))
+    assert(value_text(updated.rows[0][2]) == .Some("5"))
+    assert(value_text(updated.rows[0][3]) == .Some("a!"))
+    let deleted = require_rows(execute_statement(mut db, "DELETE FROM retx WHERE id = 2 RETURNING id, n + 1 AS next_n, upper(label) AS up", empty_params())?)
+    assert(deleted.rows.len() == 1)
+    assert(value_text(deleted.rows[0][1]) == .Some("21"))
+    assert(value_text(deleted.rows[0][2]) == .Some("B"))
+    let conflict = require_rows(execute_statement(mut db, "INSERT INTO retx VALUES (1,100,'c') ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING id, n * 2 AS doubled", empty_params())?)
+    assert(conflict.rows.len() == 1)
+    assert(value_text(conflict.rows[0][1]) == .Some("200"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
