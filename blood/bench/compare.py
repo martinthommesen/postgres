@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -76,7 +77,10 @@ def main():
     parser.add_argument("--simple-queries", type=int, default=2000)
     parser.add_argument("--scan-queries", type=int, default=300)
     parser.add_argument("--lookup-queries", type=int, default=2000)
+    parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
 
     tmp = Path(tempfile.mkdtemp(prefix="blood-pg-bench-"))
     # PostgreSQL Unix socket paths are limited to ~103 bytes; use a short dir.
@@ -140,9 +144,12 @@ def main():
 
         results = {}
         for name, sql_file in workloads.items():
-            blood_ms = timed_psql(args.psql, blood_port, sql_file)
-            pg_ms = timed_psql(args.psql, pg_port, sql_file)
-            results[name] = (blood_ms, pg_ms)
+            blood_times = []
+            pg_times = []
+            for _ in range(args.repeats):
+                blood_times.append(timed_psql(args.psql, blood_port, sql_file))
+                pg_times.append(timed_psql(args.psql, pg_port, sql_file))
+            results[name] = (statistics.median(blood_times), statistics.median(pg_times))
 
         print(f"{'workload':24} {'blood_ms':>10} {'c_pg_ms':>10} {'blood/c':>9}")
         for name, (blood_ms, pg_ms) in results.items():
