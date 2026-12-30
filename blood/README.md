@@ -130,7 +130,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   per-statement snapshots, read-committed visibility, aborted-version hiding,
   write-write conflict detection (`40001`), and `VACUUM` dead-version
   reclamation.
-- `postgres.sql` storage: append-only checksummed WAL with stable fsyncs,
+- `postgres.sql` storage: append-only checksummed WAL with stable fsyncs
+  (or `BLOOD_PG_SYNC=ordered` for ordered-write syncing),
   startup replay, torn/corrupt tail truncation, committed-only transaction
   logging, parameter serialization, and `CHECKPOINT` snapshots with a base LSN
   and WAL compaction.
@@ -189,7 +190,9 @@ python3 bench/compare.py --blood-bin /tmp/postgresd \
 The harness measures simple selects, table-scan aggregates, indexed lookups,
 filtered aggregates with `LIKE`/`BETWEEN`, join selects with `ORDER BY`/`LIMIT`,
 ordered top-N queries, expression/CASE filters, and transactional write batches.
-It is still far from a complete PostgreSQL benchmark suite.
+Pass `--blood-sync ordered` to benchmark the ordered-write WAL sync mode; the
+default `stable` mode uses the strongest flush. It is still far from a complete
+PostgreSQL benchmark suite.
 
 ## Differential regression corpora
 

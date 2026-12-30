@@ -19,6 +19,7 @@ pub struct PendingWrite {
 pub struct Wal {
     pub path: str
     pub next_lsn: u64
+    pub sync_ordered: bool
 }
 
 pub struct ReplicationSlot {
@@ -235,6 +236,10 @@ fn flush_session_pending(mut db: PersistentDb, mut session: DbSession) -> () nee
 }
 
 pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { std.sys.IoError, StorageError, SqlError } {
+    PersistentDb.open_with_sync(dir, false)?
+}
+
+pub fn PersistentDb.open_with_sync(dir: str, sync_ordered: bool) -> PersistentDb needs { std.sys.Fs } fails { std.sys.IoError, StorageError, SqlError } {
     std.sys.Fs.make_dir_all(dir)?
     let owned_dir = ""
     owned_dir.push(dir)
@@ -252,7 +257,7 @@ pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { 
     let slots = load_replication_slots("${dir}/replication_slots.pgslots")?
     PersistentDb {
         db
-        wal: Wal { path, next_lsn }
+        wal: Wal { path, next_lsn, sync_ordered }
         pending: Vec.new<PendingWrite>()
         dir: owned_dir
         slots
@@ -343,7 +348,11 @@ fn Wal.append_transaction(mut wal: Wal, entries: [PendingWrite]) -> () needs { s
     let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes.view_of())?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    if wal.sync_ordered {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    } else {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
     wal.next_lsn = lsn
 }
 
@@ -354,7 +363,11 @@ fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { st
     let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes.view_of())?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    if wal.sync_ordered {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    } else {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
     wal.next_lsn += 1
     lsn
 }

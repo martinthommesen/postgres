@@ -60,7 +60,11 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
         std.sys.IoError { .. } => return 1,
     }
     defer std.sys.Net.close_quiet(move listener)
-    let database = postgres.sql.PersistentDb.open(data_dir) catch {
+    let sync_ordered = match std.sys.Env.var("BLOOD_PG_SYNC") {
+        .Some(value) => std.text.ascii_lower_str(value) == "ordered",
+        .None => false,
+    }
+    let database = postgres.sql.PersistentDb.open_with_sync(data_dir, sync_ordered) catch {
         std.sys.IoError { .. } => return 1,
         postgres.sql.StorageError.BadHeader => return 1,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return 1,

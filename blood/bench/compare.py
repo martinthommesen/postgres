@@ -72,6 +72,7 @@ def main():
     parser.add_argument("--initdb", required=True)
     parser.add_argument("--pg-ctl", required=True)
     parser.add_argument("--c-postgres-bin", default=None)
+    parser.add_argument("--blood-sync", choices=("stable", "ordered"), default="stable")
     parser.add_argument("--rows", type=int, default=500)
     parser.add_argument("--lookup-rows", type=int, default=1000)
     parser.add_argument("--simple-queries", type=int, default=2000)
@@ -173,6 +174,8 @@ def main():
         env = os.environ.copy()
         env["BLOOD_PG_PORT"] = str(blood_port)
         env["BLOOD_PG_DATA"] = str(blood_data)
+        if args.blood_sync == "ordered":
+            env["BLOOD_PG_SYNC"] = "ordered"
         blood_log = open(tmp / "blood.log", "w")
         blood_proc = subprocess.Popen([args.blood_bin], env=env, stdout=blood_log, stderr=subprocess.STDOUT)
         wait_port(blood_port)
