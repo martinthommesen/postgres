@@ -10,12 +10,23 @@ struct AggregateCall {
 }
 
 fn is_aggregate_name(name: str) -> bool {
-    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max"
+    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" || is_logical_aggregate(name)
 }
 
 fn aggregate_result_oid(name: str, input: u32) -> u32 fails { SqlError } {
     if name == "count" {
         return 20
+    }
+    if is_logical_aggregate(name) {
+        let valid = if name == "bool_and" || name == "bool_or" || name == "every" {
+            input == 16
+        } else {
+            input == 23 || input == 20
+        }
+        if !valid {
+            fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" }
+        }
+        return input
     }
     if name == "sum" || name == "avg" {
         if input == 701 {
@@ -93,6 +104,9 @@ fn reduce_aggregate(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails
     }
     if call.name == "avg" {
         return compute_average(column, rows)?
+    }
+    if is_logical_aggregate(call.name) {
+        return compute_logical_aggregate(call.name, column, rows)?
     }
     let best: Value = .Null
     let minimum = call.name == "min"
