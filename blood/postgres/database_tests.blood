@@ -1583,6 +1583,34 @@ test "TRUNCATE TABLE removes rows transactionally and supports multiple tables" 
     assert(value_text(rolled_back.rows[0][0]) == .Some("3"))
 }
 
+test "INSERT UPDATE and DELETE RETURNING clauses" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE r (id int PRIMARY KEY, v text, n int DEFAULT 7)", empty_params())?
+    let inserted = require_rows(execute_statement(mut db, "INSERT INTO r (id, v) VALUES (1,'a') RETURNING *", empty_params())?)
+    assert(inserted.rows.len() == 1)
+    assert(value_text(inserted.rows[0][0]) == .Some("1"))
+    assert(value_text(inserted.rows[0][1]) == .Some("a"))
+    assert(value_text(inserted.rows[0][2]) == .Some("7"))
+    assert(inserted.columns[2].name == "n")
+    let inserted_many = require_rows(execute_statement(mut db, "INSERT INTO r (id, v) VALUES (2,'b'),(3,'c') RETURNING id, v AS label", empty_params())?)
+    assert(inserted_many.rows.len() == 2)
+    assert(inserted_many.columns[1].name == "label")
+    assert(value_text(inserted_many.rows[0][1]) == .Some("b"))
+    assert(value_text(inserted_many.rows[1][1]) == .Some("c"))
+    let updated = require_rows(execute_statement(mut db, "UPDATE r SET v='z' WHERE id=2 RETURNING id, v, n", empty_params())?)
+    assert(updated.rows.len() == 1)
+    assert(value_text(updated.rows[0][1]) == .Some("z"))
+    assert(value_text(updated.rows[0][2]) == .Some("7"))
+    let deleted = require_rows(execute_statement(mut db, "DELETE FROM r WHERE id=3 RETURNING *", empty_params())?)
+    assert(deleted.rows.len() == 1)
+    assert(value_text(deleted.rows[0][0]) == .Some("3"))
+    assert(value_text(deleted.rows[0][1]) == .Some("c"))
+    let no_delete = require_rows(execute_statement(mut db, "DELETE FROM r WHERE id=99 RETURNING *", empty_params())?)
+    assert(no_delete.rows.len() == 0)
+    let no_update = require_rows(execute_statement(mut db, "UPDATE r SET v='x' WHERE id=99 RETURNING *", empty_params())?)
+    assert(no_update.rows.len() == 0)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

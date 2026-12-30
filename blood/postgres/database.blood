@@ -1139,6 +1139,75 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
     fail .Runtime { code: "42P01", message }
 }
 
+struct ReturningSpec {
+    pub columns: Vec<u64>
+    pub labels: Vec<str>
+}
+
+fn parse_returning_clause(tokens: [Token], at: u64, table_columns: [ColumnDef]) -> (Option<ReturningSpec>, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("returning") {
+        return (.None, at)
+    }
+    let cursor = at + 1
+    let columns = Vec.new<u64>()
+    let labels = Vec.new<str>()
+    if tokens[cursor].kind == .Symbol(42) {
+        for i in 0..table_columns.len() {
+            columns.push(i)
+            labels.push(table_columns[i].name.clone())
+        }
+        return (.Some(ReturningSpec { columns, labels }), cursor + 1)
+    }
+    loop {
+        let (column_name, after_column) = read_name(tokens, cursor)?
+        let found = find_column(table_columns, column_name)
+        let column_index = match found {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${column_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        let label = column_name.clone()
+        cursor = after_column
+        if tokens[cursor].kind == .Ident("as") {
+            let (alias, after_alias) = read_name(tokens, cursor + 1)?
+            label = alias
+            cursor = after_alias
+        }
+        columns.push(column_index)
+        labels.push(label)
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (.Some(ReturningSpec { columns, labels }), cursor)
+}
+
+fn build_returning_result(table_columns: [ColumnDef], spec: view ReturningSpec, rows: [Vec<Value>]) -> ResultSet {
+    let columns = Vec.with_capacity<ResultColumnInfo>(spec.columns.len())
+    for i in 0..spec.columns.len() {
+        let column = table_columns[spec.columns[i]]
+        columns.push(ResultColumnInfo {
+            name: spec.labels[i].clone()
+            type_oid: column.type_oid
+            type_size: column.type_size
+            type_modifier: column.typmod
+        })
+    }
+    let out_rows = Vec.with_capacity<Vec<Value>>(rows.len())
+    for r in 0..rows.len() {
+        let output = Vec.with_capacity<Value>(spec.columns.len())
+        for i in 0..spec.columns.len() {
+            output.push(clone_value(rows[r][spec.columns[i]]))
+        }
+        out_rows.push(output)
+    }
+    ResultSet { columns, rows: out_rows }
+}
+
 fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("into") {
@@ -1214,7 +1283,6 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     } else {
         fail .Syntax { message: "expected VALUES or SELECT", position: tokens[at].start }
     }
-    finish_statement(tokens, at)?
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -1223,6 +1291,10 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
+    let returning = parsed_returning.0
+    at = parsed_returning.1
+    finish_statement(tokens, at)?
     let table_columns = db.tables[table_index].columns.len()
     let mapped = Vec.new<Vec<Value>>()
     for input in input_rows {
@@ -1269,10 +1341,19 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         validate_batch_unique(db, table_index, mapped[i], mapped, i)?
     }
     let count = mapped.len()
+    let inserted_base = db.tables[table_index].rows.len()
     for row in move mapped {
         let row_index = db.tables[table_index].rows.len()
         add_row_to_indexes(mut db.tables[table_index], row_index, row)
         db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
+    }
+    if returning is .Some(spec) {
+        let returned_rows = Vec.with_capacity<Vec<Value>>(count)
+        for i in 0..count {
+            returned_rows.push(clone_row_values(db.tables[table_index].rows[inserted_base + i].values))
+        }
+        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        return .Rows(result)
     }
     let tag = "INSERT 0 ${count}"
     .Command(tag)
@@ -1321,7 +1402,6 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         where_value = value
         at = next
     }
-    finish_statement(tokens, at)?
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -1330,6 +1410,10 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
+    let returning = parsed_returning.0
+    at = parsed_returning.1
+    finish_statement(tokens, at)?
     let target_columns = Vec.new<u64>()
     let converted_values = Vec.new<Value>()
     for i in 0..assignment_columns.len() {
@@ -1404,6 +1488,14 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         let new_values = clone_row_values(db.tables[table_index].rows[new_base + k].values)
         apply_parent_update(mut db, table_index, old_values, new_values, snapshot, xid, 0)?
     }
+    if returning is .Some(spec) {
+        let returned_rows = Vec.with_capacity<Vec<Value>>(updated)
+        for k in 0..updated {
+            returned_rows.push(clone_row_values(db.tables[table_index].rows[new_base + k].values))
+        }
+        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        return .Rows(result)
+    }
     .Command("UPDATE ${updated}")
 }
 
@@ -1431,7 +1523,6 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         where_value = value
         at = next
     }
-    finish_statement(tokens, at)?
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -1440,6 +1531,10 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
+    let returning = parsed_returning.0
+    at = parsed_returning.1
+    finish_statement(tokens, at)?
     let where_column: u64 = 0
     if has_where {
         let found_column = find_column(db.tables[table_index].columns, condition_name)
@@ -1473,6 +1568,14 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     let removed = targets.len()
     for row_index in targets {
         db.tables[table_index].rows[row_index].xmax = xid
+    }
+    if returning is .Some(spec) {
+        let returned_rows = Vec.with_capacity<Vec<Value>>(removed)
+        for row_index in targets {
+            returned_rows.push(clone_row_values(db.tables[table_index].rows[row_index].values))
+        }
+        let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
+        return .Rows(result)
     }
     .Command("DELETE ${removed}")
 }
