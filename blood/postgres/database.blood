@@ -7,6 +7,9 @@ pub struct ColumnDef {
     pub nullable: bool
     pub unique: bool
     pub primary_key: bool
+    pub default_value: Option<Value>
+    pub check_op: Option<u8>
+    pub check_value: Option<Value>
 }
 
 pub struct RowVersion {
@@ -349,6 +352,9 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         let nullable = true
         let unique = false
         let primary_key = false
+        let default_value: Option<Value> = .None
+        let check_op: Option<u8> = .None
+        let check_value: Option<Value> = .None
         loop {
             if tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("null") {
                 nullable = false
@@ -364,11 +370,47 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
                 unique = true
                 nullable = false
                 at += 2
+            } else if tokens[at].kind == .Ident("default") {
+                at += 1
+                let (value, next) = eval_expression(tokens, at, Vec.new<Option<Value>>())?
+                at = next
+                default_value = .Some(coerce_value(value, type_oid)?)
+            } else if tokens[at].kind == .Ident("check") {
+                at += 1
+                if tokens[at].kind != .Symbol(40) {
+                    fail .Syntax { message: "expected ( after CHECK", position: tokens[at].start }
+                }
+                at += 1
+                let (checked_column, after_column) = read_name(tokens, at)?
+                if checked_column != column_name {
+                    fail .Unsupported { feature: "CHECK across multiple columns", position: tokens[at].start }
+                }
+                at = after_column
+                let (op, after_op) = parse_comparison(tokens, at)?
+                at = after_op
+                let (limit_value, after_value) = eval_expression(tokens, at, Vec.new<Option<Value>>())?
+                at = after_value
+                if tokens[at].kind != .Symbol(41) {
+                    fail .Syntax { message: "expected closing parenthesis after CHECK", position: tokens[at].start }
+                }
+                at += 1
+                check_op = .Some(op)
+                check_value = .Some(coerce_value(limit_value, type_oid)?)
             } else {
                 break
             }
         }
-        columns.push(ColumnDef { name: column_name, type_oid, type_size, nullable, unique, primary_key })
+        columns.push(ColumnDef {
+            name: column_name
+            type_oid
+            type_size
+            nullable
+            unique
+            primary_key
+            default_value
+            check_op
+            check_value
+        })
         if tokens[at].kind == .Symbol(44) {
             at += 1
             continue
@@ -617,8 +659,13 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     let mapped = Vec.new<Vec<Value>>()
     for input in input_rows {
         let row = Vec.new<Value>()
-        for _ in 0..table_columns {
-            row.push(.Null)
+        for column_index in 0..table_columns {
+            let column = db.tables[table_index].columns[column_index]
+            if column.default_value is .Some(default_value) {
+                row.push(clone_value(default_value))
+            } else {
+                row.push(.Null)
+            }
         }
         if explicit_columns {
             if input.len() != target_columns.len() {
@@ -1492,6 +1539,12 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
                 fail .Runtime { code: "23502", message }
             }
             continue
+        }
+        if column.check_op is .Some(op) && column.check_value is .Some(limit) {
+            if !compare_values(values[i], op, limit) {
+                let message = "new row for relation \"${table.name}\" violates check constraint \"${table.name}_${column.name}_check\""
+                fail .Runtime { code: "23514", message }
+            }
         }
     }
     for index_index in 0..table.indexes.len() {

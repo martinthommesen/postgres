@@ -454,6 +454,19 @@ fn dump_statements(db: view Database) -> Vec<str> {
                     create.push(" UNIQUE")
                 }
             }
+            if column.default_value is .Some(default_value) {
+                create.push(" DEFAULT ")
+                append_sql_literal(mut create, default_value)
+            }
+            if column.check_op is .Some(op) && column.check_value is .Some(limit) {
+                create.push(" CHECK (")
+                create.push(quote_ident(column.name))
+                create.push(" ")
+                create.push(comparison_symbol(op))
+                create.push(" ")
+                append_sql_literal(mut create, limit)
+                create.push(")")
+            }
         }
         create.push(");")
         statements.push(create)
@@ -519,6 +532,22 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(escaped)
             out.push("'")
         },
+    }
+}
+
+fn comparison_symbol(op: u8) -> str {
+    if op == 0 {
+        "="
+    } else if op == 1 {
+        "<>"
+    } else if op == 2 {
+        "<"
+    } else if op == 3 {
+        "<="
+    } else if op == 4 {
+        ">"
+    } else {
+        ">="
     }
 }
 

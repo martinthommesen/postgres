@@ -133,6 +133,26 @@ test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
     }
 }
 
+test "checkpoint snapshots preserve defaults and check constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, status text DEFAULT 'new', qty int DEFAULT 1 CHECK (qty >= 0))", no_params())?
+        let _ = pdb.execute("INSERT INTO t (id) VALUES (1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let _ = reopened.execute("INSERT INTO t (id) VALUES (2)", no_params())?
+        let rejected = try reopened.execute("INSERT INTO t (id, qty) VALUES (3, -1)", no_params())
+        assert(rejected is .Err(.Runtime { code: "23514", .. }))
+        let result = storage_require_rows(reopened.execute("SELECT status, qty FROM t ORDER BY id", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[1][0]) == .Some("new"))
+        assert(value_text(result.rows[1][1]) == .Some("1"))
+    }
+}
+
 test "checkpoint snapshots preserve explicit indexes" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

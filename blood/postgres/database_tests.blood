@@ -252,6 +252,27 @@ test "aggregates compute count, sum, min, and max over visible rows" {
     assert(value_text(empty.rows[0][2]) is .None)
 }
 
+test "column defaults fill omitted values and checks reject invalid rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, status text DEFAULT 'new', qty int DEFAULT 1 CHECK (qty >= 0), code text CHECK (code <> 'bad'))", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t (id) VALUES (1)", empty_params())?
+    let defaults = require_rows(move execute_statement(mut db, "SELECT status, qty, code FROM t WHERE id = 1", empty_params())?)
+    assert(value_text(defaults.rows[0][0]) == .Some("new"))
+    assert(value_text(defaults.rows[0][1]) == .Some("1"))
+    assert(value_text(defaults.rows[0][2]) is .None)
+
+    let negative = try execute_statement(mut db, "INSERT INTO t (id, qty) VALUES (2, -1)", empty_params())
+    assert(negative is .Err(.Runtime { code: "23514", .. }))
+    let bad_code = try execute_statement(mut db, "INSERT INTO t (id, code) VALUES (2, 'bad')", empty_params())
+    assert(bad_code is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO t (id, qty, code) VALUES (2, NULL, 'ok')", empty_params())?
+    let bad_update = try execute_statement(mut db, "UPDATE t SET qty = -5 WHERE id = 1", empty_params())
+    assert(bad_update is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "UPDATE t SET qty = 5 WHERE id = 1", empty_params())?
+    let updated = require_rows(move execute_statement(mut db, "SELECT qty FROM t WHERE id = 1", empty_params())?)
+    assert(value_text(updated.rows[0][0]) == .Some("5"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
