@@ -1,0 +1,55 @@
+namespace postgres.sql
+
+fn require_tokens(sql: str) -> Vec<Token> {
+    lex(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<Token>()
+        }
+    }
+}
+
+test "lexes keywords, identifiers, numbers, and punctuation" {
+    let tokens = require_tokens("SELECT Answer, 42;")
+    assert(tokens.len() == 6)
+    assert(tokens[0].kind == .Ident("select"))
+    assert(tokens[0].start == 0)
+    assert(tokens[0].end == 6)
+    assert(tokens[1].kind == .Ident("answer"))
+    assert(tokens[2].kind == .Symbol(44))
+    assert(tokens[3].kind == .Int(42))
+    assert(tokens[3].start == 15)
+    assert(tokens[4].kind == .Symbol(59))
+    assert(tokens[5].kind == .End)
+}
+
+test "single-quoted strings unescape doubled quotes" {
+    let tokens = require_tokens("SELECT 'it''s', ''")
+    assert(tokens[1].kind == .String("it's"))
+    assert(tokens[1].start == 7)
+    assert(tokens[1].end == 14)
+    assert(tokens[3].kind == .String(""))
+}
+
+test "quoted identifiers preserve case and unescape doubled quotes" {
+    let tokens = require_tokens("\"MiXeD\"\"Name\" x")
+    assert(tokens[0].kind == .QuotedIdent("MiXeD\"Name"))
+    assert(tokens[1].kind == .Ident("x"))
+}
+
+test "comments and nested block comments are whitespace" {
+    let tokens = require_tokens("1 -- line\n/* outer /* inner */ still */ 2")
+    assert(tokens.len() == 3)
+    assert(tokens[0].kind == .Int(1))
+    assert(tokens[1].kind == .Int(2))
+    assert(tokens[1].start == 40)
+}
+
+test "lexer reports positions for malformed input" {
+    assert((try lex("SELECT 'oops")) is .Err(.Syntax { message: "unterminated quoted string", position: 7 }))
+    assert((try lex("\"\"")) is .Err(.Syntax { message: "zero-length delimited identifier", position: 0 }))
+    assert((try lex("/* one /* two */")) is .Err(.Syntax { message: "unterminated /* comment", position: 0 }))
+    assert((try lex("1 ?")) is .Err(.Syntax { message: "invalid character", position: 2 }))
+    assert((try lex("999999999999999999999999")) is .Err(.InvalidNumber { position: 0 }))
+    assert((try lex("$1")) is .Err(.Unsupported { feature: "parameters and dollar quoting", position: 0 }))
+}
