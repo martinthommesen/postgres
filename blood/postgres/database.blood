@@ -4471,7 +4471,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 .Ident(name) => {
                     if name == "unnest" {
                         false
-                    } else if name == "date_part" {
+                    } else if name == "date_part" || name == "date_trunc" {
                         true
                     } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                         true

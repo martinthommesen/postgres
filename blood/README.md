@@ -55,8 +55,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
   `ascii`, `chr`, `nullif`, `greatest`, `least`, `round`, `ceil`/`ceiling`,
   `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`,
-  `extract`/`date_part` for date/time/timestamp/interval fields) on
-  arbitrary expressions, mixed int/float/numeric comparisons,
+  `extract`/`date_part` for date/time/timestamp/interval fields and
+  `date_trunc` for timestamps) on arbitrary expressions, mixed
+  int/float/numeric comparisons,
   projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
