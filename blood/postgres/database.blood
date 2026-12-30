@@ -78,10 +78,16 @@ const TX_ACTIVE: u8 = 1
 const TX_COMMITTED: u8 = 2
 const TX_ABORTED: u8 = 3
 
+pub struct PublicationTable {
+    pub name: str
+    pub columns: Vec<str>
+    pub filter: str
+}
+
 pub struct Publication {
     pub name: str
     pub all_tables: bool
-    pub tables: Vec<str>
+    pub tables: Vec<PublicationTable>
 }
 
 pub struct Database {
@@ -286,7 +292,7 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
             return execute_create_table(mut db, tokens, params, xid, snapshot)?
         }
         if tokens[1].kind == .Ident("publication") {
-            return execute_create_publication(mut db, tokens)?
+            return execute_create_publication(mut db, tokens, sql)?
         }
         return execute_create_index(mut db, tokens, xid, snapshot)?
     }
@@ -421,7 +427,7 @@ fn find_publication(db: view Database, name: str) -> Option<u64> {
     .None
 }
 
-fn execute_create_publication(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+fn execute_create_publication(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
     let at: u64 = 2
     let (name, after_name) = read_name(tokens, at)?
     at = after_name
@@ -430,7 +436,7 @@ fn execute_create_publication(mut db: Database, tokens: [Token]) -> StatementRes
     }
     at += 1
     let all_tables = false
-    let tables = Vec.new<str>()
+    let tables = Vec.new<PublicationTable>()
     if tokens[at].kind == .Ident("all") && tokens[at + 1].kind == .Ident("tables") {
         all_tables = true
         at += 2
@@ -439,11 +445,50 @@ fn execute_create_publication(mut db: Database, tokens: [Token]) -> StatementRes
         loop {
             let (table_name, after_table) = read_name(tokens, at)?
             at = after_table
-            if find_table(db.tables, table_name) is .None {
-                let message = "relation \"${table_name}\" does not exist"
-                fail .Runtime { code: "42P01", message }
+            let found_table = find_table(db.tables, table_name)
+            let table_index = match found_table {
+                .Some(index) => index,
+                .None => {
+                    let message = "relation \"${table_name}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
             }
-            tables.push(table_name)
+            let table_columns = db.tables[table_index].columns
+            let columns = Vec.new<str>()
+            if tokens[at].kind == .Symbol(40) {
+                at += 1
+                loop {
+                    let (column_name, after_column) = read_name(tokens, at)?
+                    at = after_column
+                    if find_column(table_columns, column_name) is .None {
+                        let message = "column \"${column_name}\" of relation \"${table_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    }
+                    columns.push(column_name)
+                    if tokens[at].kind == .Symbol(44) {
+                        at += 1
+                        continue
+                    }
+                    if tokens[at].kind == .Symbol(41) {
+                        at += 1
+                        break
+                    }
+                    fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+                }
+            }
+            let filter = ""
+            if tokens[at].kind == .Ident("where") {
+                at += 1
+                if tokens[at].kind != .Symbol(40) {
+                    fail .Syntax { message: "expected ( after WHERE", position: tokens[at].start }
+                }
+                let close_index = find_matching_paren(tokens, at)?
+                let filter_start = tokens[at].end
+                let filter_end = tokens[close_index].start
+                filter = sql[filter_start..filter_end].trim().clone()
+                at = close_index + 1
+            }
+            tables.push(PublicationTable { name: table_name, columns, filter })
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -7187,7 +7232,7 @@ fn compare_condition_base(left: view Value, condition: view Condition) -> bool {
     compare_values(left, condition.op, condition.value)
 }
 
-fn compare_values(left: view Value, op: u8, right: view Value) -> bool {
+pub fn compare_values(left: view Value, op: u8, right: view Value) -> bool {
     if op == 6 {
         return left is .Null
     }

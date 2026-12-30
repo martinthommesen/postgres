@@ -233,6 +233,50 @@ test "publications filter pgoutput and persist" {
     }
 }
 
+test "publication column lists and row filters affect pgoutput" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pf (id int PRIMARY KEY, name text, n int)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_f FOR TABLE pf (id, name) WHERE (n > 10)", params)?
+        let _ = pdb.execute("INSERT INTO pf VALUES (1, 'a', 5)", params)?
+        let _ = pdb.execute("INSERT INTO pf VALUES (2, 'b', 20)", params)?
+        let _ = pdb.execute("UPDATE pf SET name = 'bb' WHERE id = 2", params)?
+        let _ = pdb.execute("DELETE FROM pf WHERE id = 1", params)?
+
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_f"])?
+        assert(batch.frames.len() == 8)
+        assert(batch.next_lsn == 7)
+        let insert_relation = repl_frame(batch.frames, 1)
+        assert(insert_relation.payload[25] == 82)
+        assert(insert_relation.payload[41] == 0)
+        assert(insert_relation.payload[42] == 2)
+        let insert_frame = repl_frame(batch.frames, 2)
+        assert(insert_frame.payload[25] == 73)
+        assert(insert_frame.payload[31] == 0)
+        assert(insert_frame.payload[32] == 2)
+        let update_begin = repl_frame(batch.frames, 4)
+        assert(update_begin.payload[25] == 66)
+        let update_frame = repl_frame(batch.frames, 6)
+        assert(update_frame.payload[25] == 85)
+        assert(update_frame.payload[31] == 0)
+        assert(update_frame.payload[32] == 2)
+
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        assert(reopened.db.publications.len() == 1)
+        let publication = reopened.db.publications[0]
+        assert(publication.tables.len() == 1)
+        assert(publication.tables[0].name == "pf")
+        assert(publication.tables[0].columns.len() == 2)
+        assert(publication.tables[0].columns[0] == "id")
+        assert(publication.tables[0].columns[1] == "name")
+        assert(publication.tables[0].filter == "n > 10")
+    }
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

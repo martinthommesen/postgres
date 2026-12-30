@@ -954,7 +954,23 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 if i > 0 {
                     create_publication.push(", ")
                 }
-                create_publication.push(quote_ident(publication.tables[i]))
+                let entry = publication.tables[i]
+                create_publication.push(quote_ident(entry.name))
+                if entry.columns.len() > 0 {
+                    create_publication.push(" (")
+                    for j in 0..entry.columns.len() {
+                        if j > 0 {
+                            create_publication.push(", ")
+                        }
+                        create_publication.push(quote_ident(entry.columns[j]))
+                    }
+                    create_publication.push(")")
+                }
+                if entry.filter != "" {
+                    create_publication.push(" WHERE (")
+                    create_publication.push(entry.filter)
+                    create_publication.push(")")
+                }
             }
             create_publication.push(";")
         }

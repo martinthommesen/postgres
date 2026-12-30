@@ -598,7 +598,7 @@ fn pgoutput_commit_payload(lsn: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-fn pgoutput_relation_payload(relation_id: u32, table: postgres.sql.Table) -> Vec<u8> {
+fn pgoutput_relation_payload(relation_id: u32, table: postgres.sql.Table, column_indices: [u64]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_byte(82)
     out.push_u32_be(relation_id)
@@ -607,9 +607,9 @@ fn pgoutput_relation_payload(relation_id: u32, table: postgres.sql.Table) -> Vec
     out.push_str(table.name)
     out.push_byte(0)
     out.push_byte(100)
-    out.push_u16_be(table.columns.len().to_u16())
-    for i in 0..table.columns.len() {
-        let column = table.columns[i]
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column = table.columns[column_indices[i]]
         out.push_byte(if column.primary_key { 1 } else { 0 })
         out.push_str(column.name)
         out.push_byte(0)
@@ -633,40 +633,41 @@ fn pgoutput_push_value(mut out: std.bytes.Bytes, value: view postgres.sql.Value)
     }
 }
 
-fn pgoutput_push_tuple(mut out: std.bytes.Bytes, row: [postgres.sql.Value]) {
-    out.push_u16_be(row.len().to_u16())
-    for i in 0..row.len() {
-        pgoutput_push_value(mut out, row[i])
+fn pgoutput_push_tuple(mut out: std.bytes.Bytes, row: [postgres.sql.Value], column_indices: [u64]) {
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        pgoutput_push_value(mut out, row[column_indices[i]])
     }
 }
 
-fn pgoutput_insert_payload(relation_id: u32, row: [postgres.sql.Value]) -> Vec<u8> {
+fn pgoutput_insert_payload(relation_id: u32, row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_byte(73)
     out.push_u32_be(relation_id)
     out.push_byte(78)
-    pgoutput_push_tuple(mut out, row)
+    pgoutput_push_tuple(mut out, row, column_indices)
     out.into_vec()
 }
 
-fn pgoutput_update_payload(relation_id: u32, row: [postgres.sql.Value]) -> Vec<u8> {
+fn pgoutput_update_payload(relation_id: u32, row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_byte(85)
     out.push_u32_be(relation_id)
     out.push_byte(78)
-    pgoutput_push_tuple(mut out, row)
+    pgoutput_push_tuple(mut out, row, column_indices)
     out.into_vec()
 }
 
-fn pgoutput_delete_payload(relation_id: u32, table: postgres.sql.Table, old_row: [postgres.sql.Value]) -> Vec<u8> {
+fn pgoutput_delete_payload(relation_id: u32, table: postgres.sql.Table, old_row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64)
     out.push_byte(68)
     out.push_u32_be(relation_id)
     out.push_byte(75)
-    out.push_u16_be(table.columns.len().to_u16())
-    for i in 0..table.columns.len() {
-        if table.columns[i].primary_key {
-            pgoutput_push_value(mut out, old_row[i])
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        if table.columns[column_index].primary_key {
+            pgoutput_push_value(mut out, old_row[column_index])
         } else {
             out.push_byte(110)
         }
@@ -695,6 +696,14 @@ fn logical_xlog_frame(lsn: u64, data: Vec<u8>) -> Vec<u8> {
     encode_frame(MSG_COPY_DATA, payload.into_vec())
 }
 
+fn all_column_indices(columns: [postgres.sql.ColumnDef]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(columns.len())
+    for i in 0..columns.len() {
+        out.push(i)
+    }
+    out
+}
+
 fn publication_allows_table(db: view postgres.sql.Database, publications: [str], table_name: str) -> bool {
     if publications.len() == 0 {
         return true
@@ -707,8 +716,148 @@ fn publication_allows_table(db: view postgres.sql.Database, publications: [str],
                     return true
                 }
                 for t in 0..publication.tables.len() {
-                    if publication.tables[t] == table_name {
+                    if publication.tables[t].name == table_name {
                         return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn publication_column_indices(publication_db: view postgres.sql.Database, publications: [str], table_name: str, table_columns: [postgres.sql.ColumnDef]) -> Vec<u64> {
+    if publications.len() == 0 {
+        return all_column_indices(table_columns)
+    }
+    let allowed_names = Vec.new<str>()
+    let covered = false
+    for p in 0..publications.len() {
+        for i in 0..publication_db.publications.len() {
+            let publication = publication_db.publications[i]
+            if publication.name == publications[p] {
+                if publication.all_tables {
+                    return all_column_indices(table_columns)
+                }
+                for t in 0..publication.tables.len() {
+                    let entry = publication.tables[t]
+                    if entry.name == table_name {
+                        covered = true
+                        if entry.columns.len() == 0 {
+                            return all_column_indices(table_columns)
+                        }
+                        for c in 0..entry.columns.len() {
+                            let name = entry.columns[c]
+                            let present = for k in 0..allowed_names.len() {
+                                if allowed_names[k] == name {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !present {
+                                allowed_names.push(name.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let result = Vec.new<u64>()
+    if !covered {
+        return result
+    }
+    for i in 0..table_columns.len() {
+        let name = table_columns[i].name
+        let found = for k in 0..allowed_names.len() {
+            if allowed_names[k] == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            result.push(i)
+        }
+    }
+    result
+}
+
+fn row_matches_filter(table: postgres.sql.Table, row: [postgres.sql.Value], filter_sql: str) -> bool {
+    let tokens = postgres.sql.lex(filter_sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    if tokens.len() < 3 {
+        return false
+    }
+    let column_name = match replication_token_name(tokens[0]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let found = replication_find_column(table.columns, column_name)
+    let column_index = match found {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let op: u8 = 0
+    let cursor: u64 = 1
+    if tokens[cursor].kind == .Symbol(61) {
+        op = 0
+        cursor = 2
+    } else if tokens[cursor].kind == .Symbol(60) {
+        if tokens[cursor + 1].kind == .Symbol(61) {
+            op = 3
+            cursor = 3
+        } else if tokens[cursor + 1].kind == .Symbol(62) {
+            op = 1
+            cursor = 3
+        } else {
+            op = 2
+            cursor = 2
+        }
+    } else if tokens[cursor].kind == .Symbol(62) {
+        if tokens[cursor + 1].kind == .Symbol(61) {
+            op = 5
+            cursor = 3
+        } else {
+            op = 4
+            cursor = 2
+        }
+    } else if tokens[cursor].kind == .Symbol(33) && tokens[cursor + 1].kind == .Symbol(61) {
+        op = 1
+        cursor = 3
+    } else {
+        return false
+    }
+    let parsed = postgres.sql.eval_expression(tokens, cursor, Vec.new<Option<postgres.sql.Value>>()) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    let value = parsed.0
+    let left = row[column_index]
+    if left is .Null || value is .Null {
+        return false
+    }
+    postgres.sql.compare_values(left, op, value)
+}
+
+fn row_matches_publications(publication_db: view postgres.sql.Database, publications: [str], table_name: str, table: postgres.sql.Table, row: [postgres.sql.Value]) -> bool {
+    if publications.len() == 0 {
+        return true
+    }
+    for p in 0..publications.len() {
+        for i in 0..publication_db.publications.len() {
+            let publication = publication_db.publications[i]
+            if publication.name == publications[p] {
+                if publication.all_tables {
+                    return true
+                }
+                for t in 0..publication.tables.len() {
+                    let entry = publication.tables[t]
+                    if entry.name == table_name {
+                        if entry.filter == "" || row_matches_filter(table, row, entry.filter) {
+                            return true
+                        }
                     }
                 }
             }
@@ -725,10 +874,18 @@ fn operation_has_published_tables(db: view postgres.sql.Database, publication_db
                 return true
             }
         }
-        false
-    } else {
-        publication_allows_table(publication_db, publications, db.tables[operation.table_index].name)
+        return false
     }
+    let table = db.tables[operation.table_index]
+    if !publication_allows_table(publication_db, publications, table.name) {
+        return false
+    }
+    for i in 0..operation.rows.len() {
+        if row_matches_publications(publication_db, publications, table.name, table, operation.rows[i]) {
+            return true
+        }
+    }
+    false
 }
 
 fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOperation, lsn: u64, db: postgres.sql.Database, publication_db: view postgres.sql.Database, publications: [str]) {
@@ -740,9 +897,10 @@ fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOpe
             if !publication_allows_table(publication_db, publications, table.name) {
                 continue
             }
+            let column_indices = publication_column_indices(publication_db, publications, table.name, table.columns)
             let relation_id = (table_index + 1).to_u32()
             relation_ids.push(relation_id)
-            frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table)))
+            frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table, column_indices)))
         }
         if relation_ids.len() > 0 {
             frames.push(logical_xlog_frame(lsn, pgoutput_truncate_payload(relation_ids)))
@@ -751,18 +909,28 @@ fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOpe
         let table_index = operation.table_index
         let relation_id = (table_index + 1).to_u32()
         let table = db.tables[table_index]
-        frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table)))
+        let column_indices = publication_column_indices(publication_db, publications, table.name, table.columns)
+        frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table, column_indices)))
         if operation.kind == 1 {
             for i in 0..operation.rows.len() {
-                frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload(relation_id, operation.rows[i])))
+                let row = operation.rows[i]
+                if row_matches_publications(publication_db, publications, table.name, table, row) {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload(relation_id, row, column_indices)))
+                }
             }
         } else if operation.kind == 2 {
             for i in 0..operation.rows.len() {
-                frames.push(logical_xlog_frame(lsn, pgoutput_update_payload(relation_id, operation.rows[i])))
+                let row = operation.rows[i]
+                if row_matches_publications(publication_db, publications, table.name, table, row) {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_update_payload(relation_id, row, column_indices)))
+                }
             }
         } else if operation.kind == 3 {
             for i in 0..operation.rows.len() {
-                frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload(relation_id, table, operation.rows[i])))
+                let row = operation.rows[i]
+                if row_matches_publications(publication_db, publications, table.name, table, row) {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload(relation_id, table, row, column_indices)))
+                }
             }
         }
     }
