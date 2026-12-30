@@ -64,6 +64,19 @@ test "password challenge and success frames follow authentication flow" {
     assert(!password_matches([115, 101, 99, 114, 101, 116], "secret"))
 }
 
+test "MD5 authentication challenge and verification match PostgreSQL algorithm" {
+    let challenge = startup_md5_challenge(PROTOCOL_V30, [], [1, 2, 3, 4])?
+    assert(challenge.len() == 1)
+    assert(std.bytes.eq(frame_at(challenge, 0).payload, [0, 0, 0, 5, 1, 2, 3, 4]))
+    let expected = "md5bb41a296aab6baccb36ff243a562abff"
+    let payload = std.bytes.Bytes.with_capacity(expected.len() + 1)
+    payload.push_str(expected)
+    payload.push_byte(0)
+    assert(md5_password_matches(payload.view_of(), "postgres", "secret", [1, 2, 3, 4]))
+    let wrong = std.bytes.of_str("md5ffffffffffffffffffffffffffffffff\0")
+    assert(!md5_password_matches(wrong.view_of(), "postgres", "secret", [1, 2, 3, 4]))
+}
+
 test "newer minor versions and unknown options negotiate protocol 3.2" {
     let frames = require_responses(PROTOCOL_GREASE, ["_pq_.unknown"], 1, 2)
     assert(frames.len() == 11)

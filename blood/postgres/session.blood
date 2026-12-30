@@ -66,6 +66,44 @@ pub fn startup_scram_challenge(requested_version: u32, unrecognized_options: [st
     frames
 }
 
+pub fn startup_md5_challenge(requested_version: u32, unrecognized_options: [str], salt: [u8]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 || minor == 1 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_md5_password(salt)?))
+    frames
+}
+
+pub fn md5_password_matches(payload: [u8], username: str, password: str, salt: [u8]) -> bool {
+    if payload.len() == 0 || payload[payload.len() - 1] != 0 || salt.len() != 4 {
+        return false
+    }
+    let supplied = match own_utf8(payload[0..payload.len() - 1]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let inner_input = std.bytes.Bytes.with_capacity(password.len() + username.len())
+    inner_input.push_str(password)
+    inner_input.push_str(username)
+    let inner_digest = std.crypto.md5(inner_input.view_of())
+    let inner_hex = std.enc.hex_str(inner_digest)
+    let outer_input = std.bytes.Bytes.with_capacity(32 + 4)
+    outer_input.push_str(inner_hex)
+    outer_input.push_bytes(salt)
+    let outer_digest = std.crypto.md5(outer_input.view_of())
+    let outer_hex = std.enc.hex_str(outer_digest)
+    let expected = "md5"
+    expected.push(outer_hex)
+    supplied == expected
+}
+
 pub fn startup_success_responses(backend_pid: u32, secret: u32) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_ok()))
