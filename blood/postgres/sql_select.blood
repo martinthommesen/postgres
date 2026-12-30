@@ -406,6 +406,122 @@ fn numeric_negate_text(text: str) -> str {
     format_numeric_result(!negative, digits, scale)
 }
 
+fn numeric_floor_div4(value: i64) -> i64 {
+    if value >= 0 {
+        value / 4
+    } else {
+        -((-value + 3) / 4)
+    }
+}
+
+fn numeric_weight_and_first(text: str) -> (i64, u64) {
+    let (_, digits, scale) = numeric_parts(text)
+    if digits == "0" {
+        return (0, 0)
+    }
+    let exponent = digits.len().to_i64() - 1 - scale.to_i64()
+    let weight = numeric_floor_div4(exponent)
+    let take = (exponent - 4 * weight + 1).to_u64()
+    let used = if take < digits.len() { take } else { digits.len() }
+    let first: u64 = 0
+    for i in 0..used {
+        first = first * 10 + (digits.byte(i) - 48).to_u64()
+    }
+    for _ in 0..take - used {
+        first *= 10
+    }
+    (weight, first)
+}
+
+fn divide_unsigned_digits(dividend: str, divisor: str) -> (str, str) {
+    let remainder = "0"
+    let quotient = ""
+    for i in 0..dividend.len() {
+        if remainder == "0" {
+            remainder = ""
+            remainder.push(dividend[i..i + 1])
+        } else {
+            remainder.push(dividend[i..i + 1])
+        }
+        let digit: u8 = 0
+        while compare_unsigned_digits(remainder, divisor) >= 0 {
+            remainder = sub_unsigned_digits(remainder, divisor)
+            digit += 1
+        }
+        push_numeric_digit(mut quotient, digit)
+    }
+    let first: u64 = 0
+    while first + 1 < quotient.len() && quotient.byte(first) == 48 {
+        first += 1
+    }
+    let normalized = ""
+    normalized.push(quotient[first..quotient.len()])
+    (normalized, remainder)
+}
+
+fn numeric_divide_text(left: str, right: str) -> str fails { SqlError } {
+    let (left_negative, left_digits, left_scale) = numeric_parts(left)
+    let (right_negative, right_digits, right_scale) = numeric_parts(right)
+    if right_digits == "0" {
+        fail .DivisionByZero
+    }
+    let (left_weight, left_first) = numeric_weight_and_first(left)
+    let (right_weight, right_first) = numeric_weight_and_first(right)
+    let mut_qweight: i64 = left_weight - right_weight
+    if left_first <= right_first {
+        mut_qweight -= 1
+    }
+    let mut_scale: i64 = 16 - mut_qweight * 4
+    if left_scale.to_i64() > mut_scale {
+        mut_scale = left_scale.to_i64()
+    }
+    if right_scale.to_i64() > mut_scale {
+        mut_scale = right_scale.to_i64()
+    }
+    if mut_scale < 0 {
+        mut_scale = 0
+    }
+    let out_scale = mut_scale.to_u64()
+    let negative = left_negative != right_negative
+    if left_digits == "0" {
+        return format_numeric_result(false, "0", out_scale)
+    }
+    let power = right_scale.to_i64() - left_scale.to_i64() + mut_scale
+    let dividend = if power >= 0 {
+        append_numeric_zeros(left_digits, power.to_u64())
+    } else {
+        left_digits.clone()
+    }
+    let divisor = if power < 0 {
+        append_numeric_zeros(right_digits, (-power).to_u64())
+    } else {
+        right_digits.clone()
+    }
+    let (quotient_raw, remainder) = divide_unsigned_digits(dividend, divisor)
+    let quotient = quotient_raw
+    let doubled = add_unsigned_digits(remainder, remainder)
+    if compare_unsigned_digits(doubled, divisor) >= 0 {
+        quotient = add_unsigned_digits(quotient, "1")
+    }
+    format_numeric_result(negative, quotient, out_scale)
+}
+
+fn numeric_modulo_text(left: str, right: str) -> str fails { SqlError } {
+    let (left_negative, left_digits, left_scale) = numeric_parts(left)
+    let (_, right_digits, right_scale) = numeric_parts(right)
+    if right_digits == "0" {
+        fail .DivisionByZero
+    }
+    let scale = if left_scale > right_scale { left_scale } else { right_scale }
+    let aligned_left = append_numeric_zeros(left_digits, scale - left_scale)
+    let aligned_right = append_numeric_zeros(right_digits, scale - right_scale)
+    if left_digits == "0" {
+        return format_numeric_result(false, "0", scale)
+    }
+    let (_, remainder) = divide_unsigned_digits(aligned_left, aligned_right)
+    format_numeric_result(left_negative, remainder, scale)
+}
+
 fn numeric_dot_position(text: str, from: u64) -> u64 {
     for i in from..text.len() {
         if text.byte(i) == 46 {
@@ -1266,7 +1382,13 @@ fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
         if op == 42 {
             return .Numeric(numeric_multiply_text(left_text, right_text))
         }
-        fail .Unsupported { feature: "numeric division or modulo", position: 0 }
+        if op == 47 {
+            return .Numeric(numeric_divide_text(left_text, right_text)?)
+        }
+        if op == 37 {
+            return .Numeric(numeric_modulo_text(left_text, right_text)?)
+        }
+        fail .Unsupported { feature: "numeric operator", position: 0 }
     }
     if left is .Float(_) || right is .Float(_) {
         if op == 37 {

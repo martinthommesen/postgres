@@ -285,6 +285,28 @@ test "numeric literals, canonicalization, ordering, indexes, and validation" {
     assert(value_text(big_sum[0].value) == .Some("100000000000000000000"))
     let big_product = eval_select("SELECT NUMERIC '12345678901234567890' * NUMERIC '2'")?
     assert(value_text(big_product[0].value) == .Some("24691357802469135780"))
+    let div_exact = eval_select("SELECT NUMERIC '10' / NUMERIC '2'")?
+    assert(value_text(div_exact[0].value) == .Some("5.0000000000000000"))
+    let div_third = eval_select("SELECT NUMERIC '1' / NUMERIC '3'")?
+    assert(value_text(div_third[0].value) == .Some("0.33333333333333333333"))
+    let div_two_thirds = eval_select("SELECT NUMERIC '2' / NUMERIC '3'")?
+    assert(value_text(div_two_thirds[0].value) == .Some("0.66666666666666666667"))
+    let div_eighth = eval_select("SELECT NUMERIC '1' / NUMERIC '8'")?
+    assert(value_text(div_eighth[0].value) == .Some("0.12500000000000000000"))
+    let div_scaled = eval_select("SELECT NUMERIC '1.5' / NUMERIC '0.5'")?
+    assert(value_text(div_scaled[0].value) == .Some("3.0000000000000000"))
+    let div_zero_numerator = eval_select("SELECT NUMERIC '0' / NUMERIC '3'")?
+    assert(value_text(div_zero_numerator[0].value) == .Some("0.00000000000000000000"))
+    let div_big = eval_select("SELECT NUMERIC '100000000000000000000' / NUMERIC '3'")?
+    assert(value_text(div_big[0].value) == .Some("33333333333333333333"))
+    let mod_int = eval_select("SELECT NUMERIC '10' % NUMERIC '3'")?
+    assert(value_text(mod_int[0].value) == .Some("1"))
+    let mod_scaled = eval_select("SELECT NUMERIC '10.50' % NUMERIC '3.0'")?
+    assert(value_text(mod_scaled[0].value) == .Some("1.50"))
+    let mod_negative = eval_select("SELECT NUMERIC '-10' % NUMERIC '3'")?
+    assert(value_text(mod_negative[0].value) == .Some("-1"))
+    let div_by_zero = try eval_select("SELECT NUMERIC '1' / NUMERIC '0'")
+    assert(div_by_zero is .Err(.DivisionByZero))
 }
 
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
