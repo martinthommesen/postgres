@@ -3024,6 +3024,10 @@ pub fn scalar_function_code(name: str) -> u8 {
         89
     } else if name == "regexp_like" {
         90
+    } else if name == "jsonb_path_exists" {
+        91
+    } else if name == "jsonb_path_match" {
+        92
     } else {
         0
     }
@@ -3304,6 +3308,27 @@ fn substring_string_value(text: str, start: i64, count: Option<i64>) -> Value {
 }
 
 fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 91 || function_code == 92 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let document = match left {
+            .Jsonb(text) => text.clone(),
+            .Json(text) => text.clone(),
+            .Text(text) => match parse_jsonb_text(text) {
+                .Some(canonical) => canonical,
+                .None => return Value.Null,
+            },
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let path = match args[0] {
+            .Text(text) => text.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        return Value.Bool(jsonpath_exists(document, path))
+    }
     if function_code == 90 {
         if args.len() < 1 {
             return Value.Null

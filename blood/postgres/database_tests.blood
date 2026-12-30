@@ -2554,6 +2554,28 @@ test "regex predicates and regexp_like" {
     assert(value_text(constants[2].value) == .Some("f"))
 }
 
+test "jsonb_path_exists and jsonb_path_match functions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE jp (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jp VALUES (1,'{\"a\": 1, \"items\": [{\"price\": 5}, {\"price\": 15}]}'),(2,'{\"a\": 2, \"items\": []}'),(3,NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, jsonb_path_exists(doc, '$.a'), jsonb_path_match(doc, '$.a == 1'), jsonb_path_exists(doc, '$.missing') FROM jp ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("t"))
+    assert(value_text(rows.rows[0][2]) == .Some("t"))
+    assert(value_text(rows.rows[0][3]) == .Some("f"))
+    assert(value_text(rows.rows[1][1]) == .Some("t"))
+    assert(value_text(rows.rows[1][2]) == .Some("f"))
+    assert(value_text(rows.rows[2][1]) is .None)
+    let filtered = require_rows(execute_statement(mut db, "SELECT id FROM jp WHERE jsonb_path_exists(doc, '$.items[*] ? (@.price > 10)') ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+    let matched = require_rows(execute_statement(mut db, "SELECT id FROM jp WHERE jsonb_path_match(doc, '$.a == 2') ORDER BY id", empty_params())?)
+    assert(matched.rows.len() == 1)
+    assert(value_text(matched.rows[0][0]) == .Some("2"))
+    let constants = eval_select("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1')")?
+    assert(value_text(constants[0].value) == .Some("t"))
+    assert(value_text(constants[1].value) == .Some("t"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
