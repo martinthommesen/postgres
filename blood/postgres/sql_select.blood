@@ -201,6 +201,211 @@ pub fn canonicalize_numeric_text(text: str) -> Option<str> {
     .Some(out)
 }
 
+fn push_numeric_digit(mut out: str, digit: u8) {
+    let digits = "0123456789"
+    let index = digit.to_u64()
+    out.push(digits[index..index + 1])
+}
+
+fn numeric_parts(text: str) -> (bool, str, u64) {
+    let negative = text.len() > 0 && text.byte(0) == 45
+    let start = if negative { 1 } else { 0 }
+    let dot = numeric_dot_position(text, start)
+    let int_end = if dot == text.len() { text.len() } else { dot }
+    let frac_start = if dot == text.len() { text.len() } else { dot + 1 }
+    let scale = text.len() - frac_start
+    let raw = ""
+    raw.push(text[start..int_end])
+    if scale > 0 {
+        raw.push(text[frac_start..text.len()])
+    }
+    let first: u64 = 0
+    while first + 1 < raw.len() && raw.byte(first) == 48 {
+        first += 1
+    }
+    let digits = ""
+    digits.push(raw[first..raw.len()])
+    (negative, digits, scale)
+}
+
+fn append_numeric_zeros(text: str, count: u64) -> str {
+    if count == 0 {
+        return text.clone()
+    }
+    let out = ""
+    out.push(text)
+    for _ in 0..count {
+        out.push("0")
+    }
+    out
+}
+
+fn compare_unsigned_digits(left: str, right: str) -> i64 {
+    if left.len() < right.len() {
+        return -1
+    }
+    if left.len() > right.len() {
+        return 1
+    }
+    for i in 0..left.len() {
+        let lb = left.byte(i)
+        let rb = right.byte(i)
+        if lb < rb {
+            return -1
+        }
+        if lb > rb {
+            return 1
+        }
+    }
+    0
+}
+
+fn digits_from_reversed(reversed: view Vec<u8>) -> str {
+    let out = ""
+    let started = false
+    for i in 0..reversed.len() {
+        let digit = reversed[reversed.len() - 1 - i]
+        if digit != 0 || started || i + 1 == reversed.len() {
+            push_numeric_digit(mut out, digit)
+            started = true
+        }
+    }
+    if out.len() == 0 {
+        out.push("0")
+    }
+    out
+}
+
+fn add_unsigned_digits(left: str, right: str) -> str {
+    let reversed = Vec.new<u8>()
+    let li = left.len()
+    let ri = right.len()
+    let carry: u64 = 0
+    while li > 0 || ri > 0 || carry > 0 {
+        let l: u64 = 0
+        let r: u64 = 0
+        if li > 0 {
+            li -= 1
+            l = (left.byte(li) - 48).to_u64()
+        }
+        if ri > 0 {
+            ri -= 1
+            r = (right.byte(ri) - 48).to_u64()
+        }
+        let sum = l + r + carry
+        reversed.push((sum % 10).to_u8())
+        carry = sum / 10
+    }
+    digits_from_reversed(reversed)
+}
+
+fn sub_unsigned_digits(left: str, right: str) -> str {
+    let reversed = Vec.new<u8>()
+    let li = left.len()
+    let ri = right.len()
+    let borrow: i64 = 0
+    while li > 0 {
+        li -= 1
+        let l = (left.byte(li) - 48).to_i64() - borrow
+        let r: i64 = 0
+        if ri > 0 {
+            ri -= 1
+            r = (right.byte(ri) - 48).to_i64()
+        }
+        if l < r {
+            reversed.push((l + 10 - r).to_u8())
+            borrow = 1
+        } else {
+            reversed.push((l - r).to_u8())
+            borrow = 0
+        }
+    }
+    digits_from_reversed(reversed)
+}
+
+fn multiply_unsigned_digits(left: str, right: str) -> str {
+    let length = left.len() + right.len()
+    let accumulator = Vec.filled<u64>(length, 0)
+    for i in 0..left.len() {
+        let ld = (left.byte(left.len() - 1 - i) - 48).to_u64()
+        for j in 0..right.len() {
+            let rd = (right.byte(right.len() - 1 - j) - 48).to_u64()
+            let position = i + j
+            accumulator[position] += ld * rd
+        }
+    }
+    let carry: u64 = 0
+    for k in 0..length {
+        let value = accumulator[k] + carry
+        accumulator[k] = value % 10
+        carry = value / 10
+    }
+    let reversed = Vec.new<u8>()
+    for k in 0..length {
+        reversed.push(accumulator[k].to_u8())
+    }
+    digits_from_reversed(reversed)
+}
+
+fn format_numeric_result(negative: bool, digits: str, scale: u64) -> str {
+    let out = ""
+    if negative && digits != "0" {
+        out.push("-")
+    }
+    if scale == 0 {
+        out.push(digits)
+        return out
+    }
+    if digits.len() <= scale {
+        out.push("0.")
+        for _ in 0..scale - digits.len() {
+            out.push("0")
+        }
+        out.push(digits)
+    } else {
+        let split = digits.len() - scale
+        out.push(digits[0..split])
+        out.push(".")
+        out.push(digits[split..digits.len()])
+    }
+    out
+}
+
+fn numeric_add_text(left: str, right: str, subtract: bool) -> str {
+    let (left_negative, left_digits, left_scale) = numeric_parts(left)
+    let (right_negative, right_digits, right_scale) = numeric_parts(right)
+    let scale = if left_scale > right_scale { left_scale } else { right_scale }
+    let aligned_left = append_numeric_zeros(left_digits, scale - left_scale)
+    let aligned_right = append_numeric_zeros(right_digits, scale - right_scale)
+    let effective_right_negative = if subtract { !right_negative } else { right_negative }
+    if left_negative == effective_right_negative {
+        let sum = add_unsigned_digits(aligned_left, aligned_right)
+        return format_numeric_result(left_negative, sum, scale)
+    }
+    let ordering = compare_unsigned_digits(aligned_left, aligned_right)
+    if ordering == 0 {
+        return format_numeric_result(false, "0", scale)
+    }
+    if ordering > 0 {
+        let difference = sub_unsigned_digits(aligned_left, aligned_right)
+        return format_numeric_result(left_negative, difference, scale)
+    }
+    let difference = sub_unsigned_digits(aligned_right, aligned_left)
+    format_numeric_result(effective_right_negative, difference, scale)
+}
+
+fn numeric_multiply_text(left: str, right: str) -> str {
+    let (left_negative, left_digits, left_scale) = numeric_parts(left)
+    let (right_negative, right_digits, right_scale) = numeric_parts(right)
+    let product = multiply_unsigned_digits(left_digits, right_digits)
+    format_numeric_result(left_negative != right_negative, product, left_scale + right_scale)
+}
+
+fn numeric_negate_text(text: str) -> str {
+    let (negative, digits, scale) = numeric_parts(text)
+    format_numeric_result(!negative, digits, scale)
+}
+
 fn numeric_dot_position(text: str, from: u64) -> u64 {
     for i in from..text.len() {
         if text.byte(i) == 46 {
@@ -910,6 +1115,9 @@ fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64
         if value is .Float(number) {
             return (.Float(-number), next)
         }
+        if value is .Numeric(text) {
+            return (.Numeric(numeric_negate_text(text)), next)
+        }
         let n = match value {
             .Int(v) => v,
             _ => fail .Unsupported { feature: "unary minus on non-numeric", position: tokens[at].start },
@@ -1038,6 +1246,28 @@ pub fn clone_value(value: view Value) -> Value {
 }
 
 fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+    if left is .Numeric(_) || right is .Numeric(_) {
+        let left_text = match left {
+            .Numeric(text) => text,
+            .Int(number) => std.text.show(number),
+            _ => fail .Unsupported { feature: "non-numeric arithmetic", position: 0 },
+        }
+        let right_text = match right {
+            .Numeric(text) => text,
+            .Int(number) => std.text.show(number),
+            _ => fail .Unsupported { feature: "non-numeric arithmetic", position: 0 },
+        }
+        if op == 43 {
+            return .Numeric(numeric_add_text(left_text, right_text, false))
+        }
+        if op == 45 {
+            return .Numeric(numeric_add_text(left_text, right_text, true))
+        }
+        if op == 42 {
+            return .Numeric(numeric_multiply_text(left_text, right_text))
+        }
+        fail .Unsupported { feature: "numeric division or modulo", position: 0 }
+    }
     if left is .Float(_) || right is .Float(_) {
         if op == 37 {
             fail .Unsupported { feature: "modulo on floating point", position: 0 }

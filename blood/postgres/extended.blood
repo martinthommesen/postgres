@@ -326,6 +326,74 @@ fn default_param(oid: u32) -> postgres.sql.Value {
     }
 }
 
+fn push_four_decimal_digits(mut out: str, value: u16) {
+    let digits = "0123456789"
+    let d0 = ((value / 1000) % 10).to_u64()
+    let d1 = ((value / 100) % 10).to_u64()
+    let d2 = ((value / 10) % 10).to_u64()
+    let d3 = (value % 10).to_u64()
+    out.push(digits[d0..d0 + 1])
+    out.push(digits[d1..d1 + 1])
+    out.push(digits[d2..d2 + 1])
+    out.push(digits[d3..d3 + 1])
+}
+
+fn decode_binary_numeric(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8 {
+        return .None
+    }
+    let ndigits_raw = std.bytes.load_i16_be(bytes, 0)
+    let weight = std.bytes.load_i16_be(bytes, 2).to_i64()
+    let sign = std.bytes.load_u16_be(bytes, 4)
+    let dscale_raw = std.bytes.load_i16_be(bytes, 6)
+    if ndigits_raw < 0 || dscale_raw < 0 || weight > 1024 {
+        return .None
+    }
+    let ndigits = ndigits_raw.to_u64()
+    let dscale = dscale_raw.to_u64()
+    if bytes.len() != 8 + ndigits * 2 {
+        return .None
+    }
+    if sign != 0 && sign != 0x4000 {
+        return .None
+    }
+    let raw = ""
+    if sign == 0x4000 {
+        raw.push("-")
+    }
+    if weight < 0 {
+        raw.push("0")
+    } else {
+        let k = weight
+        while k >= 0 {
+            let index = weight - k
+            let digit: u16 = if index.to_u64() < ndigits {
+                std.bytes.load_u16_be(bytes, 8 + index.to_u64() * 2)
+            } else {
+                0
+            }
+            push_four_decimal_digits(mut raw, digit)
+            k -= 1
+        }
+    }
+    if dscale > 0 {
+        raw.push(".")
+        let groups = (dscale + 3) / 4
+        let fraction = ""
+        for g in 0..groups {
+            let index = weight + (g + 1).to_i64()
+            let digit: u16 = if index >= 0 && index.to_u64() < ndigits {
+                std.bytes.load_u16_be(bytes, 8 + index.to_u64() * 2)
+            } else {
+                0
+            }
+            push_four_decimal_digits(mut fraction, digit)
+        }
+        raw.push(fraction[0..dscale])
+    }
+    postgres.sql.canonicalize_numeric_text(raw)
+}
+
 fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
     let bytes = match value {
         .Some(data) => data,
@@ -386,6 +454,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
                 fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
             }
             return .Some(.Json(text))
+        }
+        if oid == 1700 {
+            let canonical = match decode_binary_numeric(bytes) {
+                .Some(parsed_numeric) => parsed_numeric,
+                .None => fail .Runtime { code: "22P03", message: "invalid binary numeric" },
+            }
+            return .Some(.Numeric(canonical))
         }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?

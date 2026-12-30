@@ -271,6 +271,20 @@ test "numeric literals, canonicalization, ordering, indexes, and validation" {
     assert(bad_decimal is .Err(.Runtime { code: "22P02", .. }))
     let bad_literal = try eval_select("SELECT NUMERIC 'abc'")
     assert(bad_literal is .Err(.Runtime { code: "22P02", .. }))
+    let sum = eval_select("SELECT NUMERIC '1.20' + NUMERIC '3.4'")?
+    assert(value_text(sum[0].value) == .Some("4.60"))
+    let difference = eval_select("SELECT NUMERIC '1.20' - NUMERIC '3.4'")?
+    assert(value_text(difference[0].value) == .Some("-2.20"))
+    let product = eval_select("SELECT NUMERIC '1.20' * NUMERIC '3.4'")?
+    assert(value_text(product[0].value) == .Some("4.080"))
+    let mixed = eval_select("SELECT NUMERIC '1.2' + 3")?
+    assert(value_text(mixed[0].value) == .Some("4.2"))
+    let negated = eval_select("SELECT -NUMERIC '1.20'")?
+    assert(value_text(negated[0].value) == .Some("-1.20"))
+    let big_sum = eval_select("SELECT NUMERIC '99999999999999999999' + NUMERIC '1'")?
+    assert(value_text(big_sum[0].value) == .Some("100000000000000000000"))
+    let big_product = eval_select("SELECT NUMERIC '12345678901234567890' * NUMERIC '2'")?
+    assert(value_text(big_product[0].value) == .Some("24691357802469135780"))
 }
 
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
