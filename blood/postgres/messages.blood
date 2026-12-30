@@ -127,6 +127,18 @@ pub fn encode_negotiate_protocol_version(protocol: u32, unrecognized: [str]) -> 
     out.into_vec()
 }
 
+pub fn encode_parameter_description(oids: [u32]) -> Vec<u8> fails { ProtocolError } {
+    if oids.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + oids.len() * 4)
+    out.push_u16_be(oids.len().to_u16())
+    for oid in oids {
+        out.push_u32_be(oid)
+    }
+    out.into_vec()
+}
+
 pub fn encode_authentication_ok() -> Vec<u8> {
     encode_auth_code(AUTH_OK)
 }

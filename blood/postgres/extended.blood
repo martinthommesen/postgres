@@ -1,0 +1,292 @@
+namespace postgres.protocol
+
+pub struct PreparedStatement {
+    pub name: str
+    pub query: str
+    pub param_types: Vec<u32>
+}
+
+pub struct Portal {
+    pub name: str
+    pub query: str
+    pub params: Vec<Option<postgres.sql.Value>>
+}
+
+pub struct ExtendedSession {
+    pub statements: Vec<PreparedStatement>
+    pub portals: Vec<Portal>
+}
+
+pub fn ExtendedSession.new() -> ExtendedSession {
+    ExtendedSession {
+        statements: Vec.new<PreparedStatement>()
+        portals: Vec.new<Portal>()
+    }
+}
+
+pub fn handle_extended(mut session: ExtendedSession, move message: FrontendMessage) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+    match message {
+        .Parse(command) => session.parse(command)?,
+        .Bind(command) => session.bind(command)?,
+        .Describe(command) => session.describe(command)?,
+        .Execute(command) => session.execute(command)?,
+        .Close(command) => session.close(command),
+        .Sync => {
+            let frames = Vec.new<Vec<u8>>()
+            let ready = encode_ready_for_query(TX_IDLE)?
+            frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
+            frames
+        },
+        .Flush => Vec.new<Vec<u8>>(),
+        _ => {
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(error_response("0A000", "unsupported extended message", 0)?)
+            frames
+        },
+    }
+}
+
+pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let _ = postgres.sql.lex(command.query)?
+    let index = find_statement(session.statements, command.statement)
+    if index is .Some(found) {
+        let _ = Vec.try_remove(mut session.statements, found)
+    }
+    session.statements.push(PreparedStatement {
+        name: command.statement
+        query: command.query
+        param_types: command.param_types
+    })
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_PARSE_COMPLETE, encode_parse_complete()))
+    frames
+}
+
+pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let statement_index = find_statement(session.statements, command.statement)
+    let found = match statement_index {
+        .Some(index) => index,
+        .None => {
+            let message = "prepared statement \"${command.statement}\" does not exist"
+            fail .Runtime { code: "26000", message }
+        },
+    }
+    let query = session.statements[found].query.clone()
+    let types = session.statements[found].param_types.clone()
+    let bound = Vec.with_capacity<Option<postgres.sql.Value>>(command.params.len())
+    for i in 0..command.params.len() {
+        let oid = if i < types.len() { types[i] } else { 25 }
+        let format = if command.param_formats.len() == 0 {
+            0
+        } else if command.param_formats.len() == 1 {
+            command.param_formats[0]
+        } else if i < command.param_formats.len() {
+            command.param_formats[i]
+        } else {
+            fail .Runtime { code: "08P01", message: "bind message has too few parameter formats" }
+        }
+        let value = decode_param(oid, format, command.params[i])?
+        bound.push(value)
+    }
+    let existing = find_portal(session.portals, command.portal)
+    if existing is .Some(index) {
+        let _ = Vec.try_remove(mut session.portals, index)
+    }
+    session.portals.push(Portal {
+        name: command.portal
+        query
+        params: bound
+    })
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_BIND_COMPLETE, encode_bind_complete()))
+    frames
+}
+
+pub fn ExtendedSession.describe(session: ExtendedSession, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+    let frames = Vec.new<Vec<u8>>()
+    if command.kind == 83 {
+        let found = find_statement(session.statements, command.name)
+        let index = match found {
+            .Some(value) => value,
+            .None => {
+                let message = "prepared statement \"${command.name}\" does not exist"
+                fail .Runtime { code: "26000", message }
+            },
+        }
+        let statement = session.statements[index]
+        let parameters = encode_parameter_description(statement.param_types)?
+        frames.push(encode_frame(MSG_PARAMETER_DESCRIPTION, parameters))
+        if is_empty_query(statement.query) {
+            frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
+            return frames
+        }
+        let defaults = Vec.with_capacity<Option<postgres.sql.Value>>(statement.param_types.len())
+        for oid in statement.param_types {
+            defaults.push(.Some(default_param(oid)))
+        }
+        let columns = postgres.sql.eval_select_with_params(statement.query, defaults) catch {
+            error => {
+                frames.push(encode_sql_error(error)?)
+                return frames
+            }
+        }
+        let description = build_row_description(columns)?
+        frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+        return frames
+    }
+    let found = find_portal(session.portals, command.name)
+    let index = match found {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.name}\" does not exist"
+            fail .Runtime { code: "34000", message }
+        },
+    }
+    let portal = session.portals[index]
+    if is_empty_query(portal.query) {
+        frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
+        return frames
+    }
+    let columns = postgres.sql.eval_select_with_params(portal.query, portal.params) catch {
+        error => {
+            frames.push(encode_sql_error(error)?)
+            return frames
+        }
+    }
+    let description = build_row_description(columns)?
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+    frames
+}
+
+pub fn ExtendedSession.execute(session: ExtendedSession, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+    let frames = Vec.new<Vec<u8>>()
+    let found = find_portal(session.portals, command.portal)
+    let index = match found {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.portal}\" does not exist"
+            fail .Runtime { code: "34000", message }
+        },
+    }
+    let portal = session.portals[index]
+    if is_empty_query(portal.query) {
+        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
+        return frames
+    }
+    let columns = postgres.sql.eval_select_with_params(portal.query, portal.params) catch {
+        error => {
+            frames.push(encode_sql_error(error)?)
+            return frames
+        }
+    }
+    let row = build_data_row(columns)?
+    let tag = encode_command_complete("SELECT ${columns.len()}")?
+    frames.push(encode_frame(MSG_DATA_ROW, row))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+    frames
+}
+
+pub fn ExtendedSession.close(mut session: ExtendedSession, move command: CloseCommand) -> Vec<Vec<u8>> {
+    if command.kind == 83 {
+        let found = find_statement(session.statements, command.name)
+        if found is .Some(index) {
+            let _ = Vec.try_remove(mut session.statements, index)
+        }
+    } else {
+        let found = find_portal(session.portals, command.name)
+        if found is .Some(index) {
+            let _ = Vec.try_remove(mut session.portals, index)
+        }
+    }
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_CLOSE_COMPLETE, encode_close_complete()))
+    frames
+}
+
+fn find_statement(statements: [PreparedStatement], name: str) -> Option<u64> {
+    for i in 0..statements.len() {
+        if statements[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_portal(portals: [Portal], name: str) -> Option<u64> {
+    for i in 0..portals.len() {
+        if portals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn default_param(oid: u32) -> postgres.sql.Value {
+    if oid == 16 {
+        .Bool(false)
+    } else if oid == 20 || oid == 23 || oid == 21 {
+        .Int(0)
+    } else {
+        .Null
+    }
+}
+
+fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    let bytes = match value {
+        .Some(data) => data,
+        .None => return .None,
+    }
+    if format == 1 {
+        if oid == 23 {
+            if bytes.len() != 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for int4" }
+            }
+            let number = std.bytes.load_i32_be(bytes, 0).to_i64()
+            return .Some(.Int(number))
+        }
+        if oid == 20 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for int8" }
+            }
+            let number = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Int(number))
+        }
+        if oid == 16 {
+            if bytes.len() != 1 || (bytes[0] != 0 && bytes[0] != 1) {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for bool" }
+            }
+            return .Some(.Bool(bytes[0] == 1))
+        }
+        if oid == 25 || oid == 0 || oid == 705 {
+            let text = decode_param_text(bytes)?
+            return .Some(.Text(text))
+        }
+        fail .Runtime { code: "22P03", message: "unsupported binary parameter type" }
+    }
+    if format != 0 {
+        fail .Runtime { code: "08P01", message: "unsupported format code" }
+    }
+    let text = decode_param_text(bytes)?
+    if oid == 23 || oid == 20 || oid == 21 {
+        let number = std.num.parse_i64(text) catch {
+            _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" }
+        }
+        return .Some(.Int(number))
+    }
+    if oid == 16 {
+        if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
+            return .Some(.Bool(true))
+        }
+        if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
+            return .Some(.Bool(false))
+        }
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+    }
+    .Some(.Text(text))
+}
+
+fn decode_param_text(bytes: [u8]) -> str fails { postgres.sql.SqlError } {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding UTF8" }
+    }
+}

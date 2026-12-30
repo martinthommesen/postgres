@@ -32,6 +32,7 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env } {
         let accepted = serve_connection(move fd) catch {
             std.sys.IoError { .. } => false,
             postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
+            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
         }
         if !accepted {
             continue
@@ -40,7 +41,7 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env } {
     0
 }
 
-fn serve_connection(move fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+fn serve_connection(move fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     defer std.sys.Net.close_quiet(move fd)
     let started = false
     while !started {
@@ -73,6 +74,7 @@ fn serve_connection(move fd: std.os.Fd) -> bool needs { std.sys.Net } fails { st
         started = true
     }
 
+    let extended = postgres.protocol.ExtendedSession.new()
     loop {
         let tag = read_tag(fd) catch {
             std.sys.IoError { .. } => return false,
@@ -97,11 +99,8 @@ fn serve_connection(move fd: std.os.Fd) -> bool needs { std.sys.Net } fails { st
             send_frames(fd, frames)?
             continue
         }
-        let error = postgres.protocol.error_response("0A000", "extended query protocol is not implemented", 0)?
-        std.sys.Net.send(fd, error)?
-        let ready = postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?
-        let ready_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, ready)
-        std.sys.Net.send(fd, ready_frame)?
+        let frames = postgres.protocol.handle_extended(mut extended, move message)?
+        send_frames(fd, frames)?
     }
 }
 

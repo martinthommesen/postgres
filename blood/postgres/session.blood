@@ -108,7 +108,7 @@ fn build_data_row(results: [postgres.sql.ResultColumn]) -> Vec<u8> fails { Proto
 
 fn is_empty_query(sql: str) -> bool {
     let tokens = postgres.sql.lex(sql) catch {
-        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } => return false
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
     }
     for token in tokens {
         match token.kind {
@@ -134,5 +134,6 @@ fn encode_sql_error(error: view postgres.sql.SqlError) -> Vec<u8> fails { Protoc
             let message = "there is no parameter $${index}"
             error_response("42P02", message, 0)?
         },
+        .Runtime { code, message } => error_response(code.clone(), message.clone(), 0)?,
     }
 }

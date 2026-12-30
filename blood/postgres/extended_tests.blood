@@ -1,0 +1,98 @@
+namespace postgres.protocol
+
+fn decode_at(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+test "extended protocol parses, binds text, describes, and executes" {
+    let session = ExtendedSession.new()
+    let parsed = session.parse(ParseCommand {
+        statement: "s"
+        query: "SELECT $1 + 1 AS total"
+        param_types: [23u32].to_vec()
+    })?
+    assert(parsed.len() == 1)
+    assert(decode_at(parsed, 0).tag == MSG_PARSE_COMPLETE)
+
+    let bound = session.bind(BindCommand {
+        portal: "p"
+        statement: "s"
+        param_formats: Vec.new()
+        params: [Option.Some([52u8, 49u8].to_vec())].to_vec()
+        result_formats: Vec.new()
+    })?
+    assert(decode_at(bound, 0).tag == MSG_BIND_COMPLETE)
+
+    let described = session.describe(DescribeCommand { kind: 83, name: "s" })?
+    assert(described.len() == 2)
+    let parameters = decode_at(described, 0)
+    assert(parameters.tag == MSG_PARAMETER_DESCRIPTION)
+    assert(std.bytes.eq(parameters.payload, [0, 1, 0, 0, 0, 23]))
+    let description = decode_at(described, 1)
+    assert(description.tag == MSG_ROW_DESCRIPTION)
+    assert(std.bytes.load_u16_be(description.payload, 0) == 1)
+    assert(description.payload[2] == 116)
+
+    let executed = session.execute(ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(executed.len() == 2)
+    let row = decode_at(executed, 0)
+    assert(row.tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(row.payload, [0, 1, 0, 0, 0, 2, 52, 50]))
+    let complete = decode_at(executed, 1)
+    assert(complete.tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(complete.payload, [83, 69, 76, 69, 67, 84, 32, 49, 0]))
+}
+
+test "extended protocol decodes binary int4 and null parameters" {
+    let session = ExtendedSession.new()
+    let _ = session.parse(ParseCommand {
+        statement: ""
+        query: "SELECT $1, $2"
+        param_types: [23u32, 25u32].to_vec()
+    })?
+    let _ = session.bind(BindCommand {
+        portal: ""
+        statement: ""
+        param_formats: [1u16, 0u16].to_vec()
+        params: [Option.Some([0u8, 0u8, 0u8, 41u8].to_vec()), Option.None].to_vec()
+        result_formats: Vec.new()
+    })?
+    let executed = session.execute(ExecuteCommand { portal: "", max_rows: 1 })?
+    let row = decode_at(executed, 0)
+    assert(std.bytes.eq(row.payload, [
+        0, 2,
+        0, 0, 0, 2, 52, 49,
+        255, 255, 255, 255,
+    ]))
+}
+
+test "extended close and sync produce completion frames" {
+    let session = ExtendedSession.new()
+    let _ = session.parse(ParseCommand { statement: "s", query: "SELECT 1", param_types: Vec.new() })?
+    let closed = session.close(CloseCommand { kind: 83, name: "s" })
+    assert(decode_at(closed, 0).tag == MSG_CLOSE_COMPLETE)
+    let synced = handle_extended(mut session, FrontendMessage.Sync)?
+    assert(synced.len() == 1)
+    let ready = decode_at(synced, 0)
+    assert(ready.tag == MSG_READY_FOR_QUERY)
+    assert(ready.payload[0] == TX_IDLE)
+    let flushed = handle_extended(mut session, FrontendMessage.Flush)?
+    assert(flushed.is_empty())
+}
+
+test "extended missing statement reports SQLSTATE 26000" {
+    let session = ExtendedSession.new()
+    let result = try session.bind(BindCommand {
+        portal: ""
+        statement: "missing"
+        param_formats: Vec.new()
+        params: Vec.new()
+        result_formats: Vec.new()
+    })
+    assert(result is .Err(.Runtime { code: "26000", .. }))
+}

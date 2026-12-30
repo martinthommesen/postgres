@@ -8,6 +8,7 @@ pub enum SqlError {
     DivisionByZero
     NumericOverflow
     MissingParameter { index: u32 }
+    Runtime { code: str, message: str }
 }
 
 @derive(Eq, Show)
