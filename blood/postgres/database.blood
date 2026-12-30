@@ -101,6 +101,21 @@ pub enum StatementResult {
     Command(str)
 }
 
+pub fn is_constant_select_sql(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
+    }
+    if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
+        return false
+    }
+    for token in tokens {
+        if token.kind is .Symbol(59) {
+            return false
+        }
+    }
+    !has_top_level_from(tokens)
+}
+
 pub fn Database.new() -> Database {
     Database {
         tables: Vec.new<Table>()
@@ -1706,6 +1721,27 @@ pub struct CopySpec {
 }
 
 pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
+    let prefix: u64 = 0
+    while prefix < sql.len() {
+        let byte = sql.byte(prefix)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12 || byte == 11 {
+            prefix += 1
+        } else {
+            break
+        }
+    }
+    if prefix + 4 > sql.len() {
+        return .None
+    }
+    if !((sql.byte(prefix) == 99 || sql.byte(prefix) == 67) && (sql.byte(prefix + 1) == 111 || sql.byte(prefix + 1) == 79) && (sql.byte(prefix + 2) == 112 || sql.byte(prefix + 2) == 80) && (sql.byte(prefix + 3) == 121 || sql.byte(prefix + 3) == 89)) {
+        return .None
+    }
+    if prefix + 4 < sql.len() {
+        let next = sql.byte(prefix + 4)
+        if (next >= 65 && next <= 90) || (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next == 95 {
+            return .None
+        }
+    }
     let tokens = lex(sql)?
     if tokens.len() == 0 || tokens[0].kind != .Ident("copy") {
         return .None

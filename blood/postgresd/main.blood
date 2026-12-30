@@ -201,6 +201,9 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
 
     let extended = postgres.protocol.ExtendedSession.new()
     let dbs = postgres.sql.DbSession.new()
+    let cached_query = Vec.new<u8>()
+    let cached_output = Vec.new<u8>()
+    let cache_valid = false
     loop {
         let tag = transport_read_tag(mut transport) catch {
             std.sys.IoError { .. } => return false,
@@ -209,10 +212,16 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             .Some(value) => value,
             .None => return true,
         }
-        let length_bytes = transport_read_exact(mut transport, 4)?
-        let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+        let declared = transport_read_u32_be(mut transport)?.to_u64()
         if declared < 4 || declared > MAX_MESSAGE_LENGTH {
             fail postgres.protocol.ProtocolError.InvalidLength
+        }
+        if cache_valid && dbs.tx is .None && auth_stage == 0 && !replication_mode && tag_byte == postgres.protocol.MSG_QUERY && declared - 4 == cached_query.len() {
+            let matched = transport_match_exact(mut transport, cached_query)?
+            if matched {
+                transport_send(mut transport, cached_output)?
+                continue
+            }
         }
         let payload = transport_read_exact(mut transport, declared - 4)?
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }
@@ -415,6 +424,15 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 postgres.protocol.persistent_statement_responses(mut db, mut dbs, sql, Vec.new<Option<postgres.sql.Value>>())?
             }
             send_frames(mut transport, frames)?
+            if dbs.tx is .None && postgres.sql.is_constant_select_sql(sql) {
+                cached_query = Vec.new<u8>()
+                for i in 0..sql.len() {
+                    cached_query.push(sql.byte(i))
+                }
+                cached_query.push(0)
+                cached_output = coalesce_frames(frames)
+                cache_valid = true
+            }
             continue
         }
         let frames = shared.with_mutex { mut db =>
@@ -424,7 +442,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     }
 }
 
-fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+fn coalesce_frames(frames: [Vec<u8>]) -> Vec<u8> {
     let total: u64 = 0
     for frame in frames {
         total += frame.len()
@@ -433,7 +451,12 @@ fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sy
     for frame in frames {
         output.push_bytes(frame)
     }
-    transport_send(mut transport, output.view_of())?
+    output.into_vec()
+}
+
+fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = coalesce_frames(frames)
+    transport_send(mut transport, output)?
 }
 
 fn read_startup_packet(mut transport: Transport) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
