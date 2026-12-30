@@ -337,6 +337,46 @@ test "jsonb canonicalization, equality, and validation" {
     assert(bad_literal is .Err(.Runtime { code: "22P02", .. }))
 }
 
+test "interval parsing, formatting, comparisons, indexes, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE spans (id int PRIMARY KEY, span interval)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO spans VALUES (1, '1 day'), (2, '2 hours'), (3, '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'), (4, '1.5 seconds'), (5, '90 minutes'), (6, '1 week'), (7, '0'), (8, '-1 day 2 hours'), (9, '1 day -2 hours'), (10, '1 mon 1 day'), (11, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, span FROM spans ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 11)
+    assert(value_text(rows.rows[0][1]) == .Some("1 day"))
+    assert(value_text(rows.rows[1][1]) == .Some("02:00:00"))
+    assert(value_text(rows.rows[2][1]) == .Some("1 year 2 mons 3 days 04:05:06"))
+    assert(value_text(rows.rows[3][1]) == .Some("00:00:01.5"))
+    assert(value_text(rows.rows[4][1]) == .Some("01:30:00"))
+    assert(value_text(rows.rows[5][1]) == .Some("7 days"))
+    assert(value_text(rows.rows[6][1]) == .Some("00:00:00"))
+    assert(value_text(rows.rows[7][1]) == .Some("-1 days +02:00:00"))
+    assert(value_text(rows.rows[8][1]) == .Some("1 day -02:00:00"))
+    assert(value_text(rows.rows[9][1]) == .Some("1 mon 1 day"))
+    assert(value_text(rows.rows[10][1]) is .None)
+    assert(rows.columns[1].type_oid == 1186)
+    assert(rows.columns[1].type_size == 16)
+    let filtered = require_rows(move execute_statement(mut db, "SELECT id FROM spans WHERE span >= INTERVAL '1 day' ORDER BY span", empty_params())?)
+    assert(filtered.rows.len() == 4)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+    assert(value_text(filtered.rows[1][0]) == .Some("6"))
+    assert(value_text(filtered.rows[2][0]) == .Some("10"))
+    assert(value_text(filtered.rows[3][0]) == .Some("3"))
+    let bounds = require_rows(move execute_statement(mut db, "SELECT min(span), max(span), count(span) FROM spans", empty_params())?)
+    assert(value_text(bounds.rows[0][0]) == .Some("-1 days +02:00:00"))
+    assert(value_text(bounds.rows[0][1]) == .Some("1 year 2 mons 3 days 04:05:06"))
+    assert(value_text(bounds.rows[0][2]) == .Some("10"))
+    let _ = execute_statement(mut db, "CREATE INDEX idx_spans_span ON spans (span)", empty_params())?
+    let indexed = require_rows(move execute_statement(mut db, "SELECT id FROM spans WHERE span = INTERVAL '24 hours'", empty_params())?)
+    assert(indexed.rows.len() == 1)
+    assert(value_text(indexed.rows[0][0]) == .Some("1"))
+    let constant = eval_select("SELECT INTERVAL '2 hours'")?
+    assert(value_text(constant[0].value) == .Some("02:00:00"))
+    assert(value_type_oid(constant[0].value) == 1186)
+    let invalid = try execute_statement(mut db, "INSERT INTO spans VALUES (12, '1 fortnight')", empty_params())
+    assert(invalid is .Err(.Runtime { code: "22007", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

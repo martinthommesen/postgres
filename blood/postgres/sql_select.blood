@@ -13,6 +13,7 @@ pub enum Value {
     Json(str)
     Numeric(str)
     Jsonb(str)
+    Interval(i64, i64, i64)
 }
 
 pub struct ResultColumn {
@@ -102,6 +103,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Json(_) => 114,
         .Numeric(_) => 1700,
         .Jsonb(_) => 3802,
+        .Interval(_, _, _) => 1186,
     }
 }
 
@@ -125,6 +127,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Json(_) => -1,
         .Numeric(_) => -1,
         .Jsonb(_) => -1,
+        .Interval(_, _, _) => 16,
     }
 }
 
@@ -142,7 +145,334 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Json(text) => .Some(text.clone()),
         .Numeric(text) => .Some(text.clone()),
         .Jsonb(text) => .Some(text.clone()),
+        .Interval(months, days, micros) => .Some(format_interval(months, days, micros)),
     }
+}
+
+priv fn append_interval_component(mut out: str, started: bool, any_negative: bool, value: i64, singular: str, plural: str) -> (bool, bool) {
+    if value == 0 {
+        return (started, any_negative)
+    }
+    if started {
+        out.push(" ")
+        if value < 0 {
+            out.push("-")
+        } else if any_negative {
+            out.push("+")
+        }
+    } else if value < 0 {
+        out.push("-")
+    }
+    let magnitude = if value < 0 { -value } else { value }
+    out.push(std.text.show(magnitude))
+    out.push(" ")
+    if value == 1 {
+        out.push(singular)
+    } else {
+        out.push(plural)
+    }
+    (true, any_negative || value < 0)
+}
+
+pub fn format_interval(months: i64, days: i64, micros: i64) -> str {
+    let years = months / 12
+    let remaining_months = months % 12
+    let out = ""
+    let started = false
+    let any_negative = false
+    let after_years = append_interval_component(mut out, started, any_negative, years, "year", "years")
+    started = after_years.0
+    any_negative = after_years.1
+    let after_months = append_interval_component(mut out, started, any_negative, remaining_months, "mon", "mons")
+    started = after_months.0
+    any_negative = after_months.1
+    let after_days = append_interval_component(mut out, started, any_negative, days, "day", "days")
+    started = after_days.0
+    any_negative = after_days.1
+    if micros != 0 || !started {
+        if started {
+            out.push(" ")
+            if micros < 0 {
+                out.push("-")
+            } else if any_negative {
+                out.push("+")
+            }
+        } else if micros < 0 {
+            out.push("-")
+        }
+        let magnitude = if micros < 0 { -micros } else { micros }
+        let total_seconds = magnitude / 1_000_000
+        let fraction = magnitude % 1_000_000
+        let hours = total_seconds / 3600
+        let minutes = (total_seconds % 3600) / 60
+        let seconds = total_seconds % 60
+        append_padded_date_part(mut out, hours, 2)
+        out.push(":")
+        append_padded_date_part(mut out, minutes, 2)
+        out.push(":")
+        append_padded_date_part(mut out, seconds, 2)
+        if fraction != 0 {
+            let digits = ""
+            append_padded_date_part(mut digits, fraction, 6)
+            let end = digits.len()
+            while end > 0 && digits.byte(end - 1) == 48 {
+                end -= 1
+            }
+            out.push(".")
+            out.push(digits[0..end])
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct IntervalNumber {
+    pub negative: bool
+    pub integer: i64
+    pub fraction: i64
+    pub frac_digits: u64
+    pub next: u64
+}
+
+fn interval_whitespace(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 13
+}
+
+fn interval_pow10(count: u64) -> i64 {
+    let value: i64 = 1
+    for _ in 0..count {
+        value *= 10
+    }
+    value
+}
+
+fn scan_interval_number(text: str, at: u64) -> Option<IntervalNumber> {
+    let i = at
+    let negative = false
+    if i < text.len() && (text.byte(i) == 45 || text.byte(i) == 43) {
+        negative = text.byte(i) == 45
+        i += 1
+    }
+    let digit_start = i
+    let integer: i64 = 0
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        integer = integer * 10 + (text.byte(i) - 48).to_i64()
+        i += 1
+    }
+    let fraction: i64 = 0
+    let frac_digits: u64 = 0
+    if i < text.len() && text.byte(i) == 46 {
+        i += 1
+        let fraction_start = i
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+            if frac_digits < 6 {
+                fraction = fraction * 10 + (text.byte(i) - 48).to_i64()
+                frac_digits += 1
+            }
+            i += 1
+        }
+        if i == fraction_start {
+            return .None
+        }
+    }
+    if i == digit_start {
+        return .None
+    }
+    .Some(IntervalNumber { negative, integer, fraction, frac_digits, next: i })
+}
+
+fn parse_interval_time_token(text: str, at: u64) -> Option<(i64, u64)> {
+    let i = at
+    let negative = false
+    if i < text.len() && (text.byte(i) == 45 || text.byte(i) == 43) {
+        negative = text.byte(i) == 45
+        i += 1
+    }
+    let hour_start = i
+    let hours: i64 = 0
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        hours = hours * 10 + (text.byte(i) - 48).to_i64()
+        i += 1
+    }
+    if i == hour_start || i >= text.len() || text.byte(i) != 58 {
+        return .None
+    }
+    i += 1
+    let minute_start = i
+    let minutes: i64 = 0
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        minutes = minutes * 10 + (text.byte(i) - 48).to_i64()
+        i += 1
+    }
+    if i == minute_start || minutes > 59 {
+        return .None
+    }
+    let seconds: i64 = 0
+    let fraction: i64 = 0
+    if i < text.len() && text.byte(i) == 58 {
+        i += 1
+        let second_start = i
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+            seconds = seconds * 10 + (text.byte(i) - 48).to_i64()
+            i += 1
+        }
+        if i == second_start || seconds > 59 {
+            return .None
+        }
+        if i < text.len() && text.byte(i) == 46 {
+            i += 1
+            let fraction_start = i
+            let digits: u64 = 0
+            while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+                if digits < 6 {
+                    fraction = fraction * 10 + (text.byte(i) - 48).to_i64()
+                }
+                digits += 1
+                i += 1
+            }
+            if i == fraction_start {
+                return .None
+            }
+            let used = if digits > 6 { 6 } else { digits }
+            for _ in 0..6 - used {
+                fraction *= 10
+            }
+        }
+    }
+    let total = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + fraction
+    .Some((if negative { -total } else { total }, i))
+}
+
+pub fn parse_interval_text(text: str) -> Option<(i64, i64, i64)> {
+    let months: i64 = 0
+    let days: i64 = 0
+    let micros: i64 = 0
+    let i: u64 = 0
+    loop {
+        while i < text.len() && interval_whitespace(text.byte(i)) {
+            i += 1
+        }
+        if i >= text.len() {
+            break
+        }
+        let scan = i
+        let has_colon = false
+        while scan < text.len() && !interval_whitespace(text.byte(scan)) {
+            if text.byte(scan) == 58 {
+                has_colon = true
+                break
+            }
+            scan += 1
+        }
+        if has_colon {
+            let parsed = match parse_interval_time_token(text, i) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let (value, next) = parsed
+            micros += value
+            i = next
+            continue
+        }
+        let number = match scan_interval_number(text, i) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        i = number.next
+        while i < text.len() && interval_whitespace(text.byte(i)) {
+            i += 1
+        }
+        let unit_start = i
+        while i < text.len() {
+            let byte = text.byte(i)
+            if (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if unit_start == i {
+            if i != text.len() {
+                return .None
+            }
+            let unit_micros: i64 = 1_000_000
+            let value = number.integer * unit_micros + (number.fraction * unit_micros) / interval_pow10(number.frac_digits)
+            if number.negative {
+                micros -= value
+            } else {
+                micros += value
+            }
+            continue
+        }
+        let unit_text = ""
+        unit_text.push(text[unit_start..i])
+        let unit = std.text.ascii_lower_str(unit_text)
+        if unit == "year" || unit == "years" || unit == "yr" || unit == "yrs" || unit == "y" {
+            if number.frac_digits != 0 {
+                return .None
+            }
+            let value = number.integer * 12
+            if number.negative {
+                months -= value
+            } else {
+                months += value
+            }
+        } else if unit == "mon" || unit == "mons" || unit == "month" || unit == "months" {
+            if number.frac_digits != 0 {
+                return .None
+            }
+            if number.negative {
+                months -= number.integer
+            } else {
+                months += number.integer
+            }
+        } else if unit == "week" || unit == "weeks" || unit == "w" {
+            if number.frac_digits != 0 {
+                return .None
+            }
+            let value = number.integer * 7
+            if number.negative {
+                days -= value
+            } else {
+                days += value
+            }
+        } else if unit == "day" || unit == "days" || unit == "d" {
+            if number.negative {
+                days -= number.integer
+            } else {
+                days += number.integer
+            }
+            if number.frac_digits > 0 {
+                let part = number.fraction * 86_400_000_000 / interval_pow10(number.frac_digits)
+                if number.negative {
+                    micros -= part
+                } else {
+                    micros += part
+                }
+            }
+        } else {
+            let unit_micros: i64 = if unit == "hour" || unit == "hours" || unit == "hr" || unit == "hrs" || unit == "h" {
+                3_600_000_000
+            } else if unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" || unit == "m" {
+                60_000_000
+            } else if unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" || unit == "s" {
+                1_000_000
+            } else if unit == "millisecond" || unit == "milliseconds" || unit == "ms" {
+                1000
+            } else if unit == "microsecond" || unit == "microseconds" || unit == "us" {
+                1
+            } else {
+                return .None
+            }
+            let value = number.integer * unit_micros + (number.fraction * unit_micros) / interval_pow10(number.frac_digits)
+            if number.negative {
+                micros -= value
+            } else {
+                micros += value
+            }
+        }
+    }
+    .Some((months, days, micros))
 }
 
 pub fn canonicalize_numeric_text(text: str) -> Option<str> {
@@ -1665,6 +1995,16 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     },
                 }
                 (.Jsonb(canonical), at + 2)
+            } else if name == "interval" && tokens[at + 1].kind is .String(literal) {
+                let parsed = match parse_interval_text(literal) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "invalid input syntax for type interval: \"${literal}\""
+                        fail .Runtime { code: "22007", message }
+                    },
+                }
+                let (months, days, micros) = parsed
+                (.Interval(months, days, micros), at + 2)
             } else if (name == "numeric" || name == "decimal") && tokens[at + 1].kind is .String(literal) {
                 let canonical = match canonicalize_numeric_text(literal) {
                     .Some(value) => value,
@@ -1719,6 +2059,7 @@ pub fn clone_value(value: view Value) -> Value {
         .Json(text) => .Json(text.clone()),
         .Numeric(text) => .Numeric(text.clone()),
         .Jsonb(text) => .Jsonb(text.clone()),
+        .Interval(months, days, micros) => .Interval(months, days, micros),
     }
 }
 

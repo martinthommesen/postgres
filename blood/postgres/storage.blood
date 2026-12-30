@@ -341,6 +341,12 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                     out.push_u32_be(text.len().to_u32())
                     out.push_str(text)
                 },
+                .Interval(months, days, micros) => {
+                    out.push_byte(12)
+                    out.push_u64_be(std.i64.cast_unsigned(months))
+                    out.push_u64_be(std.i64.cast_unsigned(days))
+                    out.push_u64_be(std.i64.cast_unsigned(micros))
+                },
             },
         }
     }
@@ -477,6 +483,15 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let text = postgres.protocol.own_utf8(payload[at..at + length])?
             at += length
             params.push(.Some(.Jsonb(text)))
+        } else if tag == 12 {
+            if at + 24 > payload.len() {
+                return .None
+            }
+            let months = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
+            let days = std.u64.cast_signed(std.bytes.load_u64_be(payload, at + 8))
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, at + 16))
+            at += 24
+            params.push(.Some(.Interval(months, days, micros)))
         } else {
             return .None
         }
@@ -763,6 +778,11 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(escaped)
             out.push("'")
         },
+        .Interval(months, days, micros) => {
+            out.push("INTERVAL '")
+            out.push(format_interval(months, days, micros))
+            out.push("'")
+        },
     }
 }
 
@@ -805,6 +825,8 @@ fn type_name_for(type_oid: u32) -> str {
         "numeric"
     } else if type_oid == 3802 {
         "jsonb"
+    } else if type_oid == 1186 {
+        "interval"
     } else {
         "text"
     }

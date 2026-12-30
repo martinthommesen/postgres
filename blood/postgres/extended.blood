@@ -476,6 +476,15 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             return .Some(.Jsonb(canonical))
         }
+        if oid == 1186 {
+            if bytes.len() != 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for interval" }
+            }
+            let micros = std.bytes.load_i64_be(bytes, 0)
+            let days = std.bytes.load_i32_be(bytes, 8).to_i64()
+            let months = std.bytes.load_i32_be(bytes, 12).to_i64()
+            return .Some(.Interval(months, days, micros))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -566,6 +575,17 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Jsonb(canonical))
+    }
+    if oid == 1186 {
+        let parsed = match postgres.sql.parse_interval_text(text) {
+            .Some(parsed_interval) => parsed_interval,
+            .None => {
+                let message = "invalid input syntax for type interval: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        let (months, days, micros) = parsed
+        return .Some(.Interval(months, days, micros))
     }
     .Some(.Text(text))
 }
