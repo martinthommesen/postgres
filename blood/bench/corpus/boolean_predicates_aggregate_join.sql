@@ -1,0 +1,12 @@
+CREATE TABLE diff_bpred (id integer PRIMARY KEY, n integer, label text, note text);
+INSERT INTO diff_bpred VALUES (1,10,'Alpha',NULL),(2,20,'beta','x'),(3,30,'Gamma',NULL),(4,40,'delta','y');
+SELECT count(*), sum(n), min(n), max(n) FROM diff_bpred WHERE n = 10 OR n = 40;
+SELECT count(*), sum(n) FROM diff_bpred WHERE NOT (id = 2) AND (n + 1 >= 31 OR label LIKE 'A%');
+SELECT label, count(*), sum(n) FROM diff_bpred WHERE n = 10 OR n = 30 GROUP BY label ORDER BY label;
+SELECT note, count(*) FROM diff_bpred WHERE note IS NULL OR n + 1 = 21 GROUP BY note ORDER BY note;
+CREATE TABLE diff_jl (id integer, v integer);
+CREATE TABLE diff_jr (id integer, w integer, tag text);
+INSERT INTO diff_jl VALUES (1,10),(2,20),(3,30);
+INSERT INTO diff_jr VALUES (1,5,'a'),(2,25,'b'),(4,40,'c');
+SELECT diff_jl.id, diff_jr.w FROM diff_jl JOIN diff_jr ON diff_jl.id = diff_jr.id WHERE diff_jl.v = 10 OR diff_jr.w > 30 ORDER BY diff_jl.id;
+SELECT diff_jl.id, diff_jr.tag FROM diff_jl LEFT JOIN diff_jr ON diff_jl.id = diff_jr.id WHERE diff_jr.tag IS NULL OR diff_jl.v >= 30 ORDER BY diff_jl.id;

@@ -2030,6 +2030,42 @@ test "SELECT boolean WHERE predicates and row expressions" {
     assert(no_rows.rows.len() == 0)
 }
 
+test "boolean WHERE predicates with aggregates GROUP BY and joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE bpred (id int PRIMARY KEY, n int, label text, note text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO bpred VALUES (1,10,'Alpha',NULL),(2,20,'beta','x'),(3,30,'Gamma',NULL),(4,40,'delta','y')", empty_params())?
+    let agg = require_rows(execute_statement(mut db, "SELECT count(*), sum(n), min(n), max(n) FROM bpred WHERE n = 10 OR n = 40", empty_params())?)
+    assert(value_text(agg.rows[0][0]) == .Some("2"))
+    assert(value_text(agg.rows[0][1]) == .Some("50"))
+    assert(value_text(agg.rows[0][2]) == .Some("10"))
+    assert(value_text(agg.rows[0][3]) == .Some("40"))
+    let agg_expr = require_rows(execute_statement(mut db, "SELECT count(*), sum(n) FROM bpred WHERE NOT (id = 2) AND (n + 1 >= 31 OR label LIKE 'A%')", empty_params())?)
+    assert(value_text(agg_expr.rows[0][0]) == .Some("3"))
+    assert(value_text(agg_expr.rows[0][1]) == .Some("80"))
+    let grouped = require_rows(execute_statement(mut db, "SELECT label, count(*), sum(n) FROM bpred WHERE n = 10 OR n = 30 GROUP BY label ORDER BY label", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][0]) == .Some("Alpha"))
+    assert(value_text(grouped.rows[1][0]) == .Some("Gamma"))
+    let group_expr = require_rows(execute_statement(mut db, "SELECT note, count(*) FROM bpred WHERE note IS NULL OR n + 1 = 21 GROUP BY note ORDER BY note", empty_params())?)
+    assert(group_expr.rows.len() == 2)
+    assert(value_text(group_expr.rows[0][0]) == .Some("x"))
+    assert(value_text(group_expr.rows[0][1]) == .Some("1"))
+    assert(value_text(group_expr.rows[1][0]) is .None)
+    assert(value_text(group_expr.rows[1][1]) == .Some("2"))
+    let _ = execute_statement(mut db, "CREATE TABLE jl (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE jr (id int, w int, tag text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jl VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jr VALUES (1,5,'a'),(2,25,'b'),(4,40,'c')", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT jl.id, jr.w FROM jl JOIN jr ON jl.id = jr.id WHERE jl.v = 10 OR jr.w > 30 ORDER BY jl.id", empty_params())?)
+    assert(joined.rows.len() == 1)
+    assert(value_text(joined.rows[0][0]) == .Some("1"))
+    assert(value_text(joined.rows[0][1]) == .Some("5"))
+    let left_joined = require_rows(execute_statement(mut db, "SELECT jl.id, jr.tag FROM jl LEFT JOIN jr ON jl.id = jr.id WHERE jr.tag IS NULL OR jl.v >= 30 ORDER BY jl.id", empty_params())?)
+    assert(left_joined.rows.len() == 1)
+    assert(value_text(left_joined.rows[0][0]) == .Some("3"))
+    assert(value_text(left_joined.rows[0][1]) is .None)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

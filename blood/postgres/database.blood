@@ -2432,6 +2432,26 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
     }
 }
 
+fn eval_join_keep(tokens: [Token], use_row_predicate: bool, where_start: u64, where_end: u64, params: [Option<Value>], source: view JoinSourceData, combined: [Value], conditions: [Condition]) -> bool fails { SqlError } {
+    if use_row_predicate {
+        let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, combined)?
+        if after_predicate != where_end {
+            fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+        }
+        return match result {
+            .Some(true) => true,
+            _ => false,
+        }
+    }
+    for condition in conditions {
+        if !compare_condition(combined[condition.column], condition) {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
 fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let (table_name, next) = read_name(tokens, at)?
@@ -4718,7 +4738,27 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     }
 
     let conditions = Vec.new<Condition>()
+    let use_row_predicate = false
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    let has_json_columns = for column in table_columns {
+        if column.type_oid == 114 || column.type_oid == 3802 {
+            break true
+        }
+    } else {
+        false
+    }
     if tokens[at].kind == .Ident("where") {
+        let candidate_start = at + 1
+        let candidate_end = find_select_where_end(tokens, candidate_start)
+        if where_has_boolean_features(tokens, candidate_start, candidate_end) && where_predicate_compatible(tokens, candidate_start, candidate_end, has_json_columns) {
+            use_row_predicate = true
+            where_start = candidate_start
+            where_end = candidate_end
+            at = candidate_end
+        }
+    }
+    if !use_row_predicate && tokens[at].kind == .Ident("where") {
         at += 1
         loop {
             let (condition, next) = parse_condition(tokens, at, params, table_columns)?
@@ -4770,7 +4810,56 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     finish_statement(tokens, at)?
 
     let rows = Vec.new<Vec<Value>>()
-    if is_derived {
+    if use_row_predicate {
+        let source_columns = Vec.new<ColumnDef>()
+        for column in table_columns {
+            source_columns.push(clone_column_def(column))
+        }
+        let source = JoinSourceData {
+            table: ""
+            alias: ""
+            columns: source_columns
+            rows: Vec.new<Vec<Value>>()
+            extra_table: ""
+            extra_alias: ""
+            extra_columns: empty_extra_columns()
+        }
+        if is_derived {
+            for row_index in 0..derived_rows.len() {
+                let row = derived_rows[row_index]
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                let matched = match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+                if matched {
+                    rows.push(clone_row_values(row))
+                }
+            }
+        } else {
+            let table = db.tables[table_index]
+            for row_index in 0..table.rows.len() {
+                let row = table.rows[row_index]
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                let matched = match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+                if matched {
+                    rows.push(clone_row_values(row.values))
+                }
+            }
+        }
+    } else if is_derived {
         for row_index in 0..derived_rows.len() {
             let row = derived_rows[row_index]
             let keep = for condition in conditions {
@@ -5589,10 +5678,13 @@ fn resolve_lateral_column(source: view JoinSourceData, prefix: str, name: str) -
             }
         }
     }
-    if prefix != "" && source.extra_columns.len() > 0 && (prefix == source.extra_table || (source.extra_alias != "" && prefix == source.extra_alias)) {
-        for i in 0..source.extra_columns.len() {
-            if source.extra_columns[i].name == name {
-                return .Some(source.columns.len() + i)
+    if source.extra_columns.len() > 0 {
+        let matches_extra = prefix == "" || prefix == source.extra_table || (source.extra_alias != "" && prefix == source.extra_alias)
+        if matches_extra {
+            for i in 0..source.extra_columns.len() {
+                if source.extra_columns[i].name == name {
+                    return .Some(source.columns.len() + i)
+                }
             }
         }
     }
@@ -6607,7 +6699,27 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
 
     let conditions = Vec.new<Condition>()
+    let use_row_predicate = false
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    let has_json_columns = for column in combined_columns {
+        if column.type_oid == 114 || column.type_oid == 3802 {
+            break true
+        }
+    } else {
+        false
+    }
     if tokens[at].kind == .Ident("where") {
+        let candidate_start = at + 1
+        let candidate_end = find_select_where_end(tokens, candidate_start)
+        if where_has_boolean_features(tokens, candidate_start, candidate_end) && where_predicate_compatible(tokens, candidate_start, candidate_end, has_json_columns) {
+            use_row_predicate = true
+            where_start = candidate_start
+            where_end = candidate_end
+            at = candidate_end
+        }
+    }
+    if !use_row_predicate && tokens[at].kind == .Ident("where") {
         at += 1
         loop {
             let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left_source.columns, right_source.columns)?
@@ -6721,6 +6833,23 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     finish_statement(tokens, at)?
 
+    let predicate_main_columns = Vec.new<ColumnDef>()
+    for column in left_source.columns {
+        predicate_main_columns.push(clone_column_def(column))
+    }
+    let predicate_extra_columns = Vec.new<ColumnDef>()
+    for column in right_source.columns {
+        predicate_extra_columns.push(clone_column_def(column))
+    }
+    let predicate_source = JoinSourceData {
+        table: left_info.table.clone()
+        alias: left_info.alias.clone()
+        columns: predicate_main_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: right_info.table.clone()
+        extra_alias: right_info.alias.clone()
+        extra_columns: predicate_extra_columns
+    }
     let result_rows = Vec.new<Vec<Value>>()
     let order_keys = Vec.new<Value>()
     let right_matched = Vec.filled<bool>(right_source.rows.len(), false)
@@ -6762,13 +6891,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 for value in right_row {
                     combined.push(clone_value(value))
                 }
-                let keep = for condition in conditions {
-                    if !compare_condition(combined[condition.column], condition) {
-                        break false
-                    }
-                } else {
-                    true
-                }
+                let keep = eval_join_keep(tokens, use_row_predicate, where_start, where_end, params, predicate_source, combined, conditions)?
                 if !keep {
                     continue
                 }
@@ -6808,13 +6931,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 for value in right_row {
                     combined.push(clone_value(value))
                 }
-                let keep = for condition in conditions {
-                    if !compare_condition(combined[condition.column], condition) {
-                        break false
-                    }
-                } else {
-                    true
-                }
+                let keep = eval_join_keep(tokens, use_row_predicate, where_start, where_end, params, predicate_source, combined, conditions)?
                 if !keep {
                     continue
                 }
@@ -6835,13 +6952,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             for _ in 0..right_source.columns.len() {
                 combined.push(.Null)
             }
-            let keep = for condition in conditions {
-                if !compare_condition(combined[condition.column], condition) {
-                    break false
-                }
-            } else {
-                true
-            }
+            let keep = eval_join_keep(tokens, use_row_predicate, where_start, where_end, params, predicate_source, combined, conditions)?
             if keep {
                 let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
@@ -6866,13 +6977,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             for value in right_row {
                 combined.push(clone_value(value))
             }
-            let keep = for condition in conditions {
-                if !compare_condition(combined[condition.column], condition) {
-                    break false
-                }
-            } else {
-                true
-            }
+            let keep = eval_join_keep(tokens, use_row_predicate, where_start, where_end, params, predicate_source, combined, conditions)?
             if keep {
                 let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
@@ -7295,7 +7400,27 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     }
 
     let conditions = Vec.new<Condition>()
+    let use_row_predicate = false
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    let has_json_columns = for column in table_columns {
+        if column.type_oid == 114 || column.type_oid == 3802 {
+            break true
+        }
+    } else {
+        false
+    }
     if tokens[at].kind == .Ident("where") {
+        let candidate_start = at + 1
+        let candidate_end = find_select_where_end(tokens, candidate_start)
+        if where_has_boolean_features(tokens, candidate_start, candidate_end) && where_predicate_compatible(tokens, candidate_start, candidate_end, has_json_columns) {
+            use_row_predicate = true
+            where_start = candidate_start
+            where_end = candidate_end
+            at = candidate_end
+        }
+    }
+    if !use_row_predicate && tokens[at].kind == .Ident("where") {
         at += 1
         loop {
             let (condition, next) = parse_condition(tokens, at, params, table_columns)?
@@ -7467,7 +7592,56 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     finish_statement(tokens, at)?
 
     let matching = Vec.new<Vec<Value>>()
-    if is_derived {
+    if use_row_predicate {
+        let source_columns = Vec.new<ColumnDef>()
+        for column in table_columns {
+            source_columns.push(clone_column_def(column))
+        }
+        let source = JoinSourceData {
+            table: ""
+            alias: ""
+            columns: source_columns
+            rows: Vec.new<Vec<Value>>()
+            extra_table: ""
+            extra_alias: ""
+            extra_columns: empty_extra_columns()
+        }
+        if is_derived {
+            for row_index in 0..derived_rows.len() {
+                let row = derived_rows[row_index]
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                let matched = match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+                if matched {
+                    matching.push(clone_row_values(row))
+                }
+            }
+        } else {
+            let table = db.tables[table_index]
+            for row_index in 0..table.rows.len() {
+                let row = table.rows[row_index]
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                let matched = match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+                if matched {
+                    matching.push(clone_row_values(row.values))
+                }
+            }
+        }
+    } else if is_derived {
         for row_index in 0..derived_rows.len() {
             let row = derived_rows[row_index]
             let keep = for condition in conditions {
