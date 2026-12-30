@@ -56,3 +56,17 @@ test "VALUES rejects malformed lists and incompatible operands before execution"
     assert((try describe_query(db, 0, "VALUES (true), (1)", [])) is .Err(.Runtime { code: "42804", .. }))
     assert((try describe_query(db, 0, "VALUES (oops)", [])) is .Err(.Runtime { code: "42703", .. }))
 }
+
+test "VALUES and set operations resolve ORDER BY against their output and honor explicit null placement" {
+    let db = Database.new()
+    let sql = "VALUES (NULL, 3), (1, 2), (NULL, 1), (2, 4) ORDER BY column1 DESC NULLS LAST, 2 LIMIT ALL OFFSET NULL"
+    let set = set_types_rows(execute_statement(mut db, sql, [])?)
+    assert(set.rows.len() == 4 && set.rows[0][0] is .Int(2) && set.rows[2][1] is .Int(1) && set.rows[3][1] is .Int(3))
+    let mixed = "SELECT 2 AS n UNION ALL VALUES (NULL), (1) ORDER BY n ASC NULLS FIRST LIMIT NULL"
+    assert(describe_query(db, 0, mixed, [])?[0].name == "n")
+    let ordered = set_types_rows(execute_statement(mut db, mixed, [])?)
+    assert(ordered.rows.len() == 3 && ordered.rows[0][0] is .Null && ordered.rows[1][0] is .Int(1))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY column2", [])) is .Err(.Runtime { code: "42703", .. }))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY 2", [])) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY 1 NULLS", [])) is .Err(.Syntax { .. }))
+}

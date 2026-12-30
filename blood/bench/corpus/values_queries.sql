@@ -25,3 +25,7 @@ CREATE TABLE diff_values_ids AS VALUES (1), (3);
 SELECT v.label FROM diff_values_ids JOIN diff_values_labels v ON diff_values_ids.column1 = v.id;
 DROP TABLE diff_values_ids;
 DROP VIEW diff_values_labels;
+VALUES (NULL, 3), (1, 2), (NULL, 1), (2, 4) ORDER BY column1 DESC NULLS LAST, 2 LIMIT ALL OFFSET NULL;
+SELECT 2 AS n UNION ALL VALUES (NULL), (1) ORDER BY n ASC NULLS FIRST LIMIT NULL;
+SELECT k FROM (VALUES (NULL), (2), (1)) AS v(k) ORDER BY k DESC NULLS LAST;
+SELECT a.k, b.v FROM (VALUES (1), (2), (3)) AS a(k) LEFT JOIN (VALUES (1,3), (3,1)) AS b(k,v) ON a.k = b.k ORDER BY b.v NULLS FIRST;

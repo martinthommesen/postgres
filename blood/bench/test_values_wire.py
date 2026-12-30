@@ -249,6 +249,9 @@ class ValuesWireIntegrationTests(ExtendedIntegrationTestCase):
                 ("VALUES (1), (true)", "42804"),
                 ("VALUES (1::int), (DATE '2020-01-01')", "42804"),
                 ("VALUES (1), ('a')", "22P02"),
+                ("VALUES (1) ORDER BY missing", "42703"),
+                ("VALUES (1) ORDER BY 2", "42P10"),
+                ("VALUES (1) ORDER BY 1 NULLS", "42601"),
             ]:
                 with self.subTest(sql=sql):
                     self.assert_single_error(conn.query(sql), code, "I")
