@@ -28,6 +28,7 @@ pub const MSG_PARAMETER_DESCRIPTION: u8 = 116
 pub const MSG_PARAMETER_STATUS: u8 = 83
 pub const MSG_PARSE: u8 = 80
 pub const MSG_PARSE_COMPLETE: u8 = 49
+pub const MSG_PORTAL_SUSPENDED: u8 = 115
 pub const MSG_QUERY: u8 = 81
 pub const MSG_READY_FOR_QUERY: u8 = 90
 pub const MSG_ROW_DESCRIPTION: u8 = 84

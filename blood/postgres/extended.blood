@@ -10,6 +10,8 @@ pub struct Portal {
     pub name: str
     pub query: str
     pub params: Vec<Option<postgres.sql.Value>>
+    pub result: Option<postgres.sql.StatementResult>
+    pub sent: u64
 }
 
 pub struct ExtendedSession {
@@ -48,14 +50,7 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
         .Describe(command) => session.describe(mut db, command)?,
         .Execute(command) => session.execute(mut db, command)?,
         .Close(command) => session.close(command),
-        .Sync => {
-            session.skip_until_sync = false
-            let frames = Vec.new<Vec<u8>>()
-            let status = tx_status(db)
-            let ready = encode_ready_for_query(status)?
-            frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
-            frames
-        },
+        .Sync => session.synchronize(tx_status(db))?,
         .Flush => Vec.new<Vec<u8>>(),
         _ => {
             session.skip_until_sync = true
@@ -128,14 +123,7 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
             frames
         },
         .Close(command) => session.close(command),
-        .Sync => {
-            session.skip_until_sync = false
-            let frames = Vec.new<Vec<u8>>()
-            let status = session_tx_status(dbs)
-            let ready = encode_ready_for_query(status)?
-            frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
-            frames
-        },
+        .Sync => session.synchronize(session_tx_status(dbs))?,
         .Flush => Vec.new<Vec<u8>>(),
         _ => {
             pdb.fail_session(mut dbs)
@@ -145,6 +133,16 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
             frames
         },
     }
+}
+
+fn ExtendedSession.synchronize(mut session: ExtendedSession, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = false
+    if status != TX_IN_TRANSACTION {
+        session.portals = Vec.new<Portal>()
+    }
+    let frames = Vec.new<Vec<u8>>()
+    push_ready(mut frames, status)?
+    frames
 }
 
 fn persistent_extended_error(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
@@ -194,37 +192,41 @@ fn describe_target_is_transaction_end(session: view ExtendedSession, command: De
 }
 
 pub fn ExtendedSession.execute_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move command: ExecuteCommand) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
-    let frames = Vec.new<Vec<u8>>()
-    let found = find_portal(session.portals, command.portal)
-    let index = match found {
+    let index = match find_portal(session.portals, command.portal) {
         .Some(value) => value,
         .None => {
             let message = "portal \"${command.portal}\" does not exist"
             return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
         },
     }
-    let portal = session.portals[index]
-    if is_empty_query(portal.query) {
-        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
-        return frames
+    if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
+        let result = match try pdb.execute_session(mut dbs, session.portals[index].query, session.portals[index].params) {
+            .Ok(value) => value,
+            .Err(error) => return extended_sql_error_frame(mut session, error)?,
+        }
+        session.portals[index].result = .Some(result)
     }
-    let result = match try pdb.execute_session(mut dbs, portal.query, portal.params) {
-        .Ok(value) => value,
-        .Err(error) => return extended_sql_error_frame(mut session, error)?,
-    }
-    match result {
-        .Rows(set) => {
-            let count = set.rows.len()
-            for row in move set.rows {
-                let payload = build_result_row(row)?
-                frames.push(encode_frame(MSG_DATA_ROW, payload))
+    emit_portal_result(mut session.portals[index], command.max_rows)?
+}
+
+fn emit_portal_result(mut portal: Portal, max_rows: u32) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    match portal.result {
+        .None => frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response())),
+        .Some(.Command(tag)) => frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(tag)?)),
+        .Some(.Rows(set)) => {
+            let available = set.rows.len() - portal.sent
+            let count = if max_rows > 0 && max_rows.to_u64() < available { max_rows.to_u64() } else { available }
+            for i in portal.sent..portal.sent + count {
+                frames.push(encode_frame(MSG_DATA_ROW, build_result_row(set.rows[i])?))
             }
-            let tag = encode_command_complete("SELECT ${count}")?
-            frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
-        },
-        .Command(tag) => {
-            let payload = encode_command_complete(tag)?
-            frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
+            // At the fetch limit PostgreSQL doesn't probe for another row.
+            if max_rows > 0 && count == max_rows.to_u64() {
+                frames.push(encode_frame(MSG_PORTAL_SUSPENDED, Vec.new<u8>()))
+            } else {
+                frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("SELECT ${count}")?))
+            }
+            portal.sent += count
         },
     }
     frames
@@ -280,6 +282,8 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
         name: command.portal
         query
         params: bound
+        result: .None
+        sent: 0
     })
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_BIND_COMPLETE, encode_bind_complete()))
@@ -336,6 +340,10 @@ fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgr
         },
     }
     let portal = session.portals[index]
+    if portal.result is .Some(.Rows(set)) {
+        frames.push(encode_frame(MSG_ROW_DESCRIPTION, build_result_description(set.columns)?))
+        return frames
+    }
     if is_empty_query(portal.query) || !is_select_statement(portal.query) {
         frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
         return frames
@@ -364,40 +372,21 @@ fn execute_describe_select(mut db: postgres.sql.Database, transaction: Option<po
 }
 
 pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sql.Database, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
-    let frames = Vec.new<Vec<u8>>()
-    let found = find_portal(session.portals, command.portal)
-    let index = match found {
+    let index = match find_portal(session.portals, command.portal) {
         .Some(value) => value,
         .None => {
             let message = "portal \"${command.portal}\" does not exist"
             return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
         },
     }
-    let portal = session.portals[index]
-    if is_empty_query(portal.query) {
-        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
-        return frames
+    if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
+        let result = match try postgres.sql.execute_statement(mut db, session.portals[index].query, session.portals[index].params) {
+            .Ok(value) => value,
+            .Err(error) => return extended_sql_error_frame(mut session, error)?,
+        }
+        session.portals[index].result = .Some(result)
     }
-    let result = match try postgres.sql.execute_statement(mut db, portal.query, portal.params) {
-        .Ok(value) => value,
-        .Err(error) => return extended_sql_error_frame(mut session, error)?,
-    }
-    match result {
-        .Rows(set) => {
-            let count = set.rows.len()
-            for row in move set.rows {
-                let payload = build_result_row(row)?
-                frames.push(encode_frame(MSG_DATA_ROW, payload))
-            }
-            let tag = encode_command_complete("SELECT ${count}")?
-            frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
-        },
-        .Command(tag) => {
-            let payload = encode_command_complete(tag)?
-            frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
-        },
-    }
-    frames
+    emit_portal_result(mut session.portals[index], command.max_rows)?
 }
 
 fn is_select_statement(sql: str) -> bool {
