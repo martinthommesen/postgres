@@ -67,7 +67,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
   left-hand expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`),
   `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`/
-  `DO UPDATE` with `EXCLUDED` references, and `INSERT ... SELECT` (including
+  `DO UPDATE` with row-referencing `SET` expressions, `EXCLUDED` references,
+  and a boolean `WHERE` filter, and `INSERT ... SELECT` (including
   column lists, defaults, filters, ordering, limits, derived tables, and set
   operations),
   `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE`

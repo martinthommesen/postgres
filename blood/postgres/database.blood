@@ -1746,8 +1746,11 @@ struct OnConflictSpec {
     pub mode: u8
     pub targets: Vec<u64>
     pub update_columns: Vec<u64>
-    pub update_excluded: Vec<Option<u64>>
-    pub update_values: Vec<Value>
+    pub update_starts: Vec<u64>
+    pub update_ends: Vec<u64>
+    pub has_where: bool
+    pub where_start: u64
+    pub where_end: u64
 }
 
 fn parse_on_conflict_clause(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef]) -> (OnConflictSpec, u64) fails { SqlError } {
@@ -1755,8 +1758,11 @@ fn parse_on_conflict_clause(tokens: [Token], at: u64, params: [Option<Value>], t
         mode: 0
         targets: Vec.new<u64>()
         update_columns: Vec.new<u64>()
-        update_excluded: Vec.new<Option<u64>>()
-        update_values: Vec.new<Value>()
+        update_starts: Vec.new<u64>()
+        update_ends: Vec.new<u64>()
+        has_where: false
+        where_start: 0
+        where_end: 0
     }
     if tokens[at].kind != .Ident("on") || tokens[at + 1].kind != .Ident("conflict") {
         return (spec, at)
@@ -1822,36 +1828,26 @@ fn parse_on_conflict_clause(tokens: [Token], at: u64, params: [Option<Value>], t
             fail .Syntax { message: "expected = in ON CONFLICT SET", position: tokens[cursor].start }
         }
         cursor += 1
-        let excluded_name = match tokens[cursor].kind {
-            .Ident(name) => std.text.ascii_lower_str(name),
-            _ => "",
+        let rhs_start = cursor
+        let rhs_end = find_update_assignment_end(tokens, rhs_start)
+        if rhs_end == rhs_start {
+            fail .Syntax { message: "expected expression in ON CONFLICT SET", position: tokens[rhs_start].start }
         }
-        if excluded_name == "excluded" && tokens[cursor + 1].kind == .Symbol(46) {
-            let (source_name, after_source) = read_name(tokens, cursor + 2)?
-            let found_source = find_column(table_columns, source_name)
-            let source_index = match found_source {
-                .Some(index) => index,
-                .None => {
-                    let message = "column excluded.${source_name} does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
-            }
-            spec.update_columns.push(column_index)
-            spec.update_excluded.push(.Some(source_index))
-            spec.update_values.push(Value.Null)
-            cursor = after_source
-        } else {
-            let (value, next) = eval_expression(tokens, cursor, params)?
-            spec.update_columns.push(column_index)
-            spec.update_excluded.push(.None)
-            spec.update_values.push(value)
-            cursor = next
-        }
+        spec.update_columns.push(column_index)
+        spec.update_starts.push(rhs_start)
+        spec.update_ends.push(rhs_end)
+        cursor = rhs_end
         if tokens[cursor].kind == .Symbol(44) {
             cursor += 1
             continue
         }
         break
+    }
+    if tokens[cursor].kind == .Ident("where") {
+        spec.has_where = true
+        spec.where_start = cursor + 1
+        spec.where_end = find_predicate_end(tokens, spec.where_start)
+        cursor = spec.where_end
     }
     (spec, cursor)
 }
@@ -2077,20 +2073,55 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             affected_count += 1
         }
     } else {
+        let conflict_source_columns = Vec.new<ColumnDef>()
+        let conflict_extra_columns = Vec.new<ColumnDef>()
+        for column in db.tables[table_index].columns {
+            conflict_source_columns.push(clone_column_def(column))
+            conflict_extra_columns.push(clone_column_def(column))
+        }
+        let conflict_source = JoinSourceData {
+            table: table_name.clone()
+            alias: ""
+            columns: conflict_source_columns
+            rows: Vec.new<Vec<Value>>()
+            extra_table: "excluded"
+            extra_alias: "excluded"
+            extra_columns: conflict_extra_columns
+        }
         for i in 0..mapped.len() {
             let row = mapped[i]
             let found = find_conflict_row(db, table_index, row, conflict_spec.targets, snapshot, xid)
             if found is .Some(existing_index) {
                 let existing = db.tables[table_index].rows[existing_index]
                 let updated_row = clone_row_values(existing.values)
+                let combined = Vec.with_capacity<Value>(updated_row.len() + row.len())
+                for value in updated_row {
+                    combined.push(clone_value(value))
+                }
+                for value in row {
+                    combined.push(clone_value(value))
+                }
+                if conflict_spec.has_where {
+                    let (result, after_predicate) = eval_row_predicate_or(tokens, conflict_spec.where_start, params, conflict_source, combined)?
+                    if after_predicate != conflict_spec.where_end {
+                        fail .Unsupported { feature: "ON CONFLICT WHERE predicate", position: tokens[after_predicate].start }
+                    }
+                    let matched = match result {
+                        .Some(true) => true,
+                        _ => false,
+                    }
+                    if !matched {
+                        continue
+                    }
+                }
                 for j in 0..conflict_spec.update_columns.len() {
                     let target_column_index = conflict_spec.update_columns[j]
                     let target_column = db.tables[table_index].columns[target_column_index]
-                    let source = match conflict_spec.update_excluded[j] {
-                        .Some(source_index) => clone_value(row[source_index]),
-                        .None => clone_value(conflict_spec.update_values[j]),
+                    let evaluated = eval_correlated_expr(tokens, conflict_spec.update_starts[j], params, conflict_source, combined)?
+                    if evaluated.1 != conflict_spec.update_ends[j] {
+                        fail .Unsupported { feature: "ON CONFLICT SET expression", position: tokens[evaluated.1].start }
                     }
-                    let converted = apply_numeric_typmod(coerce_value(source, target_column.type_oid)?, target_column.typmod)?
+                    let converted = apply_numeric_typmod(coerce_value(evaluated.0, target_column.type_oid)?, target_column.typmod)?
                     let _ = std.mem.replace(mut updated_row[target_column_index], converted)
                 }
                 validate_constraints(db, table_index, updated_row, .Some(existing_index), xid, snapshot)?
@@ -2434,6 +2465,9 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         alias: ""
         columns: source_columns
         rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
     }
     let old_indices = Vec.new<u64>()
     let old_rows = Vec.new<Vec<Value>>()
@@ -2544,6 +2578,9 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         alias: ""
         columns: source_columns
         rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
     }
     let targets = Vec.new<u64>()
     let version_count = db.tables[table_index].rows.len()
@@ -5269,6 +5306,13 @@ struct JoinSourceData {
     pub alias: str
     pub columns: Vec<ColumnDef>
     pub rows: Vec<Vec<Value>>
+    pub extra_table: str
+    pub extra_alias: str
+    pub extra_columns: Vec<ColumnDef>
+}
+
+fn empty_extra_columns() -> Vec<ColumnDef> {
+    Vec.new<ColumnDef>()
 }
 
 fn parse_derived_table_source(db: view Database, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
@@ -5336,7 +5380,7 @@ fn parse_derived_table_source(db: view Database, tokens: [Token], at: u64, param
             columns[i].name = alias_columns[i].clone()
         }
     }
-    (JoinSourceData { table: alias.clone(), alias, columns, rows }, cursor)
+    (JoinSourceData { table: alias.clone(), alias, columns, rows, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }, cursor)
 }
 
 fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
@@ -5346,7 +5390,7 @@ fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Optio
     if tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series") && tokens[at + 1].kind == .Symbol(40) {
         let parsed = parse_table_function_source(tokens, at, params)?
         let source = parsed.0
-        return (JoinSourceData { table: source.function_name, alias: source.alias, columns: source.columns, rows: source.rows }, parsed.1)
+        return (JoinSourceData { table: source.function_name, alias: source.alias, columns: source.columns, rows: source.rows, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }, parsed.1)
     }
     let (table_name, after_name) = read_name(tokens, at)?
     let (alias, after_alias) = parse_optional_alias(tokens, after_name)?
@@ -5370,7 +5414,7 @@ fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Optio
             rows.push(clone_row_values(row.values))
         }
     }
-    (JoinSourceData { table: table_name, alias, columns, rows }, after_alias)
+    (JoinSourceData { table: table_name, alias, columns, rows, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }, after_alias)
 }
 
 struct LateralTemplate {
@@ -5448,6 +5492,13 @@ fn resolve_lateral_column(source: view JoinSourceData, prefix: str, name: str) -
             }
             if prefix == source.table || (source.alias != "" && prefix == source.alias) {
                 return .Some(i)
+            }
+        }
+    }
+    if prefix != "" && source.extra_columns.len() > 0 && (prefix == source.extra_table || (source.extra_alias != "" && prefix == source.extra_alias)) {
+        for i in 0..source.extra_columns.len() {
+            if source.extra_columns[i].name == name {
+                return .Some(source.columns.len() + i)
             }
         }
     }
@@ -6260,7 +6311,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         let function_alias = template.alias.clone()
         let sample = eval_lateral_source(template, tokens, params, left_source, sample_row)?
         lateral_template = .Some(template)
-        JoinSourceData { table: function_name, alias: function_alias, columns: sample.0, rows: sample.1 }
+        JoinSourceData { table: function_name, alias: function_alias, columns: sample.0, rows: sample.1, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }
     } else if right_is_derived && is_lateral {
         let parsed_template = parse_lateral_derived_template(tokens, at)?
         let template = parsed_template.0
@@ -6277,7 +6328,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         let derived_alias = template.alias.clone()
         let sample = eval_lateral_derived_source(db, template, params, xid, snapshot, left_source, sample_row)?
         lateral_derived = .Some(template)
-        JoinSourceData { table: derived_alias.clone(), alias: derived_alias, columns: sample.0, rows: sample.1 }
+        JoinSourceData { table: derived_alias.clone(), alias: derived_alias, columns: sample.0, rows: sample.1, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }
     } else {
         let parsed_right = parse_join_source(db, tokens, at, params, xid, snapshot)?
         at = parsed_right.1

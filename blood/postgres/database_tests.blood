@@ -1763,6 +1763,29 @@ test "ON CONFLICT DO UPDATE with excluded references" {
     assert(value_text(rows.rows[2][1]) == .Some("y"))
 }
 
+test "ON CONFLICT DO UPDATE row expressions and WHERE filter" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ocx (id int PRIMARY KEY, n int, note text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ocx VALUES (1, 10, 'a')", empty_params())?
+    let accumulated = require_rows(execute_statement(mut db, "INSERT INTO ocx VALUES (1, 5, 'b') ON CONFLICT (id) DO UPDATE SET n = ocx.n + excluded.n, note = excluded.note RETURNING id, n, note", empty_params())?)
+    assert(accumulated.rows.len() == 1)
+    assert(value_text(accumulated.rows[0][1]) == .Some("15"))
+    assert(value_text(accumulated.rows[0][2]) == .Some("b"))
+    let filtered = require_rows(execute_statement(mut db, "INSERT INTO ocx VALUES (1, 100, 'c') ON CONFLICT (id) DO UPDATE SET n = excluded.n, note = 'big' WHERE excluded.n > ocx.n RETURNING id, n, note", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][1]) == .Some("100"))
+    assert(value_text(filtered.rows[0][2]) == .Some("big"))
+    let skipped = require_rows(execute_statement(mut db, "INSERT INTO ocx VALUES (1, 5, 'd') ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE excluded.n > ocx.n RETURNING *", empty_params())?)
+    assert(skipped.rows.len() == 0)
+    let function_filter = require_rows(execute_statement(mut db, "INSERT INTO ocx VALUES (1, 50, 'longnote') ON CONFLICT (id) DO UPDATE SET note = upper(excluded.note) WHERE length(excluded.note) > 3 AND ocx.n >= 100 RETURNING note", empty_params())?)
+    assert(function_filter.rows.len() == 1)
+    assert(value_text(function_filter.rows[0][0]) == .Some("LONGNOTE"))
+    let rows = require_rows(execute_statement(mut db, "SELECT id, n, note FROM ocx ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][1]) == .Some("100"))
+    assert(value_text(rows.rows[0][2]) == .Some("LONGNOTE"))
+}
+
 test "NULLIF GREATEST and LEAST scalar functions" {
     let values = eval_select("SELECT nullif(1,1), nullif(1,2), nullif(NULL,1), nullif(1,NULL), greatest(1,5,3), least(1,5,3), greatest(NULL,5,3), least(NULL,5,3), greatest(NULL,NULL), greatest('a','c','b'), least('a','c','b')")?
     assert(value_text(values[0].value) is .None)
