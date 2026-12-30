@@ -5709,6 +5709,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     }
     let projected = Vec.new<Vec<Value>>()
     for row_index in 0..filtered.len() {
+        let current_row = filtered[row_index]
         let base_values = Vec.with_capacity<Value>(projection.len())
         let expanded_lists = Vec.with_capacity<Option<Vec<Value>>>(projection.len())
         let any_unnest = false
@@ -5718,14 +5719,14 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let function_code = projection_functions[item_index]
             if projection_expr_is[item_index] {
                 expanded_lists.push(.None)
-                let evaluated = eval_correlated_expr(tokens, projection_expr_starts[item_index], params, projection_source, filtered[row_index])?
+                let evaluated = eval_correlated_expr(tokens, projection_expr_starts[item_index], params, projection_source, current_row)?
                 if evaluated.1 != projection_expr_ends[item_index] {
                     fail .Unsupported { feature: "select expression", position: tokens[evaluated.1].start }
                 }
                 base_values.push(evaluated.0)
             } else if projection_subqueries[item_index] is .Some(inner_tokens) {
                 expanded_lists.push(.None)
-                let value = evaluate_scalar_subquery(db, inner_tokens, params, xid, snapshot, table.name, "", table.columns, filtered[row_index])?
+                let value = evaluate_scalar_subquery(db, inner_tokens, params, xid, snapshot, table.name, "", table.columns, current_row)?
                 if !(value is .Null) {
                     let inferred_oid = value_type_oid(value)
                     let inferred_size = value_type_size(value)
@@ -5738,7 +5739,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             } else if function_code == 34 {
                 any_unnest = true
                 base_values.push(Value.Null)
-                expanded_lists.push(.Some(unnest_array_values(filtered[row_index][column_index])))
+                expanded_lists.push(.Some(unnest_array_values(current_row[column_index])))
             } else if function_code == 35 {
                 any_unnest = true
                 base_values.push(Value.Null)
@@ -5746,45 +5747,47 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             } else {
                 expanded_lists.push(.None)
                 if function_code != 0 {
-                    base_values.push(scalar_function_value(filtered[row_index][column_index], function_code, projection_function_args[item_index]))
+                    base_values.push(scalar_function_value(current_row[column_index], function_code, projection_function_args[item_index]))
                 } else if subscripts.len() > 0 {
-                    base_values.push(array_extract_value(filtered[row_index][column_index], subscripts))
+                    base_values.push(array_extract_value(current_row[column_index], subscripts))
                 } else {
-                    base_values.push(clone_value(filtered[row_index][column_index]))
+                    base_values.push(clone_value(current_row[column_index]))
                 }
             }
         }
-        let row_count: u64 = if any_unnest {
-            let max_len: u64 = 0
-            for i in 0..expanded_lists.len() {
-                match expanded_lists[i] {
-                    .Some(list) => {
-                        if list.len() > max_len {
-                            max_len = list.len()
-                        }
-                    },
-                    .None => (),
-                }
-            }
-            max_len
+        if !any_unnest {
+            projected.push(base_values)
         } else {
-            1
-        }
-        for r in 0..row_count {
-            let output = Vec.with_capacity<Value>(projection.len())
-            for i in 0..expanded_lists.len() {
-                match expanded_lists[i] {
-                    .Some(list) => {
-                        if r < list.len() {
-                            output.push(clone_value(list[r]))
-                        } else {
-                            output.push(Value.Null)
-                        }
-                    },
-                    .None => output.push(clone_value(base_values[i])),
+            let row_count: u64 = {
+                let max_len: u64 = 0
+                for i in 0..expanded_lists.len() {
+                    match expanded_lists[i] {
+                        .Some(list) => {
+                            if list.len() > max_len {
+                                max_len = list.len()
+                            }
+                        },
+                        .None => (),
+                    }
                 }
+                max_len
             }
-            projected.push(output)
+            for r in 0..row_count {
+                let output = Vec.with_capacity<Value>(projection.len())
+                for i in 0..expanded_lists.len() {
+                    match expanded_lists[i] {
+                        .Some(list) => {
+                            if r < list.len() {
+                                output.push(clone_value(list[r]))
+                            } else {
+                                output.push(Value.Null)
+                            }
+                        },
+                        .None => output.push(clone_value(base_values[i])),
+                    }
+                }
+                projected.push(output)
+            }
         }
     }
     if distinct {

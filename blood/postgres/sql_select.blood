@@ -7449,6 +7449,40 @@ pub fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError }
     if left is .Null || right is .Null {
         return Value.Null
     }
+    if left is .Int(_) && right is .Int(_) {
+        let a = match left {
+            .Int(number) => number,
+            _ => 0,
+        }
+        let b = match right {
+            .Int(number) => number,
+            _ => 0,
+        }
+        if op == 43 {
+            let result = std.i64.checked_add(a, b) catch { _ => fail .NumericOverflow }
+            return .Int(result)
+        }
+        if op == 45 {
+            let result = std.i64.checked_sub(a, b) catch { _ => fail .NumericOverflow }
+            return .Int(result)
+        }
+        if op == 42 {
+            let result = std.i64.checked_mul(a, b) catch { _ => fail .NumericOverflow }
+            return .Int(result)
+        }
+        if b == 0 {
+            fail .DivisionByZero
+        }
+        if op == 47 {
+            let result = std.i64.checked_div(a, b) catch { _ => fail .NumericOverflow }
+            return .Int(result)
+        }
+        if op == 37 {
+            let result = std.i64.checked_rem(a, b) catch { _ => fail .NumericOverflow }
+            return .Int(result)
+        }
+        fail .Syntax { message: "unknown operator", position: 0 }
+    }
     if left is .Interval(_, _, _) || right is .Interval(_, _, _) {
         let result = match (left, right) {
             (.Interval(am, ad, au), .Interval(bm, bd, bu)) => {
