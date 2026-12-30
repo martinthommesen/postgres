@@ -1,0 +1,12 @@
+SELECT * FROM generate_series(1,3) WITH ORDINALITY;
+SELECT * FROM generate_series(1,3) WITH ORDINALITY AS g(x, n);
+SELECT * FROM unnest('{10,20,30}'::int[]) WITH ORDINALITY;
+SELECT * FROM unnest('{10,20}'::int[], ARRAY['a','b']) WITH ORDINALITY AS u(v, s, n);
+CREATE TABLE diff_jt (id integer PRIMARY KEY, v integer);
+INSERT INTO diff_jt VALUES (1, 10), (2, 20), (3, 30);
+SELECT diff_jt.id, gs.x FROM diff_jt JOIN generate_series(1,3) AS gs(x) ON diff_jt.id = gs.x ORDER BY diff_jt.id;
+SELECT diff_jt.id, gs.x FROM generate_series(1,3) AS gs(x) JOIN diff_jt ON gs.x = diff_jt.id ORDER BY diff_jt.id;
+SELECT diff_jt.id, u.v FROM diff_jt JOIN unnest('{10,20,30}'::int[]) AS u(v) ON diff_jt.v = u.v ORDER BY diff_jt.id;
+SELECT diff_jt.id, gs.x, gs.n FROM diff_jt JOIN generate_series(1,2) WITH ORDINALITY AS gs(x, n) ON diff_jt.id = gs.x ORDER BY diff_jt.id;
+SELECT diff_jt.id, gs.x FROM diff_jt LEFT JOIN generate_series(5,6) AS gs(x) ON diff_jt.id = gs.x ORDER BY diff_jt.id;
+SELECT * FROM generate_series(1,2) AS gs(x) JOIN generate_series(1,2) AS gs2(y) ON gs.x = gs2.y ORDER BY gs.x;

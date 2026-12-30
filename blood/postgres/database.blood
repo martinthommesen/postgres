@@ -247,6 +247,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
     if keyword == "select" {
+        if has_top_level_join(tokens) {
+            return execute_join_query(db, tokens, params, xid, snapshot)?
+        }
         if has_top_level_table_function(tokens) {
             return execute_select_table_function(tokens, params)?
         }
@@ -1322,63 +1325,38 @@ fn function_column(name: str, type_oid: u32, type_size: i16) -> ColumnDef {
     }
 }
 
-fn execute_select_table_function(tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
-    let at: u64 = 1
-    let distinct = tokens[at].kind == .Ident("distinct")
-    if distinct || tokens[at].kind == .Ident("all") {
-        at += 1
+struct TableFunctionSource {
+    pub function_name: str
+    pub alias: str
+    pub columns: Vec<ColumnDef>
+    pub rows: Vec<Vec<Value>>
+}
+
+fn parse_table_function_source(tokens: [Token], at: u64, params: [Option<Value>]) -> (TableFunctionSource, u64) fails { SqlError } {
+    let cursor = at
+    let (function_name, after_name) = read_name(tokens, cursor)?
+    cursor = after_name
+    if tokens[cursor].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after table function", position: tokens[cursor].start }
     }
-    let star = tokens[at].kind == .Symbol(42)
-    let requested = Vec.new<str>()
-    let aliases = Vec.new<str>()
-    if star {
-        at += 1
-    } else {
-        loop {
-            let (name, after) = read_name(tokens, at)?
-            at = after
-            let alias = name.clone()
-            if tokens[at].kind == .Ident("as") {
-                let (label, after_alias) = read_name(tokens, at + 1)?
-                alias = label
-                at = after_alias
-            }
-            requested.push(name)
-            aliases.push(alias)
-            if tokens[at].kind == .Symbol(44) {
-                at += 1
-                continue
-            }
-            break
-        }
-    }
-    if tokens[at].kind != .Ident("from") {
-        fail .Syntax { message: "expected FROM", position: tokens[at].start }
-    }
-    at += 1
-    let (function_name, after_name) = read_name(tokens, at)?
-    at = after_name
-    if tokens[at].kind != .Symbol(40) {
-        fail .Syntax { message: "expected ( after table function", position: tokens[at].start }
-    }
-    at += 1
+    cursor += 1
     let args = Vec.new<Value>()
-    if tokens[at].kind == .Symbol(41) {
-        at += 1
+    if tokens[cursor].kind == .Symbol(41) {
+        cursor += 1
     } else {
         loop {
-            let (value, next) = eval_expression(tokens, at, params)?
+            let (value, next) = eval_expression(tokens, cursor, params)?
             args.push(value)
-            at = next
-            if tokens[at].kind == .Symbol(44) {
-                at += 1
+            cursor = next
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
                 continue
             }
-            if tokens[at].kind == .Symbol(41) {
-                at += 1
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
                 break
             }
-            fail .Syntax { message: "expected comma or ) in table function", position: tokens[at].start }
+            fail .Syntax { message: "expected comma or ) in table function", position: tokens[cursor].start }
         }
     }
     let columns = Vec.new<ColumnDef>()
@@ -1449,31 +1427,40 @@ fn execute_select_table_function(tokens: [Token], params: [Option<Value>]) -> St
             rows.push(row)
         }
     } else {
-        fail .Unsupported { feature: "table function ${function_name}", position: tokens[at].start }
+        fail .Unsupported { feature: "table function ${function_name}", position: tokens[cursor].start }
     }
-    let has_alias = tokens[at].kind == .Ident("as") || (tokens[at].kind is .Ident(candidate) && candidate != "where" && candidate != "order" && candidate != "limit" && candidate != "offset")
-    if has_alias {
-        if tokens[at].kind == .Ident("as") {
-            at += 1
+    if tokens[cursor].kind == .Ident("with") && tokens[cursor + 1].kind == .Ident("ordinality") {
+        cursor += 2
+        columns.push(function_column("ordinality", 20, 8))
+        for i in 0..rows.len() {
+            rows[i].push(Value.Int((i + 1).to_i64()))
         }
-        let (_alias_name, after_alias) = read_name(tokens, at)?
-        at = after_alias
-        if tokens[at].kind == .Symbol(40) {
-            at += 1
+    }
+    let has_alias = tokens[cursor].kind == .Ident("as") || (tokens[cursor].kind is .Ident(candidate) && candidate != "where" && candidate != "order" && candidate != "limit" && candidate != "offset" && candidate != "group" && candidate != "having" && candidate != "join" && candidate != "inner" && candidate != "left" && candidate != "right" && candidate != "full" && candidate != "on" && candidate != "with")
+    let alias = ""
+    if has_alias {
+        if tokens[cursor].kind == .Ident("as") {
+            cursor += 1
+        }
+        let (alias_name, after_alias) = read_name(tokens, cursor)?
+        alias = alias_name
+        cursor = after_alias
+        if tokens[cursor].kind == .Symbol(40) {
+            cursor += 1
             let alias_columns = Vec.new<str>()
             loop {
-                let (column_name, after_column) = read_name(tokens, at)?
+                let (column_name, after_column) = read_name(tokens, cursor)?
                 alias_columns.push(column_name)
-                at = after_column
-                if tokens[at].kind == .Symbol(44) {
-                    at += 1
+                cursor = after_column
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
                     continue
                 }
-                if tokens[at].kind == .Symbol(41) {
-                    at += 1
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
                     break
                 }
-                fail .Syntax { message: "expected comma or ) in table alias", position: tokens[at].start }
+                fail .Syntax { message: "expected comma or ) in table alias", position: tokens[cursor].start }
             }
             if alias_columns.len() != columns.len() {
                 fail .Runtime { code: "42P10", message: "table alias column count mismatch" }
@@ -1483,6 +1470,48 @@ fn execute_select_table_function(tokens: [Token], params: [Option<Value>]) -> St
             }
         }
     }
+    (TableFunctionSource { function_name, alias, columns, rows }, cursor)
+}
+
+fn execute_select_table_function(tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let distinct = tokens[at].kind == .Ident("distinct")
+    if distinct || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
+    let star = tokens[at].kind == .Symbol(42)
+    let requested = Vec.new<str>()
+    let aliases = Vec.new<str>()
+    if star {
+        at += 1
+    } else {
+        loop {
+            let (name, after) = read_name(tokens, at)?
+            at = after
+            let alias = name.clone()
+            if tokens[at].kind == .Ident("as") {
+                let (label, after_alias) = read_name(tokens, at + 1)?
+                alias = label
+                at = after_alias
+            }
+            requested.push(name)
+            aliases.push(alias)
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let parsed_source = parse_table_function_source(tokens, at, params)?
+    let source = parsed_source.0
+    at = parsed_source.1
+    let columns = source.columns
+    let rows = source.rows
     let conditions = Vec.new<Condition>()
     if tokens[at].kind == .Ident("where") {
         at += 1
@@ -2844,6 +2873,44 @@ fn clone_column_def(column: view ColumnDef) -> ColumnDef {
     }
 }
 
+struct JoinSourceData {
+    pub table: str
+    pub alias: str
+    pub columns: Vec<ColumnDef>
+    pub rows: Vec<Vec<Value>>
+}
+
+fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
+    if tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series") && tokens[at + 1].kind == .Symbol(40) {
+        let parsed = parse_table_function_source(tokens, at, params)?
+        let source = parsed.0
+        return (JoinSourceData { table: source.function_name, alias: source.alias, columns: source.columns, rows: source.rows }, parsed.1)
+    }
+    let (table_name, after_name) = read_name(tokens, at)?
+    let (alias, after_alias) = parse_optional_alias(tokens, after_name)?
+    let found = find_table(db.tables, table_name)
+    let table_index = match found {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table = db.tables[table_index]
+    let columns = Vec.with_capacity<ColumnDef>(table.columns.len())
+    for i in 0..table.columns.len() {
+        columns.push(clone_column_def(table.columns[i]))
+    }
+    let rows = Vec.new<Vec<Value>>()
+    for i in 0..table.rows.len() {
+        let row = table.rows[i]
+        if row_visible(db, row, snapshot, xid) {
+            rows.push(clone_row_values(row.values))
+        }
+    }
+    (JoinSourceData { table: table_name, alias, columns, rows }, after_alias)
+}
+
 fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let distinct = tokens[at].kind == .Ident("distinct")
@@ -2879,10 +2946,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         fail .Syntax { message: "expected FROM", position: tokens[at].start }
     }
     at += 1
-    let (left_table, after_left) = read_name(tokens, at)?
-    at = after_left
-    let (left_alias, after_left_alias) = parse_optional_alias(tokens, at)?
-    at = after_left_alias
+    let parsed_left = parse_join_source(db, tokens, at, params, xid, snapshot)?
+    let left_source = parsed_left.0
+    at = parsed_left.1
     let join_type: u8 = 0
     if tokens[at].kind == .Ident("left") {
         join_type = 1
@@ -2909,59 +2975,40 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         fail .Syntax { message: "expected JOIN", position: tokens[at].start }
     }
     at += 1
-    let (right_table, after_right) = read_name(tokens, at)?
-    at = after_right
-    let (right_alias, after_right_alias) = parse_optional_alias(tokens, at)?
-    at = after_right_alias
+    let parsed_right = parse_join_source(db, tokens, at, params, xid, snapshot)?
+    let right_source = parsed_right.0
+    at = parsed_right.1
     if tokens[at].kind != .Ident("on") {
         fail .Syntax { message: "expected ON", position: tokens[at].start }
     }
     at += 1
-    let found_left = find_table(db.tables, left_table)
-    let left_index = match found_left {
-        .Some(index) => index,
-        .None => {
-            let message = "relation \"${left_table}\" does not exist"
-            fail .Runtime { code: "42P01", message }
-        },
-    }
-    let found_right = find_table(db.tables, right_table)
-    let right_index = match found_right {
-        .Some(index) => index,
-        .None => {
-            let message = "relation \"${right_table}\" does not exist"
-            fail .Runtime { code: "42P01", message }
-        },
-    }
-    let left = db.tables[left_index]
-    let right = db.tables[right_index]
-    let left_info = JoinTableInfo { table: left_table.clone(), alias: left_alias.clone() }
-    let right_info = JoinTableInfo { table: right_table.clone(), alias: right_alias.clone() }
-    let (on_left, after_on_left) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+    let left_info = JoinTableInfo { table: left_source.table.clone(), alias: left_source.alias.clone() }
+    let right_info = JoinTableInfo { table: right_source.table.clone(), alias: right_source.alias.clone() }
+    let (on_left, after_on_left) = resolve_join_column(tokens, at, left_info, right_info, left_source.columns, right_source.columns)?
     at = after_on_left
     if tokens[at].kind != .Symbol(61) {
         fail .Syntax { message: "expected = in JOIN ON", position: tokens[at].start }
     }
     at += 1
-    let (on_right, after_on_right) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+    let (on_right, after_on_right) = resolve_join_column(tokens, at, left_info, right_info, left_source.columns, right_source.columns)?
     at = after_on_right
     let left_column_index: u64 = 0
     let right_column_index: u64 = 0
-    if on_left < left.columns.len() && on_right >= left.columns.len() {
+    if on_left < left_source.columns.len() && on_right >= left_source.columns.len() {
         left_column_index = on_left
-        right_column_index = on_right - left.columns.len()
-    } else if on_right < left.columns.len() && on_left >= left.columns.len() {
+        right_column_index = on_right - left_source.columns.len()
+    } else if on_right < left_source.columns.len() && on_left >= left_source.columns.len() {
         left_column_index = on_right
-        right_column_index = on_left - left.columns.len()
+        right_column_index = on_left - left_source.columns.len()
     } else {
         fail .Runtime { code: "42601", message: "JOIN ON must compare left and right columns" }
     }
 
     let combined_columns = Vec.new<ColumnDef>()
-    for column in left.columns {
+    for column in left_source.columns {
         combined_columns.push(clone_column_def(column))
     }
-    for column in right.columns {
+    for column in right_source.columns {
         combined_columns.push(clone_column_def(column))
     }
     let output_columns = Vec.new<ResultColumnInfo>()
@@ -2977,7 +3024,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     } else {
         for i in 0..raw_items.len() {
             let item = raw_items[i]
-            let found = find_join_column(item.prefix, item.column_name, left_info, right_info, left.columns, right.columns)
+            let found = find_join_column(item.prefix, item.column_name, left_info, right_info, left_source.columns, right_source.columns)
             let combined_index = match found {
                 .Some(value) => value,
                 .None => {
@@ -3022,7 +3069,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     if tokens[at].kind == .Ident("where") {
         at += 1
         loop {
-            let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+            let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left_source.columns, right_source.columns)?
             at = after_where_column
             let (condition, after_condition) = parse_column_condition(tokens, at, params, column_index, combined_columns[column_index].type_oid)?
             at = after_condition
@@ -3048,7 +3095,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         if order_prefix != "" {
             let projected_index: Option<u64> = .None
             if star {
-                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left.columns, right.columns)
+                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left_source.columns, right_source.columns)
                 if found_source is .Some(index) {
                     projected_index = .Some(index)
                 }
@@ -3064,7 +3111,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if projected_index is .Some(index) {
                 order_output = .Some(index)
             } else {
-                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left.columns, right.columns)
+                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left_source.columns, right_source.columns)
                 order_source = match found_source {
                     .Some(index) => .Some(index),
                     .None => {
@@ -3078,7 +3125,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if found_output is .Some(index) {
                 order_output = .Some(index)
             } else {
-                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left.columns, right.columns)
+                let found_source = find_join_column(order_prefix, order_name, left_info, right_info, left_source.columns, right_source.columns)
                 order_source = match found_source {
                     .Some(index) => .Some(index),
                     .None => {
@@ -3135,29 +3182,24 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
 
     let result_rows = Vec.new<Vec<Value>>()
     let order_keys = Vec.new<Value>()
-    let right_matched = Vec.filled<bool>(right.rows.len(), false)
-    for left_row in left.rows {
-        if !row_visible(db, left_row, snapshot, xid) {
-            continue
-        }
+    let right_matched = Vec.filled<bool>(right_source.rows.len(), false)
+    for left_index in 0..left_source.rows.len() {
+        let left_row = left_source.rows[left_index]
         let left_matched = false
-        for right_index in 0..right.rows.len() {
-            let right_row = right.rows[right_index]
-            if !row_visible(db, right_row, snapshot, xid) {
-                continue
-            }
-            let left_key = left_row.values[left_column_index]
-            let right_key = right_row.values[right_column_index]
+        for right_index in 0..right_source.rows.len() {
+            let right_row = right_source.rows[right_index]
+            let left_key = left_row[left_column_index]
+            let right_key = right_row[right_column_index]
             if left_key is .Null || right_key is .Null || !compare_values(left_key, 0, right_key) {
                 continue
             }
             left_matched = true
             right_matched[right_index] = true
-            let combined = Vec.with_capacity<Value>(left_row.values.len() + right_row.values.len())
-            for value in left_row.values {
+            let combined = Vec.with_capacity<Value>(left_row.len() + right_row.len())
+            for value in left_row {
                 combined.push(clone_value(value))
             }
-            for value in right_row.values {
+            for value in right_row {
                 combined.push(clone_value(value))
             }
             let keep = for condition in conditions {
@@ -3179,11 +3221,11 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             order_keys.push(key)
         }
         if (join_type == 1 || join_type == 3) && !left_matched {
-            let combined = Vec.with_capacity<Value>(left_row.values.len() + right.columns.len())
-            for value in left_row.values {
+            let combined = Vec.with_capacity<Value>(left_row.len() + right_source.columns.len())
+            for value in left_row {
                 combined.push(clone_value(value))
             }
-            for _ in 0..right.columns.len() {
+            for _ in 0..right_source.columns.len() {
                 combined.push(.Null)
             }
             let keep = for condition in conditions {
@@ -3205,16 +3247,16 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         }
     }
     if join_type == 2 || join_type == 3 {
-        for right_index in 0..right.rows.len() {
-            let right_row = right.rows[right_index]
-            if !row_visible(db, right_row, snapshot, xid) || right_matched[right_index] {
+        for right_index in 0..right_source.rows.len() {
+            let right_row = right_source.rows[right_index]
+            if right_matched[right_index] {
                 continue
             }
-            let combined = Vec.with_capacity<Value>(left.columns.len() + right_row.values.len())
-            for _ in 0..left.columns.len() {
+            let combined = Vec.with_capacity<Value>(left_source.columns.len() + right_row.len())
+            for _ in 0..left_source.columns.len() {
                 combined.push(.Null)
             }
-            for value in right_row.values {
+            for value in right_row {
                 combined.push(clone_value(value))
             }
             let keep = for condition in conditions {
