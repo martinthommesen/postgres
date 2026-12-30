@@ -11,6 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+
+
+# Shared by both servers so SQL NULLs cannot be confused with empty fields
+# (psql CSV output does not quote empty strings).
+NULL_MARKER = f"BLOOD_DIFF_NULL_{uuid.uuid4().hex}"
 
 
 def free_port():
@@ -34,6 +40,51 @@ def run(cmd, **kwargs):
     return subprocess.run(cmd, text=True, capture_output=True, **kwargs)
 
 
+def run_psql(psql, port, sql_file):
+    # Keep stdout as bytes so byte-exact comparison is not weakened by text
+    # decoding or universal-newline translation.
+    return subprocess.run(psql_command(psql, port, sql_file), capture_output=True)
+
+
+def decode(data):
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
+def outputs_match(c_result, b_result):
+    return (
+        c_result.returncode == 0
+        and b_result.returncode == 0
+        and c_result.stdout == b_result.stdout
+    )
+
+
+def mismatch_report(sql_file, c_result, b_result):
+    lines = [f"MISMATCH {sql_file}\n"]
+    if c_result.returncode != b_result.returncode:
+        lines.append(
+            f"exit codes: c={c_result.returncode} blood={b_result.returncode}\n"
+        )
+    if c_result.stderr or b_result.stderr:
+        lines.append(f"c stderr: {decode(c_result.stderr)}\n")
+        lines.append(f"blood stderr: {decode(b_result.stderr)}\n")
+    c_out = decode(c_result.stdout)
+    b_out = decode(b_result.stdout)
+    lines.extend(
+        difflib.unified_diff(
+            c_out.splitlines(keepends=True),
+            b_out.splitlines(keepends=True),
+            fromfile="c_postgres",
+            tofile="blood",
+        )
+    )
+    if c_result.stdout != b_result.stdout and c_out == b_out:
+        lines.append(f"c stdout bytes: {c_result.stdout!r}\n")
+        lines.append(f"blood stdout bytes: {b_result.stdout!r}\n")
+    return "".join(lines)
+
+
 def psql_command(psql, port, sql_file):
     return [
         psql,
@@ -41,7 +92,12 @@ def psql_command(psql, port, sql_file):
         "-p", str(port),
         "-U", "postgres",
         "-d", "postgres",
-        "-X", "-A", "-t", "-q",
+        "-X", "-q",
+        # CSV quotes embedded separators, quotes, and newlines; the explicit
+        # null marker distinguishes NULLs from empty fields.
+        "--csv",
+        "-t",
+        "-P", f"null={NULL_MARKER}",
         "-v", "ON_ERROR_STOP=1",
         "-f", str(sql_file),
     ]
@@ -99,28 +155,13 @@ def main():
 
         failures = 0
         for sql_file in files:
-            c_result = run(psql_command(args.psql, pg_port, sql_file))
-            b_result = run(psql_command(args.psql, blood_port, sql_file))
-            if c_result.returncode == 0 and b_result.returncode == 0 and c_result.stdout == b_result.stdout:
+            c_result = run_psql(args.psql, pg_port, sql_file)
+            b_result = run_psql(args.psql, blood_port, sql_file)
+            if outputs_match(c_result, b_result):
                 print(f"ok {sql_file}")
                 continue
             failures += 1
-            print(f"MISMATCH {sql_file}", file=sys.stderr)
-            if c_result.returncode != b_result.returncode:
-                print(
-                    f"exit codes: c={c_result.returncode} blood={b_result.returncode}",
-                    file=sys.stderr,
-                )
-            if c_result.stderr or b_result.stderr:
-                print(f"c stderr: {c_result.stderr}", file=sys.stderr)
-                print(f"blood stderr: {b_result.stderr}", file=sys.stderr)
-            diff = difflib.unified_diff(
-                c_result.stdout.splitlines(keepends=True),
-                b_result.stdout.splitlines(keepends=True),
-                fromfile="c_postgres",
-                tofile="blood",
-            )
-            sys.stderr.writelines(diff)
+            sys.stderr.write(mismatch_report(sql_file, c_result, b_result))
         if failures:
             print(f"{failures} differential corpus file(s) failed", file=sys.stderr)
             if os.environ.get("BLOOD_DIFF_DEBUG"):
