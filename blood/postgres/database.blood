@@ -641,7 +641,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
         let _ = vacuum(mut db)
         return .Command("VACUUM")
     }
-    if keyword == "select" && !has_top_level_from(tokens) && find_top_level_set_operator(tokens) is .None {
+    if keyword == "select" && !has_top_level_from(tokens) && find_top_level_set_operator(tokens) is .None && !is_aggregate_query(tokens) {
         return execute_constant_select(tokens, params)?
     }
     let own_transaction = db.current_xid == 0
@@ -895,16 +895,10 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         if has_top_level_join(tokens) {
             return execute_join_query(db, tokens, params, xid, snapshot)?
         }
-        if has_top_level_table_function(tokens) {
-            return execute_select_table_function(db, tokens, params, xid, snapshot)?
+        if is_aggregate_query(tokens) {
+            return execute_group_query(db, tokens, params, xid, snapshot)?
         }
-        if has_top_level_derived_from(tokens) {
-            if has_group_by(tokens) {
-                return execute_group_query(db, tokens, params, xid, snapshot)?
-            }
-            if is_aggregate_query(tokens) {
-                return execute_select_aggregate(db, tokens, params, xid, snapshot)?
-            }
+        if has_top_level_table_function(tokens) || has_top_level_derived_from(tokens) {
             return execute_select_table_function(db, tokens, params, xid, snapshot)?
         }
         if has_top_level_from(tokens) {
@@ -3540,7 +3534,7 @@ fn find_select_item_end(tokens: [Token], start: u64) -> u64 {
             .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
             .Symbol(44) => if depth == 0 { break },
             .Symbol(59) => if depth == 0 { break },
-            .Ident(name) => if depth == 0 && (name == "from" || name == "as") { break },
+            .Ident(name) => if depth == 0 && (name == "from" || name == "as" || name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset") { break },
             .End => break,
             _ => (),
         }
@@ -3945,242 +3939,6 @@ fn find_having_end(tokens: [Token], start: u64) -> u64 {
         i += 1
     }
     i
-}
-
-fn having_aggregate_value(function_name: str, tokens: [Token], at: u64, table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
-    if tokens[at].kind != .Symbol(40) {
-        fail .Syntax { message: "expected ( after aggregate name", position: tokens[at].start }
-    }
-    let cursor = at + 1
-    let agg_kind: u8 = 0
-    let column: u64 = 0
-    if tokens[cursor].kind == .Symbol(42) {
-        if function_name != "count" {
-            fail .Runtime { code: "42809", message: "aggregate does not accept *" }
-        }
-        agg_kind = 0
-        cursor += 1
-    } else {
-        let (arg_name, after_arg) = read_name(tokens, cursor)?
-        cursor = after_arg
-        if function_name == "count" {
-            agg_kind = 1
-        } else if function_name == "sum" {
-            agg_kind = 2
-        } else if function_name == "min" {
-            agg_kind = 3
-        } else if function_name == "max" {
-            agg_kind = 4
-        } else if function_name == "avg" {
-            agg_kind = 5
-        } else {
-            fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
-        }
-        let found_column = find_column(table_columns, arg_name)
-        column = match found_column {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${arg_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-    }
-    if tokens[cursor].kind != .Symbol(41) {
-        fail .Syntax { message: "expected closing parenthesis", position: tokens[cursor].start }
-    }
-    cursor += 1
-    let value = compute_group_aggregate(agg_kind, column, group_rows)?
-    (value, cursor)
-}
-
-fn eval_having_primary(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
-    if tokens[at].kind is .Ident(name) && tokens[at + 1].kind == .Symbol(40) && (name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max") {
-        return having_aggregate_value(name, tokens, at + 1, table_columns, group_rows)?
-    }
-    match tokens[at].kind {
-        .Int(number) => (.Int(number), at + 1),
-        .Float(number) => (.Float(number), at + 1),
-        .String(text) => (.Text(text.clone()), at + 1),
-        .Param(index) => {
-            if index.to_u64() > params.len() {
-                fail .MissingParameter { index }
-            }
-            let value: Value = match params[index.to_u64() - 1] {
-                .Some(bound) => clone_value(bound),
-                .None => Value.Null,
-            }
-            (value, at + 1)
-        },
-        .Symbol(40) => {
-            let (value, next) = eval_having_expr(tokens, at + 1, params, table_columns, group_rows)?
-            if tokens[next].kind != .Symbol(41) {
-                fail .Syntax { message: "expected closing parenthesis in HAVING", position: tokens[next].start }
-            }
-            (value, next + 1)
-        },
-        .Symbol(45) => {
-            let (value, next) = eval_having_primary(tokens, at + 1, params, table_columns, group_rows)?
-            let negated = arithmetic(Value.Int(0), 45, value)?
-            (negated, next)
-        },
-        .Ident(name) => {
-            if name == "null" {
-                (.Null, at + 1)
-            } else if name == "true" {
-                (.Bool(true), at + 1)
-            } else if name == "false" {
-                (.Bool(false), at + 1)
-            } else {
-                eval_expression(tokens, at, params)?
-            }
-        },
-        _ => eval_expression(tokens, at, params)?,
-    }
-}
-
-fn eval_having_term(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
-    let (left, next) = eval_having_primary(tokens, at, params, table_columns, group_rows)?
-    let cursor = next
-    let value = left
-    loop {
-        if tokens[cursor].kind != .Symbol(42) && tokens[cursor].kind != .Symbol(47) && tokens[cursor].kind != .Symbol(37) {
-            break
-        }
-        let op = match tokens[cursor].kind {
-            .Symbol(byte) => byte,
-            _ => 0,
-        }
-        let (right, after) = eval_having_primary(tokens, cursor + 1, params, table_columns, group_rows)?
-        value = arithmetic(value, op, right)?
-        cursor = after
-    }
-    (value, cursor)
-}
-
-fn eval_having_expr(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
-    let (left, next) = eval_having_term(tokens, at, params, table_columns, group_rows)?
-    let cursor = next
-    let value = left
-    loop {
-        if tokens[cursor].kind != .Symbol(43) && tokens[cursor].kind != .Symbol(45) {
-            break
-        }
-        let op = match tokens[cursor].kind {
-            .Symbol(byte) => byte,
-            _ => 0,
-        }
-        let (right, after) = eval_having_term(tokens, cursor + 1, params, table_columns, group_rows)?
-        value = arithmetic(value, op, right)?
-        cursor = after
-    }
-    (value, cursor)
-}
-
-fn eval_having_predicate_or(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
-    let (left, next) = eval_having_predicate_and(tokens, at, params, table_columns, group_rows)?
-    let cursor = next
-    let value = left
-    while tokens[cursor].kind == .Ident("or") {
-        let (right, after) = eval_having_predicate_and(tokens, cursor + 1, params, table_columns, group_rows)?
-        value = sql_or(value, right)
-        cursor = after
-    }
-    (value, cursor)
-}
-
-fn eval_having_predicate_and(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
-    let (left, next) = eval_having_predicate_not(tokens, at, params, table_columns, group_rows)?
-    let cursor = next
-    let value = left
-    while tokens[cursor].kind == .Ident("and") {
-        let (right, after) = eval_having_predicate_not(tokens, cursor + 1, params, table_columns, group_rows)?
-        value = sql_and(value, right)
-        cursor = after
-    }
-    (value, cursor)
-}
-
-fn eval_having_predicate_not(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
-    if tokens[at].kind == .Ident("not") {
-        let (inner, next) = eval_having_predicate_not(tokens, at + 1, params, table_columns, group_rows)?
-        return (sql_not(inner), next)
-    }
-    eval_having_predicate_leaf(tokens, at, params, table_columns, group_rows)?
-}
-
-fn eval_having_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
-    if tokens[at].kind == .Symbol(40) {
-        let close = find_matching_paren(tokens, at)?
-        if predicate_group_inside(tokens, at, close) {
-            let (inner, after_inner) = eval_having_predicate_or(tokens, at + 1, params, table_columns, group_rows)?
-            if after_inner != close {
-                fail .Syntax { message: "expected closing parenthesis in HAVING", position: tokens[after_inner].start }
-            }
-            return (inner, close + 1)
-        }
-    }
-    let (left, after_left) = eval_having_expr(tokens, at, params, table_columns, group_rows)?
-    let cursor = after_left
-    if tokens[cursor].kind == .Ident("is") {
-        let negated = tokens[cursor + 1].kind == .Ident("not")
-        let test_start = if negated { cursor + 2 } else { cursor + 1 }
-        if tokens[test_start].kind == .Ident("null") {
-            let result = left is .Null
-            return (.Some(if negated { !result } else { result }), test_start + 1)
-        }
-        if tokens[test_start].kind is .Ident(word) && (word == "true" || word == "false" || word == "unknown") {
-            let truth: Option<bool> = match left {
-                .Bool(flag) => .Some(flag),
-                .Null => .None,
-                _ => fail .Runtime { code: "42804", message: "argument of IS TRUE must be type boolean" },
-            }
-            let word_name = match tokens[test_start].kind {
-                .Ident(value) => value.clone(),
-                _ => "",
-            }
-            let result = if word_name == "true" {
-                match truth {
-                    .Some(true) => true,
-                    _ => false,
-                }
-            } else if word_name == "false" {
-                match truth {
-                    .Some(false) => true,
-                    _ => false,
-                }
-            } else {
-                match truth {
-                    .None => true,
-                    _ => false,
-                }
-            }
-            return (.Some(if negated { !result } else { result }), test_start + 1)
-        }
-        fail .Syntax { message: "expected NULL after IS in HAVING", position: tokens[test_start].start }
-    }
-    if tokens[cursor].kind == .Ident("isnull") {
-        return (.Some(left is .Null), cursor + 1)
-    }
-    if tokens[cursor].kind == .Ident("notnull") {
-        return (.Some(!(left is .Null)), cursor + 1)
-    }
-    let comparison_symbol = match tokens[cursor].kind {
-        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) | .Symbol(126) => true,
-        _ => false,
-    }
-    if comparison_symbol {
-        let (op, after_op) = parse_comparison(tokens, cursor)?
-        let (right, after_right) = eval_having_expr(tokens, after_op, params, table_columns, group_rows)?
-        if left is .Null || right is .Null {
-            return (.None, after_right)
-        }
-        return (.Some(compare_values(left, op, right)), after_right)
-    }
-    match left {
-        .Bool(flag) => (.Some(flag), cursor),
-        .Null => (.None, cursor),
-        _ => fail .Runtime { code: "42804", message: "argument of HAVING must be type boolean" },
-    }
 }
 
 fn eval_join_keep(tokens: [Token], use_row_predicate: bool, where_start: u64, where_end: u64, params: [Option<Value>], source: view JoinSourceData, combined: [Value], conditions: [Condition]) -> bool fails { SqlError } {
@@ -4817,6 +4575,7 @@ fn clone_token(token: view Token) -> Token {
             .Int(number) => .Int(number),
             .Float(number) => .Float(number),
             .Param(index) => .Param(index),
+            .BoundColumn(index) => .BoundColumn(index),
             .String(text) => .String(text.clone()),
             .Symbol(byte) => .Symbol(byte),
             .End => .End,
@@ -5372,16 +5131,10 @@ fn execute_subquery_tokens(db: Database, tokens: [Token], params: [Option<Value>
     if has_top_level_join(tokens) {
         return execute_join_query(db, tokens, params, xid, snapshot)?
     }
-    if has_top_level_table_function(tokens) {
-        return execute_select_table_function(db, tokens, params, xid, snapshot)?
+    if is_aggregate_query(tokens) {
+        return execute_group_query(db, tokens, params, xid, snapshot)?
     }
-    if has_top_level_derived_from(tokens) {
-        if has_group_by(tokens) {
-            return execute_group_query(db, tokens, params, xid, snapshot)?
-        }
-        if is_aggregate_query(tokens) {
-            return execute_select_aggregate(db, tokens, params, xid, snapshot)?
-        }
+    if has_top_level_table_function(tokens) || has_top_level_derived_from(tokens) {
         return execute_select_table_function(db, tokens, params, xid, snapshot)?
     }
     if has_top_level_from(tokens) {
@@ -6100,15 +5853,6 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    if has_top_level_join(tokens) {
-        return execute_join_query(db, tokens, params, xid, snapshot)?
-    }
-    if has_group_by(tokens) {
-        return execute_group_query(db, tokens, params, xid, snapshot)?
-    }
-    if is_aggregate_query(tokens) {
-        return execute_select_aggregate(db, tokens, params, xid, snapshot)?
-    }
     let at: u64 = 1
     let distinct = tokens[at].kind == .Ident("distinct")
     if distinct || tokens[at].kind == .Ident("all") {
@@ -7074,19 +6818,30 @@ fn collect_matching_rows(db: view Database, table: view Table, conditions: [Cond
 
 fn is_aggregate_query(tokens: [Token]) -> bool {
     let depth: u64 = 0
+    let subquery: u64 = 0
+    let in_select = true
     for i in 0..tokens.len() {
         match tokens[i].kind {
             .Symbol(40) => depth += 1,
             .Symbol(41) => {
+                if depth == subquery {
+                    subquery = 0
+                }
                 if depth > 0 {
                     depth -= 1
                 }
             },
             .Ident(name) => {
-                if depth == 0 && name == "from" {
-                    return false
+                if depth > 0 && name == "select" && subquery == 0 {
+                    subquery = depth
                 }
-                if depth == 0 && (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") && tokens[i + 1].kind == .Symbol(40) {
+                if depth == 0 && name == "from" {
+                    in_select = false
+                }
+                if depth == 0 && (name == "having" || (name == "group" && tokens[i + 1].kind == .Ident("by"))) {
+                    return true
+                }
+                if in_select && subquery == 0 && is_aggregate_name(name) && tokens[i + 1].kind == .Symbol(40) {
                     return true
                 }
             },
@@ -7094,17 +6849,6 @@ fn is_aggregate_query(tokens: [Token]) -> bool {
         }
     }
     false
-}
-
-struct AggregateSpec {
-    pub kind: u8
-    pub distinct: bool
-    pub column_name: str
-    pub column: u64
-    pub name: str
-    pub type_oid: u32
-    pub type_size: i16
-    pub filter_tokens: Option<Vec<Token>>
 }
 
 fn parse_aggregate_filter(tokens: [Token], at: u64) -> (Option<Vec<Token>>, u64) fails { SqlError } {
@@ -7133,19 +6877,6 @@ fn parse_aggregate_filter(tokens: [Token], at: u64) -> (Option<Vec<Token>>, u64)
     (.Some(filter), close_index + 1)
 }
 
-fn clone_optional_filter(filter: Option<Vec<Token>>) -> Option<Vec<Token>> {
-    match filter {
-        .Some(tokens) => {
-            let out = Vec.with_capacity<Token>(tokens.len())
-            for i in 0..tokens.len() {
-                out.push(clone_token(tokens[i]))
-            }
-            .Some(out)
-        },
-        .None => .None,
-    }
-}
-
 fn aggregate_filter_matches(filter: [Token], params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> bool fails { SqlError } {
     let end = filter.len() - 1
     let (result, after_predicate) = eval_row_predicate_or(filter, 0, params, source, row)?
@@ -7155,66 +6886,6 @@ fn aggregate_filter_matches(filter: [Token], params: [Option<Value>], source: vi
     match result {
         .Some(true) => true,
         _ => false,
-    }
-}
-
-fn compute_aggregate_value(kind: u8, distinct: bool, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
-    let distinct_rows = if distinct {
-        distinct_rows_by_column(column, rows)
-    } else {
-        Vec.new<Vec<Value>>()
-    }
-    if kind == 0 {
-        return .Int(rows.len().to_i64())
-    }
-    if kind == 1 {
-        if distinct {
-            return .Int(distinct_rows.len().to_i64())
-        }
-        let count: u64 = 0
-        for row in rows {
-            if !(row[column] is .Null) {
-                count += 1
-            }
-        }
-        return .Int(count.to_i64())
-    }
-    if kind == 2 {
-        if distinct {
-            return compute_sum(column, distinct_rows)?
-        }
-        return compute_sum(column, rows)?
-    }
-    if kind == 5 {
-        if distinct {
-            return compute_average(column, distinct_rows)?
-        }
-        return compute_average(column, rows)?
-    }
-    let best: Value = Value.Null
-    let seen = false
-    for row in rows {
-        let cell = row[column]
-        if cell is .Null {
-            continue
-        }
-        if !seen {
-            best = clone_value(cell)
-            seen = true
-        } else {
-            let ordering = match compare_same_type(cell, best) {
-                .Some(value) => value,
-                .None => 0,
-            }
-            if (kind == 3 && ordering < 0) || (kind == 4 && ordering > 0) {
-                best = clone_value(cell)
-            }
-        }
-    }
-    if seen {
-        best
-    } else {
-        .Null
     }
 }
 
@@ -7239,351 +6910,6 @@ fn distinct_rows_by_column(column: u64, rows: [Vec<Value>]) -> Vec<Vec<Value>> {
         }
     }
     out
-}
-
-fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    let at: u64 = 1
-    if tokens[at].kind == .Ident("distinct") || tokens[at].kind == .Ident("all") {
-        at += 1
-    }
-    let raw_specs = Vec.new<AggregateSpec>()
-    loop {
-        let (function_name, after_name) = read_name(tokens, at)?
-        at = after_name
-        if tokens[at].kind != .Symbol(40) {
-            fail .Syntax { message: "expected aggregate function call", position: tokens[at].start }
-        }
-        at += 1
-        let kind: u8 = 0
-        let distinct = false
-        let column_name = ""
-        if tokens[at].kind == .Ident("distinct") {
-            distinct = true
-            at += 1
-        }
-        if tokens[at].kind == .Symbol(42) {
-            if distinct {
-                fail .Runtime { code: "42601", message: "DISTINCT is not allowed with *" }
-            }
-            if function_name != "count" {
-                fail .Runtime { code: "42809", message: "aggregate does not accept *" }
-            }
-            kind = 0
-            at += 1
-        } else {
-            let (name, after_column) = read_name(tokens, at)?
-            column_name = name
-            at = after_column
-            if function_name == "count" {
-                kind = 1
-            } else if function_name == "sum" {
-                kind = 2
-            } else if function_name == "min" {
-                kind = 3
-            } else if function_name == "max" {
-                kind = 4
-            } else if function_name == "avg" {
-                kind = 5
-            } else {
-                fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
-            }
-        }
-        if tokens[at].kind != .Symbol(41) {
-            fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
-        }
-        at += 1
-        let parsed_filter = parse_aggregate_filter(tokens, at)?
-        let filter_tokens = parsed_filter.0
-        at = parsed_filter.1
-        let label = function_name.clone()
-        if tokens[at].kind == .Ident("as") {
-            let (alias, after_alias) = read_name(tokens, at + 1)?
-            label = alias
-            at = after_alias
-        }
-        raw_specs.push(AggregateSpec {
-            kind
-            distinct
-            column_name
-            column: 0
-            name: label
-            type_oid: 20
-            type_size: 8
-            filter_tokens
-        })
-        if tokens[at].kind == .Symbol(44) {
-            at += 1
-            continue
-        }
-        break
-    }
-    if tokens[at].kind != .Ident("from") {
-        fail .Syntax { message: "expected FROM", position: tokens[at].start }
-    }
-    at += 1
-    let table_columns = Vec.new<ColumnDef>()
-    let derived_rows = Vec.new<Vec<Value>>()
-    let is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
-    let table_index: u64 = 0
-    let source_table = ""
-    let source_alias = ""
-    if is_derived {
-        let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
-        let source = parsed_source.0
-        at = parsed_source.1
-        source_table = source.table.clone()
-        source_alias = source.alias.clone()
-        for i in 0..source.columns.len() {
-            table_columns.push(clone_column_def(source.columns[i]))
-        }
-        for i in 0..source.rows.len() {
-            derived_rows.push(clone_row_values(source.rows[i]))
-        }
-    } else {
-        let (table_name, after_table) = read_name(tokens, at)?
-        at = after_table
-        source_table = table_name.clone()
-        let found = find_table(db.tables, table_name)
-        table_index = match found {
-            .Some(index) => index,
-            .None => {
-                let message = "relation \"${table_name}\" does not exist"
-                fail .Runtime { code: "42P01", message }
-            },
-        }
-        let table = db.tables[table_index]
-        for i in 0..table.columns.len() {
-            table_columns.push(clone_column_def(table.columns[i]))
-        }
-    }
-
-    let specs = Vec.new<AggregateSpec>()
-    for i in 0..raw_specs.len() {
-        let source = raw_specs[i]
-        let spec = AggregateSpec {
-            kind: source.kind
-            distinct: source.distinct
-            column_name: source.column_name.clone()
-            column: 0
-            name: source.name.clone()
-            type_oid: source.type_oid
-            type_size: source.type_size
-            filter_tokens: clone_optional_filter(source.filter_tokens)
-        }
-        if spec.kind != 0 {
-            let found_column = find_column(table_columns, spec.column_name)
-            let column_index = match found_column {
-                .Some(index) => index,
-                .None => {
-                    let message = "column \"${spec.column_name}\" does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
-            }
-            spec.column = column_index
-            if spec.kind == 2 || spec.kind == 5 {
-                let type_oid = table_columns[column_index].type_oid
-                if type_oid != 23 && type_oid != 20 && type_oid != 701 {
-                    fail .Runtime { code: "42883", message: "aggregate does not accept this column type" }
-                }
-                if spec.kind == 5 && type_oid != 701 {
-                    spec.type_oid = 1700
-                    spec.type_size = -1
-                } else if type_oid == 701 || spec.kind == 5 {
-                    spec.type_oid = 701
-                    spec.type_size = 8
-                } else {
-                    spec.type_oid = 20
-                    spec.type_size = 8
-                }
-            } else if spec.kind == 3 || spec.kind == 4 {
-                spec.type_oid = table_columns[column_index].type_oid
-                spec.type_size = table_columns[column_index].type_size
-            }
-        }
-        specs.push(spec)
-    }
-
-    let conditions = Vec.new<Condition>()
-    let use_row_predicate = false
-    let where_start: u64 = 0
-    let where_end: u64 = 0
-    let has_json_columns = for column in table_columns {
-        if column.type_oid == 114 || column.type_oid == 3802 {
-            break true
-        }
-    } else {
-        false
-    }
-    if tokens[at].kind == .Ident("where") {
-        let candidate_start = at + 1
-        let candidate_end = find_select_where_end(tokens, candidate_start)
-        if where_has_boolean_features(tokens, candidate_start, candidate_end) && where_predicate_compatible(tokens, candidate_start, candidate_end, has_json_columns) {
-            use_row_predicate = true
-            where_start = candidate_start
-            where_end = candidate_end
-            at = candidate_end
-        }
-    }
-    if !use_row_predicate && tokens[at].kind == .Ident("where") {
-        at += 1
-        loop {
-            let (condition, next) = parse_condition(tokens, at, params, table_columns)?
-            conditions.push(condition)
-            at = next
-            if tokens[at].kind == .Ident("and") {
-                at += 1
-                continue
-            }
-            break
-        }
-    }
-    if tokens[at].kind == .Ident("order") {
-        fail .Unsupported { feature: "ORDER BY with aggregates", position: tokens[at].start }
-    }
-    let limit: Option<u64> = .None
-    let offset: u64 = 0
-    loop {
-        if tokens[at].kind == .Ident("limit") {
-            at += 1
-            let (value, next) = eval_expression(tokens, at, params)?
-            at = next
-            match value {
-                .Int(number) => {
-                    if number < 0 {
-                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
-                    }
-                    limit = .Some(number.to_u64())
-                },
-                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
-            }
-        } else if tokens[at].kind == .Ident("offset") {
-            at += 1
-            let (value, next) = eval_expression(tokens, at, params)?
-            at = next
-            match value {
-                .Int(number) => {
-                    if number < 0 {
-                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
-                    }
-                    offset = number.to_u64()
-                },
-                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
-            }
-        } else {
-            break
-        }
-    }
-    finish_statement(tokens, at)?
-
-    let rows = Vec.new<Vec<Value>>()
-    if use_row_predicate {
-        let source_columns = Vec.new<ColumnDef>()
-        for column in table_columns {
-            source_columns.push(clone_column_def(column))
-        }
-        let source = JoinSourceData {
-            table: ""
-            alias: ""
-            columns: source_columns
-            rows: Vec.new<Vec<Value>>()
-            extra_table: ""
-            extra_alias: ""
-            extra_columns: empty_extra_columns()
-        }
-        if is_derived {
-            for row_index in 0..derived_rows.len() {
-                let row = derived_rows[row_index]
-                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row)?
-                if after_predicate != where_end {
-                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
-                }
-                let matched = match result {
-                    .Some(true) => true,
-                    _ => false,
-                }
-                if matched {
-                    rows.push(clone_row_values(row))
-                }
-            }
-        } else {
-            let table = db.tables[table_index]
-            for row_index in 0..table.rows.len() {
-                let row = table.rows[row_index]
-                if !row_visible(db, row, snapshot, xid) {
-                    continue
-                }
-                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
-                if after_predicate != where_end {
-                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
-                }
-                let matched = match result {
-                    .Some(true) => true,
-                    _ => false,
-                }
-                if matched {
-                    rows.push(clone_row_values(row.values))
-                }
-            }
-        }
-    } else if is_derived {
-        for row_index in 0..derived_rows.len() {
-            let row = derived_rows[row_index]
-            let keep = for condition in conditions {
-                if !compare_condition(row[condition.column], condition) {
-                    break false
-                }
-            } else {
-                true
-            }
-            if keep {
-                rows.push(clone_row_values(row))
-            }
-        }
-    } else {
-        rows = collect_matching_rows(db, db.tables[table_index], conditions, snapshot, xid)
-    }
-    let filter_source_columns = Vec.new<ColumnDef>()
-    for column in table_columns {
-        filter_source_columns.push(clone_column_def(column))
-    }
-    let filter_source = JoinSourceData {
-        table: source_table.clone()
-        alias: source_alias.clone()
-        columns: filter_source_columns
-        rows: Vec.new<Vec<Value>>()
-        extra_table: ""
-        extra_alias: ""
-        extra_columns: empty_extra_columns()
-    }
-    let values = Vec.new<Value>()
-    let columns = Vec.new<ResultColumnInfo>()
-    for i in 0..specs.len() {
-        let spec = specs[i]
-        let computed: Value = if spec.filter_tokens is .Some(filter) {
-            let filtered = Vec.new<Vec<Value>>()
-            for row in rows {
-                if aggregate_filter_matches(filter, params, filter_source, row)? {
-                    filtered.push(clone_row_values(row))
-                }
-            }
-            compute_aggregate_value(spec.kind, spec.distinct, spec.column, filtered)?
-        } else {
-            compute_aggregate_value(spec.kind, spec.distinct, spec.column, rows)?
-        }
-        values.push(computed)
-        columns.push(ResultColumnInfo { name: spec.name.clone(), type_oid: spec.type_oid, type_size: spec.type_size, type_modifier: -1 })
-    }
-    let result_rows = Vec.new<Vec<Value>>()
-    if offset == 0 {
-        let allowed = match limit {
-            .Some(maximum) => maximum > 0,
-            .None => true,
-        }
-        if allowed {
-            result_rows.push(values)
-        }
-    }
-    .Rows(ResultSet { columns, rows: result_rows })
 }
 
 pub struct CopySpec {
@@ -8812,6 +8138,7 @@ fn eval_correlated_special_function(function_name: str, tokens: [Token], start: 
 
 fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
+        .BoundColumn(index) => (clone_value(row[index]), at + 1),
         .Int(number) => (.Int(number), at + 1),
         .Float(number) => (.Float(number), at + 1),
         .String(text) => (.Text(text.clone()), at + 1),
@@ -9091,6 +8418,11 @@ fn eval_correlated_primary(tokens: [Token], at: u64, params: [Option<Value>], so
     let cursor = parsed.1
     let current = value
     let position = cursor
+    if tokens[position].kind == .Symbol(91) {
+        let (subscripts, next) = parse_array_subscripts(tokens, position, params)?
+        current = array_extract_value(current, subscripts)
+        position = next
+    }
     while tokens[position].kind == .Symbol(58) && tokens[position + 1].kind == .Symbol(58) {
         let type_token = position + 2
         let (raw_name, after_type) = read_name(tokens, type_token)?
@@ -10405,40 +9737,6 @@ fn find_output_info(columns: [ResultColumnInfo], name: str) -> Option<u64> {
     .None
 }
 
-fn has_group_by(tokens: [Token]) -> bool {
-    let depth: u64 = 0
-    for i in 0..tokens.len() {
-        match tokens[i].kind {
-            .Symbol(40) => depth += 1,
-            .Symbol(41) => {
-                if depth > 0 {
-                    depth -= 1
-                }
-            },
-            .Ident(name) => {
-                if depth == 0 && name == "group" && tokens[i + 1].kind == .Ident("by") {
-                    return true
-                }
-            },
-            _ => {},
-        }
-    }
-    false
-}
-
-struct GroupItem {
-    pub kind: u8
-    pub name: str
-    pub column: u64
-    pub type_oid: u32
-    pub type_size: i16
-    pub typmod: i32
-    pub agg_kind: u8
-    pub distinct: bool
-    pub subscripts: Vec<ArraySubscript>
-    pub filter_tokens: Option<Vec<Token>>
-}
-
 struct GroupBucket {
     pub key: Vec<Value>
     pub rows: Vec<Vec<Value>>
@@ -10502,628 +9800,6 @@ fn compute_average(column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } 
     }
 }
 
-fn compute_group_aggregate(kind: u8, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
-    if kind == 0 {
-        return .Int(rows.len().to_i64())
-    }
-    if kind == 1 {
-        let count: u64 = 0
-        for row in rows {
-            if !(row[column] is .Null) {
-                count += 1
-            }
-        }
-        return .Int(count.to_i64())
-    }
-    if kind == 2 {
-        return compute_sum(column, rows)?
-    }
-    if kind == 5 {
-        return compute_average(column, rows)?
-    }
-    let best: Value = Value.Null
-    let seen = false
-    for row in rows {
-        let cell = row[column]
-        if cell is .Null {
-            continue
-        }
-        if !seen {
-            best = clone_value(cell)
-            seen = true
-        } else {
-            let ordering = match compare_same_type(cell, best) {
-                .Some(value) => value,
-                .None => 0,
-            }
-            if (kind == 3 && ordering < 0) || (kind == 4 && ordering > 0) {
-                best = clone_value(cell)
-            }
-        }
-    }
-    if seen {
-        best
-    } else {
-        .Null
-    }
-}
-
-fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    let at: u64 = 1
-    let distinct = tokens[at].kind == .Ident("distinct")
-    if distinct || tokens[at].kind == .Ident("all") {
-        at += 1
-    }
-    let item_start = at
-    let raw_items = Vec.new<GroupItem>()
-    loop {
-        let (name, after_name) = read_name(tokens, at)?
-        at = after_name
-        let label = name.clone()
-        let kind: u8 = 0
-        let agg_kind: u8 = 0
-        let distinct = false
-        let subscripts = Vec.new<ArraySubscript>()
-        let filter_tokens: Option<Vec<Token>> = .None
-        if tokens[at].kind == .Symbol(40) {
-            kind = 1
-            at += 1
-            if tokens[at].kind == .Ident("distinct") {
-                distinct = true
-                at += 1
-            }
-            if tokens[at].kind == .Symbol(42) {
-                if distinct {
-                    fail .Runtime { code: "42601", message: "DISTINCT is not allowed with *" }
-                }
-                if name != "count" {
-                    fail .Runtime { code: "42809", message: "aggregate does not accept *" }
-                }
-                agg_kind = 0
-                at += 1
-            } else {
-                let (_arg_name, after_arg) = read_name(tokens, at)?
-                at = after_arg
-                if name == "count" {
-                    agg_kind = 1
-                } else if name == "sum" {
-                    agg_kind = 2
-                } else if name == "min" {
-                    agg_kind = 3
-                } else if name == "max" {
-                    agg_kind = 4
-                } else if name == "avg" {
-                    agg_kind = 5
-                } else {
-                    fail .Unsupported { feature: "aggregate ${name}", position: tokens[at].start }
-                }
-            }
-            if tokens[at].kind != .Symbol(41) {
-                fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
-            }
-            at += 1
-            let parsed_filter = parse_aggregate_filter(tokens, at)?
-            filter_tokens = parsed_filter.0
-            at = parsed_filter.1
-        } else {
-            let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
-            subscripts = parsed_subscripts.0
-            at = parsed_subscripts.1
-        }
-        if tokens[at].kind == .Ident("as") {
-            let (alias, after_alias) = read_name(tokens, at + 1)?
-            label = alias
-            at = after_alias
-        }
-        raw_items.push(GroupItem {
-            kind
-            name: label
-            column: 0
-            type_oid: 20
-            type_size: 8
-            typmod: -1
-            agg_kind
-            distinct
-            subscripts
-            filter_tokens
-        })
-        if tokens[at].kind == .Symbol(44) {
-            at += 1
-            continue
-        }
-        break
-    }
-    // Re-parse select items to resolve source column names without changing the public AST.
-    let source_names = Vec.new<str>()
-    let cursor: u64 = item_start
-    for _ in 0..raw_items.len() {
-        let (name, after_name) = read_name(tokens, cursor)?
-        cursor = after_name
-        if tokens[cursor].kind == .Symbol(40) {
-            cursor += 1
-            if tokens[cursor].kind == .Ident("distinct") {
-                cursor += 1
-            }
-            if tokens[cursor].kind == .Symbol(42) {
-                source_names.push("")
-                cursor += 2
-            } else {
-                let (arg_name, after_arg) = read_name(tokens, cursor)?
-                source_names.push(arg_name)
-                cursor = after_arg + 1
-            }
-            let skipped_filter = parse_aggregate_filter(tokens, cursor)?
-            cursor = skipped_filter.1
-        } else {
-            source_names.push(name)
-            let skipped_subscripts = parse_array_subscripts(tokens, cursor, params)?
-            cursor = skipped_subscripts.1
-        }
-        if tokens[cursor].kind == .Ident("as") {
-            cursor += 2
-        }
-        if tokens[cursor].kind == .Symbol(44) {
-            cursor += 1
-        }
-    }
-    if tokens[at].kind != .Ident("from") {
-        fail .Syntax { message: "expected FROM", position: tokens[at].start }
-    }
-    at += 1
-    let table_columns = Vec.new<ColumnDef>()
-    let derived_rows = Vec.new<Vec<Value>>()
-    let is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
-    let table_index: u64 = 0
-    let source_table = ""
-    let source_alias = ""
-    if is_derived {
-        let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
-        let source = parsed_source.0
-        at = parsed_source.1
-        source_table = source.table.clone()
-        source_alias = source.alias.clone()
-        for i in 0..source.columns.len() {
-            table_columns.push(clone_column_def(source.columns[i]))
-        }
-        for i in 0..source.rows.len() {
-            derived_rows.push(clone_row_values(source.rows[i]))
-        }
-    } else {
-        let (table_name, after_table) = read_name(tokens, at)?
-        at = after_table
-        source_table = table_name.clone()
-        let found = find_table(db.tables, table_name)
-        table_index = match found {
-            .Some(index) => index,
-            .None => {
-                let message = "relation \"${table_name}\" does not exist"
-                fail .Runtime { code: "42P01", message }
-            },
-        }
-        let table = db.tables[table_index]
-        for i in 0..table.columns.len() {
-            table_columns.push(clone_column_def(table.columns[i]))
-        }
-    }
-    let items = Vec.new<GroupItem>()
-    for i in 0..raw_items.len() {
-        let source = raw_items[i]
-        let item = GroupItem {
-            kind: source.kind
-            name: source.name.clone()
-            column: 0
-            type_oid: source.type_oid
-            type_size: source.type_size
-            typmod: -1
-            agg_kind: source.agg_kind
-            distinct: source.distinct
-            subscripts: clone_subscripts(source.subscripts)
-            filter_tokens: clone_optional_filter(source.filter_tokens)
-        }
-        if item.kind == 0 {
-            let found_column = find_column(table_columns, source_names[i])
-            item.column = match found_column {
-                .Some(index) => index,
-                .None => {
-                    let message = "column \"${source_names[i]}\" does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
-            }
-            let column_def = table_columns[item.column]
-            item.type_oid = column_def.type_oid
-            item.type_size = column_def.type_size
-            item.typmod = column_def.typmod
-            if item.subscripts.len() > 0 {
-                let has_slice = for j in 0..item.subscripts.len() {
-                    if item.subscripts[j].is_slice {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if has_slice {
-                    item.type_size = -1
-                    item.typmod = -1
-                } else {
-                    match element_oid_for_array(column_def.type_oid) {
-                        .Some(element_oid) => {
-                            item.type_oid = element_oid
-                            item.type_size = type_size_for_oid(element_oid)
-                            item.typmod = -1
-                        },
-                        .None => (),
-                    }
-                }
-            }
-        } else if item.agg_kind != 0 {
-            let found_column = find_column(table_columns, source_names[i])
-            item.column = match found_column {
-                .Some(index) => index,
-                .None => {
-                    let message = "column \"${source_names[i]}\" does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
-            }
-            if item.agg_kind == 2 || item.agg_kind == 5 {
-                let type_oid = table_columns[item.column].type_oid
-                if type_oid != 23 && type_oid != 20 && type_oid != 701 {
-                    fail .Runtime { code: "42883", message: "aggregate does not accept this column type" }
-                }
-                if item.agg_kind == 5 && type_oid != 701 {
-                    item.type_oid = 1700
-                    item.type_size = -1
-                } else if type_oid == 701 || item.agg_kind == 5 {
-                    item.type_oid = 701
-                    item.type_size = 8
-                } else {
-                    item.type_oid = 20
-                    item.type_size = 8
-                }
-            } else if item.agg_kind == 3 || item.agg_kind == 4 {
-                item.type_oid = table_columns[item.column].type_oid
-                item.type_size = table_columns[item.column].type_size
-            }
-        }
-        items.push(item)
-    }
-
-    let conditions = Vec.new<Condition>()
-    let use_row_predicate = false
-    let where_start: u64 = 0
-    let where_end: u64 = 0
-    let has_json_columns = for column in table_columns {
-        if column.type_oid == 114 || column.type_oid == 3802 {
-            break true
-        }
-    } else {
-        false
-    }
-    if tokens[at].kind == .Ident("where") {
-        let candidate_start = at + 1
-        let candidate_end = find_select_where_end(tokens, candidate_start)
-        if where_has_boolean_features(tokens, candidate_start, candidate_end) && where_predicate_compatible(tokens, candidate_start, candidate_end, has_json_columns) {
-            use_row_predicate = true
-            where_start = candidate_start
-            where_end = candidate_end
-            at = candidate_end
-        }
-    }
-    if !use_row_predicate && tokens[at].kind == .Ident("where") {
-        at += 1
-        loop {
-            let (condition, next) = parse_condition(tokens, at, params, table_columns)?
-            conditions.push(condition)
-            at = next
-            if tokens[at].kind == .Ident("and") {
-                at += 1
-                continue
-            }
-            break
-        }
-    }
-    if tokens[at].kind != .Ident("group") || tokens[at + 1].kind != .Ident("by") {
-        fail .Syntax { message: "expected GROUP BY", position: tokens[at].start }
-    }
-    at += 2
-    let group_columns = Vec.new<u64>()
-    loop {
-        let (group_name, after_group) = read_name(tokens, at)?
-        at = after_group
-        let found_group = find_column(table_columns, group_name)
-        let group_column = match found_group {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${group_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-        group_columns.push(group_column)
-        if tokens[at].kind == .Symbol(44) {
-            at += 1
-            continue
-        }
-        break
-    }
-    for i in 0..items.len() {
-        if items[i].kind == 0 && find_group_position(group_columns, items[i].column) is .None {
-            let message = "column \"${items[i].name}\" must appear in the GROUP BY clause or be used in an aggregate function"
-            fail .Runtime { code: "42803", message }
-        }
-    }
-
-    let has_having = false
-    let having_start: u64 = 0
-    let having_end: u64 = 0
-    if tokens[at].kind == .Ident("having") {
-        has_having = true
-        having_start = at + 1
-        having_end = find_having_end(tokens, having_start)
-        at = having_end
-    }
-
-    let order_specs = Vec.new<(u64, bool)>()
-    if tokens[at].kind == .Ident("order") {
-        at += 1
-        if tokens[at].kind != .Ident("by") {
-            fail .Syntax { message: "expected BY", position: tokens[at].start }
-        }
-        at += 1
-        loop {
-            let (order_name, after_order) = read_name(tokens, at)?
-            at = after_order
-            let found_output = find_output_column(items, order_name)
-            let output_index = match found_output {
-                .Some(index) => index,
-                .None => {
-                    let message = "column \"${order_name}\" does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
-            }
-            let desc = false
-            if tokens[at].kind == .Ident("desc") {
-                desc = true
-                at += 1
-            } else if tokens[at].kind == .Ident("asc") {
-                at += 1
-            }
-            order_specs.push((output_index, desc))
-            if tokens[at].kind == .Symbol(44) {
-                at += 1
-                continue
-            }
-            break
-        }
-    }
-    let limit: Option<u64> = .None
-    let offset: u64 = 0
-    loop {
-        if tokens[at].kind == .Ident("limit") {
-            at += 1
-            let (value, next) = eval_expression(tokens, at, params)?
-            at = next
-            match value {
-                .Int(number) => {
-                    if number < 0 {
-                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
-                    }
-                    limit = .Some(number.to_u64())
-                },
-                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
-            }
-        } else if tokens[at].kind == .Ident("offset") {
-            at += 1
-            let (value, next) = eval_expression(tokens, at, params)?
-            at = next
-            match value {
-                .Int(number) => {
-                    if number < 0 {
-                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
-                    }
-                    offset = number.to_u64()
-                },
-                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
-            }
-        } else {
-            break
-        }
-    }
-    finish_statement(tokens, at)?
-
-    let matching = Vec.new<Vec<Value>>()
-    if use_row_predicate {
-        let source_columns = Vec.new<ColumnDef>()
-        for column in table_columns {
-            source_columns.push(clone_column_def(column))
-        }
-        let source = JoinSourceData {
-            table: ""
-            alias: ""
-            columns: source_columns
-            rows: Vec.new<Vec<Value>>()
-            extra_table: ""
-            extra_alias: ""
-            extra_columns: empty_extra_columns()
-        }
-        if is_derived {
-            for row_index in 0..derived_rows.len() {
-                let row = derived_rows[row_index]
-                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row)?
-                if after_predicate != where_end {
-                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
-                }
-                let matched = match result {
-                    .Some(true) => true,
-                    _ => false,
-                }
-                if matched {
-                    matching.push(clone_row_values(row))
-                }
-            }
-        } else {
-            let table = db.tables[table_index]
-            for row_index in 0..table.rows.len() {
-                let row = table.rows[row_index]
-                if !row_visible(db, row, snapshot, xid) {
-                    continue
-                }
-                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, row.values)?
-                if after_predicate != where_end {
-                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
-                }
-                let matched = match result {
-                    .Some(true) => true,
-                    _ => false,
-                }
-                if matched {
-                    matching.push(clone_row_values(row.values))
-                }
-            }
-        }
-    } else if is_derived {
-        for row_index in 0..derived_rows.len() {
-            let row = derived_rows[row_index]
-            let keep = for condition in conditions {
-                if !compare_condition(row[condition.column], condition) {
-                    break false
-                }
-            } else {
-                true
-            }
-            if keep {
-                matching.push(clone_row_values(row))
-            }
-        }
-    } else {
-        matching = collect_matching_rows(db, db.tables[table_index], conditions, snapshot, xid)
-    }
-    let filter_source_columns = Vec.new<ColumnDef>()
-    for column in table_columns {
-        filter_source_columns.push(clone_column_def(column))
-    }
-    let filter_source = JoinSourceData {
-        table: source_table.clone()
-        alias: source_alias.clone()
-        columns: filter_source_columns
-        rows: Vec.new<Vec<Value>>()
-        extra_table: ""
-        extra_alias: ""
-        extra_columns: empty_extra_columns()
-    }
-    let groups = Vec.new<GroupBucket>()
-    for row in move matching {
-        let key = Vec.with_capacity<Value>(group_columns.len())
-        for i in 0..group_columns.len() {
-            key.push(clone_value(row[group_columns[i]]))
-        }
-        let found_group_index: Option<u64> = .None
-        for i in 0..groups.len() {
-            if group_keys_equal(groups[i].key, key) {
-                found_group_index = .Some(i)
-                break
-            }
-        }
-        if found_group_index is .Some(index) {
-            groups[index].rows.push(row)
-        } else {
-            let bucket_rows = Vec.new<Vec<Value>>()
-            bucket_rows.push(row)
-            groups.push(GroupBucket { key, rows: bucket_rows })
-        }
-    }
-
-    let columns = Vec.new<ResultColumnInfo>()
-    for i in 0..items.len() {
-        let item = items[i]
-        columns.push(ResultColumnInfo { name: item.name.clone(), type_oid: item.type_oid, type_size: item.type_size, type_modifier: item.typmod })
-    }
-    let result_rows = Vec.new<Vec<Value>>()
-    for group in groups {
-        let keep = if has_having {
-            let (result, after_having) = eval_having_predicate_or(tokens, having_start, params, table_columns, group.rows)?
-            if after_having != having_end {
-                fail .Unsupported { feature: "HAVING predicate", position: tokens[after_having].start }
-            }
-            match result {
-                .Some(true) => true,
-                _ => false,
-            }
-        } else {
-            true
-        }
-        if !keep {
-            continue
-        }
-        let output = Vec.with_capacity<Value>(items.len())
-        for i in 0..items.len() {
-            let item = items[i]
-            if item.kind == 0 {
-                let position = match find_group_position(group_columns, item.column) {
-                    .Some(value) => value,
-                    .None => 0,
-                }
-                let base_value = group.key[position]
-                if item.subscripts.len() > 0 {
-                    output.push(array_extract_value(base_value, item.subscripts))
-                } else {
-                    output.push(clone_value(base_value))
-                }
-            } else if item.filter_tokens is .Some(filter) {
-                let filtered = Vec.new<Vec<Value>>()
-                for row in group.rows {
-                    if aggregate_filter_matches(filter, params, filter_source, row)? {
-                        filtered.push(clone_row_values(row))
-                    }
-                }
-                output.push(compute_aggregate_value(item.agg_kind, item.distinct, item.column, filtered)?)
-            } else {
-                output.push(compute_aggregate_value(item.agg_kind, item.distinct, item.column, group.rows)?)
-            }
-        }
-        result_rows.push(output)
-    }
-    if distinct {
-        result_rows = deduplicate_rows(result_rows)
-    }
-    if order_specs.len() > 0 {
-        for i in 1..result_rows.len() {
-            let cursor = i
-            while cursor > 0 && compare_group_rows(result_rows[cursor - 1], result_rows[cursor], order_specs) > 0 {
-                std.Vec.swap(mut result_rows, cursor - 1, cursor)
-                cursor -= 1
-            }
-        }
-    }
-    let start = if offset > result_rows.len() { result_rows.len() } else { offset }
-    let end = match limit {
-        .Some(maximum) => {
-            let remaining = result_rows.len() - start
-            if maximum > remaining { result_rows.len() } else { start + maximum }
-        },
-        .None => result_rows.len(),
-    }
-    let rows = Vec.new<Vec<Value>>()
-    for i in start..end {
-        let row = Vec.with_capacity<Value>(result_rows[i].len())
-        for value in result_rows[i] {
-            row.push(clone_value(value))
-        }
-        rows.push(row)
-    }
-    .Rows(ResultSet { columns, rows })
-}
-
-fn compare_group_rows(left: [Value], right: [Value], specs: [(u64, bool)]) -> i64 {
-    for i in 0..specs.len() {
-        let column_index = specs[i].0
-        let desc = specs[i].1
-        let ordering = compare_order(left[column_index], right[column_index], desc)
-        if ordering != 0 {
-            return ordering
-        }
-    }
-    0
-}
-
 fn find_group_position(columns: [u64], column: u64) -> Option<u64> {
     for i in 0..columns.len() {
         if columns[i] == column {
@@ -11143,15 +9819,6 @@ fn group_keys_equal(left: [Value], right: [Value]) -> bool {
         }
     }
     true
-}
-
-fn find_output_column(items: [GroupItem], name: str) -> Option<u64> {
-    for i in 0..items.len() {
-        if items[i].name == name {
-            return .Some(i)
-        }
-    }
-    .None
 }
 
 fn choose_index_condition(table: view Table, conditions: [Condition]) -> Option<(u64, u64)> {

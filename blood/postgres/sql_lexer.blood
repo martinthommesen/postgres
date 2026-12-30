@@ -18,6 +18,8 @@ pub enum TokenKind {
     Int(i64)
     Float(f64)
     Param(u32)
+    // Internal reference to a group key or aggregate result. Never emitted by lex.
+    BoundColumn(u64)
     String(str)
     Symbol(u8)
     End

@@ -1,0 +1,56 @@
+namespace postgres.sql
+
+test "HAVING on an implicit group handles empty input and pagination" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE hg (n int)", empty_params())?
+    let empty = require_rows(execute_statement(mut db, "SELECT count(*) AS total, sum(n) FROM hg HAVING count(*) = 0 AND sum(n) IS NULL", empty_params())?)
+    assert(empty.rows.len() == 1)
+    assert(empty.rows[0][0] is .Int(0))
+    assert(empty.rows[0][1] is .Null)
+    let unknown = require_rows(execute_statement(mut db, "SELECT count(*) AS total FROM hg HAVING sum(n) > 0", empty_params())?)
+    assert(unknown.rows.len() == 0)
+    assert(unknown.columns[0].name == "total")
+    assert(unknown.columns[0].type_oid == 20)
+    let _ = execute_statement(mut db, "INSERT INTO hg VALUES (1),(2),(3)", empty_params())?
+    let kept = require_rows(execute_statement(mut db, "SELECT sum(n) AS total FROM hg WHERE n > 1 HAVING count(*) = 2 ORDER BY total LIMIT 1", empty_params())?)
+    assert(kept.rows.len() == 1)
+    assert(kept.rows[0][0] is .Int(5))
+    let skipped = require_rows(execute_statement(mut db, "SELECT count(*) FROM hg HAVING true OFFSET 1", empty_params())?)
+    assert(skipped.rows.len() == 0)
+    let explicit = require_rows(execute_statement(mut db, "SELECT count(*) FROM hg WHERE n > 9 GROUP BY () HAVING count(*) = 0", empty_params())?)
+    assert(explicit.rows.len() == 1)
+    assert(explicit.rows[0][0] is .Int(0))
+}
+
+test "HAVING combines grouping keys with DISTINCT and filtered aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE hg (g text, n int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hg VALUES ('a',1,true),('a',1,true),('a',3,false),('b',4,true),('b',2,true),('c',NULL,NULL)", empty_params())?
+    let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Int(2))]
+    let groups = require_rows(execute_statement(mut db, "SELECT g, sum(n) FROM hg GROUP BY g HAVING count(DISTINCT n) FILTER (WHERE active AND n >= $1) = $2", params)?)
+    assert(groups.rows.len() == 1)
+    assert(groups.rows[0][0] is .Text("b"))
+    assert(groups.rows[0][1] is .Int(6))
+    let keys = require_rows(execute_statement(mut db, "SELECT g FROM hg GROUP BY g HAVING g IN ('a','c') AND sum(DISTINCT n) BETWEEN 3 AND 4", empty_params())?)
+    assert(keys.rows.len() == 1)
+    assert(keys.rows[0][0] is .Text("a"))
+    let all_rows = require_rows(execute_statement(mut db, "SELECT count(*) FROM hg HAVING count(DISTINCT n) FILTER (WHERE active) = 3", empty_params())?)
+    assert(all_rows.rows.len() == 1)
+    assert(all_rows.rows[0][0] is .Int(6))
+}
+
+test "HAVING binds only grouped columns and preserves client parameter slots" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE hg (g text, n int)", empty_params())?
+    assert((try execute_statement(mut db, "SELECT count(*) FROM hg HAVING n > 0", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT g FROM hg HAVING count(*) = 0", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT count(*) FROM hg HAVING count(*) > $1", empty_params())) is .Err(.MissingParameter { index: 1 }))
+    assert((try execute_statement(mut db, "SELECT count(*) FROM hg HAVING sum(count(*)) > 0", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    let kept = require_rows(execute_statement(mut db, "SELECT 1 AS answer FROM hg HAVING count(*) = 0", empty_params())?)
+    assert(kept.rows.len() == 1)
+    assert(kept.rows[0][0] is .Int(1))
+    let no_from = require_rows(execute_statement(mut db, "SELECT count(*) WHERE false HAVING count(*) = 0", empty_params())?)
+    assert(no_from.rows[0][0] is .Int(0))
+    let series = require_rows(execute_statement(mut db, "SELECT sum(s.n) + 10 FROM generate_series(1,3) AS s(n) HAVING max(n) IN (3,4)", empty_params())?)
+    assert(series.rows[0][0] is .Int(16))
+}
