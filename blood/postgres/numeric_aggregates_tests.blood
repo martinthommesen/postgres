@@ -1,0 +1,136 @@
+namespace postgres.sql
+
+fn numeric_aggregate_rows(values: Vec<Value>) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    for value in values {
+        let row = Vec.new<Value>()
+        row.push(clone_value(value))
+        rows.push(row)
+    }
+    rows
+}
+
+test "numeric aggregates ignore NULLs and return NULL for empty input" {
+    let empty = Vec.new<Vec<Value>>()
+    assert(compute_numeric_aggregate(0, empty, false)? is .Null)
+    assert(compute_numeric_aggregate(0, empty, true)? is .Null)
+    let all_null = numeric_aggregate_rows([Value.Null, Value.Null].to_vec())
+    assert(compute_numeric_aggregate(0, all_null, false)? is .Null)
+    assert(compute_numeric_aggregate(0, all_null, true)? is .Null)
+    let mixed = numeric_aggregate_rows([Value.Null, Value.Int(5), Value.Null].to_vec())
+    assert(compute_numeric_aggregate(0, mixed, false)? is .Numeric("5"))
+    assert(compute_numeric_aggregate(0, mixed, true)? is .Numeric("5.0000000000000000"))
+}
+
+test "bigint sums stay exact beyond int64 range" {
+    let positive = numeric_aggregate_rows([
+        Value.Int(9223372036854775807),
+        Value.Null,
+        Value.Int(9223372036854775807),
+        Value.Int(1),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, positive, false)? is .Numeric("18446744073709551615"))
+    let negative = numeric_aggregate_rows([
+        Value.Int(-9223372036854775808),
+        Value.Int(-9223372036854775808),
+        Value.Int(-1),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, negative, false)? is .Numeric("-18446744073709551617"))
+    let zero = numeric_aggregate_rows([Value.Int(0), Value.Null].to_vec())
+    assert(compute_numeric_aggregate(0, zero, false)? is .Numeric("0"))
+}
+
+test "numeric sums preserve maximum input scale and exact precision" {
+    assert(numeric_add_text("0", "0.005", true) == "-0.005")
+    assert(numeric_add_text("-0.005", "0", false) == "-0.005")
+    let scaled = numeric_aggregate_rows([
+        Value.Numeric("1.20"),
+        Value.Null,
+        Value.Numeric("3.4"),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, scaled, false)? is .Numeric("4.60"))
+    let cancelled = numeric_aggregate_rows([
+        Value.Numeric("-0.001"),
+        Value.Numeric("0.001"),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, cancelled, false)? is .Numeric("0.000"))
+    let large = numeric_aggregate_rows([
+        Value.Numeric("999999999999999999999999999999.99"),
+        Value.Numeric("0.01"),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, large, false)? is .Numeric("1000000000000000000000000000000.00"))
+    let mixed = numeric_aggregate_rows([Value.Int(2), Value.Numeric("0.50")].to_vec())
+    assert(compute_numeric_aggregate(0, mixed, false)? is .Numeric("2.50"))
+}
+
+test "bigint averages match numeric_div scale selection" {
+    let single_one = numeric_aggregate_rows([Value.Int(1)].to_vec())
+    assert(compute_numeric_aggregate(0, single_one, true)? is .Numeric("1.00000000000000000000"))
+    let pair = numeric_aggregate_rows([Value.Int(1), Value.Int(2)].to_vec())
+    assert(compute_numeric_aggregate(0, pair, true)? is .Numeric("1.5000000000000000"))
+    let triple = numeric_aggregate_rows([Value.Int(1), Value.Int(2), Value.Int(3)].to_vec())
+    assert(compute_numeric_aggregate(0, triple, true)? is .Numeric("2.0000000000000000"))
+    let equal_digits = numeric_aggregate_rows([Value.Int(1), Value.Int(1), Value.Int(1)].to_vec())
+    assert(compute_numeric_aggregate(0, equal_digits, true)? is .Numeric("1.00000000000000000000"))
+    let zeros = numeric_aggregate_rows([Value.Int(0), Value.Int(0)].to_vec())
+    assert(compute_numeric_aggregate(0, zeros, true)? is .Numeric("0.00000000000000000000"))
+    let negative = numeric_aggregate_rows([Value.Int(-1), Value.Int(-2)].to_vec())
+    assert(compute_numeric_aggregate(0, negative, true)? is .Numeric("-1.5000000000000000"))
+    let large = numeric_aggregate_rows([Value.Int(9223372036854775807)].to_vec())
+    assert(compute_numeric_aggregate(0, large, true)? is .Numeric("9223372036854775807"))
+}
+
+test "numeric averages preserve input scale and round half away from zero" {
+    let scaled = numeric_aggregate_rows([Value.Numeric("1.20"), Value.Numeric("3.40")].to_vec())
+    assert(compute_numeric_aggregate(0, scaled, true)? is .Numeric("2.3000000000000000"))
+    let thirds_up = numeric_aggregate_rows([Value.Numeric("1"), Value.Numeric("0"), Value.Numeric("0")].to_vec())
+    assert(compute_numeric_aggregate(0, thirds_up, true)? is .Numeric("0.33333333333333333333"))
+    let thirds_down = numeric_aggregate_rows([Value.Numeric("1"), Value.Numeric("1"), Value.Numeric("0")].to_vec())
+    assert(compute_numeric_aggregate(0, thirds_down, true)? is .Numeric("0.66666666666666666667"))
+    let tie = numeric_aggregate_rows([
+        Value.Numeric("1.0000000000000000000000005"),
+        Value.Numeric("0.0000000000000000000000000"),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, tie, true)? is .Numeric("0.5000000000000000000000003"))
+    let negative_tie = numeric_aggregate_rows([
+        Value.Numeric("-1.0000000000000000000000005"),
+        Value.Numeric("0.0000000000000000000000000"),
+    ].to_vec())
+    assert(compute_numeric_aggregate(0, negative_tie, true)? is .Numeric("-0.5000000000000000000000003"))
+    let mixed = numeric_aggregate_rows([Value.Int(2), Value.Numeric("0.50")].to_vec())
+    assert(compute_numeric_aggregate(0, mixed, true)? is .Numeric("1.25000000000000000000"))
+    let large = numeric_aggregate_rows([Value.Numeric("100000000000000000000")].to_vec())
+    assert(compute_numeric_aggregate(0, large, true)? is .Numeric("100000000000000000000"))
+}
+
+test "numeric aggregates read the requested column and reject incompatible values" {
+    let rows = Vec.new<Vec<Value>>()
+    rows.push([Value.Int(7), Value.Numeric("1.5"), Value.Bool(true)].to_vec())
+    rows.push([Value.Int(8), Value.Numeric("2.50"), Value.Bool(false)].to_vec())
+    assert(compute_numeric_aggregate(0, rows, false)? is .Numeric("15"))
+    assert(compute_numeric_aggregate(0, rows, true)? is .Numeric("7.5000000000000000"))
+    assert(compute_numeric_aggregate(1, rows, false)? is .Numeric("4.00"))
+    assert(compute_numeric_aggregate(1, rows, true)? is .Numeric("2.0000000000000000"))
+    let bad_sum = try compute_numeric_aggregate(2, rows, false)
+    assert(bad_sum is .Err(.Runtime { code: "42883", .. }))
+    let bad_avg = try compute_numeric_aggregate(2, rows, true)
+    assert(bad_avg is .Err(.Runtime { code: "42883", .. }))
+    let bad_float = try compute_numeric_aggregate(0, numeric_aggregate_rows([Value.Float(1.5)].to_vec()), false)
+    assert(bad_float is .Err(.Runtime { code: "42883", .. }))
+}
+
+test "SQL numeric aggregates preserve precision and result metadata on empty inputs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE na (i int, b bigint, n numeric)", empty_params())?
+    let empty = require_rows(execute_statement(mut db, "SELECT sum(b), avg(b), avg(i), sum(n), avg(n) FROM na", empty_params())?)
+    for i in 0..5 {
+        assert(empty.columns[i].type_oid == 1700)
+        assert(empty.columns[i].type_size == -1)
+        assert(empty.rows[0][i] is .Null)
+    }
+    let _ = execute_statement(mut db, "INSERT INTO na VALUES (1,9223372036854775807,'1.20'), (1,1,'-0.025')", empty_params())?
+    let result = require_rows(execute_statement(mut db, "SELECT sum(b), avg(i), sum(n) FROM na HAVING avg(n) > 0", empty_params())?)
+    assert(result.rows[0][0] is .Numeric("9223372036854775808"))
+    assert(result.rows[0][1] is .Numeric("1.00000000000000000000"))
+    assert(result.rows[0][2] is .Numeric("1.175"))
+}

@@ -32,7 +32,10 @@ fn aggregate_result_oid(name: str, input: u32) -> u32 fails { SqlError } {
         if input == 701 {
             return 701
         }
-        if input == 23 || input == 20 {
+        if input == 20 || input == 1700 {
+            return 1700
+        }
+        if input == 23 {
             return if name == "avg" { 1700 } else { 20 }
         }
         fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" }
@@ -98,6 +101,9 @@ fn reduce_aggregate(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails
             }
         }
         return .Int(count)
+    }
+    if call.result_oid == 1700 && (call.name == "sum" || call.name == "avg") {
+        return compute_numeric_aggregate(column, rows, call.name == "avg")?
     }
     if call.name == "sum" {
         return compute_sum(column, rows)?

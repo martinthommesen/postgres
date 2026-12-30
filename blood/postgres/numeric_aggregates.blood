@@ -1,0 +1,25 @@
+namespace postgres.sql
+
+fn compute_numeric_aggregate(column: u64, rows: [Vec<Value>], average: bool) -> Value fails { SqlError } {
+    let total = "0"
+    let count: u64 = 0
+    for row in rows {
+        match row[column] {
+            .Null => continue,
+            .Int(value) => total = numeric_add_text(total, std.text.show(value), false),
+            .Numeric(text) => total = numeric_add_text(total, text, false),
+            _ => {
+                let function_name = if average { "avg" } else { "sum" }
+                fail .Runtime { code: "42883", message: "function ${function_name} does not accept this column type" }
+            },
+        }
+        count += 1
+    }
+    if count == 0 {
+        return .Null
+    }
+    if average {
+        return .Numeric(numeric_divide_text(total, std.text.show(count))?)
+    }
+    .Numeric(total)
+}

@@ -1601,8 +1601,9 @@ fn numeric_add_text(left: str, right: str, subtract: bool) -> str {
     let (left_negative, left_digits, left_scale) = numeric_parts(left)
     let (right_negative, right_digits, right_scale) = numeric_parts(right)
     let scale = if left_scale > right_scale { left_scale } else { right_scale }
-    let aligned_left = append_numeric_zeros(left_digits, scale - left_scale)
-    let aligned_right = append_numeric_zeros(right_digits, scale - right_scale)
+    // compare_unsigned_digits expects a single zero for a zero magnitude.
+    let aligned_left = if left_digits == "0" { "0" } else { append_numeric_zeros(left_digits, scale - left_scale) }
+    let aligned_right = if right_digits == "0" { "0" } else { append_numeric_zeros(right_digits, scale - right_scale) }
     let effective_right_negative = if subtract { !right_negative } else { right_negative }
     if left_negative == effective_right_negative {
         let sum = add_unsigned_digits(aligned_left, aligned_right)
@@ -1707,6 +1708,9 @@ fn numeric_divide_text(left: str, right: str) -> str fails { SqlError } {
     if mut_scale < 0 {
         mut_scale = 0
     }
+    if mut_scale > 1000 {
+        mut_scale = 1000
+    }
     let out_scale = mut_scale.to_u64()
     let negative = left_negative != right_negative
     if left_digits == "0" {
@@ -1733,24 +1737,7 @@ fn numeric_divide_text(left: str, right: str) -> str fails { SqlError } {
 }
 
 pub fn numeric_average_text(sum: i64, count: u64) -> str fails { SqlError } {
-    if count == 0 {
-        fail .DivisionByZero
-    }
-    let negative = sum < 0
-    let magnitude = if negative {
-        std.i64.checked_neg(sum) catch { _ => fail .NumericOverflow }
-    } else {
-        sum
-    }
-    let dividend = append_numeric_zeros(std.text.show(magnitude), 16)
-    let divisor = std.text.show(count)
-    let (quotient_raw, remainder) = divide_unsigned_digits(dividend, divisor)
-    let quotient = quotient_raw
-    let doubled = add_unsigned_digits(remainder, remainder)
-    if compare_unsigned_digits(doubled, divisor) >= 0 {
-        quotient = add_unsigned_digits(quotient, "1")
-    }
-    format_numeric_result(negative, quotient, 16)
+    numeric_divide_text(std.text.show(sum), std.text.show(count))?
 }
 
 pub fn encode_numeric_typmod(precision: i64, scale: i64) -> i32 {
