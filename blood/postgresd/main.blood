@@ -1,0 +1,145 @@
+namespace postgresd
+
+const DEFAULT_PORT: u16 = 55432
+const MAX_MESSAGE_LENGTH: u64 = 0x3fffffff
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        serve()
+    }
+}
+
+fn serve() -> u8 needs { std.sys.Net, std.sys.Env } {
+    let port = match std.sys.Env.var("BLOOD_PG_PORT") {
+        .Some(text) => std.num.parse_u16(text) ?? DEFAULT_PORT,
+        .None => DEFAULT_PORT,
+    }
+    let address = std.sys.SocketAddr.unspecified(port)
+    let options = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 64
+        v6_only: .None
+    }
+    let listener = std.sys.Net.listen(address, options) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    while port != 0 {
+        let fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let accepted = serve_connection(move fd) catch {
+            std.sys.IoError { .. } => false,
+            postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
+        }
+        if !accepted {
+            continue
+        }
+    }
+    0
+}
+
+fn serve_connection(move fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    defer std.sys.Net.close_quiet(move fd)
+    let started = false
+    while !started {
+        let raw = read_startup_packet(fd)?
+        let packet = postgres.protocol.decode_startup_packet(raw)?
+        if packet is .SslRequest {
+            std.sys.Net.send(fd, [78])?
+            continue
+        }
+        if packet is .GssRequest {
+            std.sys.Net.send(fd, [78])?
+            continue
+        }
+        if packet is .Cancel(_) {
+            return true
+        }
+        let startup = match packet {
+            .Startup(value) => value,
+            _ => return false,
+        }
+        let options = Vec.new<str>()
+        for entry in startup.params {
+            let (name, value) = entry
+            if name.starts_with("_pq_.") {
+                options.push(name.clone())
+            }
+        }
+        let frames = postgres.protocol.startup_responses(startup.version, options, 4242, 0x12345678)?
+        send_frames(fd, frames)?
+        started = true
+    }
+
+    loop {
+        let tag = read_tag(fd) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        let tag_byte = match tag {
+            .Some(value) => value,
+            .None => return true,
+        }
+        let length_bytes = read_exact(fd, 4)?
+        let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+        if declared < 4 || declared > MAX_MESSAGE_LENGTH {
+            fail postgres.protocol.ProtocolError.InvalidLength
+        }
+        let payload = read_exact(fd, declared - 4)?
+        let frame = postgres.protocol.Frame { tag: tag_byte, payload }
+        let message = postgres.protocol.decode_frontend(move frame)?
+        if message is .Terminate {
+            return true
+        }
+        if message is .Query(sql) {
+            let frames = postgres.protocol.simple_query_responses(sql)?
+            send_frames(fd, frames)?
+            continue
+        }
+        let error = postgres.protocol.error_response("0A000", "extended query protocol is not implemented", 0)?
+        std.sys.Net.send(fd, error)?
+        let ready = postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?
+        let ready_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, ready)
+        std.sys.Net.send(fd, ready_frame)?
+    }
+}
+
+fn send_frames(fd: std.os.Fd, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    for frame in frames {
+        std.sys.Net.send(fd, frame)?
+    }
+}
+
+fn read_startup_packet(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let length_bytes = read_exact(fd, 4)?
+    let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+    if declared < 8 || declared > postgres.protocol.MAX_STARTUP_PACKET_LENGTH {
+        fail postgres.protocol.ProtocolError.InvalidLength
+    }
+    let body = read_exact(fd, declared - 4)?
+    let raw = std.bytes.Bytes.with_capacity(declared)
+    raw.push_bytes(length_bytes)
+    raw.push_bytes(body)
+    raw.into_vec()
+}
+
+fn read_tag(fd: std.os.Fd) -> Option<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(1)
+    let got = std.sys.Net.recv_upto(fd, mut buffer, 1)?
+    if got == 0 {
+        return .None
+    }
+    .Some(buffer.byte(0))
+}
+
+fn read_exact(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let buffer = std.bytes.Bytes.with_capacity(count)
+    while buffer.len() < count {
+        let got = std.sys.Net.recv_upto(fd, mut buffer, count - buffer.len())?
+        if got == 0 {
+            fail postgres.protocol.ProtocolError.Truncated
+        }
+    }
+    buffer.into_vec()
+}
