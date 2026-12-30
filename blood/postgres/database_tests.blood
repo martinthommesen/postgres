@@ -2364,6 +2364,36 @@ test "date_trunc truncates timestamps and dates" {
     assert(value_text(filtered.rows[0][0]) == .Some("1"))
 }
 
+test "ALTER TABLE ADD CONSTRAINT and DROP CONSTRAINT" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE conp (id int PRIMARY KEY, code text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE conc (id int PRIMARY KEY, pcode text, qty int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO conp VALUES (1,'a',5),(2,'b',10)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO conc VALUES (10,'a',1),(11,'b',2)", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE conp ADD CONSTRAINT conp_code_key UNIQUE (code)", empty_params())?
+    let duplicate = try execute_statement(mut db, "INSERT INTO conp VALUES (3,'a',15)", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE conp ADD CONSTRAINT conp_n_check CHECK (n > 0)", empty_params())?
+    let bad_check = try execute_statement(mut db, "INSERT INTO conp VALUES (4,'d',-1)", empty_params())
+    assert(bad_check is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE conc ADD CONSTRAINT conc_pcode_fkey FOREIGN KEY (pcode) REFERENCES conp (code) ON DELETE CASCADE", empty_params())?
+    let bad_fk = try execute_statement(mut db, "INSERT INTO conc VALUES (12,'z',3)", empty_params())
+    assert(bad_fk is .Err(.Runtime { code: "23503", .. }))
+    let _ = execute_statement(mut db, "DELETE FROM conp WHERE id = 1", empty_params())?
+    let children = require_rows(execute_statement(mut db, "SELECT id FROM conc ORDER BY id", empty_params())?)
+    assert(children.rows.len() == 1)
+    assert(value_text(children.rows[0][0]) == .Some("11"))
+    let _ = execute_statement(mut db, "ALTER TABLE conp DROP CONSTRAINT conp_n_check", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO conp VALUES (3,'c',-1)", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE conc DROP CONSTRAINT conc_pcode_fkey", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE conp DROP CONSTRAINT conp_code_key", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO conp VALUES (4,'c',20)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, code, n FROM conp ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    let missing = try execute_statement(mut db, "ALTER TABLE conp DROP CONSTRAINT missing", empty_params())
+    assert(missing is .Err(.Runtime { code: "42704", .. }))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

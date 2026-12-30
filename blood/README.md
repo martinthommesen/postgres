@@ -85,6 +85,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   operations),
   `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE`
   `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` defaults/nullability,
+  `ADD`/`DROP CONSTRAINT` for unique/primary/foreign-key/check constraints,
   `RENAME COLUMN`, and `RENAME TO`,
   `RETURNING *`/column projections and row expressions with aliases on
   INSERT/UPDATE/DELETE,
@@ -145,7 +146,7 @@ and multi-column check expressions, self joins and joins combined with
 grouping, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `ON CONFLICT` conflict `WHERE`/
 `ON CONSTRAINT`/exclusion constraints,
-`CREATE TABLE AS` constraints/options, `ALTER TABLE` type/constraint actions,
+`CREATE TABLE AS` constraints/options, `ALTER TABLE` column type actions,
 mixed
 explicit-JOIN and comma join trees, broader set-returning functions,
 remaining JSONPath methods and advanced regex features,

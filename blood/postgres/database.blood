@@ -536,6 +536,354 @@ fn execute_drop_publication(mut db: Database, tokens: [Token]) -> StatementResul
     }
 }
 
+fn alter_add_constraint_has_unique(db: view Database, parent_index: u64, ref_columns: [u64]) -> bool {
+    if ref_columns.len() == 1 {
+        if find_index_for_column(db.tables[parent_index], ref_columns[0]) is .Some(_) {
+            return true
+        }
+    }
+    for u in 0..db.tables[parent_index].composite_uniques.len() {
+        if composite_columns_equal(db.tables[parent_index].composite_uniques[u].columns, ref_columns) {
+            return true
+        }
+    }
+    false
+}
+
+fn execute_alter_add_constraint(mut db: Database, table_name: str, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let cursor = at + 1
+    let has_name = false
+    let constraint_name = ""
+    if tokens[cursor].kind == .Ident("constraint") {
+        has_name = true
+        cursor += 1
+        let (name, after_name) = read_name(tokens, cursor)?
+        constraint_name = name
+        cursor = after_name
+    }
+    let found_table = find_table(db.tables, table_name)
+    let table_index = match found_table {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let kind = match tokens[cursor].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "expected constraint type", position: tokens[cursor].start },
+    }
+    if kind == "unique" || kind == "primary" {
+        let primary = kind == "primary"
+        if primary {
+            if tokens[cursor + 1].kind != .Ident("key") {
+                fail .Syntax { message: "expected KEY", position: tokens[cursor + 1].start }
+            }
+            cursor += 2
+        } else {
+            cursor += 1
+        }
+        if tokens[cursor].kind != .Symbol(40) {
+            fail .Syntax { message: "expected constraint column list", position: tokens[cursor].start }
+        }
+        cursor += 1
+        let names = Vec.new<str>()
+        loop {
+            let (name, after) = read_name(tokens, cursor)?
+            names.push(name)
+            cursor = after
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[cursor].start }
+        }
+        finish_statement(tokens, cursor)?
+        let resolved = Vec.new<u64>()
+        for i in 0..names.len() {
+            let found_column = find_column(db.tables[table_index].columns, names[i])
+            let column_index = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${names[i]}\" named in key does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            resolved.push(column_index)
+        }
+        let name_out = ""
+        if has_name {
+            name_out.push(constraint_name)
+        } else {
+            name_out.push(table_name)
+            for i in 0..names.len() {
+                name_out.push("_")
+                name_out.push(names[i])
+            }
+            if primary {
+                name_out.push("_pkey")
+            } else {
+                name_out.push("_key")
+            }
+        }
+        for i in 0..db.tables[table_index].composite_uniques.len() {
+            if db.tables[table_index].composite_uniques[i].name == name_out {
+                let message = "constraint \"${name_out}\" for relation \"${table_name}\" already exists"
+                fail .Runtime { code: "42710", message }
+            }
+        }
+        for i in 0..db.tables[table_index].foreign_keys.len() {
+            if db.tables[table_index].foreign_keys[i].name == name_out {
+                let message = "constraint \"${name_out}\" for relation \"${table_name}\" already exists"
+                fail .Runtime { code: "42710", message }
+            }
+        }
+        let seen = Vec.new<Vec<Value>>()
+        let row_count = db.tables[table_index].rows.len()
+        for row_index in 0..row_count {
+            let row = db.tables[table_index].rows[row_index]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            let key = Vec.with_capacity<Value>(resolved.len())
+            let has_null = false
+            for j in 0..resolved.len() {
+                let value = row.values[resolved[j]]
+                if value is .Null {
+                    has_null = true
+                }
+                key.push(clone_value(value))
+            }
+            if primary && has_null {
+                let message = "column \"${names[0]}\" contains null values"
+                fail .Runtime { code: "23502", message }
+            }
+            if !has_null {
+                for s in 0..seen.len() {
+                    let same = for j in 0..resolved.len() {
+                        if compare_order(seen[s][j], key[j], false) != 0 {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if same {
+                        let message = "could not create unique index \"${name_out}\""
+                        fail .Runtime { code: "23505", message }
+                    }
+                }
+                seen.push(key)
+            }
+        }
+        if primary {
+            for j in 0..resolved.len() {
+                db.tables[table_index].columns[resolved[j]].nullable = false
+                db.tables[table_index].columns[resolved[j]].primary_key = true
+            }
+        }
+        db.tables[table_index].composite_uniques.push(CompositeUnique { name: name_out, columns: resolved, primary })
+        return .Command("ALTER TABLE")
+    }
+    if kind == "foreign" {
+        if tokens[cursor + 1].kind != .Ident("key") {
+            fail .Syntax { message: "expected KEY", position: tokens[cursor + 1].start }
+        }
+        cursor += 2
+        if tokens[cursor].kind != .Symbol(40) {
+            fail .Syntax { message: "expected foreign key column list", position: tokens[cursor].start }
+        }
+        cursor += 1
+        let child_names = Vec.new<str>()
+        loop {
+            let (name, after) = read_name(tokens, cursor)?
+            child_names.push(name)
+            cursor = after
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[cursor].start }
+        }
+        if tokens[cursor].kind != .Ident("references") {
+            fail .Syntax { message: "expected REFERENCES", position: tokens[cursor].start }
+        }
+        cursor += 1
+        let (parent_table, after_parent) = read_name(tokens, cursor)?
+        cursor = after_parent
+        if tokens[cursor].kind != .Symbol(40) {
+            fail .Syntax { message: "expected referenced column list", position: tokens[cursor].start }
+        }
+        cursor += 1
+        let parent_names = Vec.new<str>()
+        loop {
+            let (name, after) = read_name(tokens, cursor)?
+            parent_names.push(name)
+            cursor = after
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[cursor].start }
+        }
+        let on_delete: u8 = 0
+        let on_update: u8 = 0
+        while tokens[cursor].kind == .Ident("on") {
+            let parsed_action = parse_fk_action(tokens, cursor)?
+            if parsed_action.0 == 1 {
+                on_delete = parsed_action.1
+            } else {
+                on_update = parsed_action.1
+            }
+            cursor = parsed_action.2
+        }
+        finish_statement(tokens, cursor)?
+        if child_names.len() != parent_names.len() {
+            fail .Runtime { code: "42830", message: "foreign key column count mismatch" }
+        }
+        let child_columns = Vec.new<u64>()
+        for i in 0..child_names.len() {
+            let found_column = find_column(db.tables[table_index].columns, child_names[i])
+            let column_index = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${child_names[i]}\" referenced in foreign key constraint does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            child_columns.push(column_index)
+        }
+        let found_parent = find_table(db.tables, parent_table)
+        let parent_index = match found_parent {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${parent_table}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let ref_columns = Vec.new<u64>()
+        for i in 0..parent_names.len() {
+            let found_column = find_column(db.tables[parent_index].columns, parent_names[i])
+            let parent_column = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${parent_names[i]}\" referenced in foreign key constraint does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            if db.tables[parent_index].columns[parent_column].type_oid != db.tables[table_index].columns[child_columns[i]].type_oid {
+                fail .Runtime { code: "42804", message: "foreign key column type mismatch" }
+            }
+            ref_columns.push(parent_column)
+        }
+        if !alter_add_constraint_has_unique(db, parent_index, ref_columns) {
+            fail .Runtime { code: "42830", message: "there is no unique constraint matching given keys for referenced table" }
+        }
+        let name_out = ""
+        if has_name {
+            name_out.push(constraint_name)
+        } else {
+            name_out.push(table_name)
+            for i in 0..child_names.len() {
+                name_out.push("_")
+                name_out.push(child_names[i])
+            }
+            name_out.push("_fkey")
+        }
+        let child_row_count = db.tables[table_index].rows.len()
+        for row_index in 0..child_row_count {
+            let row = db.tables[table_index].rows[row_index]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            if !composite_complete(row.values, child_columns) {
+                continue
+            }
+            let parent_row_count = db.tables[parent_index].rows.len()
+            let matched_any = for parent_row_index in 0..parent_row_count {
+                let parent_row = db.tables[parent_index].rows[parent_row_index]
+                if !row_visible(db, parent_row, snapshot, xid) {
+                    continue
+                }
+                let matched = for j in 0..ref_columns.len() {
+                    if compare_order(parent_row.values[ref_columns[j]], row.values[child_columns[j]], false) != 0 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched_any {
+                let message = "insert or update on table \"${table_name}\" violates foreign key constraint \"${name_out}\""
+                fail .Runtime { code: "23503", message }
+            }
+        }
+        db.tables[table_index].foreign_keys.push(TableForeignKey { name: name_out, columns: child_columns, ref_table: parent_table, ref_columns, on_delete, on_update })
+        return .Command("ALTER TABLE")
+    }
+    if kind == "check" {
+        if tokens[cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after CHECK", position: tokens[cursor + 1].start }
+        }
+        cursor += 2
+        let (column_name, after_column) = read_name(tokens, cursor)?
+        cursor = after_column
+        let found_column = find_column(db.tables[table_index].columns, column_name)
+        let column_index = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${column_name}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        let (op, after_op) = parse_comparison(tokens, cursor)?
+        cursor = after_op
+        let (raw_value, after_value) = eval_expression(tokens, cursor, params)?
+        cursor = after_value
+        if tokens[cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected closing parenthesis after CHECK", position: tokens[cursor].start }
+        }
+        cursor += 1
+        finish_statement(tokens, cursor)?
+        let column = db.tables[table_index].columns[column_index]
+        let limit_value = apply_numeric_typmod(coerce_value(raw_value, column.type_oid)?, column.typmod)?
+        let row_count = db.tables[table_index].rows.len()
+        for row_index in 0..row_count {
+            let row = db.tables[table_index].rows[row_index]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            if row.values[column_index] is .Null {
+                continue
+            }
+            if !compare_values(row.values[column_index], op, limit_value) {
+                let message = "check constraint \"${table_name}_${column_name}_check\" of relation \"${table_name}\" is violated by some row"
+                fail .Runtime { code: "23514", message }
+            }
+        }
+        db.tables[table_index].columns[column_index].check_op = .Some(op)
+        db.tables[table_index].columns[column_index].check_value = .Some(limit_value)
+        return .Command("ALTER TABLE")
+    }
+    fail .Unsupported { feature: "ALTER TABLE ADD CONSTRAINT", position: tokens[cursor].start }
+}
+
 fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("table") {
@@ -701,6 +1049,88 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
     }
     if action == "drop" {
         at += 1
+        if tokens[at].kind == .Ident("constraint") {
+            at += 1
+            let if_exists = false
+            if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+                if_exists = true
+                at += 2
+            }
+            let (constraint_name, after_name) = read_name(tokens, at)?
+            at = after_name
+            if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+                at += 1
+            }
+            finish_statement(tokens, at)?
+            let found_table = find_table(db.tables, table_name)
+            let table_index = match found_table {
+                .Some(index) => index,
+                .None => {
+                    let message = "relation \"${table_name}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+            let removed = false
+            let unique_count = db.tables[table_index].composite_uniques.len()
+            let i = unique_count
+            while i > 0 {
+                i -= 1
+                if db.tables[table_index].composite_uniques[i].name == constraint_name {
+                    if db.tables[table_index].composite_uniques[i].primary {
+                        for j in 0..db.tables[table_index].composite_uniques[i].columns.len() {
+                            let col = db.tables[table_index].composite_uniques[i].columns[j]
+                            db.tables[table_index].columns[col].primary_key = false
+                        }
+                    }
+                    let _ = std.Vec.try_remove(mut db.tables[table_index].composite_uniques, i)
+                    removed = true
+                }
+            }
+            let fk_count = db.tables[table_index].foreign_keys.len()
+            let i = fk_count
+            while i > 0 {
+                i -= 1
+                if db.tables[table_index].foreign_keys[i].name == constraint_name {
+                    let _ = std.Vec.try_remove(mut db.tables[table_index].foreign_keys, i)
+                    removed = true
+                }
+            }
+            for c in 0..db.tables[table_index].columns.len() {
+                let col_name = db.tables[table_index].columns[c].name.clone()
+                let ref_name = "${table_name}_${col_name}_fkey"
+                if ref_name == constraint_name && db.tables[table_index].columns[c].references is .Some(_) {
+                    db.tables[table_index].columns[c].references = .None
+                    removed = true
+                }
+                let check_name = "${table_name}_${col_name}_check"
+                if check_name == constraint_name && db.tables[table_index].columns[c].check_op is .Some(_) {
+                    db.tables[table_index].columns[c].check_op = .None
+                    db.tables[table_index].columns[c].check_value = .None
+                    removed = true
+                }
+                let unique_name = "${table_name}_${col_name}_key"
+                if unique_name == constraint_name && db.tables[table_index].columns[c].unique {
+                    db.tables[table_index].columns[c].unique = false
+                    let index_count = db.tables[table_index].indexes.len()
+                    let j = index_count
+                    while j > 0 {
+                        j -= 1
+                        if db.tables[table_index].indexes[j].implicit && db.tables[table_index].indexes[j].column == c {
+                            let _ = std.Vec.try_remove(mut db.tables[table_index].indexes, j)
+                        }
+                    }
+                    removed = true
+                }
+            }
+            if !removed {
+                if if_exists {
+                    return .Command("ALTER TABLE")
+                }
+                let message = "constraint \"${constraint_name}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            return .Command("ALTER TABLE")
+        }
         if tokens[at].kind == .Ident("column") {
             at += 1
         }
@@ -828,6 +1258,11 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
     }
     if action != "add" {
         fail .Unsupported { feature: "ALTER TABLE action", position: tokens[at].start }
+    }
+    let add_next = at + 1
+    let adding_constraint = tokens[add_next].kind == .Ident("constraint") || tokens[add_next].kind == .Ident("primary") || tokens[add_next].kind == .Ident("unique") || tokens[add_next].kind == .Ident("foreign") || tokens[add_next].kind == .Ident("check")
+    if adding_constraint {
+        return execute_alter_add_constraint(mut db, table_name, tokens, at, params, xid, snapshot)?
     }
     at += 1
     if tokens[at].kind == .Ident("column") {

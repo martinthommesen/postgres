@@ -1,0 +1,16 @@
+CREATE TABLE diff_conp (id integer PRIMARY KEY, code text, n integer);
+CREATE TABLE diff_conc (id integer PRIMARY KEY, pcode text, qty integer);
+INSERT INTO diff_conp VALUES (1,'a',5),(2,'b',10);
+INSERT INTO diff_conc VALUES (10,'a',1),(11,'b',2);
+ALTER TABLE diff_conp ADD CONSTRAINT diff_conp_code_key UNIQUE (code);
+ALTER TABLE diff_conp ADD CONSTRAINT diff_conp_n_check CHECK (n > 0);
+ALTER TABLE diff_conc ADD CONSTRAINT diff_conc_pcode_fkey FOREIGN KEY (pcode) REFERENCES diff_conp (code) ON DELETE CASCADE;
+ALTER TABLE diff_conp ADD CONSTRAINT diff_conp_n_key UNIQUE (n);
+ALTER TABLE diff_conp DROP CONSTRAINT diff_conp_n_check;
+INSERT INTO diff_conp VALUES (3,'c',-1);
+INSERT INTO diff_conc VALUES (12,'c',3);
+DELETE FROM diff_conp WHERE id = 1;
+SELECT id, code, n FROM diff_conp ORDER BY id;
+SELECT id, pcode, qty FROM diff_conc ORDER BY id;
+ALTER TABLE diff_conc DROP CONSTRAINT diff_conc_pcode_fkey;
+ALTER TABLE diff_conp DROP CONSTRAINT diff_conp_code_key;
