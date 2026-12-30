@@ -1,0 +1,222 @@
+namespace postgres.sql
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Text(str)
+}
+
+pub struct ResultColumn {
+    pub name: str
+    pub value: Value
+}
+
+pub fn eval_select(sql: str) -> Vec<ResultColumn> fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
+        fail .Unsupported { feature: "only SELECT is implemented", position: 0 }
+    }
+    let results = Vec.new<ResultColumn>()
+    let at: u64 = 1
+    loop {
+        if tokens[at].kind == .End {
+            fail .Syntax { message: "SELECT requires an expression", position: tokens[at].start }
+        }
+        let (value, next) = parse_expr(tokens, at)?
+        at = next
+        let name = "?column?"
+        if tokens[at].kind == .Ident("as") {
+            at += 1
+            let alias = read_alias(tokens, at)?
+            name = alias
+            at += 1
+        } else if tokens[at].kind is .Ident(label) {
+            if label == "from" {
+                fail .Unsupported { feature: "FROM", position: tokens[at].start }
+            }
+            if label == "where" || label == "order" || label == "limit" || label == "group" || label == "having" || label == "union" {
+                fail .Unsupported { feature: label.clone(), position: tokens[at].start }
+            }
+            name = label.clone()
+            at += 1
+        } else if tokens[at].kind is .QuotedIdent(label) {
+            name = label.clone()
+            at += 1
+        }
+        results.push(ResultColumn { name, value })
+
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        } else if tokens[at].kind == .Symbol(59) {
+            at += 1
+            if tokens[at].kind != .End {
+                fail .Unsupported { feature: "multiple statements", position: tokens[at].start }
+            }
+            break
+        } else if tokens[at].kind == .End {
+            break
+        } else {
+            fail .Syntax { message: "expected comma or end of statement", position: tokens[at].start }
+        }
+    }
+    results
+}
+
+pub fn value_type_oid(value: view Value) -> u32 {
+    match value {
+        .Null => 25,
+        .Bool(_) => 16,
+        .Int(n) => {
+            if n >= -2147483648 && n <= 2147483647 {
+                23
+            } else {
+                20
+            }
+        },
+        .Text(_) => 25,
+    }
+}
+
+pub fn value_type_size(value: view Value) -> i16 {
+    match value {
+        .Null => -1,
+        .Bool(_) => 1,
+        .Int(n) => {
+            if n >= -2147483648 && n <= 2147483647 {
+                4
+            } else {
+                8
+            }
+        },
+        .Text(_) => -1,
+    }
+}
+
+pub fn value_text(value: view Value) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Bool(flag) => .Some(if flag { "t" } else { "f" }),
+        .Int(n) => .Some(std.text.show(n)),
+        .Text(text) => .Some(text.clone()),
+    }
+}
+
+fn read_alias(tokens: [Token], at: u64) -> str fails { SqlError } {
+    match tokens[at].kind {
+        .Ident(name) => name.clone(),
+        .QuotedIdent(name) => name.clone(),
+        _ => fail .Syntax { message: "expected alias", position: tokens[at].start },
+    }
+}
+
+fn parse_expr(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+    let (left, next) = parse_term(tokens, at)?
+    let cursor = next
+    let value = left
+    loop {
+        if tokens[cursor].kind != .Symbol(43) && tokens[cursor].kind != .Symbol(45) {
+            break
+        }
+        let op = match tokens[cursor].kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let (right, after) = parse_term(tokens, cursor + 1)?
+        value = arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn parse_term(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+    let (left, next) = parse_unary(tokens, at)?
+    let cursor = next
+    let value = left
+    loop {
+        if tokens[cursor].kind != .Symbol(42) && tokens[cursor].kind != .Symbol(47) && tokens[cursor].kind != .Symbol(37) {
+            break
+        }
+        let op = match tokens[cursor].kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let (right, after) = parse_unary(tokens, cursor + 1)?
+        value = arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn parse_unary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+    if tokens[at].kind == .Symbol(45) {
+        let (value, next) = parse_unary(tokens, at + 1)?
+        let n = match value {
+            .Int(v) => v,
+            _ => fail .Unsupported { feature: "unary minus on non-integer", position: tokens[at].start },
+        }
+        let negated = std.i64.checked_neg(n) catch { _ => fail .NumericOverflow }
+        return (.Int(negated), next)
+    }
+    if tokens[at].kind == .Symbol(43) {
+        return parse_unary(tokens, at + 1)?
+    }
+    parse_primary(tokens, at)?
+}
+
+fn parse_primary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .Int(n) => (.Int(n), at + 1),
+        .String(text) => (.Text(text.clone()), at + 1),
+        .Ident(name) => {
+            if name == "null" {
+                (.Null, at + 1)
+            } else if name == "true" {
+                (.Bool(true), at + 1)
+            } else if name == "false" {
+                (.Bool(false), at + 1)
+            } else {
+                fail .Unsupported { feature: "column and function references", position: tokens[at].start }
+            }
+        },
+        .Symbol(40) => {
+            let (value, next) = parse_expr(tokens, at + 1)?
+            if tokens[next].kind != .Symbol(41) {
+                fail .Syntax { message: "expected closing parenthesis", position: tokens[next].start }
+            }
+            (value, next + 1)
+        },
+        _ => fail .Syntax { message: "expected expression", position: tokens[at].start },
+    }
+}
+
+fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+    let (a, b) = match (left, right) {
+        (.Int(a), .Int(b)) => (a, b),
+        _ => fail .Unsupported { feature: "non-integer arithmetic", position: 0 },
+    }
+    if op == 43 {
+        let result = std.i64.checked_add(a, b) catch { _ => fail .NumericOverflow }
+        return .Int(result)
+    }
+    if op == 45 {
+        let result = std.i64.checked_sub(a, b) catch { _ => fail .NumericOverflow }
+        return .Int(result)
+    }
+    if op == 42 {
+        let result = std.i64.checked_mul(a, b) catch { _ => fail .NumericOverflow }
+        return .Int(result)
+    }
+    if b == 0 {
+        fail .DivisionByZero
+    }
+    if op == 47 {
+        let result = std.i64.checked_div(a, b) catch { _ => fail .NumericOverflow }
+        return .Int(result)
+    }
+    if op == 37 {
+        let result = std.i64.checked_rem(a, b) catch { _ => fail .NumericOverflow }
+        return .Int(result)
+    }
+    fail .Syntax { message: "unknown operator", position: 0 }
+}
