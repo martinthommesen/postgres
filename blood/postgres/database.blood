@@ -1273,6 +1273,7 @@ pub struct Condition {
     pub values: Vec<Value>
     pub json_op: u8
     pub json_key: Value
+    pub array_indices: Vec<i64>
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
@@ -3320,8 +3321,16 @@ fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [
     parse_column_condition(tokens, after_name, params, column, columns[column].type_oid)?
 }
 
-fn make_condition(column: u64, op: u8, move value: Value, json_op: u8, move json_key: Value) -> Condition {
-    Condition { column, op, value, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }
+fn clone_i64_list(values: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+fn make_condition(column: u64, op: u8, move value: Value, json_op: u8, move json_key: Value, array_indices: [i64]) -> Condition {
+    Condition { column, op, value, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_indices: clone_i64_list(array_indices) }
 }
 
 fn coerce_predicate_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
@@ -3338,6 +3347,20 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
     let cursor = after_column
     let json_op: u8 = 0
     let json_key: Value = Value.Null
+    let array_indices = Vec.new<i64>()
+    while tokens[cursor].kind == .Symbol(91) {
+        let (index_value, next) = eval_expression(tokens, cursor + 1, params)?
+        if tokens[next].kind != .Symbol(93) {
+            fail .Syntax { message: "expected ] after array subscript", position: tokens[next].start }
+        }
+        let index: i64 = match index_value {
+            .Int(value) => value,
+            .Null => 0,
+            _ => fail .Runtime { code: "42804", message: "array subscript must be integer" },
+        }
+        array_indices.push(index)
+        cursor = next + 1
+    }
     if tokens[cursor].kind == .Symbol(45) && tokens[cursor + 1].kind == .Symbol(62) {
         if tokens[cursor + 2].kind == .Symbol(62) {
             json_op = 2
@@ -3380,16 +3403,25 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         json_key = coerced
         cursor = next
     }
-    let effective_oid: u32 = if json_op == 2 || json_op == 4 { 25 } else { column_oid }
+    let effective_oid: u32 = if json_op == 2 || json_op == 4 {
+        25
+    } else if array_indices.len() > 0 {
+        match element_oid_for_array(column_oid) {
+            .Some(oid) => oid,
+            .None => column_oid,
+        }
+    } else {
+        column_oid
+    }
     if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62) {
         let (value, next) = eval_expression(tokens, cursor + 2, params)?
         let coerced = coerce_predicate_value(value, effective_oid)?
-        return (Condition { column, op: 23, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
+        return (Condition { column, op: 23, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_indices: clone_i64_list(array_indices) }, next)
     }
     if tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(64) {
         let (value, next) = eval_expression(tokens, cursor + 2, params)?
         let coerced = coerce_predicate_value(value, effective_oid)?
-        return (Condition { column, op: 24, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
+        return (Condition { column, op: 24, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_indices: clone_i64_list(array_indices) }, next)
     }
     if tokens[cursor].kind == .Symbol(63) {
         let op: u8 = 20
@@ -3402,7 +3434,7 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
             cursor += 1
         }
         let (key, next) = eval_expression(tokens, cursor, params)?
-        return (Condition { column, op, value: key, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
+        return (Condition { column, op, value: key, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_indices: clone_i64_list(array_indices) }, next)
     }
     if tokens[cursor].kind == .Ident("is") {
         let is_cursor = cursor + 1
@@ -3410,13 +3442,13 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let after_is = if negated { is_cursor + 1 } else { is_cursor }
         if tokens[after_is].kind == .Ident("null") {
             let op: u8 = if negated { 7 } else { 6 }
-            return (make_condition(column, op, Value.Null, json_op, json_key), after_is + 1)
+            return (make_condition(column, op, Value.Null, json_op, json_key, array_indices), after_is + 1)
         }
         if tokens[after_is].kind == .Ident("distinct") && tokens[after_is + 1].kind == .Ident("from") {
             let (value, next) = eval_expression(tokens, after_is + 2, params)?
             let coerced = coerce_predicate_value(value, effective_oid)?
             let op: u8 = if negated { 17 } else { 16 }
-            return (make_condition(column, op, coerced, json_op, json_key), next)
+            return (make_condition(column, op, coerced, json_op, json_key, array_indices), next)
         }
         fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[after_is].start }
     }
@@ -3434,7 +3466,7 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         } else {
             8
         }
-        return (make_condition(column, op, value, json_op, json_key), next)
+        return (make_condition(column, op, value, json_op, json_key, array_indices), next)
     }
     if tokens[cursor].kind == .Ident("between") {
         let (lower, after_lower) = eval_expression(tokens, cursor + 1, params)?
@@ -3445,7 +3477,7 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let coerced_lower = coerce_predicate_value(lower, effective_oid)?
         let coerced_upper = coerce_predicate_value(upper, effective_oid)?
         let op: u8 = if negated { 13 } else { 12 }
-        return (Condition { column, op, value: coerced_lower, second: coerced_upper, values: Vec.new<Value>(), json_op, json_key }, next)
+        return (Condition { column, op, value: coerced_lower, second: coerced_upper, values: Vec.new<Value>(), json_op, json_key, array_indices: clone_i64_list(array_indices) }, next)
     }
     if tokens[cursor].kind == .Ident("in") {
         if tokens[cursor + 1].kind != .Symbol(40) {
@@ -3473,12 +3505,12 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
             fail .Syntax { message: "expected , or ) in IN list", position: tokens[at].start }
         }
         let op: u8 = if negated { 15 } else { 14 }
-        return (Condition { column, op, value: Value.Null, second: Value.Null, values: list, json_op, json_key }, at)
+        return (Condition { column, op, value: Value.Null, second: Value.Null, values: list, json_op, json_key, array_indices: clone_i64_list(array_indices) }, at)
     }
     let (op, after_op) = parse_comparison(tokens, cursor)?
     let (value, next) = eval_expression(tokens, after_op, params)?
     let coerced = coerce_predicate_value(value, effective_oid)?
-    (make_condition(column, op, coerced, json_op, json_key), next)
+    (make_condition(column, op, coerced, json_op, json_key, array_indices), next)
 }
 
 fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
@@ -3511,9 +3543,53 @@ fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
     }
 }
 
+fn array_depth(value: view Value) -> u64 {
+    match value {
+        .Array(elements, _) => {
+            if elements.len() == 0 {
+                return 1
+            }
+            if elements[0] is .Array(_, _) {
+                return 1 + array_depth(elements[0])
+            }
+            1
+        },
+        _ => 0,
+    }
+}
+
+fn array_extract_value(left: view Value, indices: [i64]) -> Value {
+    if indices.len() != array_depth(left) {
+        return Value.Null
+    }
+    let current = clone_value(left)
+    for i in 0..indices.len() {
+        let index = indices[i]
+        if index < 1 {
+            return Value.Null
+        }
+        let position = (index - 1).to_u64()
+        let next_value = match current {
+            .Array(elements, _) => {
+                if position >= elements.len() {
+                    return Value.Null
+                }
+                clone_value(elements[position])
+            },
+            _ => return Value.Null,
+        }
+        current = next_value
+    }
+    current
+}
+
 fn compare_condition(left: view Value, condition: view Condition) -> bool {
     if condition.json_op != 0 {
         let extracted = json_extract_condition_value(left, condition.json_op, condition.json_key)
+        return compare_condition_base(extracted, condition)
+    }
+    if condition.array_indices.len() > 0 {
+        let extracted = array_extract_value(left, condition.array_indices)
         return compare_condition_base(extracted, condition)
     }
     compare_condition_base(left, condition)

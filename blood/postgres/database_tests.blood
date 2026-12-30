@@ -629,6 +629,30 @@ test "multidimensional arrays support literals, constructors, comparisons, and v
     assert(ragged_constructor is .Err(.Runtime { code: "22P02", .. }))
 }
 
+test "array subscripting works in where conditions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE arrs (id int PRIMARY KEY, nums int[], words text[], m int[][])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO arrs VALUES (1, ARRAY[1,2,3], ARRAY['a','b c'], '{{1,2},{3,4}}'), (2, '{}', '{}', '{}'), (3, NULL, NULL, NULL)", empty_params())?
+    let first = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[1] = 1 ORDER BY id", empty_params())?)
+    assert(first.rows.len() == 1)
+    assert(value_text(first.rows[0][0]) == .Some("1"))
+    let word = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE words[2] = 'b c' ORDER BY id", empty_params())?)
+    assert(word.rows.len() == 1)
+    let nested = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE m[1][2] = 2 ORDER BY id", empty_params())?)
+    assert(nested.rows.len() == 1)
+    let partial_subscript = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE m[1] IS NULL ORDER BY id", empty_params())?)
+    assert(partial_subscript.rows.len() == 3)
+    let out_of_range = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[0] IS NULL ORDER BY id", empty_params())?)
+    assert(out_of_range.rows.len() == 3)
+    let beyond = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[3] IS NULL ORDER BY id", empty_params())?)
+    assert(beyond.rows.len() == 2)
+    assert(value_text(beyond.rows[0][0]) == .Some("2"))
+    assert(value_text(beyond.rows[1][0]) == .Some("3"))
+    let params: [Option<Value>] = [Option.Some(Value.Int(2))]
+    let parameterized = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[$1] = 2", params)?)
+    assert(parameterized.rows.len() == 1)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
