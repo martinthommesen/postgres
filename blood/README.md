@@ -57,3 +57,17 @@ BLOOD_PG_PORT=55432 /tmp/postgresd
 psql -h 127.0.0.1 -p 55432 -U postgres -d postgres -X -A -t \
   -c "SELECT 1, 2 + 3 * 4 AS total, 'hello' AS greeting, NULL"
 ```
+
+## Comparative benchmark
+
+`bench/compare.py` runs the same `psql` workloads against the Blood server and
+a temporary C PostgreSQL cluster, then reports wall time and binary sizes:
+
+```sh
+python3 bench/compare.py --blood-bin /tmp/postgresd \
+  --psql /path/to/psql --initdb /path/to/initdb --pg-ctl /path/to/pg_ctl \
+  --c-postgres-bin /path/to/postgres
+```
+
+The harness measures simple selects, table-scan aggregates, and indexed lookups;
+it is a microbenchmark, not yet a full PostgreSQL benchmark suite.
