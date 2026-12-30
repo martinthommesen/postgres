@@ -18,7 +18,7 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
         let _ = pdb.execute("INSERT INTO t VALUES (1, 'alice'), (2, NULL)", Vec.new<Option<postgres.sql.Value>>())?
         let dbs = postgres.sql.DbSession.new()
 
-        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
+        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
         let out_frames = copy_out_responses(mut pdb, mut dbs, out_spec)?
         assert(out_frames.len() == 6)
         assert(copy_decode(out_frames, 0).tag == MSG_COPY_OUT_RESPONSE)
@@ -29,7 +29,7 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
         assert(copy_decode(out_frames, 4).tag == MSG_COMMAND_COMPLETE)
         assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
 
-        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
+        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
         let start = copy_in_start_frame(pdb, in_spec)?
         assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
         let data: [u8] = [51, 9, 99, 97, 114, 111, 108, 10, 52, 9, 92, 78, 10]
@@ -61,5 +61,49 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
             },
         }
         assert(postgres.sql.value_text(count_rows.rows[0][0]) == .Some("4"))
+    }
+}
+
+test "COPY CSV QUOTE and ESCAPE round-trip through protocol frames" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE t_quote (id int PRIMARY KEY, name text)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("INSERT INTO t_quote VALUES (1, 'a''b')", Vec.new<Option<postgres.sql.Value>>())?
+        let dbs = postgres.sql.DbSession.new()
+
+        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t_quote", columns: Vec.new<str>(), format: 1, header: true, delimiter: 44, null_text: "", quote: 39, escape: 92 }
+        let out_frames = copy_out_responses(mut pdb, mut dbs, out_spec)?
+        assert(out_frames.len() == 6)
+        assert(copy_decode(out_frames, 0).tag == MSG_COPY_OUT_RESPONSE)
+        assert(copy_decode(out_frames, 1).tag == MSG_COPY_DATA)
+        assert(std.bytes.eq(copy_decode(out_frames, 1).payload, [105, 100, 44, 110, 97, 109, 101, 10]))
+        assert(copy_decode(out_frames, 2).tag == MSG_COPY_DATA)
+        assert(std.bytes.eq(copy_decode(out_frames, 2).payload, [49, 44, 39, 97, 92, 39, 98, 39, 10]))
+        assert(copy_decode(out_frames, 3).tag == MSG_COPY_DONE)
+        assert(copy_decode(out_frames, 4).tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(copy_decode(out_frames, 4).payload, encode_command_complete("COPY 1")?))
+        assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
+
+        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t_quote", columns: Vec.new<str>(), format: 1, header: true, delimiter: 44, null_text: "", quote: 39, escape: 92 }
+        let start = copy_in_start_frame(pdb, in_spec)?
+        assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
+        let data = std.bytes.of_str("id,name\n2,'c,d'\n3,'e\\'f'\n")
+        let in_frames = copy_in_responses(mut pdb, mut dbs, in_spec, data)?
+        assert(in_frames.len() == 2)
+        let complete = copy_decode(in_frames, 0)
+        assert(complete.tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(complete.payload, [67, 79, 80, 89, 32, 50, 0]))
+
+        let selected = postgres.sql.execute_statement(mut pdb.db, "SELECT id, name FROM t_quote ORDER BY id", Vec.new<Option<postgres.sql.Value>>())?
+        let rows = match selected {
+            .Rows(value) => value,
+            _ => { assert(false); postgres.sql.ResultSet { columns: Vec.new(), rows: Vec.new() } },
+        }
+        assert(rows.rows.len() == 3)
+        assert(postgres.sql.value_text(rows.rows[0][1]) == .Some("a'b"))
+        assert(postgres.sql.value_text(rows.rows[1][1]) == .Some("c,d"))
+        assert(postgres.sql.value_text(rows.rows[2][1]) == .Some("e'f"))
     }
 }

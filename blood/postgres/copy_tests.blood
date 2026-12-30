@@ -9,7 +9,7 @@ test "COPY parser recognizes STDIN and STDOUT forms" {
     assert(out_spec is .Some(CopySpec { direction: 0, table: "t", .. }))
     let out_value = match out_spec {
         .Some(spec) => spec,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 },
     }
     assert(out_value.columns.len() == 2)
     assert(out_value.columns[1] == "b")
@@ -30,7 +30,7 @@ test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
             [Value.Null, Value.Bool(true)].to_vec(),
         ].to_vec()
     }
-    let text_spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
+    let text_spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
     let lines = copy_format_rows(set, text_spec)
     assert(lines.len() == 2)
     assert(lines[0] == "1\ta\\tb\n")
@@ -50,7 +50,7 @@ test "COPY CSV formatting parsing and options" {
     let parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, HEADER true)")?
     let spec = match parsed {
         .Some(value) => value,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 },
     }
     assert(spec.format == 1)
     assert(spec.header)
@@ -93,7 +93,7 @@ test "COPY CSV formatting parsing and options" {
     let custom_parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER ';', NULL 'NULL', HEADER true)")?
     let custom_spec = match custom_parsed {
         .Some(value) => value,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 },
     }
     assert(custom_spec.delimiter == 59)
     assert(custom_spec.null_text == "NULL")
@@ -107,4 +107,196 @@ test "COPY CSV formatting parsing and options" {
     assert(custom_rows[0][1] == .Some("a;b"))
     assert(custom_rows[1][1] is .None)
     assert(custom_rows[2][1] == .Some(""))
+}
+
+test "COPY parser resolves QUOTE and ESCAPE defaults and syntax" {
+    let plain_parsed = parse_copy("COPY t TO STDOUT")?
+    let plain = match plain_parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    assert(plain.quote == 34)
+    assert(plain.escape == 34)
+    let quote_parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''')")?
+    let quote_only = match quote_parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    assert(quote_only.quote == 39)
+    assert(quote_only.escape == 39)
+    let both_parsed = parse_copy("COPY t FROM STDIN WITH (FORMAT 'csv', QUOTE '''', ESCAPE '\\')")?
+    let both = match both_parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    assert(both.direction == 1)
+    assert(both.quote == 39)
+    assert(both.escape == 92)
+    let legacy_parsed = parse_copy("COPY t TO STDOUT CSV QUOTE '''' ESCAPE AS '\\'")?
+    let legacy = match legacy_parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    assert(legacy.format == 1)
+    assert(legacy.quote == 39)
+    assert(legacy.escape == 92)
+}
+
+test "COPY parser rejects invalid QUOTE and ESCAPE options" {
+    let text_quote = try parse_copy("COPY t TO STDOUT WITH (QUOTE '''')")
+    assert(text_quote is .Err(.Runtime { code: "0A000", .. }))
+    let text_escape = try parse_copy("COPY t TO STDOUT WITH (ESCAPE '\\')")
+    assert(text_escape is .Err(.Runtime { code: "0A000", .. }))
+    let multi_quote = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, QUOTE 'ab')")
+    assert(multi_quote is .Err(.Runtime { code: "0A000", .. }))
+    let empty_quote = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, QUOTE '')")
+    assert(empty_quote is .Err(.Runtime { code: "0A000", .. }))
+    let multi_escape = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, ESCAPE 'ab')")
+    assert(multi_escape is .Err(.Runtime { code: "0A000", .. }))
+    let same = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '''', QUOTE '''')")
+    assert(same is .Err(.Runtime { code: "22023", .. }))
+    let null_quote = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, QUOTE '''', NULL 'a''b')")
+    assert(null_quote is .Err(.Runtime { code: "22023", .. }))
+    let null_delim = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, NULL 'a,b')")
+    assert(null_delim is .Err(.Runtime { code: "22023", .. }))
+    let unknown = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, BOGUS 'x')")
+    assert(unknown is .Err(.Syntax { .. }))
+    let unterminated = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv")
+    assert(unterminated is .Err(.Syntax { .. }))
+    let missing_value = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, QUOTE)")
+    assert(missing_value is .Err(.Syntax { .. }))
+    let missing_separator = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv QUOTE '''')")
+    assert(missing_separator is .Err(.Syntax { .. }))
+    let bad_legacy = try parse_copy("COPY t TO STDOUT CSV QUOTE")
+    assert(bad_legacy is .Err(.Syntax { .. }))
+}
+
+test "COPY CSV QUOTE and ESCAPE format and parse round-trip" {
+    let parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, HEADER true, QUOTE '''', ESCAPE '\\')")?
+    let spec = match parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    let set = ResultSet {
+        columns: [
+            ResultColumnInfo { name: "id", type_oid: 23, type_size: 4, type_modifier: -1 },
+            ResultColumnInfo { name: "label", type_oid: 25, type_size: -1, type_modifier: -1 },
+        ].to_vec()
+        rows: [
+            [Value.Int(1), Value.Text("a,b")].to_vec(),
+            [Value.Int(2), Value.Text("a'b")].to_vec(),
+            [Value.Int(3), Value.Text("a\\,b")].to_vec(),
+            [Value.Int(4), Value.Text("")].to_vec(),
+            [Value.Int(5), Value.Null].to_vec(),
+            [Value.Int(6), Value.Text("plain")].to_vec(),
+        ].to_vec()
+    }
+    let lines = copy_format_rows(set, spec)
+    assert(lines.len() == 7)
+    assert(lines[0] == "id,label\n")
+    assert(lines[1] == "1,'a,b'\n")
+    assert(lines[2] == "2,'a\\'b'\n")
+    assert(lines[3] == "3,'a\\\\,b'\n")
+    assert(lines[4] == "4,''\n")
+    assert(lines[5] == "5,\n")
+    assert(lines[6] == "6,plain\n")
+    let data_str = ""
+    for i in 0..lines.len() {
+        data_str.push(lines[i])
+    }
+    let rows = copy_parse_rows(std.bytes.of_str(data_str), 2, spec)?
+    assert(rows.len() == 6)
+    assert(rows[0][1] == .Some("a,b"))
+    assert(rows[1][1] == .Some("a'b"))
+    assert(rows[2][1] == .Some("a\\,b"))
+    assert(rows[3][1] == .Some(""))
+    assert(rows[4][1] is .None)
+    assert(rows[5][1] == .Some("plain"))
+}
+
+test "COPY CSV parser honors custom escapes, quoted newlines, and null rules" {
+    let parsed = parse_copy("COPY t FROM STDIN WITH (FORMAT csv, QUOTE '''', ESCAPE '\\', NULL 'NULL')")?
+    let spec = match parsed {
+        .Some(value) => value,
+        .None => { assert(false); CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 } },
+    }
+    let data = "'a\\'b','c\\\\d',NULL,'NULL'\n'line1\nline2',x,y,z\n"
+    let rows = copy_parse_rows(std.bytes.of_str(data), 4, spec)?
+    assert(rows.len() == 2)
+    assert(rows[0][0] == .Some("a'b"))
+    assert(rows[0][1] == .Some("c\\d"))
+    assert(rows[0][2] is .None)
+    assert(rows[0][3] == .Some("NULL"))
+    assert(rows[1][0] == .Some("line1\nline2"))
+    assert(rows[1][1] == .Some("x"))
+    let malformed = try copy_parse_rows(std.bytes.of_str("'abc"), 1, spec)
+    assert(malformed is .Err(.Runtime { code: "22P04", .. }))
+    let trailing_escape = try copy_parse_rows(std.bytes.of_str("'abc\\"), 1, spec)
+    assert(trailing_escape is .Err(.Runtime { code: "22P04", .. }))
+    let quoted_reopen = copy_parse_rows(std.bytes.of_str("a'b'c,d\n"), 2, spec)?
+    assert(quoted_reopen.len() == 1)
+    assert(quoted_reopen[0][0] == .Some("abc"))
+    assert(quoted_reopen[0][1] == .Some("d"))
+}
+
+test "COPY CSV quotes values equal to NULL and lone backslash-dot" {
+    let spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 1, header: true, delimiter: 44, null_text: "NULL", quote: 34, escape: 34 }
+    let set = ResultSet {
+        columns: [
+            ResultColumnInfo { name: "v", type_oid: 25, type_size: -1, type_modifier: -1 },
+        ].to_vec()
+        rows: [
+            [Value.Text("NULL")].to_vec(),
+            [Value.Null].to_vec(),
+            [Value.Text("\\.")].to_vec(),
+            [Value.Text("x")].to_vec(),
+        ].to_vec()
+    }
+    let lines = copy_format_rows(set, spec)
+    assert(lines.len() == 5)
+    assert(lines[0] == "v\n")
+    assert(lines[1] == "\"NULL\"\n")
+    assert(lines[2] == "NULL\n")
+    assert(lines[3] == "\"\\.\"\n")
+    assert(lines[4] == "x\n")
+}
+
+test "COPY delimiter validation matches PostgreSQL rules" {
+    let empty_csv = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '')")
+    assert(empty_csv is .Err(.Runtime { code: "0A000", .. }))
+    let empty_text = try parse_copy("COPY t TO STDOUT WITH (DELIMITER '')")
+    assert(empty_text is .Err(.Runtime { code: "0A000", .. }))
+    let empty_legacy = try parse_copy("COPY t TO STDOUT CSV DELIMITER ''")
+    assert(empty_legacy is .Err(.Runtime { code: "0A000", .. }))
+    let multi = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 'ab')")
+    assert(multi is .Err(.Runtime { code: "0A000", .. }))
+    let newline_delim = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\n')")
+    assert(newline_delim is .Err(.Runtime { code: "22023", .. }))
+    let cr_delim = try parse_copy("COPY t TO STDOUT WITH (DELIMITER '\r')")
+    assert(cr_delim is .Err(.Runtime { code: "22023", .. }))
+    let unsafe_dot = try parse_copy("COPY t TO STDOUT WITH (DELIMITER '.')")
+    assert(unsafe_dot is .Err(.Runtime { code: "22023", .. }))
+    let unsafe_letter = try parse_copy("COPY t TO STDOUT WITH (DELIMITER 'a')")
+    assert(unsafe_letter is .Err(.Runtime { code: "22023", .. }))
+    let unsafe_digit = try parse_copy("COPY t TO STDOUT WITH (DELIMITER '0')")
+    assert(unsafe_digit is .Err(.Runtime { code: "22023", .. }))
+    let unsafe_backslash = try parse_copy("COPY t TO STDOUT WITH (DELIMITER '\\')")
+    assert(unsafe_backslash is .Err(.Runtime { code: "22023", .. }))
+    let safe_text = parse_copy("COPY t TO STDOUT WITH (DELIMITER ';')")?
+    assert(safe_text is .Some(CopySpec { delimiter: 59, .. }))
+    let safe_csv_dot = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '.')")?
+    assert(safe_csv_dot is .Some(CopySpec { format: 1, delimiter: 46, .. }))
+    let safe_csv_backslash = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\\')")?
+    assert(safe_csv_backslash is .Some(CopySpec { format: 1, delimiter: 92, .. }))
+}
+
+test "COPY NULL specification rejects newline and carriage return" {
+    let csv_newline = try parse_copy("COPY t TO STDOUT WITH (FORMAT csv, NULL 'a\nb')")
+    assert(csv_newline is .Err(.Runtime { code: "22023", .. }))
+    let text_cr = try parse_copy("COPY t TO STDOUT WITH (NULL 'a\rb')")
+    assert(text_cr is .Err(.Runtime { code: "22023", .. }))
+    let legacy_newline = try parse_copy("COPY t FROM STDIN NULL '\n'")
+    assert(legacy_newline is .Err(.Runtime { code: "22023", .. }))
+    let valid = parse_copy("COPY t TO STDOUT WITH (NULL 'NULL')")?
+    assert(valid is .Some(CopySpec { null_text: "NULL", .. }))
 }

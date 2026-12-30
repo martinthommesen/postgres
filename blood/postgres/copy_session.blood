@@ -24,7 +24,7 @@ pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.
         frames.push(encode_frame(MSG_COPY_DATA, std.bytes.of_str(line)))
     }
     frames.push(encode_frame(MSG_COPY_DONE, Vec.new<u8>()))
-    let count = lines.len()
+    let count = set.rows.len()
     frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("COPY ${count}")?))
     frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
     frames

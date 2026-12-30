@@ -6920,6 +6920,8 @@ pub struct CopySpec {
     pub header: bool
     pub delimiter: u8
     pub null_text: str
+    pub quote: u8
+    pub escape: u8
 }
 
 pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
@@ -6990,104 +6992,131 @@ pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
     let format: u8 = 0
     let header = false
     let delimiter: u8 = 9
+    let delimiter_text = "\\t"
     let null_text = "\\N"
     let delimiter_explicit = false
     let null_explicit = false
+    let quote_text = "\""
+    let escape_text = "\""
+    let quote_explicit = false
+    let escape_explicit = false
     loop {
+        if at >= tokens.len() || tokens[at].kind is .End {
+            break
+        }
         if tokens[at].kind == .Ident("with") {
             at += 1
-            if tokens[at].kind == .Symbol(40) {
+            if at < tokens.len() && tokens[at].kind == .Symbol(40) {
                 at += 1
                 loop {
+                    if at >= tokens.len() || tokens[at].kind is .End {
+                        let position = if at < tokens.len() { tokens[at].start } else { sql.len() }
+                        fail .Syntax { message: "unterminated COPY option list", position }
+                    }
                     if tokens[at].kind == .Symbol(41) {
                         at += 1
                         break
-                    }
-                    let option_name = match tokens[at].kind {
-                        .Ident(name) => std.text.ascii_lower_str(name),
-                        _ => "",
-                    }
-                    if option_name == "" {
-                        at += 1
-                        continue
-                    }
-                    at += 1
-                    if option_name == "format" {
-                        let value = match tokens[at].kind {
-                            .Ident(name) => std.text.ascii_lower_str(name),
-                            .String(text) => std.text.ascii_lower_str(text),
-                            _ => "",
-                        }
-                        if value == "csv" {
-                            format = 1
-                        } else if value == "text" {
-                            format = 0
-                        }
-                        at += 1
-                    } else if option_name == "header" {
-                        header = true
-                        let value = match tokens[at].kind {
-                            .Ident(name) => std.text.ascii_lower_str(name),
-                            .String(text) => std.text.ascii_lower_str(text),
-                            _ => "",
-                        }
-                        if value == "false" || value == "off" || value == "0" {
-                            header = false
-                            at += 1
-                        } else if value == "true" || value == "on" || value == "1" {
-                            at += 1
-                        }
-                    } else if option_name == "delimiter" {
-                        if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
-                            let value = match tokens[at].kind {
-                                .String(text) => text.clone(),
-                                .Ident(text) => text.clone(),
-                                _ => "",
-                            }
-                            if value.len() > 0 {
-                                delimiter = value.byte(0)
-                                delimiter_explicit = true
-                            }
-                            at += 1
-                        }
-                    } else if option_name == "null" {
-                        if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
-                            let value = match tokens[at].kind {
-                                .String(text) => text.clone(),
-                                .Ident(text) => text.clone(),
-                                _ => "",
-                            }
-                            null_text = value
-                            null_explicit = true
-                            at += 1
-                        }
-                    } else if option_name == "quote" || option_name == "escape" {
-                        if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
-                            at += 1
-                        }
                     }
                     if tokens[at].kind == .Symbol(44) {
                         at += 1
                         continue
                     }
-                    if tokens[at].kind == .Symbol(41) {
+                    let option_start = tokens[at].start
+                    let option_name = match tokens[at].kind {
+                        .Ident(name) => std.text.ascii_lower_str(name),
+                        _ => {
+                            fail .Syntax { message: "expected COPY option name", position: option_start }
+                        },
+                    }
+                    at += 1
+                    if option_name != "format" && option_name != "header" && option_name != "delimiter" && option_name != "null" && option_name != "quote" && option_name != "escape" {
+                        fail .Syntax { message: "option \"${option_name}\" not recognized", position: option_start }
+                    }
+                    if option_name == "header" {
+                        header = true
+                        if at < tokens.len() {
+                            match tokens[at].kind {
+                                .Ident(name) => {
+                                    let value = std.text.ascii_lower_str(name)
+                                    if value == "false" || value == "off" || value == "0" {
+                                        header = false
+                                        at += 1
+                                    } else if value == "true" || value == "on" || value == "1" {
+                                        header = true
+                                        at += 1
+                                    } else {
+                                        fail .Syntax { message: "header requires a Boolean value", position: tokens[at].start }
+                                    }
+                                },
+                                .String(text) => {
+                                    let value = std.text.ascii_lower_str(text)
+                                    if value == "false" || value == "off" || value == "0" {
+                                        header = false
+                                        at += 1
+                                    } else if value == "true" || value == "on" || value == "1" {
+                                        header = true
+                                        at += 1
+                                    } else {
+                                        fail .Syntax { message: "header requires a Boolean value", position: tokens[at].start }
+                                    }
+                                },
+                                .Symbol(44) | .Symbol(41) | .End => {},
+                                _ => fail .Syntax { message: "header requires a Boolean value", position: tokens[at].start },
+                            }
+                        }
+                    } else {
+                        if at >= tokens.len() || tokens[at].kind is .End || tokens[at].kind is .Symbol(41) || tokens[at].kind is .Symbol(44) {
+                            let position = if at < tokens.len() { tokens[at].start } else { sql.len() }
+                            fail .Syntax { message: "expected value for COPY option", position }
+                        }
+                        let value_start = tokens[at].start
+                        let value = match tokens[at].kind {
+                            .String(text) => text.clone(),
+                            .Ident(name) => name.clone(),
+                            .QuotedIdent(name) => name.clone(),
+                            _ => fail .Syntax { message: "expected value for COPY option", position: value_start },
+                        }
+                        at += 1
+                        if option_name == "format" {
+                            let lowered = std.text.ascii_lower_str(value)
+                            if lowered == "csv" {
+                                format = 1
+                            } else if lowered == "text" {
+                                format = 0
+                            } else {
+                                let message = "COPY format \"${lowered}\" not recognized"
+                                fail .Runtime { code: "22023", message }
+                            }
+                        } else if option_name == "delimiter" {
+                            delimiter_text = value
+                            delimiter_explicit = true
+                        } else if option_name == "null" {
+                            null_text = value
+                            null_explicit = true
+                        } else if option_name == "quote" {
+                            quote_text = value
+                            quote_explicit = true
+                        } else if option_name == "escape" {
+                            escape_text = value
+                            escape_explicit = true
+                        }
+                    }
+                    if at < tokens.len() && tokens[at].kind == .Symbol(44) {
+                        at += 1
+                        continue
+                    }
+                    if at < tokens.len() && tokens[at].kind == .Symbol(41) {
                         at += 1
                         break
                     }
-                }
-            } else {
-                if tokens[at].kind == .Ident("csv") {
-                    format = 1
-                    at += 1
-                } else if tokens[at].kind == .Ident("text") {
-                    format = 0
-                    at += 1
-                }
-                if tokens[at].kind == .Ident("header") {
-                    header = true
-                    at += 1
+                    if at >= tokens.len() || tokens[at].kind is .End {
+                        let position = if at < tokens.len() { tokens[at].start } else { sql.len() }
+                        fail .Syntax { message: "unterminated COPY option list", position }
+                    }
+                    fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
                 }
             }
+            continue
         } else if tokens[at].kind == .Ident("csv") {
             format = 1
             at += 1
@@ -7097,18 +7126,114 @@ pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
         } else if tokens[at].kind == .Ident("header") {
             header = true
             at += 1
+        } else if tokens[at].kind == .Ident("delimiter") || tokens[at].kind == .Ident("null") || tokens[at].kind == .Ident("quote") || tokens[at].kind == .Ident("escape") {
+            let option_name = match tokens[at].kind {
+                .Ident(name) => name.clone(),
+                _ => "",
+            }
+            at += 1
+            if at < tokens.len() && tokens[at].kind == .Ident("as") {
+                at += 1
+            }
+            if at >= tokens.len() || tokens[at].kind is .End {
+                let position = if at < tokens.len() { tokens[at].start } else { sql.len() }
+                fail .Syntax { message: "expected string for COPY option", position }
+            }
+            let value = match tokens[at].kind {
+                .String(text) => text.clone(),
+                _ => fail .Syntax { message: "expected string for COPY option", position: tokens[at].start },
+            }
+            at += 1
+            if option_name == "delimiter" {
+                delimiter_text = value
+                delimiter_explicit = true
+            } else if option_name == "null" {
+                null_text = value
+                null_explicit = true
+            } else if option_name == "quote" {
+                quote_text = value
+                quote_explicit = true
+            } else if option_name == "escape" {
+                escape_text = value
+                escape_explicit = true
+            }
         } else {
             break
         }
     }
     if !delimiter_explicit {
-        delimiter = if format == 1 { 44 } else { 9 }
+        delimiter_text = if format == 1 { "," } else { "\t" }
     }
     if !null_explicit {
         null_text = if format == 1 { "" } else { "\\N" }
     }
+    if delimiter_text.len() != 1 {
+        let message = "COPY delimiter must be a single one-byte character"
+        fail .Runtime { code: "0A000", message }
+    }
+    let delimiter_byte = delimiter_text.byte(0)
+    if delimiter_byte == 10 || delimiter_byte == 13 {
+        let message = "COPY delimiter cannot be newline or carriage return"
+        fail .Runtime { code: "22023", message }
+    }
+    if copy_text_contains_byte(null_text, 10) || copy_text_contains_byte(null_text, 13) {
+        let message = "COPY null representation cannot use newline or carriage return"
+        fail .Runtime { code: "22023", message }
+    }
+    if format != 1 && copy_text_delimiter_is_unsafe(delimiter_byte) {
+        let message = "COPY delimiter cannot be \"${delimiter_text}\""
+        fail .Runtime { code: "22023", message }
+    }
+    delimiter = delimiter_byte
+    if quote_explicit && format != 1 {
+        let message = "COPY QUOTE requires CSV mode"
+        fail .Runtime { code: "0A000", message }
+    }
+    if format == 1 && quote_text.len() != 1 {
+        let message = "COPY quote must be a single one-byte character"
+        fail .Runtime { code: "0A000", message }
+    }
+    let quote: u8 = if quote_text.len() > 0 { quote_text.byte(0) } else { 34 }
+    if format == 1 && delimiter == quote {
+        let message = "COPY delimiter and quote must be different"
+        fail .Runtime { code: "22023", message }
+    }
+    if escape_explicit && format != 1 {
+        let message = "COPY ESCAPE requires CSV mode"
+        fail .Runtime { code: "0A000", message }
+    }
+    if format == 1 && escape_explicit && escape_text.len() != 1 {
+        let message = "COPY escape must be a single one-byte character"
+        fail .Runtime { code: "0A000", message }
+    }
+    let escape: u8 = if escape_explicit {
+        if escape_text.len() > 0 { escape_text.byte(0) } else { quote }
+    } else {
+        quote
+    }
+    if copy_text_contains_byte(null_text, delimiter) {
+        let message = "COPY delimiter character must not appear in the NULL specification"
+        fail .Runtime { code: "22023", message }
+    }
+    if format == 1 && copy_text_contains_byte(null_text, quote) {
+        let message = "CSV quote character must not appear in the NULL specification"
+        fail .Runtime { code: "22023", message }
+    }
     finish_statement(tokens, at)?
-    .Some(CopySpec { direction, table, columns, format, header, delimiter, null_text })
+    .Some(CopySpec { direction, table, columns, format, header, delimiter, null_text, quote, escape })
+}
+
+fn copy_text_delimiter_is_unsafe(byte: u8) -> bool {
+    if byte == 92 || byte == 46 {
+        return true
+    }
+    if byte >= 97 && byte <= 122 {
+        return true
+    }
+    if byte >= 48 && byte <= 57 {
+        return true
+    }
+    false
 }
 
 pub fn copy_resolve_columns(db: view Database, spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
@@ -7160,12 +7285,12 @@ pub fn copy_select_sql(spec: view CopySpec) -> str {
     sql
 }
 
-fn copy_csv_escape(text: str, quote_empty: bool, delimiter: u8) -> str {
-    let needs_quote = (quote_empty && text.len() == 0)
+fn copy_csv_escape(text: str, force_quote: bool, delimiter: u8, quote: u8, escape: u8) -> str {
+    let needs_quote = force_quote
     if !needs_quote {
         for i in 0..text.len() {
             let byte = text.byte(i)
-            if byte == delimiter || byte == 34 || byte == 10 || byte == 13 {
+            if byte == delimiter || byte == quote || byte == 10 || byte == 13 {
                 needs_quote = true
                 break
             }
@@ -7174,31 +7299,35 @@ fn copy_csv_escape(text: str, quote_empty: bool, delimiter: u8) -> str {
     if !needs_quote {
         return text.clone()
     }
-    let out = "\""
-    let chunk: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte(quote)
     for i in 0..text.len() {
-        if text.byte(i) == 34 {
-            out.push(text[chunk..i])
-            out.push("\"\"")
-            chunk = i + 1
+        let byte = text.byte(i)
+        if byte == quote || byte == escape {
+            out.push_byte(escape)
         }
+        out.push_byte(byte)
     }
-    out.push(text[chunk..text.len()])
-    out.push("\"")
-    out
+    out.push_byte(quote)
+    out.into_str() catch {
+        std.Malformed { .. } => text.clone(),
+    }
 }
 
 pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
     let lines = Vec.new<str>()
     let delimiter_text = std.text.from_scalar(spec.delimiter.to_u32())
     if spec.format == 1 {
+        let single_column = set.columns.len() == 1
         if spec.header && set.columns.len() > 0 {
             let line = ""
             for i in 0..set.columns.len() {
                 if i > 0 {
                     line.push(delimiter_text)
                 }
-                line.push(copy_csv_escape(set.columns[i].name, false, spec.delimiter))
+                let name = set.columns[i].name
+                let force_quote = name == spec.null_text || (single_column && name == "\\.")
+                line.push(copy_csv_escape(name, force_quote, spec.delimiter, spec.quote, spec.escape))
             }
             line.push("\n")
             lines.push(line)
@@ -7215,9 +7344,10 @@ pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
                         .Some(value) => value,
                         .None => "",
                     }
-                    line.push(copy_csv_escape(text, spec.null_text.len() == 0, spec.delimiter))
+                    let force_quote = text == spec.null_text || (single_column && text == "\\.")
+                    line.push(copy_csv_escape(text, force_quote, spec.delimiter, spec.quote, spec.escape))
                 } else if spec.null_text.len() > 0 {
-                    line.push(copy_csv_escape(spec.null_text, false, spec.delimiter))
+                    line.push(spec.null_text)
                 }
             }
             line.push("\n")
@@ -7282,7 +7412,7 @@ fn copy_finish_csv_field(field: [u8], was_quoted: bool, null_text: str) -> Optio
     }
 }
 
-fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimiter: u8, null_text: str) -> Vec<Vec<Option<str>>> fails { SqlError } {
+fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimiter: u8, quote: u8, escape: u8, null_text: str) -> Vec<Vec<Option<str>>> fails { SqlError } {
     let rows = Vec.new<Vec<Option<str>>>()
     let at: u64 = 0
     let first_record = true
@@ -7295,19 +7425,17 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimite
         while at < data.len() && !record_done {
             let byte = data[at]
             if in_quotes {
-                if byte == 34 {
-                    if at + 1 < data.len() && data[at + 1] == 34 {
-                        field.push_byte(34)
-                        at += 2
-                    } else {
-                        in_quotes = false
-                        at += 1
-                    }
+                if byte == escape && at + 1 < data.len() && (data[at + 1] == escape || data[at + 1] == quote) {
+                    field.push_byte(data[at + 1])
+                    at += 2
+                } else if byte == quote {
+                    in_quotes = false
+                    at += 1
                 } else {
                     field.push_byte(byte)
                     at += 1
                 }
-            } else if byte == 34 && field.len() == 0 && !was_quoted {
+            } else if byte == quote {
                 in_quotes = true
                 was_quoted = true
                 at += 1
@@ -7332,6 +7460,9 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimite
                 at += 1
             }
         }
+        if in_quotes {
+            fail .Runtime { code: "22P04", message: "unterminated CSV quoted field" }
+        }
         if !record_done {
             if field.len() > 0 || was_quoted || fields.len() > 0 {
                 fields.push(copy_finish_csv_field(field.view_of(), was_quoted, null_text)?)
@@ -7349,6 +7480,15 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimite
     rows
 }
 
+fn copy_text_contains_byte(text: str, byte: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == byte {
+            return true
+        }
+    }
+    false
+}
+
 fn copy_field_equals_text(field: [u8], text: str) -> bool {
     if field.len() != text.len() {
         return false
@@ -7363,7 +7503,7 @@ fn copy_field_equals_text(field: [u8], text: str) -> bool {
 
 pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -> Vec<Vec<Option<str>>> fails { SqlError } {
     if spec.format == 1 {
-        return copy_parse_csv_rows(data, expected_columns, spec.header, spec.delimiter, spec.null_text)?
+        return copy_parse_csv_rows(data, expected_columns, spec.header, spec.delimiter, spec.quote, spec.escape, spec.null_text)?
     }
     let rows = Vec.new<Vec<Option<str>>>()
     let at: u64 = 0
