@@ -515,6 +515,20 @@ test "json and jsonb extraction and key operators in where" {
     assert(value_text(all_keys.rows[1][0]) == .Some("2"))
     let raw_path = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE raw #>> '{x,y}' = '5' ORDER BY id", empty_params())?)
     assert(raw_path.rows.len() == 1)
+    let contains_object = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @> '{\"a\": 1}'::jsonb ORDER BY id", empty_params())?)
+    assert(contains_object.rows.len() == 1)
+    assert(value_text(contains_object.rows[0][0]) == .Some("1"))
+    let contains_nested = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @> '{\"b\": [10]}'::jsonb ORDER BY id", empty_params())?)
+    assert(contains_nested.rows.len() == 1)
+    let contains_array = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @> '[1]'::jsonb ORDER BY id", empty_params())?)
+    assert(contains_array.rows.len() == 1)
+    assert(value_text(contains_array.rows[0][0]) == .Some("3"))
+    let contains_scalar = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @> '\"a\"'::jsonb ORDER BY id", empty_params())?)
+    assert(contains_scalar.rows.len() == 1)
+    assert(value_text(contains_scalar.rows[0][0]) == .Some("3"))
+    let contained_by = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc <@ '{\"a\": 2, \"b\": [30], \"s\": \"hello\", \"extra\": true}'::jsonb ORDER BY id", empty_params())?)
+    assert(contained_by.rows.len() == 1)
+    assert(value_text(contained_by.rows[0][0]) == .Some("2"))
 }
 
 test "select distinct and all across simple, join, aggregate, and grouped queries" {

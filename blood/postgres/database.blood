@@ -3335,6 +3335,17 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         json_key = key
         cursor = next
     }
+    let effective_oid: u32 = if json_op == 2 || json_op == 4 { 25 } else { column_oid }
+    if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62) {
+        let (value, next) = eval_expression(tokens, cursor + 2, params)?
+        let coerced = coerce_predicate_value(value, effective_oid)?
+        return (Condition { column, op: 23, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
+    }
+    if tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(64) {
+        let (value, next) = eval_expression(tokens, cursor + 2, params)?
+        let coerced = coerce_predicate_value(value, effective_oid)?
+        return (Condition { column, op: 24, value: coerced, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
+    }
     if tokens[cursor].kind == .Symbol(63) {
         let op: u8 = 20
         cursor += 1
@@ -3348,7 +3359,6 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let (key, next) = eval_expression(tokens, cursor, params)?
         return (Condition { column, op, value: key, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
     }
-    let effective_oid: u32 = if json_op == 2 || json_op == 4 { 25 } else { column_oid }
     if tokens[cursor].kind == .Ident("is") {
         let is_cursor = cursor + 1
         let negated = tokens[is_cursor].kind == .Ident("not")
@@ -3494,6 +3504,22 @@ fn json_key_list(value: view Value) -> Option<Vec<str>> {
 }
 
 fn compare_condition_base(left: view Value, condition: view Condition) -> bool {
+    if condition.op == 23 || condition.op == 24 {
+        let left_text = match left {
+            .Json(value) => value,
+            .Jsonb(value) => value,
+            _ => return false,
+        }
+        let right_text = match condition.value {
+            .Json(value) => value,
+            .Jsonb(value) => value,
+            _ => return false,
+        }
+        if condition.op == 23 {
+            return jsonb_contains_text(left_text, right_text)
+        }
+        return jsonb_contains_text(right_text, left_text)
+    }
     if condition.op == 20 {
         let key = match condition.value {
             .Text(text) => text,

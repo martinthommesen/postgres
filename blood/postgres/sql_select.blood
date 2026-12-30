@@ -2100,6 +2100,173 @@ pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Val
     }
 }
 
+fn jsonb_scalar_equal(left_text: str, left_start: u64, left_end: u64, right_text: str, right_start: u64, right_end: u64) -> bool {
+    if left_end <= left_start || right_end <= right_start {
+        return false
+    }
+    let lb = left_text.byte(left_start)
+    let rb = right_text.byte(right_start)
+    if lb == 123 || lb == 91 || rb == 123 || rb == 91 {
+        return false
+    }
+    if lb == 34 && rb == 34 {
+        let left_parsed = match jsonb_parse_string_raw(left_text, left_start + 1) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let right_parsed = match jsonb_parse_string_raw(right_text, right_start + 1) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let (left_string, left_after) = left_parsed
+        let (right_string, right_after) = right_parsed
+        if left_after > left_end || right_after > right_end {
+            return false
+        }
+        return left_string == right_string
+    }
+    let left_is_number = lb == 45 || (lb >= 48 && lb <= 57)
+    let right_is_number = rb == 45 || (rb >= 48 && rb <= 57)
+    if left_is_number && right_is_number {
+        let left_token = ""
+        left_token.push(left_text[left_start..left_end])
+        let right_token = ""
+        right_token.push(right_text[right_start..right_end])
+        return compare_numeric_text(left_token, right_token) == 0
+    }
+    let left_literal = ""
+    left_literal.push(left_text[left_start..left_end])
+    let right_literal = ""
+    right_literal.push(right_text[right_start..right_end])
+    left_literal == right_literal
+}
+
+fn jsonb_contains_range(left_text: str, left_start: u64, left_end: u64, right_text: str, right_start: u64, right_end: u64) -> bool {
+    let left_trim = json_trim_range(left_text, left_start, left_end)
+    let right_trim = json_trim_range(right_text, right_start, right_end)
+    if left_trim.1 <= left_trim.0 || right_trim.1 <= right_trim.0 {
+        return false
+    }
+    let lb = left_text.byte(left_trim.0)
+    let rb = right_text.byte(right_trim.0)
+    if lb == 123 && rb == 123 {
+        let start = json_skip_ws(right_text, right_trim.0 + 1)
+        if start < right_trim.1 && right_text.byte(start) == 125 {
+            return true
+        }
+        let cursor = start
+        loop {
+            if cursor >= right_trim.1 || right_text.byte(cursor) != 34 {
+                return false
+            }
+            let key_parsed = match jsonb_parse_string_raw(right_text, cursor + 1) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            let (key, after_key) = key_parsed
+            let colon = json_skip_ws(right_text, after_key)
+            if colon >= right_trim.1 || right_text.byte(colon) != 58 {
+                return false
+            }
+            let value_start = json_skip_ws(right_text, colon + 1)
+            let value_end = match json_parse_value(right_text, value_start, 0) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if value_end > right_trim.1 {
+                return false
+            }
+            let left_value = match json_object_member_range(left_text, left_trim.0, left_trim.1, key) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if !jsonb_contains_range(left_text, left_value.0, left_value.1, right_text, value_start, value_end) {
+                return false
+            }
+            let after_value = json_skip_ws(right_text, value_end)
+            if after_value >= right_trim.1 {
+                return false
+            }
+            let byte = right_text.byte(after_value)
+            if byte == 44 {
+                cursor = json_skip_ws(right_text, after_value + 1)
+                continue
+            }
+            if byte == 125 {
+                return true
+            }
+            return false
+        }
+    }
+    if lb == 91 {
+        if rb == 91 {
+            let start = json_skip_ws(right_text, right_trim.0 + 1)
+            if start < right_trim.1 && right_text.byte(start) == 93 {
+                return true
+            }
+            let cursor = start
+            loop {
+                let value_start = json_skip_ws(right_text, cursor)
+                let value_end = match json_parse_value(right_text, value_start, 0) {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                if value_end > right_trim.1 {
+                    return false
+                }
+                let found = false
+                let left_index: u64 = 0
+                loop {
+                    let left_element = match json_array_element_range(left_text, left_trim.0, left_trim.1, left_index) {
+                        .Some(value) => value,
+                        .None => break,
+                    }
+                    if jsonb_contains_range(left_text, left_element.0, left_element.1, right_text, value_start, value_end) {
+                        found = true
+                        break
+                    }
+                    left_index += 1
+                }
+                if !found {
+                    return false
+                }
+                let after_value = json_skip_ws(right_text, value_end)
+                if after_value >= right_trim.1 {
+                    return false
+                }
+                let byte = right_text.byte(after_value)
+                if byte == 44 {
+                    cursor = json_skip_ws(right_text, after_value + 1)
+                    continue
+                }
+                if byte == 93 {
+                    return true
+                }
+                return false
+            }
+        }
+        let left_index: u64 = 0
+        loop {
+            let left_element = match json_array_element_range(left_text, left_trim.0, left_trim.1, left_index) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if jsonb_contains_range(left_text, left_element.0, left_element.1, right_text, right_trim.0, right_trim.1) {
+                return true
+            }
+            left_index += 1
+        }
+    }
+    if rb == 123 || rb == 91 {
+        return false
+    }
+    jsonb_scalar_equal(left_text, left_trim.0, left_trim.1, right_text, right_trim.0, right_trim.1)
+}
+
+pub fn jsonb_contains_text(left: str, right: str) -> bool {
+    jsonb_contains_range(left, 0, left.len(), right, 0, right.len())
+}
+
 pub fn json_has_key(left: view Value, key: str) -> bool {
     let text = match left {
         .Json(value) => value,
