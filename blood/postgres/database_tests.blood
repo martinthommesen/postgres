@@ -2640,6 +2640,33 @@ test "format and concat_ws string functions" {
     assert(value_text(filtered.rows[0][0]) == .Some("1"))
 }
 
+test "ALTER TABLE ALTER COLUMN TYPE converts existing values" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE act (id int PRIMARY KEY, n int, s text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO act VALUES (1,10,'20'),(2,30,'40')", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE act ALTER COLUMN n TYPE bigint", empty_params())?
+    let bigint_rows = require_rows(execute_statement(mut db, "SELECT id, n FROM act ORDER BY id", empty_params())?)
+    assert(value_text(bigint_rows.rows[0][1]) == .Some("10"))
+    assert(bigint_rows.columns[1].type_oid == 20)
+    let _ = execute_statement(mut db, "ALTER TABLE act ALTER COLUMN n TYPE double precision", empty_params())?
+    let float_rows = require_rows(execute_statement(mut db, "SELECT id, n FROM act ORDER BY id", empty_params())?)
+    assert(value_text(float_rows.rows[1][1]) == .Some("30"))
+    assert(float_rows.columns[1].type_oid == 701)
+    let _ = execute_statement(mut db, "ALTER TABLE act ALTER COLUMN n TYPE text", empty_params())?
+    let text_rows = require_rows(execute_statement(mut db, "SELECT id, n FROM act ORDER BY id", empty_params())?)
+    assert(value_text(text_rows.rows[0][1]) == .Some("10"))
+    assert(text_rows.columns[1].type_oid == 25)
+    let _ = execute_statement(mut db, "ALTER TABLE act ALTER COLUMN s TYPE integer USING s::integer", empty_params())?
+    let int_rows = require_rows(execute_statement(mut db, "SELECT id, s FROM act ORDER BY id", empty_params())?)
+    assert(value_text(int_rows.rows[1][1]) == .Some("40"))
+    assert(int_rows.columns[1].type_oid == 23)
+    let _ = execute_statement(mut db, "ALTER TABLE act ALTER COLUMN n TYPE numeric(6,2) USING n::numeric(6,2)", empty_params())?
+    let numeric_rows = require_rows(execute_statement(mut db, "SELECT id, n FROM act ORDER BY id", empty_params())?)
+    assert(value_text(numeric_rows.rows[0][1]) == .Some("10.00"))
+    let lookup = require_rows(execute_statement(mut db, "SELECT id FROM act WHERE s = 40 ORDER BY id", empty_params())?)
+    assert(lookup.rows.len() == 1)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

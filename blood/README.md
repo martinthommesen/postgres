@@ -90,7 +90,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   column lists, defaults, filters, ordering, limits, derived tables, and set
   operations),
   `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE`
-  `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` defaults/nullability,
+  `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN` defaults/nullability/type
+  changes with optional `USING`,
   `ADD`/`DROP CONSTRAINT` for unique/primary/foreign-key/check constraints,
   `RENAME COLUMN`, and `RENAME TO`,
   `RETURNING *`/column projections and row expressions with aliases on
@@ -154,7 +155,7 @@ and multi-column check expressions, self joins and joins combined with
 grouping, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `ON CONFLICT` conflict `WHERE`/
 `ON CONSTRAINT`/exclusion constraints,
-`CREATE TABLE AS` constraints/options, `ALTER TABLE` column type actions,
+`CREATE TABLE AS` constraints/options, other `ALTER TABLE` actions,
 mixed
 explicit-JOIN and comma join trees, broader set-returning functions,
 remaining JSONPath methods and advanced regex features,

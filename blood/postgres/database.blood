@@ -919,6 +919,83 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
                 fail .Runtime { code: "42703", message }
             },
         }
+        if tokens[at].kind == .Ident("type") {
+            at += 1
+            let (raw_type_name, after_type) = read_name(tokens, at)?
+            at = after_type
+            let type_name = raw_type_name
+            if type_name == "double" && tokens[at].kind == .Ident("precision") {
+                type_name = "double precision"
+                at += 1
+            }
+            let new_oid = type_oid_for(type_name, tokens[at - 1].start)?
+            let new_typmod: i32 = -1
+            if (type_name == "numeric" || type_name == "decimal") && tokens[at].kind == .Symbol(40) {
+                let parsed_typmod = parse_numeric_typmod(tokens, at)?
+                new_typmod = parsed_typmod.0
+                at = parsed_typmod.1
+            }
+            let new_type_size: i16 = if new_oid == 16 { 1 } else if new_oid == 1186 { 16 } else if new_oid == 20 || new_oid == 701 || new_oid == 1114 || new_oid == 1083 { 8 } else if new_oid == 23 || new_oid == 1082 { 4 } else { -1 }
+            let has_using = tokens[at].kind == .Ident("using")
+            let using_start: u64 = 0
+            let using_end: u64 = 0
+            if has_using {
+                using_start = at + 1
+                using_end = find_predicate_end(tokens, using_start)
+                at = using_end
+            }
+            finish_statement(tokens, at)?
+            let source_columns = Vec.new<ColumnDef>()
+            for column in db.tables[table_index].columns {
+                source_columns.push(clone_column_def(column))
+            }
+            let alter_source = JoinSourceData {
+                table: table_name.clone()
+                alias: ""
+                columns: source_columns
+                rows: Vec.new<Vec<Value>>()
+                extra_table: ""
+                extra_alias: ""
+                extra_columns: empty_extra_columns()
+            }
+            let row_count = db.tables[table_index].rows.len()
+            for row_index in 0..row_count {
+                let old_values = clone_row_values(db.tables[table_index].rows[row_index].values)
+                let raw_value = if has_using {
+                    let evaluated = eval_correlated_expr(tokens, using_start, params, alter_source, old_values)?
+                    if evaluated.1 != using_end {
+                        fail .Unsupported { feature: "ALTER COLUMN USING expression", position: tokens[evaluated.1].start }
+                    }
+                    evaluated.0
+                } else {
+                    clone_value(old_values[column_index])
+                }
+                let converted = apply_numeric_typmod(coerce_value(raw_value, new_oid)?, new_typmod)?
+                db.tables[table_index].rows[row_index].values[column_index] = converted
+            }
+            if db.tables[table_index].columns[column_index].default_value is .Some(default_value) {
+                let converted = apply_numeric_typmod(coerce_value(clone_value(default_value), new_oid)?, new_typmod)?
+                db.tables[table_index].columns[column_index].default_value = .Some(converted)
+            }
+            if db.tables[table_index].columns[column_index].check_value is .Some(check_value) {
+                let converted = apply_numeric_typmod(coerce_value(clone_value(check_value), new_oid)?, new_typmod)?
+                db.tables[table_index].columns[column_index].check_value = .Some(converted)
+            }
+            db.tables[table_index].columns[column_index].type_oid = new_oid
+            db.tables[table_index].columns[column_index].type_size = new_type_size
+            db.tables[table_index].columns[column_index].typmod = new_typmod
+            let index_count = db.tables[table_index].indexes.len()
+            for idx in 0..index_count {
+                if db.tables[table_index].indexes[idx].column == column_index {
+                    db.tables[table_index].indexes[idx].entries = Vec.new<IndexEntry>()
+                    for row_index in 0..row_count {
+                        let key = clone_value(db.tables[table_index].rows[row_index].values[column_index])
+                        db.tables[table_index].indexes[idx].insert(move key, row_index)
+                    }
+                }
+            }
+            return .Command("ALTER TABLE")
+        }
         if tokens[at].kind == .Ident("set") {
             at += 1
             if tokens[at].kind == .Ident("default") {
@@ -7510,6 +7587,12 @@ fn eval_correlated_primary(tokens: [Token], at: u64, params: [Option<Value>], so
         let type_name = raw_name
         let next_pos = after_type
         let mut_type_oid = type_oid_for(type_name, tokens[type_token].start)?
+        let mut_typmod: i32 = -1
+        if (type_name == "numeric" || type_name == "decimal") && tokens[next_pos].kind == .Symbol(40) {
+            let parsed_typmod = parse_numeric_typmod(tokens, next_pos)?
+            mut_typmod = parsed_typmod.0
+            next_pos = parsed_typmod.1
+        }
         if tokens[next_pos].kind == .Symbol(91) && tokens[next_pos + 1].kind == .Symbol(93) {
             mut_type_oid = match array_oid_for_element(mut_type_oid) {
                 .Some(oid) => oid,
@@ -7520,7 +7603,11 @@ fn eval_correlated_primary(tokens: [Token], at: u64, params: [Option<Value>], so
                 next_pos += 2
             }
         }
-        current = coerce_value(current, mut_type_oid)?
+        let mut_coerced = coerce_value(current, mut_type_oid)?
+        if mut_typmod != -1 {
+            mut_coerced = apply_numeric_typmod(mut_coerced, mut_typmod)?
+        }
+        current = mut_coerced
         position = next_pos
     }
     (current, position)

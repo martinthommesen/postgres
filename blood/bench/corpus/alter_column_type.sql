@@ -1,0 +1,13 @@
+CREATE TABLE diff_act (id integer PRIMARY KEY, n integer, s text);
+INSERT INTO diff_act VALUES (1,10,'20'),(2,30,'40');
+ALTER TABLE diff_act ALTER COLUMN n TYPE bigint;
+SELECT id, n FROM diff_act ORDER BY id;
+ALTER TABLE diff_act ALTER COLUMN n TYPE double precision;
+SELECT id, n FROM diff_act ORDER BY id;
+ALTER TABLE diff_act ALTER COLUMN n TYPE text;
+SELECT id, n FROM diff_act ORDER BY id;
+ALTER TABLE diff_act ALTER COLUMN s TYPE integer USING s::integer;
+SELECT id, s FROM diff_act ORDER BY id;
+ALTER TABLE diff_act ALTER COLUMN n TYPE numeric(6,2) USING n::numeric(6,2);
+SELECT id, n FROM diff_act ORDER BY id;
+SELECT id FROM diff_act WHERE s = 40 ORDER BY id;
