@@ -3357,6 +3357,25 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let (key, next) = eval_expression(tokens, cursor, params)?
         json_key = key
         cursor = next
+    } else if tokens[cursor].kind == .Symbol(35) && tokens[cursor + 1].kind == .Symbol(45) {
+        json_op = 7
+        cursor += 2
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        json_key = key
+        cursor = next
+    } else if tokens[cursor].kind == .Symbol(45) {
+        json_op = 6
+        cursor += 1
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        json_key = key
+        cursor = next
+    } else if tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
+        json_op = 5
+        cursor += 2
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        let coerced = coerce_predicate_value(key, 3802)?
+        json_key = coerced
+        cursor = next
     }
     let effective_oid: u32 = if json_op == 2 || json_op == 4 { 25 } else { column_oid }
     if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62) {
