@@ -24,6 +24,7 @@ class QueryResult:
     def __init__(self):
         self.errors = []
         self.tags = []
+        self.fields = []
         self.rows = []
         self.statuses = []
         self.copy_in = False
@@ -38,6 +39,22 @@ def parse_error(payload):
         end = payload.index(0, at)
         fields[kind] = payload[at:end].decode("utf-8", "replace")
         at = end + 1
+    return fields
+
+
+def parse_row_description(payload):
+    count = struct.unpack("!H", payload[:2])[0]
+    at = 2
+    fields = []
+    for _ in range(count):
+        end = payload.index(0, at)
+        name = payload[at:end].decode("utf-8", "replace")
+        at = end + 1
+        table_oid, attnum, type_oid, typlen, typmod, fmt = struct.unpack(
+            "!IhIhiH", payload[at:at + 18]
+        )
+        at += 18
+        fields.append((name, table_oid, attnum, type_oid, typlen, typmod, fmt))
     return fields
 
 
@@ -101,6 +118,8 @@ class PgConn:
                 res.errors.append(parse_error(payload))
             elif tag == b"C":
                 res.tags.append(payload.rstrip(b"\x00").decode("utf-8", "replace"))
+            elif tag == b"T":
+                res.fields.append(parse_row_description(payload))
             elif tag == b"D":
                 res.rows.append(parse_data_row(payload))
             elif tag == b"G":

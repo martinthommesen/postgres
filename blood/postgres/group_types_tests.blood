@@ -1,0 +1,181 @@
+namespace postgres.sql
+
+test "grouped RowDescription keeps typed arithmetic over empty joins and null aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE empty_l (id int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE empty_r (id int, n bigint)", empty_params())?
+    let empty = require_rows(execute_statement(mut db, "SELECT count(*) + 1, r.n + 1, avg(l.id) * 2 FROM empty_l l JOIN empty_r r ON l.id = r.id GROUP BY r.n", empty_params())?)
+    assert(empty.rows.len() == 0)
+    assert(empty.columns[0].type_oid == 20 && empty.columns[0].type_size == 8)
+    assert(empty.columns[1].type_oid == 20 && empty.columns[1].type_size == 8)
+    assert(empty.columns[2].type_oid == 1700 && empty.columns[2].type_size == -1)
+    let totals = require_rows(execute_statement(mut db, "SELECT sum(id) + 1, count(*)::text, count(*) + 1 FROM empty_l", empty_params())?)
+    assert(totals.columns[0].type_oid == 20 && totals.rows[0][0] is .Null)
+    assert(totals.columns[1].type_oid == 25 && totals.rows[0][1] is .Text("0"))
+    assert(totals.columns[2].type_oid == 20 && totals.rows[0][2] is .Int(1))
+}
+
+fn group_types_test_column(name: str, oid: u32) -> ColumnDef {
+    ColumnDef {
+        name: name.clone()
+        type_oid: oid
+        type_size: type_size_for_oid(oid)
+        typmod: -1
+        nullable: true
+        unique: false
+        primary_key: false
+        default_value: .None
+        check_op: .None
+        check_value: .None
+        references: .None
+    }
+}
+
+fn group_types_test_source(move rows: Vec<Vec<Value>>) -> JoinSourceData {
+    let columns = Vec.new<ColumnDef>()
+    columns.push(group_types_test_column("i", 23))
+    columns.push(group_types_test_column("big", 20))
+    columns.push(group_types_test_column("f", 701))
+    columns.push(group_types_test_column("n", 1700))
+    columns.push(group_types_test_column("label", 25))
+    columns.push(group_types_test_column("flag", 16))
+    columns.push(group_types_test_column("nums", 1007))
+    columns.push(group_types_test_column("d", 1082))
+    columns.push(group_types_test_column("ts", 1114))
+    columns.push(group_types_test_column("iv", 1186))
+    JoinSourceData {
+        table: "gt"
+        alias: ""
+        columns
+        rows
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+    }
+}
+
+fn group_types_test_empty_source() -> JoinSourceData {
+    group_types_test_source(Vec.new<Vec<Value>>())
+}
+
+fn group_types_test_null_source() -> JoinSourceData {
+    let row = [Value.Null, Value.Null, Value.Null, Value.Null, Value.Null, Value.Null, Value.Null, Value.Null, Value.Null, Value.Null].to_vec()
+    let rows = Vec.new<Vec<Value>>()
+    rows.push(row)
+    group_types_test_source(move rows)
+}
+
+fn group_types_test_filled_source() -> JoinSourceData {
+    let nums = [Value.Int(1), Value.Int(2)].to_vec()
+    let row = [Value.Int(1), Value.Int(2), Value.Float(1.5), Value.Numeric("2.5"), Value.Text("a"), Value.Bool(true), Value.Array(nums, 23), Value.Date(0), Value.Timestamp(0), Value.Interval(0, 0, 0)].to_vec()
+    let rows = Vec.new<Vec<Value>>()
+    rows.push(row)
+    group_types_test_source(move rows)
+}
+
+fn group_types_test_oid(sql: str, source: view JoinSourceData, keys: [u64], params: [Option<Value>]) -> u32 fails { SqlError } {
+    let tokens = lex(sql)?
+    let calls = Vec.new<AggregateCall>()
+    let expr = bind_group_expression(tokens, 0, tokens.len() - 1, source, keys, mut calls)?
+    group_expression_oid(expr, keys, calls, source, params)?
+}
+
+test "group expression types infer aggregate arithmetic and casts" {
+    let source = group_types_test_empty_source()
+    let keys = [0u64].to_vec()
+    let params = empty_params()
+    assert(group_types_test_oid("count(*) + 1", source, keys, params)? == 20)
+    assert(group_types_test_oid("sum(i) + 1", source, keys, params)? == 20)
+    assert(group_types_test_oid("sum(big) + 1", source, keys, params)? == 1700)
+    assert(group_types_test_oid("sum(f) + 1", source, keys, params)? == 701)
+    assert(group_types_test_oid("avg(i) * 2", source, keys, params)? == 1700)
+    assert(group_types_test_oid("avg(f) * 2", source, keys, params)? == 701)
+    assert(group_types_test_oid("sum(i) / count(*)", source, keys, params)? == 20)
+    assert(group_types_test_oid("sum(i) + avg(i)", source, keys, params)? == 1700)
+    assert(group_types_test_oid("count(*)::text", source, keys, params)? == 25)
+    assert(group_types_test_oid("sum(i)::text", source, keys, params)? == 25)
+    assert(group_types_test_oid("count(*)::bigint", source, keys, params)? == 20)
+    assert(group_types_test_oid("avg(i)::double precision * 2", source, keys, params)? == 701)
+    assert(group_types_test_oid("sum(i)::numeric(10,2) + 1", source, keys, params)? == 1700)
+    assert(group_types_test_oid("sum(i) || ' rows'", source, keys, params)? == 25)
+    assert(group_types_test_oid("(count(*) + 1) * 2", source, keys, params)? == 20)
+}
+
+test "group expression types infer key arithmetic and operators" {
+    let source = group_types_test_empty_source()
+    let keys = [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 8u64, 9u64].to_vec()
+    let params = empty_params()
+    assert(group_types_test_oid("i + 1", source, keys, params)? == 23)
+    assert(group_types_test_oid("big + 1", source, keys, params)? == 20)
+    assert(group_types_test_oid("n + 1", source, keys, params)? == 1700)
+    assert(group_types_test_oid("f * 2", source, keys, params)? == 701)
+    assert(group_types_test_oid("i + big", source, keys, params)? == 20)
+    assert(group_types_test_oid("i / big", source, keys, params)? == 20)
+    assert(group_types_test_oid("i / 2", source, keys, params)? == 23)
+    assert(group_types_test_oid("i % 2", source, keys, params)? == 23)
+    assert(group_types_test_oid("-i", source, keys, params)? == 23)
+    assert(group_types_test_oid("label || 'x'", source, keys, params)? == 25)
+    assert(group_types_test_oid("count(*) + i", source, keys, params)? == 20)
+    assert(group_types_test_oid("big + i", source, keys, params)? == 20)
+    assert(group_types_test_oid("d + 1", source, keys, params)? == 1082)
+    assert(group_types_test_oid("d - d", source, keys, params)? == 23)
+    assert(group_types_test_oid("ts + iv", source, keys, params)? == 1114)
+    assert(group_types_test_oid("iv * 2", source, keys, params)? == 1186)
+}
+
+test "group expression types infer array subscripts, functions, and CASE" {
+    let source = group_types_test_empty_source()
+    let keys = [6u64, 0u64, 4u64, 1u64].to_vec()
+    let params = empty_params()
+    assert(group_types_test_oid("nums[1]", source, keys, params)? == 23)
+    assert(group_types_test_oid("nums[2:3]", source, keys, params)? == 1007)
+    assert(group_types_test_oid("nums[1] + 1", source, keys, params)? == 23)
+    assert(group_types_test_oid("count(*) + nums[1]", source, keys, params)? == 20)
+    assert(group_types_test_oid("i::bigint", source, keys, params)? == 20)
+    assert(group_types_test_oid("i::text", source, keys, params)? == 25)
+    assert(group_types_test_oid("big::int", source, keys, params)? == 23)
+    assert(group_types_test_oid("label::varchar", source, keys, params)? == 25)
+    assert(group_types_test_oid("count(*)::text[]", source, keys, params)? == 1009)
+    assert(group_types_test_oid("array[1,2]", source, keys, params)? == 1007)
+    assert(group_types_test_oid("array[1,2][1]", source, keys, params)? == 23)
+    assert(group_types_test_oid("coalesce(sum(i), 0) + 1", source, keys, params)? == 20)
+    assert(group_types_test_oid("case when count(*) > 0 then sum(i) else 0 end + 1", source, keys, params)? == 20)
+    assert(group_types_test_oid("case i when 1 then sum(i) else 0 end + 1", source, keys, params)? == 20)
+}
+
+test "group expression types do not depend on zero, null, or populated rows" {
+    let empty = group_types_test_empty_source()
+    let all_null = group_types_test_null_source()
+    let filled = group_types_test_filled_source()
+    let keys = [0u64].to_vec()
+    let params = empty_params()
+    assert(group_types_test_oid("count(*) + 1", empty, keys, params)? == 20)
+    assert(group_types_test_oid("count(*) + 1", all_null, keys, params)? == 20)
+    assert(group_types_test_oid("count(*) + 1", filled, keys, params)? == 20)
+    assert(group_types_test_oid("sum(i) + 1", empty, keys, params)? == 20)
+    assert(group_types_test_oid("sum(i) + 1", all_null, keys, params)? == 20)
+    assert(group_types_test_oid("sum(i) + 1", filled, keys, params)? == 20)
+    assert(group_types_test_oid("avg(i) * 2", empty, keys, params)? == 1700)
+    assert(group_types_test_oid("avg(i) * 2", all_null, keys, params)? == 1700)
+    assert(group_types_test_oid("avg(i) * 2", filled, keys, params)? == 1700)
+    assert(group_types_test_oid("sum(i)::text", empty, keys, params)? == 25)
+    assert(group_types_test_oid("sum(i)::text", all_null, keys, params)? == 25)
+    assert(group_types_test_oid("sum(i)::text", filled, keys, params)? == 25)
+    assert(group_types_test_oid("i + 1", empty, keys, params)? == 23)
+    assert(group_types_test_oid("i + 1", all_null, keys, params)? == 23)
+    assert(group_types_test_oid("i + 1", filled, keys, params)? == 23)
+}
+
+test "group expression types report unknown and use bound parameter metadata" {
+    let source = group_types_test_empty_source()
+    let keys = [0u64].to_vec()
+    let params = empty_params()
+    assert(group_types_test_oid("i + true", source, keys, params)? == 0)
+    assert(group_types_test_oid("unknown_func(i) + 1", source, keys, params)? == 0)
+    assert(group_types_test_oid("count(*)::text + 1", source, keys, params)? == 0)
+    let bound_int: [Option<Value>] = [Option.Some(Value.Int(1))]
+    assert(group_types_test_oid("count(*) + $1", source, keys, bound_int)? == 20)
+    let unbound: [Option<Value>] = [Option.None]
+    assert(group_types_test_oid("count(*) + $1", source, keys, unbound)? == 0)
+    assert(group_types_test_oid("count(*) + $1", source, keys, empty_params())? == 0)
+}

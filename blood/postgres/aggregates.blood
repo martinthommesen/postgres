@@ -43,11 +43,34 @@ fn aggregate_result_oid(name: str, input: u32) -> u32 fails { SqlError } {
     input
 }
 
+fn group_input_column(source: view JoinSourceData, index: u64) -> ColumnDef {
+    if index < source.columns.len() {
+        return clone_column_def(source.columns[index])
+    }
+    clone_column_def(source.extra_columns[index - source.columns.len()])
+}
+
 fn group_source_column(source: view JoinSourceData, prefix: str, name: str) -> u64 fails { SqlError } {
-    if prefix != "" && prefix != (if source.alias == "" { source.table } else { source.alias }) {
+    let main = prefix == "" || prefix == (if source.alias == "" { source.table } else { source.alias })
+    let extra = prefix == "" || prefix == (if source.extra_alias == "" { source.extra_table } else { source.extra_alias })
+    if !main && !extra {
         fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${prefix}\"" }
     }
-    match find_column(source.columns, name) {
+    let found: Option<u64> = .None
+    for i in 0..source.columns.len() + source.extra_columns.len() {
+        let matches = if i < source.columns.len() {
+            main && source.columns[i].name == name
+        } else {
+            extra && source.extra_columns[i - source.columns.len()].name == name
+        }
+        if matches {
+            if found is .Some(_) {
+                fail .Runtime { code: "42702", message: "column reference \"${name}\" is ambiguous" }
+            }
+            found = .Some(i)
+        }
+    }
+    match found {
         .Some(index) => index,
         .None => fail .Runtime { code: "42703", message: "column \"${name}\" does not exist" },
     }
@@ -77,13 +100,17 @@ fn parse_aggregate_call(tokens: [Token], at: u64, source: view JoinSourceData) -
             fail .Runtime { code: "42803", message: "aggregate function calls cannot be nested" }
         }
         column = group_source_column(source, prefix, field)?
-        input = source.columns[column].type_oid
+        input = group_input_column(source, column).type_oid
         cursor = next
     }
     if tokens[cursor].kind != .Symbol(41) {
         fail .Syntax { message: "expected ) after aggregate argument", position: tokens[cursor].start }
     }
-    let (filter, end) = parse_aggregate_filter(tokens, cursor + 1)?
+    let (predicate, end) = parse_aggregate_filter(tokens, cursor + 1)?
+    let filter: Option<Vec<Token>> = match predicate {
+        .Some(expr) => .Some(bind_aggregate_input(expr, 0, expr.len() - 1, source)?),
+        .None => .None,
+    }
     let result_oid = aggregate_result_oid(name, input)?
     (AggregateCall { name, star, distinct, column, result_oid, filter }, end)
 }
@@ -149,6 +176,51 @@ fn evaluate_aggregate(call: view AggregateCall, rows: [Vec<Value>], params: [Opt
     aggregate_over_rows(call, rows)?
 }
 
+fn expression_column(tokens: [Token], start: u64, at: u64, source: view JoinSourceData) -> Option<(u64, u64)> fails { SqlError } {
+    let token = tokens[at]
+    if !(token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) || tokens[at + 1].kind == .Symbol(40) {
+        return .None
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Symbol(58) {
+        return .None
+    }
+    if at >= start + 3 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return .None
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Ident("extract") && tokens[at - 1].kind == .Symbol(40) {
+        return .None
+    }
+    if token.kind is .Ident(_) && tokens[at + 1].kind is .String(_) {
+        return .None
+    }
+    let (prefix, name, next) = read_column_ref(tokens, at)?
+    if prefix == "" && find_column(source.columns, name) is .None && find_column(source.extra_columns, name) is .None {
+        return .None
+    }
+    .Some((group_source_column(source, prefix, name)?, next))
+}
+
+// Aggregate arguments and FILTER see input rows, even for an implicit group
+// over an empty relation. Resolve ambiguity before evaluating any rows.
+fn bind_aggregate_input(tokens: [Token], start: u64, end: u64, source: view JoinSourceData) -> Vec<Token> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let at = start
+    while at < end {
+        if is_aggregate_call(tokens, at) {
+            fail .Runtime { code: "42803", message: "aggregate function calls cannot be nested" }
+        }
+        if expression_column(tokens, start, at, source)? is .Some(column) {
+            out.push(Token { kind: .BoundColumn(column.0), start: tokens[at].start, end: tokens[column.1 - 1].end })
+            at = column.1
+        } else {
+            out.push(clone_token(tokens[at]))
+            at += 1
+        }
+    }
+    out.push(Token { kind: .End, start: tokens[end].start, end: tokens[end].start })
+    out
+}
+
 // Group expressions see the grouping keys followed by the aggregate results.
 // Keep client parameters separate so a missing parameter can never read a group slot.
 fn bind_group_expression(tokens: [Token], start: u64, end: u64, source: view JoinSourceData, keys: [u64], mut calls: Vec<AggregateCall>) -> Vec<Token> fails { SqlError } {
@@ -156,7 +228,7 @@ fn bind_group_expression(tokens: [Token], start: u64, end: u64, source: view Joi
     let cursor = start
     while cursor < end {
         let token = tokens[cursor]
-        if token.kind is .Ident(name) && is_aggregate_name(name) && tokens[cursor + 1].kind == .Symbol(40) {
+        if is_aggregate_call(tokens, cursor) {
             let (call, next) = parse_aggregate_call(tokens, cursor, source)?
             let slot = keys.len() + calls.len()
             calls.push(call)
@@ -164,20 +236,17 @@ fn bind_group_expression(tokens: [Token], start: u64, end: u64, source: view Joi
             cursor = next
             continue
         }
-        let identifier = token.kind is .Ident(_) || token.kind is .QuotedIdent(_)
-        let type_name = cursor > start && tokens[cursor - 1].kind == .Symbol(58)
-        if identifier && !type_name && tokens[cursor + 1].kind != .Symbol(40) {
-            let (prefix, name, next) = read_column_ref(tokens, cursor)?
-            if prefix != "" || find_column(source.columns, name) is .Some(_) {
-                let column = group_source_column(source, prefix, name)?
-                let slot = match find_group_position(keys, column) {
-                    .Some(index) => index,
-                    .None => fail .Runtime { code: "42803", message: "column \"${name}\" must appear in the GROUP BY clause or be used in an aggregate function" },
-                }
-                out.push(Token { kind: .BoundColumn(slot), start: token.start, end: tokens[next - 1].end })
-                cursor = next
-                continue
+        if expression_column(tokens, start, cursor, source)? is .Some(column) {
+            let slot = match find_group_position(keys, column.0) {
+                .Some(index) => index,
+                .None => {
+                    let name = group_input_column(source, column.0).name
+                    fail .Runtime { code: "42803", message: "column \"${name}\" must appear in the GROUP BY clause or be used in an aggregate function" }
+                },
             }
+            out.push(Token { kind: .BoundColumn(slot), start: token.start, end: tokens[column.1 - 1].end })
+            cursor = column.1
+            continue
         }
         out.push(clone_token(token))
         cursor += 1
@@ -191,8 +260,17 @@ fn group_column_info(expr: [Token], alias: str, keys: [u64], calls: [AggregateCa
     let oid: u32 = 0
     let typmod: i32 = -1
     if expr[0].kind is .BoundColumn(slot) {
+        let cast_end: u64 = 1
+        while expr[cast_end].kind == .Symbol(58) && expr[cast_end + 1].kind == .Symbol(58) {
+            let (_, next) = group_type_cast(expr, cast_end)?
+            if next <= cast_end { break }
+            cast_end = next
+        }
+        if cast_end > 1 && expr[cast_end].kind == .End {
+            name = if slot < keys.len() { group_input_column(source, keys[slot]).name } else { calls[slot - keys.len()].name.clone() }
+        }
         if slot < keys.len() {
-            let column = source.columns[keys[slot]]
+            let column = group_input_column(source, keys[slot])
             let (subscripts, end) = parse_array_subscripts(expr, 1, params)?
             if expr[end].kind == .End {
                 name = column.name.clone()
@@ -218,6 +296,7 @@ fn group_column_info(expr: [Token], alias: str, keys: [u64], calls: [AggregateCa
     } else if expr[0].kind is .Int(number) && expr[1].kind == .End {
         oid = value_type_oid(Value.Int(number))
     }
+    if oid == 0 { oid = group_expression_oid(expr, keys, calls, source, params)? }
     if alias != "" { name = alias.clone() }
     ResultColumnInfo { name, type_oid: oid, type_size: type_size_for_oid(oid), type_modifier: typmod }
 }
@@ -320,9 +399,8 @@ fn group_rows(move rows: Vec<Vec<Value>>, keys: [u64]) -> Vec<GroupBucket> {
     groups
 }
 
-fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    let distinct = tokens[1].kind == .Ident("distinct")
-    let at: u64 = if distinct || tokens[1].kind == .Ident("all") { 2 } else { 1 }
+fn parse_group_items(tokens: [Token]) -> (Vec<(u64, u64, str)>, u64) fails { SqlError } {
+    let at: u64 = if tokens[1].kind == .Ident("distinct") || tokens[1].kind == .Ident("all") { 2 } else { 1 }
     let items = Vec.new<(u64, u64, str)>()
     loop {
         let start = at
@@ -341,8 +419,18 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         if tokens[at].kind != .Symbol(44) { break }
         at += 1
     }
+    (items, at)
+}
+
+fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let (items, at) = parse_group_items(tokens)?
     let (source, after_input) = group_input(db, tokens, at, params, xid, snapshot)?
-    at = after_input
+    execute_group_rows(tokens, params, items, move source, after_input)?
+}
+
+fn execute_group_rows(tokens: [Token], params: [Option<Value>], items: [(u64, u64, str)], move source: JoinSourceData, after_input: u64) -> StatementResult fails { SqlError } {
+    let distinct = tokens[1].kind == .Ident("distinct")
+    let at = after_input
     let keys = Vec.new<u64>()
     if tokens[at].kind == .Ident("group") && tokens[at + 1].kind == .Ident("by") {
         at += 2
