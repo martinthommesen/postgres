@@ -197,6 +197,18 @@ fn decode_startup_body(raw: [u8], version: u32) -> Startup fails { ProtocolError
     Startup { version, params }
 }
 
+pub fn own_utf8(bytes: [u8]) -> Option<str> {
+    let borrowed = std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let owned = ""
+    owned.push(borrowed)
+    .Some(owned)
+}
+
 fn decode_utf8(bytes: [u8]) -> str fails { ProtocolError } {
-    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .InvalidUtf8,
+    }
 }

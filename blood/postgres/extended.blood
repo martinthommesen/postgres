@@ -24,16 +24,17 @@ pub fn ExtendedSession.new() -> ExtendedSession {
     }
 }
 
-pub fn handle_extended(mut session: ExtendedSession, move message: FrontendMessage) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Database, move message: FrontendMessage) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
     match message {
         .Parse(command) => session.parse(command)?,
         .Bind(command) => session.bind(command)?,
-        .Describe(command) => session.describe(command)?,
-        .Execute(command) => session.execute(command)?,
+        .Describe(command) => session.describe(mut db, command)?,
+        .Execute(command) => session.execute(mut db, command)?,
         .Close(command) => session.close(command),
         .Sync => {
             let frames = Vec.new<Vec<u8>>()
-            let ready = encode_ready_for_query(TX_IDLE)?
+            let status = if db.in_transaction { TX_IN_TRANSACTION } else { TX_IDLE }
+            let ready = encode_ready_for_query(status)?
             frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
             frames
         },
@@ -102,7 +103,7 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
     frames
 }
 
-pub fn ExtendedSession.describe(session: ExtendedSession, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+pub fn ExtendedSession.describe(session: ExtendedSession, mut db: postgres.sql.Database, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
     let frames = Vec.new<Vec<u8>>()
     if command.kind == 83 {
         let found = find_statement(session.statements, command.name)
@@ -116,7 +117,7 @@ pub fn ExtendedSession.describe(session: ExtendedSession, move command: Describe
         let statement = session.statements[index]
         let parameters = encode_parameter_description(statement.param_types)?
         frames.push(encode_frame(MSG_PARAMETER_DESCRIPTION, parameters))
-        if is_empty_query(statement.query) {
+        if is_empty_query(statement.query) || !is_select_statement(statement.query) {
             frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
             return frames
         }
@@ -124,13 +125,20 @@ pub fn ExtendedSession.describe(session: ExtendedSession, move command: Describe
         for oid in statement.param_types {
             defaults.push(.Some(default_param(oid)))
         }
-        let columns = postgres.sql.eval_select_with_params(statement.query, defaults) catch {
+        let result = postgres.sql.execute_statement(mut db, statement.query, defaults) catch {
             error => {
                 frames.push(encode_sql_error(error)?)
                 return frames
             }
         }
-        let description = build_row_description(columns)?
+        let set = match result {
+            .Rows(value) => value,
+            .Command(_) => {
+                frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
+                return frames
+            },
+        }
+        let description = build_result_description(set.columns)?
         frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
         return frames
     }
@@ -143,22 +151,29 @@ pub fn ExtendedSession.describe(session: ExtendedSession, move command: Describe
         },
     }
     let portal = session.portals[index]
-    if is_empty_query(portal.query) {
+    if is_empty_query(portal.query) || !is_select_statement(portal.query) {
         frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
         return frames
     }
-    let columns = postgres.sql.eval_select_with_params(portal.query, portal.params) catch {
+    let result = postgres.sql.execute_statement(mut db, portal.query, portal.params) catch {
         error => {
             frames.push(encode_sql_error(error)?)
             return frames
         }
     }
-    let description = build_row_description(columns)?
+    let set = match result {
+        .Rows(value) => value,
+        .Command(_) => {
+            frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
+            return frames
+        },
+    }
+    let description = build_result_description(set.columns)?
     frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
     frames
 }
 
-pub fn ExtendedSession.execute(session: ExtendedSession, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
+pub fn ExtendedSession.execute(session: ExtendedSession, mut db: postgres.sql.Database, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError, postgres.sql.SqlError } {
     let frames = Vec.new<Vec<u8>>()
     let found = find_portal(session.portals, command.portal)
     let index = match found {
@@ -173,17 +188,35 @@ pub fn ExtendedSession.execute(session: ExtendedSession, move command: ExecuteCo
         frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
         return frames
     }
-    let columns = postgres.sql.eval_select_with_params(portal.query, portal.params) catch {
+    let result = postgres.sql.execute_statement(mut db, portal.query, portal.params) catch {
         error => {
             frames.push(encode_sql_error(error)?)
             return frames
         }
     }
-    let row = build_data_row(columns)?
-    let tag = encode_command_complete("SELECT ${columns.len()}")?
-    frames.push(encode_frame(MSG_DATA_ROW, row))
-    frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+    match result {
+        .Rows(set) => {
+            let count = set.rows.len()
+            for row in move set.rows {
+                let payload = build_result_row(row)?
+                frames.push(encode_frame(MSG_DATA_ROW, payload))
+            }
+            let tag = encode_command_complete("SELECT ${count}")?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+        },
+        .Command(tag) => {
+            let payload = encode_command_complete(tag)?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
+        },
+    }
     frames
+}
+
+fn is_select_statement(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
+    }
+    tokens[0].kind == .Ident("select")
 }
 
 pub fn ExtendedSession.close(mut session: ExtendedSession, move command: CloseCommand) -> Vec<Vec<u8>> {
@@ -286,7 +319,8 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
 }
 
 fn decode_param_text(bytes: [u8]) -> str fails { postgres.sql.SqlError } {
-    std.bytes.to_str(bytes) catch {
-        std.Malformed { .. } => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding UTF8" }
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding UTF8" },
     }
 }

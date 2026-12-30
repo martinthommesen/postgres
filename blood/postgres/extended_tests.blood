@@ -28,7 +28,8 @@ test "extended protocol parses, binds text, describes, and executes" {
     })?
     assert(decode_at(bound, 0).tag == MSG_BIND_COMPLETE)
 
-    let described = session.describe(DescribeCommand { kind: 83, name: "s" })?
+    let db = postgres.sql.Database.new()
+    let described = session.describe(mut db, DescribeCommand { kind: 83, name: "s" })?
     assert(described.len() == 2)
     let parameters = decode_at(described, 0)
     assert(parameters.tag == MSG_PARAMETER_DESCRIPTION)
@@ -38,7 +39,7 @@ test "extended protocol parses, binds text, describes, and executes" {
     assert(std.bytes.load_u16_be(description.payload, 0) == 1)
     assert(description.payload[2] == 116)
 
-    let executed = session.execute(ExecuteCommand { portal: "p", max_rows: 0 })?
+    let executed = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
     assert(executed.len() == 2)
     let row = decode_at(executed, 0)
     assert(row.tag == MSG_DATA_ROW)
@@ -62,7 +63,8 @@ test "extended protocol decodes binary int4 and null parameters" {
         params: [Option.Some([0u8, 0u8, 0u8, 41u8].to_vec()), Option.None].to_vec()
         result_formats: Vec.new()
     })?
-    let executed = session.execute(ExecuteCommand { portal: "", max_rows: 1 })?
+    let db = postgres.sql.Database.new()
+    let executed = session.execute(mut db, ExecuteCommand { portal: "", max_rows: 1 })?
     let row = decode_at(executed, 0)
     assert(std.bytes.eq(row.payload, [
         0, 2,
@@ -76,13 +78,86 @@ test "extended close and sync produce completion frames" {
     let _ = session.parse(ParseCommand { statement: "s", query: "SELECT 1", param_types: Vec.new() })?
     let closed = session.close(CloseCommand { kind: 83, name: "s" })
     assert(decode_at(closed, 0).tag == MSG_CLOSE_COMPLETE)
-    let synced = handle_extended(mut session, FrontendMessage.Sync)?
+    let db = postgres.sql.Database.new()
+    let synced = handle_extended(mut session, mut db, FrontendMessage.Sync)?
     assert(synced.len() == 1)
     let ready = decode_at(synced, 0)
     assert(ready.tag == MSG_READY_FOR_QUERY)
     assert(ready.payload[0] == TX_IDLE)
-    let flushed = handle_extended(mut session, FrontendMessage.Flush)?
+    let flushed = handle_extended(mut session, mut db, FrontendMessage.Flush)?
     assert(flushed.is_empty())
+}
+
+test "extended protocol binds text parameters for INSERT" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.protocol.statement_responses(mut db, "CREATE TABLE t (a int, b text, c bool)", Vec.new<Option<postgres.sql.Value>>())?
+    let _ = session.parse(ParseCommand {
+        statement: "ins"
+        query: "INSERT INTO t (a, b, c) VALUES ($1, $2, true)"
+        param_types: [23u32, 25u32].to_vec()
+    })?
+    let _ = session.bind(BindCommand {
+        portal: ""
+        statement: "ins"
+        param_formats: Vec.new()
+        params: [Option.Some([52u8].to_vec()), Option.Some([100u8, 97u8, 118u8, 101u8].to_vec())].to_vec()
+        result_formats: Vec.new()
+    })?
+    let described = session.describe(mut db, DescribeCommand { kind: 80, name: "" })?
+    assert(described.len() == 1)
+    assert(decode_at(described, 0).tag == MSG_NO_DATA)
+    let executed = session.execute(mut db, ExecuteCommand { portal: "", max_rows: 0 })?
+    assert(executed.len() == 1)
+    assert(decode_at(executed, 0).tag == MSG_COMMAND_COMPLETE)
+    let selected = postgres.protocol.statement_responses(mut db, "SELECT a, b FROM t", Vec.new<Option<postgres.sql.Value>>())?
+    let row = decode_at(selected, 1)
+    assert(std.bytes.eq(row.payload, [
+        0, 2,
+        0, 0, 0, 1, 52,
+        0, 0, 0, 4, 100, 97, 118, 101,
+    ]))
+}
+
+test "wire-decoded Parse and Bind for INSERT preserve names and parameters" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.protocol.statement_responses(mut db, "CREATE TABLE users (id integer, name text, active boolean)", Vec.new<Option<postgres.sql.Value>>())?
+
+    let parse_payload = std.bytes.Bytes.with_capacity(96)
+    parse_payload.push_str("s")
+    parse_payload.push_byte(0)
+    parse_payload.push_str("INSERT INTO users (id, name, active) VALUES ($1, $2, true)")
+    parse_payload.push_byte(0)
+    parse_payload.push_u16_be(2)
+    parse_payload.push_u32_be(23)
+    parse_payload.push_u32_be(25)
+    let parse_message = decode_frontend(Frame { tag: MSG_PARSE, payload: parse_payload.into_vec() })?
+    let parsed = handle_extended(mut session, mut db, move parse_message)?
+    assert(decode_at(parsed, 0).tag == MSG_PARSE_COMPLETE)
+
+    let bind_payload = std.bytes.Bytes.with_capacity(48)
+    bind_payload.push_str("p")
+    bind_payload.push_byte(0)
+    bind_payload.push_str("s")
+    bind_payload.push_byte(0)
+    bind_payload.push_u16_be(0)
+    bind_payload.push_u16_be(2)
+    bind_payload.push_u32_be(1)
+    bind_payload.push_byte(52)
+    bind_payload.push_u32_be(4)
+    bind_payload.push_str("dave")
+    bind_payload.push_u16_be(0)
+    let bind_message = decode_frontend(Frame { tag: MSG_BIND, payload: bind_payload.into_vec() })?
+    let bound = handle_extended(mut session, mut db, move bind_message)?
+    assert(decode_at(bound, 0).tag == MSG_BIND_COMPLETE)
+
+    let describe_message = FrontendMessage.Describe(DescribeCommand { kind: 80, name: "p" })
+    let described = handle_extended(mut session, mut db, move describe_message)?
+    assert(decode_at(described, 0).tag == MSG_NO_DATA)
+    let execute_message = FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 0 })
+    let executed = handle_extended(mut session, mut db, move execute_message)?
+    assert(decode_at(executed, 0).tag == MSG_COMMAND_COMPLETE)
 }
 
 test "extended missing statement reports SQLSTATE 26000" {

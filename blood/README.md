@@ -9,15 +9,20 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` messages: auth, parameter status, row description,
   data row, error fields, ready-for-query, and completion payloads.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
-- `postgres.sql`: SQL lexer with byte positions and nested comments, plus
-  constant `SELECT` expression evaluation with PostgreSQL type metadata.
-- `postgres.protocol` session: startup handshake and simple-query responses.
-- `postgresd`: TCP listener implementing startup and simple-query `SELECT`
-  for real `psql`/libpq clients.
+- `postgres.sql`: SQL lexer with byte positions and nested comments, constant
+  `SELECT` expressions, positional parameters, and an in-memory database with
+  `CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT ... FROM ... [WHERE col = expr]`,
+  `BEGIN`, `COMMIT`, and `ROLLBACK`.
+- `postgres.protocol` session: startup handshake, simple-query responses, and
+  extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
+  with text and basic binary parameters.
+- `postgresd`: TCP listener serving both simple and extended protocol for real
+  `psql`/libpq clients.
 
-This is not yet 1:1 PostgreSQL parity. Catalogs, DDL/DML, transactions, MVCC,
-storage, WAL, authentication, TLS, extended-query execution, COPY, replication,
-and the remaining SQL surface are still pending.
+This is not yet 1:1 PostgreSQL parity. Persistent storage, WAL/recovery, MVCC,
+concurrency/locks, indexes, constraints, joins/aggregates, most SQL and types,
+authentication, TLS, COPY, replication, and performance benchmarking against
+the C server are still pending.
 
 ## Verify
 

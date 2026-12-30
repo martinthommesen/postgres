@@ -1,0 +1,112 @@
+namespace postgres.sql
+
+fn empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn command_tag(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "create table, insert, and select star" {
+    let db = Database.new()
+    let created = execute_statement(mut db, "CREATE TABLE users (id integer, name text, active boolean)", empty_params())?
+    assert(command_tag(move created) == "CREATE TABLE")
+
+    let inserted = execute_statement(mut db, "INSERT INTO users VALUES (1, 'alice', true), (2, 'bob', false)", empty_params())?
+    assert(command_tag(move inserted) == "INSERT 0 2")
+
+    let result = require_rows(move execute_statement(mut db, "SELECT * FROM users", empty_params())?)
+    assert(result.columns.len() == 3)
+    assert(result.columns[0].name == "id")
+    assert(result.columns[0].type_oid == 23)
+    assert(result.columns[1].type_oid == 25)
+    assert(result.columns[2].type_oid == 16)
+    assert(result.rows.len() == 2)
+    assert(result.rows[0].len() == 3)
+    assert(value_text(result.rows[0][0]) == .Some("1"))
+    assert(value_text(result.rows[0][1]) == .Some("alice"))
+    assert(value_text(result.rows[1][2]) == .Some("f"))
+}
+
+test "select projects columns, aliases, and filters with where" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text, ok bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'one', true), (2, 'two', false), (3, 'three', true)", empty_params())?
+    let result = require_rows(move execute_statement(mut db, "SELECT label AS name, id FROM t WHERE ok = true;", empty_params())?)
+    assert(result.columns.len() == 2)
+    assert(result.columns[0].name == "name")
+    assert(result.columns[1].name == "id")
+    assert(result.rows.len() == 2)
+    assert(value_text(result.rows[0][0]) == .Some("one"))
+    assert(value_text(result.rows[1][1]) == .Some("3"))
+}
+
+test "insert with column list fills missing columns with null and binds params" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int, b text, c bool)", empty_params())?
+    let params: [Option<Value>] = [Option.Some(Value.Int(7)), Option.Some(Value.Text("seven"))]
+    let inserted = execute_statement(mut db, "INSERT INTO t (a, b) VALUES ($1, $2)", params)?
+    assert(command_tag(move inserted) == "INSERT 0 1")
+    let result = require_rows(move execute_statement(mut db, "SELECT * FROM t", empty_params())?)
+    assert(result.rows.len() == 1)
+    assert(value_text(result.rows[0][2]) is .None)
+}
+
+test "begin, rollback, and commit control table changes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1)", empty_params())?
+    assert(command_tag(move execute_statement(mut db, "BEGIN", empty_params())?) == "BEGIN")
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (2)", empty_params())?
+    let inside = require_rows(move execute_statement(mut db, "SELECT * FROM t", empty_params())?)
+    assert(inside.rows.len() == 2)
+    assert(command_tag(move execute_statement(mut db, "ROLLBACK", empty_params())?) == "ROLLBACK")
+    let after_rollback = require_rows(move execute_statement(mut db, "SELECT * FROM t", empty_params())?)
+    assert(after_rollback.rows.len() == 1)
+
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (3)", empty_params())?
+    let _ = execute_statement(mut db, "COMMIT", empty_params())?
+    let after_commit = require_rows(move execute_statement(mut db, "SELECT * FROM t", empty_params())?)
+    assert(after_commit.rows.len() == 2)
+}
+
+test "drop table, if exists, and relation errors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
+    let duplicate = try execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
+    let _ = execute_statement(mut db, "CREATE TABLE IF NOT EXISTS t (a int)", empty_params())?
+    assert(command_tag(move execute_statement(mut db, "DROP TABLE t", empty_params())?) == "DROP TABLE")
+    assert(command_tag(move execute_statement(mut db, "DROP TABLE IF EXISTS t", empty_params())?) == "DROP TABLE")
+    let missing = try execute_statement(mut db, "SELECT * FROM t", empty_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+}
+
+test "type coercion and unknown columns reject bad DML" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int, b text)", empty_params())?
+    let bad_type = try execute_statement(mut db, "INSERT INTO t VALUES ('not int', 'x')", empty_params())
+    assert(bad_type is .Err(.Runtime { code: "42804", .. }))
+    let bad_column = try execute_statement(mut db, "SELECT missing FROM t", empty_params())
+    assert(bad_column is .Err(.Runtime { code: "42703", .. }))
+    let overflow = try execute_statement(mut db, "INSERT INTO t VALUES (2147483648, 'x')", empty_params())
+    assert(overflow is .Err(.Runtime { code: "22003", .. }))
+}

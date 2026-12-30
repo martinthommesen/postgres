@@ -204,7 +204,11 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
     }
 }
 
-fn clone_value(value: view Value) -> Value {
+pub fn eval_expression(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    parse_expr(tokens, at, params)?
+}
+
+pub fn clone_value(value: view Value) -> Value {
     match value {
         .Null => .Null,
         .Bool(flag) => .Bool(flag),

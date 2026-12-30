@@ -243,7 +243,10 @@ fn read_cstring(payload: [u8], at: u64) -> (str, u64) fails { ProtocolError } {
     if end == payload.len() {
         fail .MissingTerminator
     }
-    let text = std.bytes.to_str(payload[at..end]) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    let text = match own_utf8(payload[at..end]) {
+        .Some(value) => value,
+        .None => fail .InvalidUtf8,
+    }
     (text, end + 1)
 }
 

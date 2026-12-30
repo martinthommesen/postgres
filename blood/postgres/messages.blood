@@ -302,5 +302,8 @@ fn has_nul(s: str) -> bool {
 }
 
 fn decode_utf8_field(bytes: [u8]) -> str fails { ProtocolError } {
-    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail .InvalidUtf8 }
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .InvalidUtf8,
+    }
 }
