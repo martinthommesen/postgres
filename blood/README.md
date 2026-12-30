@@ -16,9 +16,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `ARRAY[...]`/`ARRAY[[...]]` expressions, nested array literal
   parsing/quoting, rectangular-shape validation, non-default array lower bounds
   (`[l:u]={...}`), array subscripting/slicing in simple/join/grouped
-  projections and WHERE conditions, array metadata functions (`array_dims`,
-  `array_lower`, `array_upper`, `array_length`, `array_ndims`,
-  `cardinality`), element coercion,
+  projections and WHERE conditions, array metadata/manipulation functions
+  (`array_dims`, `array_lower`, `array_upper`, `array_length`, `array_ndims`,
+  `cardinality`, `array_append`, `array_cat`, `array_to_string`,
+  `array_position`, `array_remove`, `array_replace`), element coercion,
   arbitrary-precision decimal comparison/arithmetic with exponent input and
   `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
   hex/escape input, microsecond
@@ -77,9 +78,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, remaining array functions (append/prepend/cat/string conversion),
-full JSONPath filter/method language and scalar function calls on arbitrary
-expressions, broader SQL features, TLS 1.2, PostgreSQL physical
+expressions, remaining array functions (prepend/fill/unnest), full JSONPath
+filter/method language and scalar function calls on arbitrary expressions,
+broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

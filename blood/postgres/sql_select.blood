@@ -2645,6 +2645,18 @@ pub fn scalar_function_code(name: str) -> u8 {
         24
     } else if name == "cardinality" {
         25
+    } else if name == "array_append" {
+        26
+    } else if name == "array_cat" {
+        27
+    } else if name == "array_to_string" {
+        28
+    } else if name == "array_position" {
+        29
+    } else if name == "array_remove" {
+        30
+    } else if name == "array_replace" {
+        31
     } else {
         0
     }
@@ -3027,8 +3039,204 @@ fn array_cardinality(value: view Value) -> i64 {
     }
 }
 
+fn clone_i64_values(values: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+fn array_rewrite_value(elements: view Vec<Value>, element_oid: u32, lowers: [i64], bounded: bool, move new_elements: Vec<Value>) -> Value {
+    if bounded {
+        .BoundedArray(new_elements, element_oid, clone_i64_values(lowers))
+    } else {
+        .Array(new_elements, element_oid)
+    }
+}
+
+fn array_arg_elements(value: view Value, element_oid: u32) -> Option<Vec<Value>> {
+    match value {
+        .Array(elements, _) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(clone_value(elements[i]))
+            }
+            .Some(out)
+        },
+        .BoundedArray(elements, _, _) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(clone_value(elements[i]))
+            }
+            .Some(out)
+        },
+        .Text(text) => match parse_array_value_text(text, element_oid) {
+            .Some(.Array(elements, _)) => {
+                let out = Vec.with_capacity<Value>(elements.len())
+                for i in 0..elements.len() {
+                    out.push(clone_value(elements[i]))
+                }
+                .Some(out)
+            },
+            .Some(.BoundedArray(elements, _, _)) => {
+                let out = Vec.with_capacity<Value>(elements.len())
+                for i in 0..elements.len() {
+                    out.push(clone_value(elements[i]))
+                }
+                .Some(out)
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn scalar_array_op_impl(elements: view Vec<Value>, element_oid: u32, lowers: [i64], bounded: bool, function_code: u8, args: [Value]) -> Value {
+    if function_code == 26 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let out = Vec.with_capacity<Value>(elements.len() + 1)
+        for i in 0..elements.len() {
+            out.push(clone_value(elements[i]))
+        }
+        out.push(clone_value(args[0]))
+        return array_rewrite_value(elements, element_oid, lowers, bounded, out)
+    }
+    if function_code == 27 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let right = match array_arg_elements(args[0], element_oid) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let out = Vec.with_capacity<Value>(elements.len() + right.len())
+        for i in 0..elements.len() {
+            out.push(clone_value(elements[i]))
+        }
+        for i in 0..right.len() {
+            out.push(clone_value(right[i]))
+        }
+        return array_rewrite_value(elements, element_oid, lowers, bounded, out)
+    }
+    if function_code == 28 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let delimiter = match args[0] {
+            .Text(value) => value.clone(),
+            _ => return Value.Null,
+        }
+        let null_replacement: Option<str> = .None
+        if args.len() >= 2 {
+            match args[1] {
+                .Text(value) => null_replacement = .Some(value.clone()),
+                _ => (),
+            }
+        }
+        let out = ""
+        let written: u64 = 0
+        for i in 0..elements.len() {
+            let element = elements[i]
+            if element is .Null {
+                if null_replacement is .Some(replacement) {
+                    if written > 0 {
+                        out.push(delimiter)
+                    }
+                    out.push(replacement)
+                    written += 1
+                }
+                continue
+            }
+            if written > 0 {
+                out.push(delimiter)
+            }
+            match value_text(element) {
+                .Some(text) => out.push(text),
+                .None => (),
+            }
+            written += 1
+        }
+        return Value.Text(out)
+    }
+    if function_code == 29 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let lower = if lowers.len() > 0 { lowers[0] } else { 1 }
+        for i in 0..elements.len() {
+            if compare_order(elements[i], args[0], false) == 0 {
+                return Value.Int(lower + i.to_i64())
+            }
+        }
+        return Value.Null
+    }
+    if function_code == 30 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let out = Vec.new<Value>()
+        for i in 0..elements.len() {
+            if compare_order(elements[i], args[0], false) != 0 {
+                out.push(clone_value(elements[i]))
+            }
+        }
+        return array_rewrite_value(elements, element_oid, lowers, bounded, out)
+    }
+    if function_code == 31 {
+        if args.len() < 2 {
+            return Value.Null
+        }
+        let out = Vec.with_capacity<Value>(elements.len())
+        for i in 0..elements.len() {
+            if compare_order(elements[i], args[0], false) == 0 {
+                out.push(clone_value(args[1]))
+            } else {
+                out.push(clone_value(elements[i]))
+            }
+        }
+        return array_rewrite_value(elements, element_oid, lowers, bounded, out)
+    }
+    Value.Null
+}
+
+fn scalar_array_op(left: view Value, function_code: u8, args: [Value]) -> Value {
+    match left {
+        .Array(elements, element_oid) => scalar_array_op_impl(elements, element_oid, Vec.new<i64>(), false, function_code, args),
+        .BoundedArray(elements, element_oid, lowers) => scalar_array_op_impl(elements, element_oid, lowers, true, function_code, args),
+        .Null => {
+            if function_code == 26 {
+                if args.len() < 1 {
+                    return Value.Null
+                }
+                let element_oid = value_type_oid(args[0])
+                let out = Vec.new<Value>()
+                out.push(clone_value(args[0]))
+                .Array(out, element_oid)
+            } else if function_code == 27 {
+                if args.len() < 1 {
+                    return Value.Null
+                }
+                if args[0] is .Array(_, _) || args[0] is .BoundedArray(_, _, _) {
+                    clone_value(args[0])
+                } else {
+                    Value.Null
+                }
+            } else {
+                Value.Null
+            }
+        },
+        _ => Value.Null,
+    }
+}
+
 pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
     if function_code >= 20 {
+        if function_code >= 26 {
+            return scalar_array_op(left, function_code, args)
+        }
         if left is .Null {
             return Value.Null
         }
