@@ -47,6 +47,68 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
     }
 }
 
+pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, move message: FrontendMessage) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
+    match message {
+        .Parse(command) => session.parse(command)?,
+        .Bind(command) => session.bind(command)?,
+        .Describe(command) => session.describe(mut pdb.db, command)?,
+        .Execute(command) => session.execute_persistent(mut pdb, command)?,
+        .Close(command) => session.close(command),
+        .Sync => {
+            let frames = Vec.new<Vec<u8>>()
+            let status = if pdb.db.in_transaction { TX_IN_TRANSACTION } else { TX_IDLE }
+            let ready = encode_ready_for_query(status)?
+            frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
+            frames
+        },
+        .Flush => Vec.new<Vec<u8>>(),
+        _ => {
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(error_response("0A000", "unsupported extended message", 0)?)
+            frames
+        },
+    }
+}
+
+pub fn ExtendedSession.execute_persistent(session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, move command: ExecuteCommand) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
+    let frames = Vec.new<Vec<u8>>()
+    let found = find_portal(session.portals, command.portal)
+    let index = match found {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.portal}\" does not exist"
+            fail .Runtime { code: "34000", message }
+        },
+    }
+    let portal = session.portals[index]
+    if is_empty_query(portal.query) {
+        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
+        return frames
+    }
+    let result = pdb.execute(portal.query, portal.params) catch {
+        error => {
+            frames.push(encode_sql_error(error)?)
+            return frames
+        }
+    }
+    match result {
+        .Rows(set) => {
+            let count = set.rows.len()
+            for row in move set.rows {
+                let payload = build_result_row(row)?
+                frames.push(encode_frame(MSG_DATA_ROW, payload))
+            }
+            let tag = encode_command_complete("SELECT ${count}")?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+        },
+        .Command(tag) => {
+            let payload = encode_command_complete(tag)?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
+        },
+    }
+    frames
+}
+
 pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
     let _ = postgres.sql.lex(command.query)?
     let index = find_statement(session.statements, command.statement)

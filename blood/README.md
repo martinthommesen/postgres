@@ -16,11 +16,16 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
   with text and basic binary parameters.
+- `postgres.sql` storage: append-only checksummed WAL with stable fsyncs,
+  startup replay, torn/corrupt tail truncation, committed-only transaction
+  logging, and parameter serialization.
 - `postgresd`: TCP listener serving both simple and extended protocol for real
-  `psql`/libpq clients.
+  `psql`/libpq clients. Data is stored in `BLOOD_PG_DATA` (default
+  `blood-pgdata`) as `wal.log`.
 
-This is not yet 1:1 PostgreSQL parity. Persistent storage, WAL/recovery, MVCC,
-concurrency/locks, indexes, constraints, joins/aggregates, most SQL and types,
+This is not yet 1:1 PostgreSQL parity. Transaction rollback currently uses a
+whole-database snapshot, WAL checkpointing/compaction and concurrent MVCC are
+not implemented, and indexes, constraints, joins/aggregates, most SQL and types,
 authentication, TLS, COPY, replication, and performance benchmarking against
 the C server are still pending.
 
