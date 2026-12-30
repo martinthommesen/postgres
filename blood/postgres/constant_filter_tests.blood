@@ -1,0 +1,106 @@
+namespace postgres.sql
+
+test "constant select WHERE filters rows and preserves column metadata" {
+    let db = Database.new()
+    let empty = require_rows(execute_statement(mut db, "SELECT ''::text WHERE false", empty_params())?)
+    assert(empty.columns.len() == 1)
+    assert(empty.columns[0].name == "?column?")
+    assert(empty.columns[0].type_oid == 25)
+    assert(empty.rows.len() == 0)
+    let unknown = require_rows(execute_statement(mut db, "SELECT 1 WHERE NULL", empty_params())?)
+    assert(unknown.rows.len() == 0)
+    let kept = require_rows(execute_statement(mut db, "SELECT 1 AS n WHERE true", empty_params())?)
+    assert(kept.rows.len() == 1)
+    assert(kept.rows[0][0] is .Int(1))
+    let predicate = require_rows(execute_statement(mut db, "SELECT 'yes' AS v WHERE (false OR (true AND NOT false)) AND 2 BETWEEN 1 AND 3 AND 1 IN (0, 1) AND 'abc' LIKE 'a%'", empty_params())?)
+    assert(predicate.rows.len() == 1)
+    assert(predicate.rows[0][0] is .Text("yes"))
+    let nulls = require_rows(execute_statement(mut db, "SELECT 1 WHERE NULL IS NULL AND 1 IS NOT NULL AND true IS TRUE", empty_params())?)
+    assert(nulls.rows.len() == 1)
+    let rejected = require_rows(execute_statement(mut db, "SELECT 1 WHERE false IS TRUE", empty_params())?)
+    assert(rejected.rows.len() == 0)
+}
+
+test "constant select ORDER BY LIMIT OFFSET apply to scalar and set-returning rows" {
+    let db = Database.new()
+    let zero = require_rows(execute_statement(mut db, "SELECT 1 AS n ORDER BY n LIMIT 0", empty_params())?)
+    assert(zero.rows.len() == 0)
+    let offset = require_rows(execute_statement(mut db, "SELECT 1 AS n OFFSET 1", empty_params())?)
+    assert(offset.rows.len() == 0)
+    let ordered = require_rows(execute_statement(mut db, "SELECT unnest(ARRAY[3, 1, 2]) AS n ORDER BY n", empty_params())?)
+    assert(ordered.rows.len() == 3)
+    assert(ordered.rows[0][0] is .Int(1))
+    assert(ordered.rows[1][0] is .Int(2))
+    assert(ordered.rows[2][0] is .Int(3))
+    let page = require_rows(execute_statement(mut db, "SELECT unnest(ARRAY[3, 1, 2]) AS n ORDER BY n DESC LIMIT 2 OFFSET 1", empty_params())?)
+    assert(page.rows.len() == 2)
+    assert(page.rows[0][0] is .Int(2))
+    assert(page.rows[1][0] is .Int(1))
+    let series = require_rows(execute_statement(mut db, "SELECT generate_series(1, 4) AS n WHERE true ORDER BY n OFFSET 1 LIMIT 2", empty_params())?)
+    assert(series.rows.len() == 2)
+    assert(series.rows[0][0] is .Int(2))
+    assert(series.rows[1][0] is .Int(3))
+    let filtered = require_rows(execute_statement(mut db, "SELECT unnest(ARRAY[1, 2, 3]) AS n WHERE false ORDER BY n LIMIT 2", empty_params())?)
+    assert(filtered.rows.len() == 0)
+    let positional = require_rows(execute_statement(mut db, "SELECT unnest(ARRAY[3, 1, 2]) AS n WHERE true ORDER BY 1 DESC LIMIT 2", empty_params())?)
+    assert(positional.rows.len() == 2)
+    assert(positional.rows[0][0] is .Int(3))
+    assert(positional.rows[1][0] is .Int(2))
+    let zipped = require_rows(execute_statement(mut db, "SELECT unnest(ARRAY[3, 1]) AS n, unnest(ARRAY['c', 'a']) AS s ORDER BY n", empty_params())?)
+    assert(zipped.rows.len() == 2)
+    assert(zipped.rows[0][0] is .Int(1))
+    assert(zipped.rows[0][1] is .Text("a"))
+    assert(zipped.rows[1][0] is .Int(3))
+    assert(zipped.rows[1][1] is .Text("c"))
+}
+
+test "constant select clauses ignore keywords inside expressions and aliases" {
+    let db = Database.new()
+    let substring = require_rows(execute_statement(mut db, "SELECT substring('hello' from 2 for 3) AS s WHERE false", empty_params())?)
+    assert(substring.columns[0].name == "s")
+    assert(substring.rows.len() == 0)
+    let kept = require_rows(execute_statement(mut db, "SELECT substring('hello' from 2 for 3) AS s WHERE true ORDER BY s", empty_params())?)
+    assert(kept.rows.len() == 1)
+    assert(kept.rows[0][0] is .Text("ell"))
+    let trimmed = require_rows(execute_statement(mut db, "SELECT trim(both 'x' from 'xxhixx') AS t ORDER BY t", empty_params())?)
+    assert(trimmed.rows[0][0] is .Text("hi"))
+    let alias = require_rows(execute_statement(mut db, "SELECT 1 AS limit", empty_params())?)
+    assert(alias.columns[0].name == "limit")
+    let alias_clause = require_rows(execute_statement(mut db, "SELECT 1 AS limit WHERE false", empty_params())?)
+    assert(alias_clause.columns[0].name == "limit")
+    assert(alias_clause.rows.len() == 0)
+    let no_clause = find_constant_select_clauses(lex("SELECT substring('hello' from 2 for 3)")?)
+    assert(no_clause is .None)
+    let nested = find_constant_select_clauses(lex("SELECT (SELECT 1 WHERE false) ORDER BY 1")?)
+    match nested {
+        .Some(found) => {
+            assert(found.where_start is .None)
+        },
+        .None => assert(false),
+    }
+    let substring_where = find_constant_select_clauses(lex("SELECT substring('hello' from 2 for 3) WHERE false")?)
+    match substring_where {
+        .Some(found) => assert(found.where_start is .Some(_)),
+        .None => assert(false),
+    }
+}
+
+test "constant select clauses guard malformed statements" {
+    let db = Database.new()
+    assert((try execute_statement(mut db, "SELECT 1 WHERE", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT WHERE false", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 WHERE true extra", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 WHERE (true", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 WHERE true WHERE false", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 WHERE true; SELECT 2", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 WHERE 1", empty_params())) is .Err(.Runtime { code: "42804", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 ORDER", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 ORDER BY", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 ORDER BY 1 WHERE false", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 ORDER BY 2", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 ORDER BY missing", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 LIMIT", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 OFFSET", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "SELECT 1 LIMIT -1", empty_params())) is .Err(.Runtime { code: "2201W", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 OFFSET -1", empty_params())) is .Err(.Runtime { code: "2201X", .. }))
+}

@@ -662,18 +662,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
 }
 
 fn execute_constant_select(tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
-    let result = eval_select_set_tokens(tokens, params)?
-    let info = Vec.with_capacity<ResultColumnInfo>(result.columns.len())
-    for column in result.columns {
-        info.push(ResultColumnInfo {
-            name: column.name.clone()
-            type_oid: column.type_oid
-            type_size: column.type_size
-            type_modifier: -1
-        })
-    }
-    let rows = result.rows
-    .Rows(ResultSet { columns: info, rows })
+    .Rows(eval_constant_select_result(tokens, params)?)
 }
 
 fn find_view(db: view Database, name: str) -> Option<u64> {
