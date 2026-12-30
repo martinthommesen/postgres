@@ -2096,6 +2096,40 @@ test "SELECT list arithmetic cast and literal expressions" {
     assert(value_text(date_rows.rows[2][1]) == .Some("2024-01-02"))
 }
 
+test "multi-key ORDER BY NULLS placement and aliases" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ordt (id int PRIMARY KEY, a int, b text, c int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ordt VALUES (1,2,'x',NULL),(2,1,'y',3),(3,2,'a',1),(4,1,'z',NULL),(5,2,'b',2)", empty_params())?
+    let by_a = require_rows(execute_statement(mut db, "SELECT id FROM ordt ORDER BY a DESC, id ASC", empty_params())?)
+    assert(by_a.rows.len() == 5)
+    assert(value_text(by_a.rows[0][0]) == .Some("1"))
+    assert(value_text(by_a.rows[1][0]) == .Some("3"))
+    assert(value_text(by_a.rows[2][0]) == .Some("5"))
+    assert(value_text(by_a.rows[3][0]) == .Some("2"))
+    assert(value_text(by_a.rows[4][0]) == .Some("4"))
+    let nulls_first = require_rows(execute_statement(mut db, "SELECT id FROM ordt ORDER BY c ASC NULLS FIRST, id", empty_params())?)
+    assert(value_text(nulls_first.rows[0][0]) == .Some("1"))
+    assert(value_text(nulls_first.rows[1][0]) == .Some("4"))
+    assert(value_text(nulls_first.rows[2][0]) == .Some("3"))
+    assert(value_text(nulls_first.rows[3][0]) == .Some("5"))
+    assert(value_text(nulls_first.rows[4][0]) == .Some("2"))
+    let nulls_last = require_rows(execute_statement(mut db, "SELECT id FROM ordt ORDER BY c DESC NULLS LAST, id", empty_params())?)
+    assert(value_text(nulls_last.rows[0][0]) == .Some("2"))
+    assert(value_text(nulls_last.rows[1][0]) == .Some("5"))
+    assert(value_text(nulls_last.rows[2][0]) == .Some("3"))
+    assert(value_text(nulls_last.rows[3][0]) == .Some("1"))
+    assert(value_text(nulls_last.rows[4][0]) == .Some("4"))
+    let alias_order = require_rows(execute_statement(mut db, "SELECT id AS k FROM ordt ORDER BY k DESC", empty_params())?)
+    assert(value_text(alias_order.rows[0][0]) == .Some("5"))
+    assert(value_text(alias_order.rows[4][0]) == .Some("1"))
+    let alias_multi = require_rows(execute_statement(mut db, "SELECT id, a AS grp FROM ordt ORDER BY grp ASC, id DESC", empty_params())?)
+    assert(value_text(alias_multi.rows[0][0]) == .Some("4"))
+    assert(value_text(alias_multi.rows[1][0]) == .Some("2"))
+    assert(value_text(alias_multi.rows[2][0]) == .Some("5"))
+    assert(value_text(alias_multi.rows[3][0]) == .Some("3"))
+    assert(value_text(alias_multi.rows[4][0]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

@@ -2723,6 +2723,13 @@ pub struct Condition {
     pub array_subscripts: Vec<ArraySubscript>
 }
 
+@derive(Copy)
+pub struct OrderKey {
+    pub column: u64
+    pub desc: bool
+    pub nulls_first: bool
+}
+
 fn has_top_level_table_function(tokens: [Token]) -> bool {
     let depth: u64 = 0
     for i in 0..tokens.len() {
@@ -4170,29 +4177,64 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             break
         }
     }
-    let order_column: Option<u64> = .None
-    let order_desc = false
+    let order_keys = Vec.new<OrderKey>()
     if tokens[at].kind == .Ident("order") {
         at += 1
         if tokens[at].kind != .Ident("by") {
             fail .Syntax { message: "expected BY", position: tokens[at].start }
         }
         at += 1
-        let (order_name, next) = read_name(tokens, at)?
-        at = next
-        let found_column = find_column(table.columns, order_name)
-        order_column = match found_column {
-            .Some(index) => .Some(index),
-            .None => {
-                let message = "column \"${order_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-        if tokens[at].kind == .Ident("desc") {
-            order_desc = true
-            at += 1
-        } else if tokens[at].kind == .Ident("asc") {
-            at += 1
+        loop {
+            let (order_name, next) = read_name(tokens, at)?
+            at = next
+            let found_column = find_column(table.columns, order_name)
+            let column_index: u64 = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let resolved: Option<u64> = .None
+                    for i in 0..aliases.len() {
+                        if aliases[i] == order_name && !item_expr_is[i] && item_functions[i] == 0 && item_subscripts[i].len() == 0 {
+                            let found_alias = find_column(table.columns, requested[i])
+                            if found_alias is .Some(index) {
+                                resolved = .Some(index)
+                                break
+                            }
+                        }
+                    }
+                    match resolved {
+                        .Some(index) => index,
+                        .None => {
+                            let message = "column \"${order_name}\" does not exist"
+                            fail .Runtime { code: "42703", message }
+                        },
+                    }
+                },
+            }
+            let desc = false
+            if tokens[at].kind == .Ident("desc") {
+                desc = true
+                at += 1
+            } else if tokens[at].kind == .Ident("asc") {
+                at += 1
+            }
+            let nulls_first = desc
+            if tokens[at].kind == .Ident("nulls") {
+                if tokens[at + 1].kind == .Ident("first") {
+                    nulls_first = true
+                    at += 2
+                } else if tokens[at + 1].kind == .Ident("last") {
+                    nulls_first = false
+                    at += 2
+                } else {
+                    fail .Syntax { message: "expected FIRST or LAST after NULLS", position: tokens[at + 1].start }
+                }
+            }
+            order_keys.push(OrderKey { column: column_index, desc, nulls_first })
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
         }
     }
     let limit: Option<u64> = .None
@@ -4573,10 +4615,10 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         }
         filtered = kept
     }
-    if order_column is .Some(order_col) {
+    if order_keys.len() > 0 {
         for i in 1..filtered.len() {
             let cursor = i
-            while cursor > 0 && compare_order(filtered[cursor - 1][order_col], filtered[cursor][order_col], order_desc) > 0 {
+            while cursor > 0 && compare_rows_order(filtered[cursor - 1], filtered[cursor], order_keys) > 0 {
                 std.Vec.swap(mut filtered, cursor - 1, cursor)
                 cursor -= 1
             }
@@ -8708,6 +8750,31 @@ fn compare_order(left: view Value, right: view Value, desc: bool) -> i64 {
             if desc { -ordering } else { ordering }
         },
     }
+}
+
+priv fn compare_order_nulls(left: view Value, right: view Value, desc: bool, nulls_first: bool) -> i64 {
+    match (left, right) {
+        (.Null, .Null) => 0,
+        (.Null, _) => if nulls_first { -1 } else { 1 },
+        (_, .Null) => if nulls_first { 1 } else { -1 },
+        _ => {
+            let ordering = match compare_same_type(left, right) {
+                .Some(value) => value,
+                .None => 0,
+            }
+            if desc { -ordering } else { ordering }
+        },
+    }
+}
+
+fn compare_rows_order(left: [Value], right: [Value], keys: [OrderKey]) -> i64 {
+    for key in keys {
+        let ordering = compare_order_nulls(left[key.column], right[key.column], key.desc, key.nulls_first)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    0
 }
 
 fn utf8_char_width(byte: u8) -> u64 {

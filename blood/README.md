@@ -66,7 +66,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   with boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, row
   expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`, typed
   literals) across single-table, aggregate, `GROUP BY`, and join queries,
-  select-list arithmetic/cast/literal expressions with aliases,
+  select-list arithmetic/cast/literal expressions with aliases, multi-key
+  `ORDER BY` with explicit `NULLS FIRST`/`NULLS LAST` and select-list aliases,
   `UPDATE` with row-referencing `SET` expressions, `UPDATE`/`DELETE` with
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
   left-hand expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`),
