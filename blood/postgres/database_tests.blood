@@ -1611,6 +1611,32 @@ test "INSERT UPDATE and DELETE RETURNING clauses" {
     assert(no_update.rows.len() == 0)
 }
 
+test "JSONPath filter expressions support boolean logic and continuation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE jf (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jf VALUES (1, '{\"items\":[{\"name\":\"apple\",\"price\":5},{\"name\":\"banana\",\"price\":15},{\"name\":\"cherry\",\"price\":25}]}'), (2, '{\"items\":[{\"name\":\"date\",\"price\":20}]}'), (3, '{\"items\":[]}'), (4, NULL)", empty_params())?
+    let over_ten = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*] ? (@.price > 10)' ORDER BY id", empty_params())?)
+    assert(over_ten.rows.len() == 2)
+    assert(value_text(over_ten.rows[0][0]) == .Some("1"))
+    assert(value_text(over_ten.rows[1][0]) == .Some("2"))
+    let banana = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10).name == \"banana\"' ORDER BY id", empty_params())?)
+    assert(banana.rows.len() == 1)
+    assert(value_text(banana.rows[0][0]) == .Some("1"))
+    let and_filter = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10 && @.name == \"cherry\").name == \"cherry\"' ORDER BY id", empty_params())?)
+    assert(and_filter.rows.len() == 1)
+    assert(value_text(and_filter.rows[0][0]) == .Some("1"))
+    let or_filter = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price < 10 || @.name == \"date\").name == \"date\"' ORDER BY id", empty_params())?)
+    assert(or_filter.rows.len() == 1)
+    assert(value_text(or_filter.rows[0][0]) == .Some("2"))
+    let not_filter = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (!(@.price > 10)).name == \"apple\"' ORDER BY id", empty_params())?)
+    assert(not_filter.rows.len() == 1)
+    assert(value_text(not_filter.rows[0][0]) == .Some("1"))
+    let ranged = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*] ? (@.price > 10 && @.price < 30)' ORDER BY id", empty_params())?)
+    assert(ranged.rows.len() == 2)
+    let continued = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*] ? (@.price > 10).name' ORDER BY id", empty_params())?)
+    assert(continued.rows.len() == 2)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

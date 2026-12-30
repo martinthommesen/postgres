@@ -41,7 +41,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   validation, jsonb canonical key ordering and duplicate-key handling,
   JSON/JSONB extraction/key/containment/mutation operators (`->`, `->>`,
   `#>`, `#>>`, `?`, `?|`, `?&`, `@>`, `<@`, `||`, `-`, `#-`), JSON path
-  existence operators (`@?`, `@@`), JSONB functions (`jsonb_typeof`,
+  existence operators (`@?`, `@@`) with nested filter predicates, `&&`/`||`/
+  `!`, relative path continuation, JSONB functions (`jsonb_typeof`,
   `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
   `jsonb_insert`), scalar functions (`length`, `char_length`, `octet_length`,
   `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,
@@ -115,8 +116,8 @@ expressions, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `INSERT ... DEFAULT VALUES`/
 `ON CONFLICT`, expression `RETURNING`, `CREATE TABLE AS` constraints/options,
 mixed
-explicit-JOIN and comma join trees, broader set-returning functions, full
-JSONPath filter/method language,
+explicit-JOIN and comma join trees, broader set-returning functions,
+remaining JSONPath methods/slices/regex/recursive descent,
 additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, full pgoutput logical
 decoding (DDL/arbitrary publication expressions/streaming-in-progress

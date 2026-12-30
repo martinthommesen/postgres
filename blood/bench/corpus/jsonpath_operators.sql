@@ -13,3 +13,16 @@ SELECT id FROM diff_jsonpath WHERE doc @? '$.c.d' ORDER BY id;
 SELECT id FROM diff_jsonpath WHERE doc @@ '$.b[*] > 15' ORDER BY id;
 SELECT id FROM diff_jsonpath WHERE doc @@ '$.a == 2' ORDER BY id;
 SELECT id FROM diff_jsonpath WHERE doc @? '$' ORDER BY id;
+CREATE TABLE diff_jsonpath_filter (id integer PRIMARY KEY, doc jsonb);
+INSERT INTO diff_jsonpath_filter VALUES
+  (1, '{"items":[{"name":"apple","price":5},{"name":"banana","price":15},{"name":"cherry","price":25}]}'),
+  (2, '{"items":[{"name":"date","price":20}]}'),
+  (3, '{"items":[]}'),
+  (4, NULL);
+SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*] ? (@.price > 10)' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price > 10).name == "banana"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price > 10 && @.name == "cherry").name == "cherry"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price < 10 || @.name == "date").name == "date"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (!(@.price > 10)).name == "apple"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*] ? (@.price > 10 && @.price < 30)' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*] ? (@.price > 10).name' ORDER BY id;
