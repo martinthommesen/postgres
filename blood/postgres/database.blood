@@ -9975,6 +9975,8 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let hash_join = !match_all && !match_none && lateral_template is .None && lateral_derived is .None && left_source.columns[left_column_index].type_oid == right_source.columns[right_column_index].type_oid
     let int_hash_join = hash_join && (right_source.columns[right_column_index].type_oid == 23 || right_source.columns[right_column_index].type_oid == 20)
+    let filter_right_rows = join_type == 0 && !match_all && !match_none && !use_row_predicate && conditions.len() > 0
+    let left_column_count = left_source.columns.len()
     let int_hash_capacity: u64 = 2
     if int_hash_join {
         while int_hash_capacity < right_source.rows.len() * 2 + 2 {
@@ -9988,7 +9990,23 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     let right_hash = std.Map.new<str, Vec<u64>>()
     if hash_join {
         for right_index in 0..right_source.rows.len() {
-            let key_value = right_source.rows[right_index][right_column_index]
+            let right_row = right_source.rows[right_index]
+            if filter_right_rows {
+                let keep_right = for condition in conditions {
+                    if condition.column >= left_column_count && !compare_condition(right_row[condition.column - left_column_count], condition) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !keep_right {
+                    if int_hash_join {
+                        right_next_same.push(-1)
+                    }
+                    continue
+                }
+            }
+            let key_value = right_row[right_column_index]
             if int_hash_join {
                 if key_value is .Null {
                     right_next_same.push(-1)
@@ -10042,7 +10060,8 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let result_rows = Vec.new<Vec<Value>>()
     let order_keys = Vec.new<Value>()
-    let right_matched = Vec.filled<bool>(right_source.rows.len(), false)
+    let track_right = join_type == 2 || join_type == 3
+    let right_matched = Vec.filled<bool>(if track_right { right_source.rows.len() } else { 0 }, false)
     let candidate_indices = Vec.new<u64>()
     for left_index in 0..left_source.rows.len() {
         let left_row = left_source.rows[left_index]
@@ -10074,7 +10093,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 if !matched {
                     continue
                 }
-                left_matched = true
+                if join_type == 1 || join_type == 3 {
+                    left_matched = true
+                }
                 let combined = Vec.with_capacity<Value>(left_row.len() + right_row.len())
                 for value in left_row {
                     combined.push(clone_value(value))
@@ -10088,11 +10109,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 }
                 let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
-                let key = match order_source {
-                    .Some(index) => clone_value(combined[index]),
-                    .None => Value.Null,
+                if order_source is .Some(index) {
+                    order_keys.push(clone_value(combined[index]))
                 }
-                order_keys.push(key)
             }
         } else {
             std.Vec.clear(mut candidate_indices)
@@ -10167,8 +10186,12 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 if !matched {
                     continue
                 }
-                left_matched = true
-                right_matched[right_index] = true
+                if join_type == 1 || join_type == 3 {
+                    left_matched = true
+                }
+                if track_right {
+                    right_matched[right_index] = true
+                }
                 if use_row_predicate {
                     let combined = Vec.with_capacity<Value>(left_row.len() + right_row.len())
                     for value in left_row {
@@ -10183,23 +10206,20 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                     }
                     let output = join_project_row(combined, projection, projection_subscripts)
                     result_rows.push(output)
-                    let key = match order_source {
-                        .Some(index) => clone_value(combined[index]),
-                        .None => Value.Null,
+                    if order_source is .Some(index) {
+                        order_keys.push(clone_value(combined[index]))
                     }
-                    order_keys.push(key)
                 } else {
                     if !join_split_conditions_match(left_row, right_row, conditions) {
                         continue
                     }
                     let output = join_project_split_row(left_row, right_row, projection, projection_subscripts)
                     result_rows.push(output)
-                    let left_len = left_row.len()
-                    let key = match order_source {
-                        .Some(index) => if index < left_len { clone_value(left_row[index]) } else { clone_value(right_row[index - left_len]) },
-                        .None => Value.Null,
+                    if order_source is .Some(index) {
+                        let left_len = left_row.len()
+                        let key = if index < left_len { clone_value(left_row[index]) } else { clone_value(right_row[index - left_len]) }
+                        order_keys.push(key)
                     }
-                    order_keys.push(key)
                 }
             }
         }
@@ -10215,11 +10235,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if keep {
                 let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
-                let key = match order_source {
-                    .Some(index) => clone_value(combined[index]),
-                    .None => Value.Null,
+                if order_source is .Some(index) {
+                    order_keys.push(clone_value(combined[index]))
                 }
-                order_keys.push(key)
             }
         }
     }
@@ -10240,11 +10258,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if keep {
                 let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
-                let key = match order_source {
-                    .Some(index) => clone_value(combined[index]),
-                    .None => Value.Null,
+                if order_source is .Some(index) {
+                    order_keys.push(clone_value(combined[index]))
                 }
-                order_keys.push(key)
             }
         }
     }
