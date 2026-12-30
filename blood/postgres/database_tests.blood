@@ -2879,6 +2879,23 @@ test "WITH common table expressions" {
     assert(value_text(renamed.rows[1][0]) == .Some("3"))
 }
 
+test "WITH RECURSIVE common table expressions" {
+    let db = Database.new()
+    let numbers = require_rows(execute_statement(mut db, "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums ORDER BY n", empty_params())?)
+    assert(numbers.rows.len() == 5)
+    assert(value_text(numbers.rows[0][0]) == .Some("1"))
+    assert(value_text(numbers.rows[4][0]) == .Some("5"))
+    let distinct_numbers = require_rows(execute_statement(mut db, "WITH RECURSIVE nums(n) AS (SELECT 1 UNION SELECT n + 1 FROM nums WHERE n < 4) SELECT count(*), sum(n) FROM nums", empty_params())?)
+    assert(value_text(distinct_numbers.rows[0][0]) == .Some("4"))
+    assert(value_text(distinct_numbers.rows[0][1]) == .Some("10"))
+    let _ = execute_statement(mut db, "CREATE TABLE edges (parent int, child int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO edges VALUES (1,2),(2,3),(3,4)", empty_params())?
+    let reachable = require_rows(execute_statement(mut db, "WITH RECURSIVE reach(node) AS (SELECT 1 UNION ALL SELECT e.child FROM edges e JOIN reach r ON e.parent = r.node) SELECT node FROM reach ORDER BY node", empty_params())?)
+    assert(reachable.rows.len() == 4)
+    assert(value_text(reachable.rows[0][0]) == .Some("1"))
+    assert(value_text(reachable.rows[3][0]) == .Some("4"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

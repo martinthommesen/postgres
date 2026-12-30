@@ -316,8 +316,242 @@ fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } 
     .Some(substitute_cte_references(main_tokens, ctes))
 }
 
+fn replace_cte_table_references(tokens: [Token], cte_name: str, replacement: str) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let depth: u64 = 0
+    let in_from = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            out.push(clone_token(token))
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            out.push(clone_token(token))
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if depth == 0 {
+                if lowered == "from" {
+                    in_from = true
+                } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" {
+                    in_from = false
+                }
+            }
+            let prev_is_table_position = if i == 0 {
+                false
+            } else {
+                match tokens[i - 1].kind {
+                    .Ident(previous) => previous == "from" || previous == "join",
+                    .Symbol(44) => depth == 0 && in_from,
+                    _ => false,
+                }
+            }
+            if prev_is_table_position && lowered == cte_name {
+                out.push(Token { kind: .Ident(replacement.clone()), start: token.start, end: token.end })
+                continue
+            }
+        }
+        out.push(clone_token(token))
+    }
+    out
+}
+
+fn rows_equal_values(left: [Value], right: [Value]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if !values_equal(left[i], right[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let cursor: u64 = 2
+    let (raw_name, after_name) = read_name(tokens, cursor)?
+    cursor = after_name
+    let cte_name = std.text.ascii_lower_str(raw_name)
+    let cte_columns = Vec.new<str>()
+    if tokens[cursor].kind == .Symbol(40) {
+        cursor += 1
+        loop {
+            let (column_name, after_column) = read_name(tokens, cursor)?
+            cte_columns.push(column_name)
+            cursor = after_column
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in recursive CTE column list", position: tokens[cursor].start }
+        }
+    }
+    if tokens[cursor].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in recursive WITH clause", position: tokens[cursor].start }
+    }
+    cursor += 1
+    if tokens[cursor].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after AS", position: tokens[cursor].start }
+    }
+    let close_index = find_matching_paren(tokens, cursor)?
+    let inner = copy_subquery_tokens(tokens, cursor, close_index)
+    let union_index: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0..inner.len() {
+        match inner[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(word) => if depth == 0 && word == "union" {
+                union_index = .Some(i)
+                break
+            },
+            _ => (),
+        }
+    }
+    let split_index = match union_index {
+        .Some(index) => index,
+        .None => fail .Syntax { message: "recursive CTE requires UNION", position: tokens[cursor].start },
+    }
+    let union_all = split_index + 1 < inner.len() && inner[split_index + 1].kind == .Ident("all")
+    let rec_start = if union_all { split_index + 2 } else { split_index + 1 }
+    let base_tokens = Vec.with_capacity<Token>(split_index + 1)
+    for i in 0..split_index {
+        base_tokens.push(clone_token(inner[i]))
+    }
+    let end_position = inner[inner.len() - 1].end
+    base_tokens.push(Token { kind: .End, start: end_position, end: end_position })
+    let rec_tokens = Vec.with_capacity<Token>(inner.len() - rec_start)
+    for i in rec_start..inner.len() {
+        rec_tokens.push(clone_token(inner[i]))
+    }
+    let base_result = execute_subquery_tokens(db, base_tokens, params, xid, snapshot)?
+    let base_set = match base_result {
+        .Rows(set) => set,
+        .Command(_) => fail .Runtime { code: "42601", message: "recursive CTE base query must return rows" },
+    }
+    if cte_columns.len() > 0 && cte_columns.len() != base_set.columns.len() {
+        fail .Runtime { code: "42P10", message: "recursive CTE column count mismatch" }
+    }
+    let temp_name = "__cte_rec_${db.next_xid}_${tokens.len()}"
+    let temp_columns = Vec.with_capacity<ColumnDef>(base_set.columns.len())
+    for i in 0..base_set.columns.len() {
+        let info = base_set.columns[i]
+        let column_name = if cte_columns.len() > 0 { cte_columns[i].clone() } else { info.name.clone() }
+        temp_columns.push(function_column(column_name, info.type_oid, info.type_size))
+    }
+    db.tables.push(Table {
+        name: temp_name.clone()
+        columns: temp_columns
+        rows: Vec.new<RowVersion>()
+        indexes: Vec.new<Index>()
+        composite_uniques: Vec.new<CompositeUnique>()
+        foreign_keys: Vec.new<TableForeignKey>()
+    })
+    let temp_index = db.tables.len() - 1
+    let accumulated = Vec.new<Vec<Value>>()
+    for row in base_set.rows {
+        let copied = clone_row_values(row)
+        accumulated.push(clone_row_values(copied))
+        db.tables[temp_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: copied })
+    }
+    let replaced_rec = replace_cte_table_references(rec_tokens, cte_name, temp_name)
+    let iterations: u64 = 0
+    loop {
+        if iterations >= 10000 {
+            fail .Runtime { code: "54001", message: "recursive CTE iteration limit exceeded" }
+        }
+        let step_result = execute_subquery_tokens(db, replaced_rec, params, xid, snapshot)?
+        let step_set = match step_result {
+            .Rows(set) => set,
+            .Command(_) => fail .Runtime { code: "42601", message: "recursive CTE query must return rows" },
+        }
+        let delta = Vec.new<Vec<Value>>()
+        for row in step_set.rows {
+            let copied = clone_row_values(row)
+            let duplicate = if union_all {
+                false
+            } else {
+                let found = for i in 0..accumulated.len() {
+                    if rows_equal_values(accumulated[i], copied) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    let in_delta = for i in 0..delta.len() {
+                        if rows_equal_values(delta[i], copied) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    in_delta
+                } else {
+                    true
+                }
+            }
+            if !duplicate {
+                delta.push(copied)
+            }
+        }
+        if delta.len() == 0 {
+            break
+        }
+        db.tables[temp_index].rows = Vec.new<RowVersion>()
+        for i in 0..delta.len() {
+            let copied = clone_row_values(delta[i])
+            accumulated.push(clone_row_values(copied))
+            db.tables[temp_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: copied })
+        }
+        iterations += 1
+    }
+    db.tables[temp_index].rows = Vec.new<RowVersion>()
+    for i in 0..accumulated.len() {
+        let copied = clone_row_values(accumulated[i])
+        db.tables[temp_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: copied })
+    }
+    let main_tokens = Vec.with_capacity<Token>(tokens.len() - close_index)
+    for i in close_index + 1..tokens.len() {
+        main_tokens.push(clone_token(tokens[i]))
+    }
+    if main_tokens.len() == 0 || main_tokens[0].kind == .Symbol(44) {
+        fail .Unsupported { feature: "multiple recursive CTEs", position: tokens[close_index].start }
+    }
+    let replaced_main = replace_cte_table_references(main_tokens, cte_name, temp_name)
+    let result = execute_with_xid(mut db, replaced_main, sql, params, xid, snapshot) catch {
+        error => {
+            let cleanup = find_table(db.tables, temp_name)
+            if cleanup is .Some(index) {
+                let _ = std.Vec.try_remove(mut db.tables, index)
+            }
+            fail error
+        },
+    }
+    let cleanup = find_table(db.tables, temp_name)
+    if cleanup is .Some(index) {
+        let _ = std.Vec.try_remove(mut db.tables, index)
+    }
+    result
+}
+
 pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let tokens = lex(sql)?
+    if tokens.len() >= 2 && tokens[0].kind == .Ident("with") && tokens[1].kind == .Ident("recursive") {
+        let snapshot = make_snapshot(db, tx.xid)
+        return execute_recursive_cte(mut db, tokens, sql, params, tx.xid, snapshot)?
+    }
     let tokens = match expand_with_tokens(tokens)? {
         .Some(value) => value,
         .None => tokens,
@@ -338,6 +572,23 @@ pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, param
 
 pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let tokens = lex(sql)?
+    if tokens.len() >= 2 && tokens[0].kind == .Ident("with") && tokens[1].kind == .Ident("recursive") {
+        let own_transaction = db.current_xid == 0
+        let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
+        let snapshot = make_snapshot(db, xid)
+        let result = execute_recursive_cte(mut db, tokens, sql, params, xid, snapshot) catch {
+            error => {
+                if own_transaction {
+                    abort_xid(mut db, xid)
+                }
+                fail error
+            },
+        }
+        if own_transaction {
+            commit_xid(mut db, xid)
+        }
+        return result
+    }
     let tokens = match expand_with_tokens(tokens)? {
         .Some(value) => value,
         .None => tokens,
