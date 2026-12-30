@@ -2702,6 +2702,41 @@ test "TRUNCATE CASCADE truncates referencing tables" {
     assert(value_text(child_count.rows[0][0]) == .Some("0"))
 }
 
+test "jsonb_object_keys and jsonb_array_elements set-returning functions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE jx (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jx VALUES (1,'{\"a\":1,\"b\":[10,20]}'),(2,'{\"c\":3}'),(3,NULL)", empty_params())?
+    let keys = require_rows(execute_statement(mut db, "SELECT id, jsonb_object_keys(doc) FROM jx ORDER BY id", empty_params())?)
+    assert(keys.rows.len() == 3)
+    assert(value_text(keys.rows[0][0]) == .Some("1"))
+    assert(value_text(keys.rows[0][1]) == .Some("a"))
+    assert(value_text(keys.rows[1][1]) == .Some("b"))
+    assert(value_text(keys.rows[2][1]) == .Some("c"))
+    let _ = execute_statement(mut db, "CREATE TABLE ja (id int PRIMARY KEY, arr jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja VALUES (1,'[1,2]'),(2,'[\"x\",\"y\"]'),(3,'[]'),(4,NULL)", empty_params())?
+    let elements = require_rows(execute_statement(mut db, "SELECT id, jsonb_array_elements(arr) FROM ja ORDER BY id", empty_params())?)
+    assert(elements.rows.len() == 4)
+    assert(value_text(elements.rows[0][1]) == .Some("1"))
+    assert(value_text(elements.rows[1][1]) == .Some("2"))
+    assert(value_text(elements.rows[2][1]) == .Some("\"x\""))
+    assert(value_text(elements.rows[3][1]) == .Some("\"y\""))
+    let text_elements = require_rows(execute_statement(mut db, "SELECT id, jsonb_array_elements_text(arr) FROM ja ORDER BY id", empty_params())?)
+    assert(text_elements.rows.len() == 4)
+    assert(value_text(text_elements.rows[2][1]) == .Some("x"))
+    assert(value_text(text_elements.rows[3][1]) == .Some("y"))
+    let from_keys = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_object_keys('{\"b\":1,\"a\":2}'::jsonb)", empty_params())?)
+    assert(from_keys.rows.len() == 2)
+    assert(value_text(from_keys.rows[0][0]) == .Some("a"))
+    assert(value_text(from_keys.rows[1][0]) == .Some("b"))
+    let from_elements = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_array_elements('[1,2]'::jsonb)", empty_params())?)
+    assert(from_elements.rows.len() == 2)
+    assert(value_text(from_elements.rows[0][0]) == .Some("1"))
+    let from_text = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_array_elements_text('[\"a\",\"b\"]'::jsonb)", empty_params())?)
+    assert(from_text.rows.len() == 2)
+    assert(value_text(from_text.rows[0][0]) == .Some("a"))
+    assert(value_text(from_text.rows[1][0]) == .Some("b"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

@@ -1,0 +1,10 @@
+CREATE TABLE diff_jx (id integer PRIMARY KEY, doc jsonb);
+INSERT INTO diff_jx VALUES (1,'{"a":1,"b":[10,20]}'),(2,'{"c":3}'),(3,NULL);
+SELECT id, jsonb_object_keys(doc) FROM diff_jx ORDER BY id;
+CREATE TABLE diff_ja (id integer PRIMARY KEY, arr jsonb);
+INSERT INTO diff_ja VALUES (1,'[1,2]'),(2,'["x","y"]'),(3,'[]'),(4,NULL);
+SELECT id, jsonb_array_elements(arr) FROM diff_ja ORDER BY id;
+SELECT id, jsonb_array_elements_text(arr) FROM diff_ja ORDER BY id;
+SELECT * FROM jsonb_object_keys('{"b":1,"a":2}'::jsonb);
+SELECT * FROM jsonb_array_elements('[1,2]'::jsonb);
+SELECT * FROM jsonb_array_elements_text('["a","b"]'::jsonb);

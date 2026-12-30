@@ -3038,6 +3038,12 @@ pub fn scalar_function_code(name: str) -> u8 {
         96
     } else if name == "concat_ws" {
         97
+    } else if name == "jsonb_object_keys" {
+        98
+    } else if name == "jsonb_array_elements" {
+        99
+    } else if name == "jsonb_array_elements_text" {
+        100
     } else {
         0
     }
@@ -6267,6 +6273,72 @@ fn jsonpath_query_ranges(text: str, path: str) -> Option<Vec<(u64, u64)>> {
         break
     }
     .Some(current)
+}
+
+pub fn jsonb_object_keys_values(value: view Value) -> Vec<Value> {
+    let document = match value {
+        .Jsonb(text) => text.clone(),
+        .Json(text) => text.clone(),
+        .Text(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => canonical,
+            .None => return Vec.new<Value>(),
+        },
+        _ => return Vec.new<Value>(),
+    }
+    let trimmed = json_trim_range(document, 0, document.len())
+    if trimmed.1 <= trimmed.0 || document.byte(trimmed.0) != 123 {
+        return Vec.new<Value>()
+    }
+    let members = match jsonb_collect_object_members(document, trimmed.0, trimmed.1) {
+        .Some(found) => found,
+        .None => return Vec.new<Value>(),
+    }
+    let out = Vec.with_capacity<Value>(members.len())
+    for i in 0..members.len() {
+        out.push(Value.Text(members[i].key.clone()))
+    }
+    out
+}
+
+pub fn jsonb_array_elements_values(value: view Value, as_text: bool) -> Vec<Value> {
+    let document = match value {
+        .Jsonb(text) => text.clone(),
+        .Json(text) => text.clone(),
+        .Text(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => canonical,
+            .None => return Vec.new<Value>(),
+        },
+        _ => return Vec.new<Value>(),
+    }
+    let trimmed = json_trim_range(document, 0, document.len())
+    if trimmed.1 <= trimmed.0 || document.byte(trimmed.0) != 91 {
+        return Vec.new<Value>()
+    }
+    let elements = match jsonb_collect_array_elements(document, trimmed.0, trimmed.1) {
+        .Some(found) => found,
+        .None => return Vec.new<Value>(),
+    }
+    let out = Vec.with_capacity<Value>(elements.len())
+    for i in 0..elements.len() {
+        let raw = jsonb_substring(document, elements[i].0, elements[i].1)
+        let canonical = match parse_jsonb_text(raw) {
+            .Some(parsed_canonical) => parsed_canonical,
+            .None => continue,
+        }
+        if as_text {
+            if canonical.len() > 0 && canonical.byte(0) == 34 {
+                match jsonb_parse_string_raw(canonical, 1) {
+                    .Some(parsed) => out.push(Value.Text(parsed.0)),
+                    .None => out.push(Value.Text(canonical)),
+                }
+            } else {
+                out.push(Value.Text(canonical))
+            }
+        } else {
+            out.push(Value.Jsonb(canonical))
+        }
+    }
+    out
 }
 
 pub fn jsonb_path_query_column_values(value: view Value, path: str) -> Vec<Value> {
