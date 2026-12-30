@@ -206,7 +206,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
         let _ = vacuum(mut db)
         return .Command("VACUUM")
     }
-    if keyword == "select" && !has_top_level_from(tokens) {
+    if keyword == "select" && !has_top_level_from(tokens) && find_top_level_set_operator(tokens) is .None {
         return execute_constant_select(tokens, params)?
     }
     let own_transaction = db.current_xid == 0
@@ -247,6 +247,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
     if keyword == "select" {
+        if find_top_level_set_operator(tokens) is .Some(info) {
+            return execute_set_operation(db, tokens, params, xid, snapshot, info)?
+        }
         if has_top_level_multi_comma_join(tokens) {
             return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
         }
@@ -1548,7 +1551,191 @@ fn rewrite_correlated_tokens(inner: [Token], db: view Database, outer_table: str
     out
 }
 
+@derive(Copy)
+struct SetOperatorInfo {
+    pub index: u64
+    pub kind: u8
+    pub all: bool
+    pub right_start: u64
+}
+
+fn find_top_level_set_operator(tokens: [Token]) -> Option<SetOperatorInfo> {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && (name == "union" || name == "intersect" || name == "except") {
+                    let kind: u8 = if name == "union" {
+                        0
+                    } else if name == "intersect" {
+                        1
+                    } else {
+                        2
+                    }
+                    let mut_start = i + 1
+                    let all = false
+                    if tokens[mut_start].kind == .Ident("all") {
+                        all = true
+                        mut_start += 1
+                    } else if tokens[mut_start].kind == .Ident("distinct") {
+                        mut_start += 1
+                    }
+                    return .Some(SetOperatorInfo { index: i, kind, all, right_start: mut_start })
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn set_rows_equal(left: [Value], right: [Value]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] is .Null && right[i] is .Null {
+            continue
+        }
+        if left[i] is .Null || right[i] is .Null {
+            return false
+        }
+        match compare_same_type(left[i], right[i]) {
+            .Some(0) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot, info: view SetOperatorInfo) -> StatementResult fails { SqlError } {
+    let left_tokens = Vec.with_capacity<Token>(info.index + 1)
+    for i in 0..info.index {
+        left_tokens.push(clone_token(tokens[i]))
+    }
+    let operator_start = tokens[info.index].start
+    left_tokens.push(Token { kind: .End, start: operator_start, end: operator_start })
+    let right_tokens = Vec.with_capacity<Token>(tokens.len() - info.right_start)
+    for i in info.right_start..tokens.len() {
+        right_tokens.push(clone_token(tokens[i]))
+    }
+    let left_result = execute_subquery_tokens(db, left_tokens, params, xid, snapshot)?
+    let right_result = execute_subquery_tokens(db, right_tokens, params, xid, snapshot)?
+    let left_set = match left_result {
+        .Rows(set) => set,
+        _ => fail .Unsupported { feature: "set operation operand", position: tokens[info.index].start },
+    }
+    let right_set = match right_result {
+        .Rows(set) => set,
+        _ => fail .Unsupported { feature: "set operation operand", position: tokens[info.index].start },
+    }
+    if left_set.columns.len() != right_set.columns.len() {
+        fail .Runtime { code: "42601", message: "each UNION query must have the same number of columns" }
+    }
+    let rows = Vec.new<Vec<Value>>()
+    if info.kind == 0 {
+        for i in 0..left_set.rows.len() {
+            rows.push(clone_row_values(left_set.rows[i]))
+        }
+        for i in 0..right_set.rows.len() {
+            rows.push(clone_row_values(right_set.rows[i]))
+        }
+        if !info.all {
+            rows = deduplicate_rows(rows)
+        }
+    } else if info.kind == 1 {
+        if info.all {
+            let right_used = Vec.filled<bool>(right_set.rows.len(), false)
+            for i in 0..left_set.rows.len() {
+                for j in 0..right_set.rows.len() {
+                    if !right_used[j] && set_rows_equal(left_set.rows[i], right_set.rows[j]) {
+                        right_used[j] = true
+                        rows.push(clone_row_values(left_set.rows[i]))
+                        break
+                    }
+                }
+            }
+        } else {
+            for i in 0..left_set.rows.len() {
+                let row = left_set.rows[i]
+                let seen = for k in 0..rows.len() {
+                    if set_rows_equal(rows[k], row) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if seen {
+                    continue
+                }
+                let found = for j in 0..right_set.rows.len() {
+                    if set_rows_equal(row, right_set.rows[j]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if found {
+                    rows.push(clone_row_values(row))
+                }
+            }
+        }
+    } else {
+        if info.all {
+            let right_used = Vec.filled<bool>(right_set.rows.len(), false)
+            for i in 0..left_set.rows.len() {
+                let row = left_set.rows[i]
+                let matched = for j in 0..right_set.rows.len() {
+                    if !right_used[j] && set_rows_equal(row, right_set.rows[j]) {
+                        right_used[j] = true
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    rows.push(clone_row_values(row))
+                }
+            }
+        } else {
+            for i in 0..left_set.rows.len() {
+                let row = left_set.rows[i]
+                let seen = for k in 0..rows.len() {
+                    if set_rows_equal(rows[k], row) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if seen {
+                    continue
+                }
+                let found = for j in 0..right_set.rows.len() {
+                    if set_rows_equal(row, right_set.rows[j]) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    rows.push(clone_row_values(row))
+                }
+            }
+        }
+    }
+    .Rows(ResultSet { columns: left_set.columns, rows })
+}
+
 fn execute_subquery_tokens(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if find_top_level_set_operator(tokens) is .Some(info) {
+        return execute_set_operation(db, tokens, params, xid, snapshot, info)?
+    }
     if has_top_level_multi_comma_join(tokens) {
         return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
     }

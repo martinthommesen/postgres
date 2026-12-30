@@ -1397,6 +1397,44 @@ test "lateral derived tables" {
     assert(value_text(filtered.rows[0][1]) == .Some("40"))
 }
 
+test "UNION INTERSECT and EXCEPT set operations" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE st (id int PRIMARY KEY, tier int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO st VALUES (1,1),(2,2),(3,1)", empty_params())?
+    let union_all = require_rows(execute_statement(mut db, "SELECT 1 UNION ALL SELECT 2", empty_params())?)
+    assert(union_all.rows.len() == 2)
+    assert(value_text(union_all.rows[0][0]) == .Some("1"))
+    assert(value_text(union_all.rows[1][0]) == .Some("2"))
+    let union_distinct = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x UNION SELECT 2 UNION SELECT 1) AS u ORDER BY x", empty_params())?)
+    assert(union_distinct.rows.len() == 2)
+    assert(value_text(union_distinct.rows[0][0]) == .Some("1"))
+    assert(value_text(union_distinct.rows[1][0]) == .Some("2"))
+    let union_dupes = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) AS u ORDER BY x", empty_params())?)
+    assert(union_dupes.rows.len() == 3)
+    assert(value_text(union_dupes.rows[0][0]) == .Some("1"))
+    assert(value_text(union_dupes.rows[1][0]) == .Some("1"))
+    assert(value_text(union_dupes.rows[2][0]) == .Some("2"))
+    let intersect = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x INTERSECT SELECT 1) AS u", empty_params())?)
+    assert(intersect.rows.len() == 1)
+    assert(value_text(intersect.rows[0][0]) == .Some("1"))
+    let intersect_all = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x INTERSECT ALL SELECT 1) AS u", empty_params())?)
+    assert(intersect_all.rows.len() == 1)
+    let intersect_empty = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x INTERSECT SELECT 2) AS u", empty_params())?)
+    assert(intersect_empty.rows.len() == 0)
+    let except_rows = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x EXCEPT SELECT 2) AS u", empty_params())?)
+    assert(except_rows.rows.len() == 1)
+    assert(value_text(except_rows.rows[0][0]) == .Some("1"))
+    let except_empty = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x EXCEPT SELECT 1) AS u", empty_params())?)
+    assert(except_empty.rows.len() == 0)
+    let except_all = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT 1 AS x UNION ALL SELECT 1 AS x EXCEPT ALL SELECT 1 AS x) AS u ORDER BY x", empty_params())?)
+    assert(except_all.rows.len() == 1)
+    let table_union = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT id FROM st WHERE tier = 1 UNION ALL SELECT id FROM st WHERE tier = 2) AS u ORDER BY id", empty_params())?)
+    assert(table_union.rows.len() == 3)
+    assert(value_text(table_union.rows[0][0]) == .Some("1"))
+    assert(value_text(table_union.rows[1][0]) == .Some("2"))
+    assert(value_text(table_union.rows[2][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
