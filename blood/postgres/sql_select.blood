@@ -4572,11 +4572,39 @@ fn jsonpath_filter_relative(text: str, start_range: (u64, u64), path: str, at: u
                 key.push(path[start..pos])
             }
             let next_ranges = Vec.new<(u64, u64)>()
-            for i in 0..ranges.len() {
-                let range = ranges[i]
-                match json_object_member_range(text, range.0, range.1, key) {
-                    .Some(found) => next_ranges.push(found),
-                    .None => (),
+            if key == "*" {
+                for i in 0..ranges.len() {
+                    let range = ranges[i]
+                    let trimmed = json_trim_range(text, range.0, range.1)
+                    if trimmed.1 <= trimmed.0 {
+                        continue
+                    }
+                    let first = text.byte(trimmed.0)
+                    if first == 123 {
+                        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+                            .Some(value) => value,
+                            .None => continue,
+                        }
+                        for j in 0..members.len() {
+                            next_ranges.push((members[j].value_start, members[j].value_end))
+                        }
+                    } else if first == 91 {
+                        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+                            .Some(value) => value,
+                            .None => continue,
+                        }
+                        for j in 0..elements.len() {
+                            next_ranges.push(elements[j])
+                        }
+                    }
+                }
+            } else {
+                for i in 0..ranges.len() {
+                    let range = ranges[i]
+                    match json_object_member_range(text, range.0, range.1, key) {
+                        .Some(found) => next_ranges.push(found),
+                        .None => (),
+                    }
                 }
             }
             ranges = next_ranges
@@ -4609,26 +4637,58 @@ fn jsonpath_filter_relative(text: str, start_range: (u64, u64), path: str, at: u
                 ranges = next_ranges
                 continue
             }
-            let start = pos
-            let index: u64 = 0
-            while pos < path.len() && path.byte(pos) >= 48 && path.byte(pos) <= 57 {
-                index = index * 10 + (path.byte(pos) - 48).to_u64()
-                pos += 1
-            }
-            if pos == start {
-                return .None
-            }
-            pos = json_skip_ws(path, pos)
-            if pos >= path.len() || path.byte(pos) != 93 {
-                return .None
-            }
-            pos += 1
+            let is_last = pos + 4 <= path.len() && path.byte(pos) == 108 && path.byte(pos + 1) == 97 && path.byte(pos + 2) == 115 && path.byte(pos + 3) == 116
             let next_ranges = Vec.new<(u64, u64)>()
-            for i in 0..ranges.len() {
-                let range = ranges[i]
-                match json_array_element_range(text, range.0, range.1, index) {
-                    .Some(found) => next_ranges.push(found),
-                    .None => (),
+            if is_last {
+                pos += 4
+                let offset: u64 = 0
+                if pos < path.len() && path.byte(pos) == 45 {
+                    pos += 1
+                    let digit_start = pos
+                    while pos < path.len() && path.byte(pos) >= 48 && path.byte(pos) <= 57 {
+                        offset = offset * 10 + (path.byte(pos) - 48).to_u64()
+                        pos += 1
+                    }
+                    if pos == digit_start {
+                        return .None
+                    }
+                }
+                pos = json_skip_ws(path, pos)
+                if pos >= path.len() || path.byte(pos) != 93 {
+                    return .None
+                }
+                pos += 1
+                for i in 0..ranges.len() {
+                    let range = ranges[i]
+                    let elements = match jsonb_collect_array_elements(text, range.0, range.1) {
+                        .Some(value) => value,
+                        .None => continue,
+                    }
+                    if elements.len() > 0 && offset < elements.len() {
+                        next_ranges.push(elements[elements.len() - 1 - offset])
+                    }
+                }
+            } else {
+                let start = pos
+                let index: u64 = 0
+                while pos < path.len() && path.byte(pos) >= 48 && path.byte(pos) <= 57 {
+                    index = index * 10 + (path.byte(pos) - 48).to_u64()
+                    pos += 1
+                }
+                if pos == start {
+                    return .None
+                }
+                pos = json_skip_ws(path, pos)
+                if pos >= path.len() || path.byte(pos) != 93 {
+                    return .None
+                }
+                pos += 1
+                for i in 0..ranges.len() {
+                    let range = ranges[i]
+                    match json_array_element_range(text, range.0, range.1, index) {
+                        .Some(found) => next_ranges.push(found),
+                        .None => (),
+                    }
                 }
             }
             ranges = next_ranges
@@ -4872,11 +4932,39 @@ pub fn jsonpath_exists(text: str, path: str) -> bool {
                 key.push(path[start..mut_pos])
             }
             let next_ranges = Vec.new<(u64, u64)>()
-            for i in 0..current.len() {
-                let range = current[i]
-                match json_object_member_range(text, range.0, range.1, key) {
-                    .Some(found) => next_ranges.push(found),
-                    .None => (),
+            if key == "*" {
+                for i in 0..current.len() {
+                    let range = current[i]
+                    let trimmed = json_trim_range(text, range.0, range.1)
+                    if trimmed.1 <= trimmed.0 {
+                        continue
+                    }
+                    let first = text.byte(trimmed.0)
+                    if first == 123 {
+                        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+                            .Some(value) => value,
+                            .None => continue,
+                        }
+                        for j in 0..members.len() {
+                            next_ranges.push((members[j].value_start, members[j].value_end))
+                        }
+                    } else if first == 91 {
+                        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+                            .Some(value) => value,
+                            .None => continue,
+                        }
+                        for j in 0..elements.len() {
+                            next_ranges.push(elements[j])
+                        }
+                    }
+                }
+            } else {
+                for i in 0..current.len() {
+                    let range = current[i]
+                    match json_object_member_range(text, range.0, range.1, key) {
+                        .Some(found) => next_ranges.push(found),
+                        .None => (),
+                    }
                 }
             }
             if next_ranges.len() == 0 {
@@ -4915,26 +5003,58 @@ pub fn jsonpath_exists(text: str, path: str) -> bool {
                 current = next_ranges
                 continue
             }
-            let start = mut_pos
-            let index: i64 = 0
-            while mut_pos < path.len() && path.byte(mut_pos) >= 48 && path.byte(mut_pos) <= 57 {
-                index = index * 10 + (path.byte(mut_pos) - 48).to_i64()
-                mut_pos += 1
-            }
-            if mut_pos == start {
-                return false
-            }
-            mut_pos = json_skip_ws(path, mut_pos)
-            if mut_pos >= path.len() || path.byte(mut_pos) != 93 {
-                return false
-            }
-            mut_pos += 1
+            let is_last = mut_pos + 4 <= path.len() && path.byte(mut_pos) == 108 && path.byte(mut_pos + 1) == 97 && path.byte(mut_pos + 2) == 115 && path.byte(mut_pos + 3) == 116
             let next_ranges = Vec.new<(u64, u64)>()
-            for i in 0..current.len() {
-                let range = current[i]
-                match json_array_element_range(text, range.0, range.1, index.to_u64()) {
-                    .Some(found) => next_ranges.push(found),
-                    .None => (),
+            if is_last {
+                mut_pos += 4
+                let offset: u64 = 0
+                if mut_pos < path.len() && path.byte(mut_pos) == 45 {
+                    mut_pos += 1
+                    let digit_start = mut_pos
+                    while mut_pos < path.len() && path.byte(mut_pos) >= 48 && path.byte(mut_pos) <= 57 {
+                        offset = offset * 10 + (path.byte(mut_pos) - 48).to_u64()
+                        mut_pos += 1
+                    }
+                    if mut_pos == digit_start {
+                        return false
+                    }
+                }
+                mut_pos = json_skip_ws(path, mut_pos)
+                if mut_pos >= path.len() || path.byte(mut_pos) != 93 {
+                    return false
+                }
+                mut_pos += 1
+                for i in 0..current.len() {
+                    let range = current[i]
+                    let elements = match jsonb_collect_array_elements(text, range.0, range.1) {
+                        .Some(value) => value,
+                        .None => continue,
+                    }
+                    if elements.len() > 0 && offset < elements.len() {
+                        next_ranges.push(elements[elements.len() - 1 - offset])
+                    }
+                }
+            } else {
+                let start = mut_pos
+                let index: i64 = 0
+                while mut_pos < path.len() && path.byte(mut_pos) >= 48 && path.byte(mut_pos) <= 57 {
+                    index = index * 10 + (path.byte(mut_pos) - 48).to_i64()
+                    mut_pos += 1
+                }
+                if mut_pos == start {
+                    return false
+                }
+                mut_pos = json_skip_ws(path, mut_pos)
+                if mut_pos >= path.len() || path.byte(mut_pos) != 93 {
+                    return false
+                }
+                mut_pos += 1
+                for i in 0..current.len() {
+                    let range = current[i]
+                    match json_array_element_range(text, range.0, range.1, index.to_u64()) {
+                        .Some(found) => next_ranges.push(found),
+                        .None => (),
+                    }
                 }
             }
             if next_ranges.len() == 0 {

@@ -1635,6 +1635,15 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     assert(ranged.rows.len() == 2)
     let continued = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*] ? (@.price > 10).name' ORDER BY id", empty_params())?)
     assert(continued.rows.len() == 2)
+    let last_item = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[last].name == \"cherry\"' ORDER BY id", empty_params())?)
+    assert(last_item.rows.len() == 1)
+    assert(value_text(last_item.rows[0][0]) == .Some("1"))
+    let previous_item = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[last-1].name == \"banana\"' ORDER BY id", empty_params())?)
+    assert(previous_item.rows.len() == 1)
+    let object_wildcard = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.*' ORDER BY id", empty_params())?)
+    assert(object_wildcard.rows.len() == 3)
+    let nested_wildcard = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*].*' ORDER BY id", empty_params())?)
+    assert(nested_wildcard.rows.len() == 2)
 }
 
 test "multi-source comma joins with qualified columns and filters" {

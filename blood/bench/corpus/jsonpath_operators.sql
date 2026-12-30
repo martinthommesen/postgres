@@ -26,3 +26,7 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price < 10 || 
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (!(@.price > 10)).name == "apple"' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*] ? (@.price > 10 && @.price < 30)' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*] ? (@.price > 10).name' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[last].name == "cherry"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[last-1].name == "banana"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.*' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*].*' ORDER BY id;
