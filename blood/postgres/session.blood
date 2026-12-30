@@ -1,0 +1,134 @@
+namespace postgres.protocol
+
+pub const SERVER_VERSION: str = "20devel (Blood)"
+pub const TX_IDLE: u8 = 73
+pub const TX_IN_TRANSACTION: u8 = 84
+pub const TX_FAILED: u8 = 69
+
+pub fn startup_responses(
+    requested_version: u32,
+    unrecognized_options: [str],
+    backend_pid: u32,
+    secret: u32,
+) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 || minor == 1 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_ok()))
+    frames.push(parameter_frame("server_version", SERVER_VERSION)?)
+    frames.push(parameter_frame("server_encoding", "UTF8")?)
+    frames.push(parameter_frame("client_encoding", "UTF8")?)
+    frames.push(parameter_frame("DateStyle", "ISO, MDY")?)
+    frames.push(parameter_frame("TimeZone", "UTC")?)
+    frames.push(parameter_frame("standard_conforming_strings", "on")?)
+    frames.push(parameter_frame("integer_datetimes", "on")?)
+    frames.push(encode_frame(MSG_BACKEND_KEY_DATA, encode_backend_key_data(backend_pid, secret)))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn simple_query_responses(sql: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    if is_empty_query(sql) {
+        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
+        push_ready(mut frames)?
+        return frames
+    }
+    let results = postgres.sql.eval_select(sql) catch {
+        error => {
+            let frame = encode_sql_error(error)?
+            frames.push(frame)
+            push_ready(mut frames)?
+            return frames
+        }
+    }
+    let description = build_row_description(results)?
+    let row = build_data_row(results)?
+    let tag = encode_command_complete("SELECT ${results.len()}")?
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+    frames.push(encode_frame(MSG_DATA_ROW, row))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+    push_ready(mut frames)?
+    frames
+}
+
+pub fn error_response(move code: str, move message: str, position: u64) -> Vec<u8> fails { ProtocolError } {
+    let fields = Vec.new<ErrorField>()
+    fields.push(ErrorField { code: FIELD_SEVERITY, value: "ERROR" })
+    fields.push(ErrorField { code: FIELD_VERBOSITY, value: "ERROR" })
+    fields.push(ErrorField { code: FIELD_SQLSTATE, value: code })
+    fields.push(ErrorField { code: FIELD_MESSAGE, value: message })
+    if position > 0 {
+        let text = std.text.show(position)
+        fields.push(ErrorField { code: FIELD_POSITION, value: text })
+    }
+    let payload = encode_error_fields(fields)?
+    encode_frame(MSG_ERROR_RESPONSE, payload)
+}
+
+fn parameter_frame(name: str, value: str) -> Vec<u8> fails { ProtocolError } {
+    encode_frame(MSG_PARAMETER_STATUS, encode_parameter_status(name, value)?)
+}
+
+fn push_ready(mut frames: Vec<Vec<u8>>) -> () fails { ProtocolError } {
+    let payload = encode_ready_for_query(TX_IDLE)?
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, payload))
+}
+
+fn build_row_description(results: [postgres.sql.ResultColumn]) -> Vec<u8> fails { ProtocolError } {
+    let columns = Vec.with_capacity<Column>(results.len())
+    for result in results {
+        columns.push(Column {
+            name: result.name.clone()
+            table_oid: 0
+            column_id: 0
+            type_oid: postgres.sql.value_type_oid(result.value)
+            type_size: postgres.sql.value_type_size(result.value)
+            type_modifier: -1
+            format: 0
+        })
+    }
+    encode_row_description(columns)?
+}
+
+fn build_data_row(results: [postgres.sql.ResultColumn]) -> Vec<u8> fails { ProtocolError } {
+    let values = Vec.with_capacity<Option<str>>(results.len())
+    for result in results {
+        values.push(postgres.sql.value_text(result.value))
+    }
+    encode_data_row(values)?
+}
+
+fn is_empty_query(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow => return false
+    }
+    for token in tokens {
+        match token.kind {
+            .End => return true,
+            .Symbol(59) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn encode_sql_error(error: view postgres.sql.SqlError) -> Vec<u8> fails { ProtocolError } {
+    match error {
+        .Syntax { message, position } => error_response("42601", message.clone(), position + 1)?,
+        .InvalidNumber { position } => error_response("22003", "invalid integer literal", position + 1)?,
+        .Unsupported { feature, position } => {
+            let message = "unsupported feature: ${feature}"
+            error_response("0A000", message, position + 1)?
+        },
+        .DivisionByZero => error_response("22012", "division by zero", 0)?,
+        .NumericOverflow => error_response("22003", "bigint out of range", 0)?,
+    }
+}

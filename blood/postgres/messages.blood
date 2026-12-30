@@ -18,6 +18,7 @@ pub const MSG_ERROR_RESPONSE: u8 = 69
 pub const MSG_EXECUTE: u8 = 69
 pub const MSG_FLUSH: u8 = 72
 pub const MSG_FUNCTION_CALL: u8 = 70
+pub const MSG_NEGOTIATE_PROTOCOL_VERSION: u8 = 118
 pub const MSG_NO_DATA: u8 = 110
 pub const MSG_NOTICE_RESPONSE: u8 = 78
 pub const MSG_PARAMETER_DESCRIPTION: u8 = 116
@@ -110,6 +111,20 @@ pub fn decode_error_fields(payload: [u8]) -> Vec<ErrorField> fails { ProtocolErr
         fail .InvalidMessage
     }
     fields
+}
+
+pub fn encode_negotiate_protocol_version(protocol: u32, unrecognized: [str]) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(protocol)
+    out.push_u32_be(unrecognized.len().to_u32())
+    for option in unrecognized {
+        if has_nul(option) {
+            fail .InvalidMessage
+        }
+        out.push_str(option)
+        out.push_byte(0)
+    }
+    out.into_vec()
 }
 
 pub fn encode_authentication_ok() -> Vec<u8> {

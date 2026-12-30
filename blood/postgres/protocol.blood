@@ -21,6 +21,7 @@ pub enum ProtocolError {
     InvalidUtf8
     InvalidMessage
     UnknownMessage
+    UnsupportedProtocol
 }
 
 pub struct Frame {

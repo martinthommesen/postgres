@@ -1,0 +1,111 @@
+namespace postgres.protocol
+
+fn require_responses(version: u32, options: [str], pid: u32, secret: u32) -> Vec<Vec<u8>> {
+    startup_responses(version, options, pid, secret) catch {
+        _ => {
+            assert(false)
+            Vec.new<Vec<u8>>()
+        }
+    }
+}
+
+fn require_simple(sql: str) -> Vec<Vec<u8>> {
+    simple_query_responses(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<Vec<u8>>()
+        }
+    }
+}
+
+fn frame_at(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+test "startup emits auth, parameters, key data, and ready for query" {
+    let frames = require_responses(PROTOCOL_V30, [], 99, 12345)
+    assert(frames.len() == 10)
+    assert(frame_at(frames, 0).tag == MSG_AUTHENTICATION)
+    assert(std.bytes.eq(frame_at(frames, 0).payload, [0, 0, 0, 0]))
+    assert(frame_at(frames, 1).tag == MSG_PARAMETER_STATUS)
+    assert(frame_at(frames, 8).tag == MSG_BACKEND_KEY_DATA)
+    assert(std.bytes.eq(frame_at(frames, 8).payload, [0, 0, 0, 99, 0, 0, 48, 57]))
+    assert(frame_at(frames, 9).tag == MSG_READY_FOR_QUERY)
+    assert(frame_at(frames, 9).payload[0] == TX_IDLE)
+}
+
+test "newer minor versions and unknown options negotiate protocol 3.2" {
+    let frames = require_responses(PROTOCOL_GREASE, ["_pq_.unknown"], 1, 2)
+    assert(frames.len() == 11)
+    let negotiate = frame_at(frames, 0)
+    assert(negotiate.tag == 118)
+    assert(std.bytes.load_u32_be(negotiate.payload, 0) == PROTOCOL_V32)
+    assert(std.bytes.load_u32_be(negotiate.payload, 4) == 1)
+    assert(negotiate.payload[8] == 95)
+    assert((try startup_responses(PROTOCOL_V31, [], 1, 2)) is .Err(.UnsupportedProtocol))
+    assert((try startup_responses((4 << 16), [], 1, 2)) is .Err(.UnsupportedProtocol))
+}
+
+test "SELECT 1 produces row description, data row, command complete, ready" {
+    let frames = require_simple("SELECT 1")
+    assert(frames.len() == 4)
+    let description = frame_at(frames, 0)
+    assert(description.tag == MSG_ROW_DESCRIPTION)
+    assert(std.bytes.load_u16_be(description.payload, 0) == 1)
+    assert(description.payload[2] == 63)
+    assert(std.bytes.load_u32_be(description.payload, 17) == 23)
+    let row = frame_at(frames, 1)
+    assert(row.tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(row.payload, [0, 1, 0, 0, 0, 1, 49]))
+    let complete = frame_at(frames, 2)
+    assert(complete.tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(complete.payload, [83, 69, 76, 69, 67, 84, 32, 49, 0]))
+    assert(frame_at(frames, 3).tag == MSG_READY_FOR_QUERY)
+}
+
+test "aliases, nulls, and text rows encode correctly" {
+    let frames = require_simple("SELECT 1 AS answer, NULL, 'ok'")
+    let description = frame_at(frames, 0)
+    assert(std.bytes.load_u16_be(description.payload, 0) == 3)
+    assert(std.bytes.eq(description.payload[2..8], [97, 110, 115, 119, 101, 114]))
+    let row = frame_at(frames, 1)
+    assert(std.bytes.load_u16_be(row.payload, 0) == 3)
+    assert(std.bytes.load_u32_be(row.payload, 7) == 0xffffffff)
+    let complete = frame_at(frames, 2)
+    assert(std.bytes.eq(complete.payload, [83, 69, 76, 69, 67, 84, 32, 51, 0]))
+}
+
+test "empty query returns EmptyQueryResponse and ready" {
+    let frames = require_simple("  ;; -- not a comment yet\n")
+    assert(frames.len() == 2)
+    assert(frame_at(frames, 0).tag == MSG_EMPTY_QUERY_RESPONSE)
+    assert(frame_at(frames, 1).tag == MSG_READY_FOR_QUERY)
+}
+
+test "SQL errors return ErrorResponse with SQLSTATE and one-based position" {
+    let direct = error_response("22012", "division by zero", 0)?
+    assert(direct.len() > 5)
+    let frames = require_simple("SELECT 1 / 0")
+    assert(frames.len() == 2)
+    let error = frame_at(frames, 0)
+    assert(error.tag == MSG_ERROR_RESPONSE)
+    assert(error.payload.len() > 0)
+    let direct_frame = decode_frame(direct)?
+    assert(std.bytes.eq(direct_frame.payload, error.payload))
+    let fields = decode_error_fields(error.payload)?
+    assert(fields.len() == 4)
+    assert(fields[2].code == FIELD_SQLSTATE)
+    assert(fields[2].value == "22012")
+    assert(fields[3].value == "division by zero")
+
+    let syntax = require_simple("SELECT FROM")
+    let syntax_fields = decode_error_fields(frame_at(syntax, 0).payload)?
+    assert(syntax_fields[2].value == "0A000")
+    assert(syntax_fields[4].code == FIELD_POSITION)
+    assert(syntax_fields[4].value == "8")
+}
