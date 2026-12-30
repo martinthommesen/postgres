@@ -515,7 +515,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             at += 1
         }
         let type_oid = type_oid_for(type_name, tokens[at - 1].start)?
-        let type_size: i16 = if type_oid == 16 { 1 } else if type_oid == 20 || type_oid == 701 { 8 } else if type_oid == 23 { 4 } else { -1 }
+        let type_size: i16 = if type_oid == 16 { 1 } else if type_oid == 20 || type_oid == 701 { 8 } else if type_oid == 23 || type_oid == 1082 { 4 } else { -1 }
         let nullable = true
         let unique = false
         let primary_key = false
@@ -1996,6 +1996,16 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
             return .Bool(false)
         }
         fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+    }
+    if type_oid == 1082 {
+        let days = match parse_date_text(text) {
+            .Some(value) => value,
+            .None => {
+                let message = "invalid input syntax for type date: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Date(days)
     }
     .Text(text)
 }
@@ -3516,6 +3526,7 @@ fn compare_same_type(left: view Value, right: view Value) -> Option<i64> {
                 .Some(0)
             }
         },
+        (.Date(a), .Date(b)) => .Some(compare_i64(a, b)),
         _ => .None,
     }
 }
@@ -3536,6 +3547,7 @@ fn values_equal(left: view Value, right: view Value) -> bool {
         (.Int(a), .Int(b)) => a == b,
         (.Bool(a), .Bool(b)) => a == b,
         (.Text(a), .Text(b)) => a == b,
+        (.Date(a), .Date(b)) => a == b,
         _ => false,
     }
 }
@@ -4115,6 +4127,22 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Text(text) => {
             if type_oid == 25 {
                 .Text(text)
+            } else if type_oid == 1082 {
+                let days = match parse_date_text(text) {
+                    .Some(parsed_days) => parsed_days,
+                    .None => {
+                        let message = "invalid input syntax for type date: \"${text}\""
+                        fail .Runtime { code: "22007", message }
+                    },
+                }
+                .Date(days)
+            } else {
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+        },
+        .Date(days) => {
+            if type_oid == 1082 {
+                .Date(days)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4178,6 +4206,8 @@ fn type_oid_for(name: str, _position: u64) -> u32 fails { SqlError } {
         25
     } else if name == "bool" || name == "boolean" {
         16
+    } else if name == "date" {
+        1082
     } else {
         let message = "type \"${name}\" does not exist"
         fail .Runtime { code: "42704", message }

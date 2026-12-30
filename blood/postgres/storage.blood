@@ -307,6 +307,10 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                     out.push_u32_be(text.len().to_u32())
                     out.push_str(text)
                 },
+                .Date(days) => {
+                    out.push_byte(5)
+                    out.push_u64_be(std.i64.cast_unsigned(days))
+                },
             },
         }
     }
@@ -374,6 +378,13 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let number = std.f64.from_bits(std.bytes.load_u64_be(payload, at))
             at += 8
             params.push(.Some(.Float(number)))
+        } else if tag == 5 {
+            if at + 8 > payload.len() {
+                return .None
+            }
+            let days = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
+            at += 8
+            params.push(.Some(.Date(days)))
         } else {
             return .None
         }
@@ -623,6 +634,11 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(escaped)
             out.push("'")
         },
+        .Date(days) => {
+            out.push("DATE '")
+            out.push(format_date(days))
+            out.push("'")
+        },
     }
 }
 
@@ -651,6 +667,8 @@ fn type_name_for(type_oid: u32) -> str {
         "integer"
     } else if type_oid == 701 {
         "double precision"
+    } else if type_oid == 1082 {
+        "date"
     } else {
         "text"
     }

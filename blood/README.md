@@ -9,8 +9,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` messages: auth, parameter status, row description,
   data row, error fields, ready-for-query, and completion payloads.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
-- `postgres.sql`: SQL lexer with byte positions and nested comments, integer
-  and `double precision`/`float8` values with mixed arithmetic, constant
+- `postgres.sql`: SQL lexer with byte positions and nested comments, integer,
+  `double precision`/`float8`, and `date` values (including `DATE 'YYYY-MM-DD'`
+  literals, ordering, indexes, COPY, extended-query parameters, and WAL/checkpoint
+  persistence) with mixed numeric arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,

@@ -352,6 +352,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             return .Some(.Bool(bytes[0] == 1))
         }
+        if oid == 1082 {
+            if bytes.len() != 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for date" }
+            }
+            let pg_days = std.bytes.load_i32_be(bytes, 0).to_i64()
+            return .Some(.Date(pg_days + 10957))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -376,6 +383,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             return .Some(.Bool(false))
         }
         fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+    }
+    if oid == 1082 {
+        let days = match postgres.sql.parse_date_text(text) {
+            .Some(parsed_days) => parsed_days,
+            .None => {
+                let message = "invalid input syntax for type date: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Date(days))
     }
     .Some(.Text(text))
 }

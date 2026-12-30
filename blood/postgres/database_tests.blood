@@ -58,6 +58,42 @@ test "select projects columns, aliases, and filters with where" {
     assert(value_text(result.rows[1][1]) == .Some("3"))
 }
 
+test "date literals, coercion, ordering, indexes, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE events (id int PRIMARY KEY, d date)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO events VALUES (1, '2024-01-02'), (2, DATE '2023-12-31'), (3, '2024-02-29')", empty_params())?
+    let ordered = require_rows(move execute_statement(mut db, "SELECT id, d FROM events ORDER BY d", empty_params())?)
+    assert(ordered.rows.len() == 3)
+    assert(value_text(ordered.rows[0][0]) == .Some("2"))
+    assert(value_text(ordered.rows[0][1]) == .Some("2023-12-31"))
+    assert(value_text(ordered.rows[1][1]) == .Some("2024-01-02"))
+    assert(value_text(ordered.rows[2][1]) == .Some("2024-02-29"))
+    assert(ordered.columns[1].type_oid == 1082)
+    assert(ordered.columns[1].type_size == 4)
+    let filtered = require_rows(move execute_statement(mut db, "SELECT id FROM events WHERE d >= DATE '2024-01-01' ORDER BY d", empty_params())?)
+    assert(filtered.rows.len() == 2)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+    assert(value_text(filtered.rows[1][0]) == .Some("3"))
+    let between = require_rows(move execute_statement(mut db, "SELECT id FROM events WHERE d BETWEEN DATE '2023-12-31' AND DATE '2024-01-02' ORDER BY id", empty_params())?)
+    assert(between.rows.len() == 2)
+    assert(value_text(between.rows[0][0]) == .Some("1"))
+    assert(value_text(between.rows[1][0]) == .Some("2"))
+    let bounds = require_rows(move execute_statement(mut db, "SELECT min(d), max(d) FROM events", empty_params())?)
+    assert(value_text(bounds.rows[0][0]) == .Some("2023-12-31"))
+    assert(value_text(bounds.rows[0][1]) == .Some("2024-02-29"))
+    let _ = execute_statement(mut db, "CREATE INDEX idx_events_d ON events (d)", empty_params())?
+    let indexed = require_rows(move execute_statement(mut db, "SELECT id FROM events WHERE d = DATE '2024-02-29'", empty_params())?)
+    assert(indexed.rows.len() == 1)
+    assert(value_text(indexed.rows[0][0]) == .Some("3"))
+    let constant = eval_select("SELECT DATE '1970-01-01'")?
+    assert(value_text(constant[0].value) == .Some("1970-01-01"))
+    assert(value_type_oid(constant[0].value) == 1082)
+    let bad_day = try execute_statement(mut db, "INSERT INTO events VALUES (4, '2023-02-29')", empty_params())
+    assert(bad_day is .Err(.Runtime { code: "22007", .. }))
+    let bad_literal = try eval_select("SELECT DATE '2024-13-01'")
+    assert(bad_literal is .Err(.Runtime { code: "22007", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
