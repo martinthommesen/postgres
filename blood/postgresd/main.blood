@@ -122,17 +122,22 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
 }
 
 fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } {
-    serve_connection(move arg.shared, move arg.fd, arg.password, arg.auth_mode, arg.ssl_cert, arg.ssl_key) catch {
+    let dbs = postgres.sql.DbSession.new()
+    let done = serve_connection(arg.shared, mut dbs, move arg.fd, arg.password, arg.auth_mode, arg.ssl_cert, arg.ssl_key) catch {
         std.sys.IoError { .. } => false,
         postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
     }
+    if dbs.tx is .Some(_) {
+        arg.shared.with_mutex { mut db => db.fail_session(mut dbs) }
+    }
+    std.sync.Shared.release_mutex(move arg.shared)
+    done
 }
 
-fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, mut dbs: postgres.sql.DbSession, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     let transport = Transport.Plain(fd, std.bytes.Bytes.new())
     defer transport_close(move transport)
-    defer std.sync.Shared.release_mutex(move shared)
     let started = false
     let replication_mode = false
     let tls_active = false
@@ -204,7 +209,6 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     }
 
     let extended = postgres.protocol.ExtendedSession.new()
-    let dbs = postgres.sql.DbSession.new()
     let cached_query = Vec.new<u8>()
     let cached_output = Vec.new<u8>()
     let cache_valid = false
@@ -474,7 +478,19 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 transport_send(mut transport, error)?
                 continue
             }
-            let copy_spec = postgres.sql.parse_copy(sql)?
+            let copy_spec: Option<postgres.sql.CopySpec> = if dbs.failed {
+                .None
+            } else {
+                postgres.sql.parse_copy(sql) catch {
+                    error => {
+                        let frames = shared.with_mutex { mut db =>
+                            postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                        }
+                        send_frames(mut transport, frames)?
+                        continue
+                    },
+                }
+            }
             if copy_spec is .Some(spec) {
                 if spec.direction == 0 {
                     let frames = shared.with_mutex { mut db =>
@@ -483,10 +499,11 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     send_frames(mut transport, frames)?
                     continue
                 }
-                let start = shared.with_mutex { mut db =>
-                    postgres.protocol.copy_in_start_frame(db, spec)?
+                let (ready, start) = shared.with_mutex { mut db =>
+                    postgres.protocol.copy_in_start_frames(mut db, mut dbs, spec)?
                 }
-                transport_send(mut transport, start)?
+                send_frames(mut transport, start)?
+                if !ready { continue }
                 let copy_data = std.bytes.Bytes.with_capacity(1024)
                 let copy_done = false
                 while !copy_done {
@@ -517,11 +534,11 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                         continue
                     }
                     if copy_message is .CopyFail(reason) {
-                        let error = postgres.protocol.error_response("57014", "COPY from stdin failed: ${reason}", 0)?
-                        transport_send(mut transport, error)?
-                        let ready = postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?
-                        let ready_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, ready)
-                        transport_send(mut transport, ready_frame)?
+                        let error = postgres.sql.SqlError.Runtime { code: "57014", message: "COPY from stdin failed: ${reason}" }
+                        let frames = shared.with_mutex { mut db =>
+                            postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                        }
+                        send_frames(mut transport, frames)?
                         copy_done = true
                         continue
                     }

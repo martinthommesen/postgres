@@ -30,8 +30,8 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
         assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
 
         let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
-        let start = copy_in_start_frame(pdb, in_spec)?
-        assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
+        let (ready, start) = copy_in_start_frames(mut pdb, mut dbs, in_spec)?
+        assert(ready && copy_decode(start, 0).tag == MSG_COPY_IN_RESPONSE)
         let data: [u8] = [51, 9, 99, 97, 114, 111, 108, 10, 52, 9, 92, 78, 10]
         let in_frames = copy_in_responses(mut pdb, mut dbs, in_spec, data)?
         assert(in_frames.len() == 2)
@@ -87,8 +87,8 @@ test "COPY CSV QUOTE and ESCAPE round-trip through protocol frames" {
         assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
 
         let in_spec = postgres.sql.CopySpec { direction: 1, table: "t_quote", columns: Vec.new<str>(), format: 1, header: true, delimiter: 44, null_text: "", quote: 39, escape: 92 }
-        let start = copy_in_start_frame(pdb, in_spec)?
-        assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
+        let (ready, start) = copy_in_start_frames(mut pdb, mut dbs, in_spec)?
+        assert(ready && copy_decode(start, 0).tag == MSG_COPY_IN_RESPONSE)
         let data = std.bytes.of_str("id,name\n2,'c,d'\n3,'e\\'f'\n")
         let in_frames = copy_in_responses(mut pdb, mut dbs, in_spec, data)?
         assert(in_frames.len() == 2)
@@ -105,5 +105,36 @@ test "COPY CSV QUOTE and ESCAPE round-trip through protocol frames" {
         assert(postgres.sql.value_text(rows.rows[0][1]) == .Some("a'b"))
         assert(postgres.sql.value_text(rows.rows[1][1]) == .Some("c,d"))
         assert(postgres.sql.value_text(rows.rows[2][1]) == .Some("e'f"))
+    }
+}
+
+test "COPY errors roll back partial input and report the correct session status" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute("CREATE TABLE failed_copy (n int PRIMARY KEY)", params)?
+        let before = pdb.wal.next_lsn
+        for input in ["1\nbad\n", "2\n2\n", "3\n\"unclosed"] {
+            for explicit in [false, true] {
+                if explicit {
+                    let _ = pdb.execute_session(mut dbs, "BEGIN", params)?
+                    let _ = pdb.execute_session(mut dbs, "INSERT INTO failed_copy VALUES (4)", params)?
+                }
+                let spec = postgres.sql.CopySpec { direction: 1, table: "failed_copy", columns: Vec.new<str>(), format: 1, header: false, delimiter: 44, null_text: "", quote: 34, escape: 34 }
+                let frames = copy_in_responses(mut pdb, mut dbs, spec, std.bytes.of_str(input))?
+                assert(copy_decode(frames, 0).tag == MSG_ERROR_RESPONSE)
+                assert(copy_decode(frames, 1).payload[0] == (if explicit { TX_FAILED } else { TX_IDLE }))
+                if explicit {
+                    assert((try pdb.execute_session(mut dbs, "SELECT 1", params)) is .Err(.Runtime { code: "25P02", .. }))
+                    assert(pdb.execute_session(mut dbs, "COMMIT", params)? is .Command("ROLLBACK"))
+                }
+                let result = pdb.execute_session(mut dbs, "SELECT count(*) FROM failed_copy", params)?
+                assert(result is .Rows(set) && set.rows[0][0] is .Int(0))
+                assert(pdb.wal.next_lsn == before)
+            }
+        }
     }
 }

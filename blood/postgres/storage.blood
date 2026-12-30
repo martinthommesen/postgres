@@ -157,18 +157,49 @@ fn load_replication_slots(path: str) -> Vec<ReplicationSlot> needs { std.sys.Fs 
 pub struct DbSession {
     pub tx: Option<Transaction>
     pub pending: Vec<PendingWrite>
+    pub failed: bool
 }
 
 pub fn DbSession.new() -> DbSession {
     DbSession {
         tx: .None
         pending: Vec.new<PendingWrite>()
+        failed: false
+    }
+}
+
+pub fn PersistentDb.fail_session(mut db: PersistentDb, mut session: DbSession) {
+    if session.tx is .Some(tx) && !session.failed {
+        if status_of(db.db, tx.xid) == TX_ACTIVE {
+            abort_xid(mut db.db, tx.xid)
+        }
+        session.pending = Vec.new<PendingWrite>()
+        session.failed = true
     }
 }
 
 pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
-    let keyword = keyword_from_sql(sql)?
+    let keyword = keyword_from_sql(sql) catch {
+        error => {
+            if session.tx is .Some(_) {
+                if session.failed {
+                    fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
+                }
+                fail_session(mut db, mut session)
+            }
+            fail error
+        },
+    }
     if session.tx is .Some(tx) {
+        if session.failed {
+            if keyword == "commit" || keyword == "rollback" {
+                session.pending = Vec.new<PendingWrite>()
+                session.tx = .None
+                session.failed = false
+                return .Command("ROLLBACK")
+            }
+            fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
+        }
         if keyword == "begin" {
             fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
         }
@@ -185,7 +216,12 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
             return .Command("ROLLBACK")
         }
         let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
-        let result = execute_in_transaction(mut db.db, tx, sql, params)?
+        let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+            error => {
+                fail_session(mut db, mut session)
+                fail error
+            },
+        }
         if mutating {
             queue_session_write(mut session, sql, params)
         }

@@ -56,7 +56,7 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
         .Close(command) => session.close(command),
         .Sync => {
             let frames = Vec.new<Vec<u8>>()
-            let status = if dbs.tx is .Some(_) { TX_IN_TRANSACTION } else { TX_IDLE }
+            let status = session_tx_status(dbs)
             let ready = encode_ready_for_query(status)?
             frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
             frames

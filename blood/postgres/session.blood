@@ -171,8 +171,10 @@ pub fn persistent_statement_responses(mut pdb: postgres.sql.PersistentDb, mut db
     encode_result_frames(move result, session_tx_status(dbs))?
 }
 
-fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
-    if dbs.tx is .Some(_) {
+pub fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
+    if dbs.failed {
+        TX_FAILED
+    } else if dbs.tx is .Some(_) {
         TX_IN_TRANSACTION
     } else {
         TX_IDLE

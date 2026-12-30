@@ -1,0 +1,226 @@
+namespace postgres.sql
+
+fn ft_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn ft_status(dbs: view DbSession) -> u8 {
+    postgres.protocol.session_tx_status(dbs)
+}
+
+test "failed explicit transaction aborts, clears pending WAL, and rejects until rollback" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", ft_params())?
+        let wal_path = "${dir}/wal.log"
+        let wal_before = std.sys.Fs.read(wal_path)?.len()
+        let dbs = DbSession.new()
+        let begin_result = pdb.execute_session(mut dbs, "BEGIN", ft_params())?
+        assert(begin_result is .Command("BEGIN"))
+        assert(ft_status(dbs) == postgres.protocol.TX_IN_TRANSACTION)
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())?
+        assert(dbs.pending.len() == 1)
+
+        let failed = try pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())
+        assert(failed is .Err(.Runtime { code: "23505", .. }))
+        assert(dbs.failed)
+        assert(dbs.tx is .Some(_))
+        assert(dbs.pending.len() == 0)
+        assert(ft_status(dbs) == postgres.protocol.TX_FAILED)
+
+        let rejected = try pdb.execute_session(mut dbs, "SELECT 1", ft_params())
+        assert(rejected is .Err(.Runtime { code: "25P02", .. }))
+        let rejected_begin = try pdb.execute_session(mut dbs, "BEGIN", ft_params())
+        assert(rejected_begin is .Err(.Runtime { code: "25P02", .. }))
+        assert(ft_status(dbs) == postgres.protocol.TX_FAILED)
+
+        let rollback = pdb.execute_session(mut dbs, "ROLLBACK", ft_params())?
+        assert(rollback is .Command("ROLLBACK"))
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+        assert(std.sys.Fs.read(wal_path)?.len() == wal_before)
+
+        let reopened = PersistentDb.open(dir)?
+        let result = reopened.execute("SELECT id FROM t", ft_params())?
+        match result {
+            .Rows(set) => assert(set.rows.len() == 0),
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "failed COMMIT returns ROLLBACK and resets the session" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", ft_params())?
+        let wal_path = "${dir}/wal.log"
+        let wal_before = std.sys.Fs.read(wal_path)?.len()
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ft_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())?
+        let failed = try pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())
+        assert(failed is .Err(.Runtime { code: "23505", .. }))
+        assert(dbs.failed)
+        assert(dbs.pending.len() == 0)
+
+        let commit = pdb.execute_session(mut dbs, "COMMIT", ft_params())?
+        assert(commit is .Command("ROLLBACK"))
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+        assert(std.sys.Fs.read(wal_path)?.len() == wal_before)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ft_params())?
+        assert(ft_status(dbs) == postgres.protocol.TX_IN_TRANSACTION)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ft_params())?
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+
+        let reopened = PersistentDb.open(dir)?
+        let result = reopened.execute("SELECT id FROM t", ft_params())?
+        match result {
+            .Rows(set) => assert(set.rows.len() == 0),
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "fail_session is idempotent and no-op outside an explicit transaction" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", ft_params())?
+        let dbs = DbSession.new()
+        pdb.fail_session(mut dbs)
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ft_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())?
+        assert(dbs.pending.len() == 1)
+        pdb.fail_session(mut dbs)
+        assert(dbs.failed)
+        assert(dbs.tx is .Some(_))
+        assert(dbs.pending.len() == 0)
+        assert(ft_status(dbs) == postgres.protocol.TX_FAILED)
+
+        pdb.fail_session(mut dbs)
+        assert(dbs.failed)
+        assert(dbs.tx is .Some(_))
+        assert(dbs.pending.len() == 0)
+        assert(ft_status(dbs) == postgres.protocol.TX_FAILED)
+        let rejected = try pdb.execute_session(mut dbs, "SELECT 1", ft_params())
+        assert(rejected is .Err(.Runtime { code: "25P02", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ft_params())?
+        assert(!dbs.failed)
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+        pdb.fail_session(mut dbs)
+        assert(!dbs.failed)
+        assert(ft_status(dbs) == postgres.protocol.TX_IDLE)
+    }
+}
+
+test "failed transaction in one session does not affect another session" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", ft_params())?
+        let first = DbSession.new()
+        let second = DbSession.new()
+        let _ = pdb.execute_session(mut first, "BEGIN", ft_params())?
+        let _ = pdb.execute_session(mut second, "BEGIN", ft_params())?
+        let _ = pdb.execute_session(mut first, "INSERT INTO t VALUES (2)", ft_params())?
+        let _ = pdb.execute_session(mut second, "INSERT INTO t VALUES (1)", ft_params())?
+
+        let failed = try pdb.execute_session(mut first, "INSERT INTO t VALUES (2)", ft_params())
+        assert(failed is .Err(.Runtime { code: "23505", .. }))
+        assert(first.failed)
+        assert(!second.failed)
+        assert(ft_status(first) == postgres.protocol.TX_FAILED)
+        assert(ft_status(second) == postgres.protocol.TX_IN_TRANSACTION)
+
+        let _ = pdb.execute_session(mut second, "INSERT INTO t VALUES (3)", ft_params())?
+        let committed = pdb.execute_session(mut second, "COMMIT", ft_params())?
+        assert(committed is .Command("COMMIT"))
+        assert(!second.failed)
+        assert(ft_status(second) == postgres.protocol.TX_IDLE)
+        assert(first.failed)
+        assert(ft_status(first) == postgres.protocol.TX_FAILED)
+
+        let failed_commit = pdb.execute_session(mut first, "COMMIT", ft_params())?
+        assert(failed_commit is .Command("ROLLBACK"))
+        assert(!first.failed)
+        assert(ft_status(first) == postgres.protocol.TX_IDLE)
+
+        let reopened = PersistentDb.open(dir)?
+        let result = reopened.execute("SELECT id FROM t ORDER BY id", ft_params())?
+        match result {
+            .Rows(set) => {
+                assert(set.rows.len() == 2)
+                assert(value_text(set.rows[0][0]) == .Some("1"))
+                assert(value_text(set.rows[1][0]) == .Some("3"))
+            },
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "persistent extended protocol rejects statements and syncs with failed status" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", ft_params())?
+        let extended = postgres.protocol.ExtendedSession.new()
+        let _ = extended.parse(postgres.protocol.ParseCommand {
+            statement: "s"
+            query: "SELECT 1"
+            param_types: Vec.new<u32>()
+        })?
+        let _ = extended.bind(postgres.protocol.BindCommand {
+            portal: "p"
+            statement: "s"
+            param_formats: Vec.new<u16>()
+            params: Vec.new<Option<Vec<u8>>>()
+            result_formats: Vec.new<u16>()
+        })?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ft_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())?
+        let failed = try pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", ft_params())
+        assert(failed is .Err(.Runtime { code: "23505", .. }))
+
+        let executed = postgres.protocol.handle_extended_persistent(mut extended, mut pdb, mut dbs, postgres.protocol.FrontendMessage.Execute(postgres.protocol.ExecuteCommand { portal: "p", max_rows: 0 }))?
+        assert(executed.len() == 1)
+        let error_frame = postgres.protocol.decode_frame(executed[0])?
+        assert(error_frame.tag == postgres.protocol.MSG_ERROR_RESPONSE)
+        let fields = postgres.protocol.decode_error_fields(error_frame.payload)?
+        assert(fields[2].value == "25P02")
+        assert(dbs.failed)
+
+        let synced = postgres.protocol.handle_extended_persistent(mut extended, mut pdb, mut dbs, postgres.protocol.FrontendMessage.Sync)?
+        assert(synced.len() == 1)
+        let ready = postgres.protocol.decode_frame(synced[0])?
+        assert(ready.tag == postgres.protocol.MSG_READY_FOR_QUERY)
+        assert(ready.payload[0] == postgres.protocol.TX_FAILED)
+
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ft_params())?
+        let synced_idle = postgres.protocol.handle_extended_persistent(mut extended, mut pdb, mut dbs, postgres.protocol.FrontendMessage.Sync)?
+        let idle = postgres.protocol.decode_frame(synced_idle[0])?
+        assert(idle.tag == postgres.protocol.MSG_READY_FOR_QUERY)
+        assert(idle.payload[0] == postgres.protocol.TX_IDLE)
+    }
+}

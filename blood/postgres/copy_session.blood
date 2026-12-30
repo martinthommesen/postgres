@@ -1,10 +1,14 @@
 namespace postgres.protocol
 
-pub fn copy_in_start_frame(pdb: view postgres.sql.PersistentDb, spec: view postgres.sql.CopySpec) -> Vec<u8> fails { ProtocolError, postgres.sql.SqlError } {
-    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec)?
+pub fn copy_in_start_frames(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
+    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
+        error => return (false, copy_failure(mut pdb, mut dbs, error)?),
+    }
     let formats = Vec.filled<u16>(resolved.len(), 0)
     let payload = encode_copy_response(0, formats)?
-    encode_frame(MSG_COPY_IN_RESPONSE, payload)
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_COPY_IN_RESPONSE, payload))
+    (true, frames)
 }
 
 pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
@@ -32,10 +36,10 @@ pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.
 
 pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
     let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
-        error => return copy_error_frames(error, dbs)?,
+        error => return copy_failure(mut pdb, mut dbs, error)?,
     }
     let rows = postgres.sql.copy_parse_rows(data, resolved.len(), spec) catch {
-        error => return copy_error_frames(error, dbs)?,
+        error => return copy_failure(mut pdb, mut dbs, error)?,
     }
     let insert_sql = build_copy_insert(spec, resolved)
     let own_transaction = dbs.tx is .None
@@ -54,6 +58,8 @@ pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.s
                 error => {
                     if own_transaction {
                         let _ = rollback_copy(mut pdb, mut dbs)
+                    } else {
+                        pdb.fail_session(mut dbs)
                     }
                     return copy_error_frames(error, dbs)?
                 },
@@ -116,4 +122,9 @@ fn copy_error_frames(error: view postgres.sql.SqlError, dbs: view postgres.sql.D
     frames.push(encode_sql_error(error)?)
     frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
     frames
+}
+
+pub fn copy_failure(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
+    pdb.fail_session(mut dbs)
+    copy_error_frames(error, dbs)?
 }
