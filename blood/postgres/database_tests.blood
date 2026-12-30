@@ -1671,6 +1671,33 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     assert(string_value.rows.len() == 1)
 }
 
+test "INSERT DEFAULT VALUES and ON CONFLICT DO NOTHING" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ic (id int PRIMARY KEY DEFAULT 1, v text DEFAULT 'x', n int DEFAULT 5)", empty_params())?
+    let defaulted = require_rows(execute_statement(mut db, "INSERT INTO ic DEFAULT VALUES RETURNING *", empty_params())?)
+    assert(defaulted.rows.len() == 1)
+    assert(value_text(defaulted.rows[0][0]) == .Some("1"))
+    assert(value_text(defaulted.rows[0][1]) == .Some("x"))
+    assert(value_text(defaulted.rows[0][2]) == .Some("5"))
+    let skipped = require_rows(execute_statement(mut db, "INSERT INTO ic DEFAULT VALUES ON CONFLICT DO NOTHING RETURNING *", empty_params())?)
+    assert(skipped.rows.len() == 0)
+    let inserted = require_rows(execute_statement(mut db, "INSERT INTO ic (id, v) VALUES (2, 'a') ON CONFLICT DO NOTHING RETURNING *", empty_params())?)
+    assert(inserted.rows.len() == 1)
+    assert(value_text(inserted.rows[0][0]) == .Some("2"))
+    let skipped_again = require_rows(execute_statement(mut db, "INSERT INTO ic (id, v) VALUES (2, 'b') ON CONFLICT DO NOTHING RETURNING *", empty_params())?)
+    assert(skipped_again.rows.len() == 0)
+    let skipped_target = require_rows(execute_statement(mut db, "INSERT INTO ic (id, v) VALUES (2, 'c') ON CONFLICT (id) DO NOTHING RETURNING *", empty_params())?)
+    assert(skipped_target.rows.len() == 0)
+    let third = require_rows(execute_statement(mut db, "INSERT INTO ic (id, v) VALUES (3, 'c') ON CONFLICT DO NOTHING RETURNING id, v", empty_params())?)
+    assert(third.rows.len() == 1)
+    assert(value_text(third.rows[0][0]) == .Some("3"))
+    assert(value_text(third.rows[0][1]) == .Some("c"))
+    let duplicate = try execute_statement(mut db, "INSERT INTO ic (id, v) VALUES (2, 'd')", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM ic ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

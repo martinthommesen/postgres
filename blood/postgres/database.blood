@@ -1343,6 +1343,11 @@ fn build_returning_result(table_columns: [ColumnDef], spec: view ReturningSpec, 
     ResultSet { columns, rows: out_rows }
 }
 
+fn validate_insert_row(db: view Database, table_index: u64, values: [Value], prior: [Vec<Value>], xid: u64, snapshot: view Snapshot) -> () fails { SqlError } {
+    validate_constraints(db, table_index, values, .None, xid, snapshot)?
+    validate_batch_unique(db, table_index, values, prior, prior.len())?
+}
+
 fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("into") {
@@ -1371,7 +1376,15 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
     }
     let input_rows = Vec.new<Vec<Value>>()
-    if tokens[at].kind == .Ident("select") {
+    let default_values = false
+    if tokens[at].kind == .Ident("default") && tokens[at + 1].kind == .Ident("values") {
+        if explicit_columns {
+            fail .Syntax { message: "DEFAULT VALUES cannot be used with a column list", position: tokens[at].start }
+        }
+        default_values = true
+        at += 2
+        input_rows.push(Vec.new<Value>())
+    } else if tokens[at].kind == .Ident("select") {
         let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
         for i in at..tokens.len() {
             select_tokens.push(clone_token(tokens[i]))
@@ -1416,7 +1429,20 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             break
         }
     } else {
-        fail .Syntax { message: "expected VALUES or SELECT", position: tokens[at].start }
+        fail .Syntax { message: "expected VALUES, DEFAULT VALUES, or SELECT", position: tokens[at].start }
+    }
+    let on_conflict_do_nothing = false
+    if tokens[at].kind == .Ident("on") && tokens[at + 1].kind == .Ident("conflict") {
+        at += 2
+        if tokens[at].kind == .Symbol(40) {
+            let close_index = find_matching_paren(tokens, at)?
+            at = close_index + 1
+        }
+        if tokens[at].kind != .Ident("do") || tokens[at + 1].kind != .Ident("nothing") {
+            fail .Unsupported { feature: "ON CONFLICT action", position: tokens[at].start }
+        }
+        at += 2
+        on_conflict_do_nothing = true
     }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
@@ -1442,7 +1468,9 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 row.push(.Null)
             }
         }
-        if explicit_columns {
+        if default_values {
+            // All columns keep their defaults or NULL.
+        } else if explicit_columns {
             if input.len() != target_columns.len() {
                 fail .Runtime { code: "42601", message: "INSERT has mismatched target columns" }
             }
@@ -1469,11 +1497,30 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 let _ = std.mem.replace(mut row[i], converted)
             }
         }
+        if on_conflict_do_nothing {
+            let conflict = false
+            let _ = validate_insert_row(db, table_index, row, mapped, xid, snapshot) catch {
+                postgres.sql.SqlError.Runtime { code, message } => {
+                    if code == "23505" {
+                        conflict = true
+                    } else {
+                        fail .Runtime { code, message }
+                    }
+                },
+                postgres.sql.SqlError.Syntax { message, position } => fail .Syntax { message, position },
+                postgres.sql.SqlError.InvalidNumber { position } => fail .InvalidNumber { position },
+                postgres.sql.SqlError.Unsupported { feature, position } => fail .Unsupported { feature, position },
+                postgres.sql.SqlError.DivisionByZero => fail .DivisionByZero,
+                postgres.sql.SqlError.NumericOverflow => fail .NumericOverflow,
+                postgres.sql.SqlError.MissingParameter { index } => fail .MissingParameter { index },
+            }
+            if conflict {
+                continue
+            }
+        } else {
+            validate_insert_row(db, table_index, row, mapped, xid, snapshot)?
+        }
         mapped.push(row)
-    }
-    for i in 0..mapped.len() {
-        validate_constraints(db, table_index, mapped[i], .None, xid, snapshot)?
-        validate_batch_unique(db, table_index, mapped[i], mapped, i)?
     }
     let count = mapped.len()
     let inserted_base = db.tables[table_index].rows.len()

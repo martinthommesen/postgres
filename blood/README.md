@@ -59,8 +59,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
-  `INSERT ... VALUES` and `INSERT ... SELECT` (including column lists, defaults,
-  filters, ordering, limits, derived tables, and set operations),
+  `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`,
+  and `INSERT ... SELECT` (including column lists, defaults, filters, ordering,
+  limits, derived tables, and set operations),
   `CREATE TABLE AS SELECT` with optional column aliases, `RETURNING *`/
   column projections on INSERT/UPDATE/DELETE,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
@@ -116,9 +117,8 @@ but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
 expressions, lateral sources in multi-source comma join trees, subqueries
-across join/group/constant select paths, `INSERT ... DEFAULT VALUES`/
-`ON CONFLICT`, expression `RETURNING`, `CREATE TABLE AS` constraints/options,
-mixed
+across join/group/constant select paths, `ON CONFLICT DO UPDATE`/exclusion
+targets, expression `RETURNING`, `CREATE TABLE AS` constraints/options, mixed
 explicit-JOIN and comma join trees, broader set-returning functions,
 remaining JSONPath methods and regex predicates,
 additional built-in scalar/string/date functions and
