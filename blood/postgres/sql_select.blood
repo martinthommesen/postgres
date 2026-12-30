@@ -1900,6 +1900,258 @@ pub fn parse_jsonb_text(text: str) -> Option<str> {
     }
 }
 
+fn json_object_member_range(text: str, start: u64, end: u64, key: str) -> Option<(u64, u64)> {
+    let i = json_skip_ws(text, start)
+    if i >= end || text.byte(i) != 123 {
+        return .None
+    }
+    i = json_skip_ws(text, i + 1)
+    if i < end && text.byte(i) == 125 {
+        return .None
+    }
+    let cursor = i
+    loop {
+        if cursor >= end || text.byte(cursor) != 34 {
+            return .None
+        }
+        let key_parsed = match jsonb_parse_string_raw(text, cursor + 1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let (member_key, after_key) = key_parsed
+        let colon = json_skip_ws(text, after_key)
+        if colon >= end || text.byte(colon) != 58 {
+            return .None
+        }
+        let value_start = json_skip_ws(text, colon + 1)
+        let value_end = match json_parse_value(text, value_start, 0) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if value_end > end {
+            return .None
+        }
+        if member_key == key {
+            return .Some((value_start, value_end))
+        }
+        let after_value = json_skip_ws(text, value_end)
+        if after_value >= end {
+            return .None
+        }
+        let byte = text.byte(after_value)
+        if byte == 44 {
+            cursor = json_skip_ws(text, after_value + 1)
+            continue
+        }
+        return .None
+    }
+}
+
+fn json_array_element_range(text: str, start: u64, end: u64, index: u64) -> Option<(u64, u64)> {
+    let i = json_skip_ws(text, start)
+    if i >= end || text.byte(i) != 91 {
+        return .None
+    }
+    let cursor = json_skip_ws(text, i + 1)
+    if cursor < end && text.byte(cursor) == 93 {
+        return .None
+    }
+    let current: u64 = 0
+    let position = cursor
+    loop {
+        let value_start = json_skip_ws(text, position)
+        let value_end = match json_parse_value(text, value_start, 0) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if value_end > end {
+            return .None
+        }
+        if current == index {
+            return .Some((value_start, value_end))
+        }
+        current += 1
+        let after_value = json_skip_ws(text, value_end)
+        if after_value >= end {
+            return .None
+        }
+        let byte = text.byte(after_value)
+        if byte == 44 {
+            position = json_skip_ws(text, after_value + 1)
+            continue
+        }
+        return .None
+    }
+}
+
+fn json_value_step_range(text: str, start: u64, end: u64, step: str) -> Option<(u64, u64)> {
+    let i = json_skip_ws(text, start)
+    if i >= end {
+        return .None
+    }
+    let byte = text.byte(i)
+    if byte == 123 {
+        return json_object_member_range(text, start, end, step)
+    }
+    if byte == 91 {
+        let index = std.num.parse_u64(step) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow => return .None,
+        }
+        return json_array_element_range(text, start, end, index)
+    }
+    .None
+}
+
+fn json_extract_path_range(text: str, start: u64, end: u64, path: str) -> Option<(u64, u64)> {
+    let elements = match parse_array_text(path, 25) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let current_start = start
+    let current_end = end
+    for i in 0..elements.len() {
+        let step = match elements[i] {
+            .Text(value) => value.clone(),
+            _ => return .None,
+        }
+        let next = match json_value_step_range(text, current_start, current_end, step) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        current_start = next.0
+        current_end = next.1
+    }
+    .Some((current_start, current_end))
+}
+
+fn json_trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
+    let left = start
+    while left < end && interval_whitespace(text.byte(left)) {
+        left += 1
+    }
+    let right = end
+    while right > left && interval_whitespace(text.byte(right - 1)) {
+        right -= 1
+    }
+    (left, right)
+}
+
+pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value) -> Value {
+    let text = match left {
+        .Json(value) => value,
+        .Jsonb(value) => value,
+        _ => return Value.Null,
+    }
+    let is_jsonb = left is .Jsonb(_)
+    let end = text.len()
+    let range: Option<(u64, u64)> = .None
+    if json_op == 1 || json_op == 2 {
+        match key {
+            .Text(name) => {
+                range = json_object_member_range(text, 0, end, name)
+            },
+            .Int(index) => {
+                if index >= 0 {
+                    range = json_array_element_range(text, 0, end, index.to_u64())
+                }
+            },
+            _ => (),
+        }
+    } else if json_op == 3 || json_op == 4 {
+        match key {
+            .Text(path) => {
+                range = json_extract_path_range(text, 0, end, path)
+            },
+            _ => (),
+        }
+    }
+    let raw_range = match range {
+        .Some(value) => value,
+        .None => return Value.Null,
+    }
+    let trimmed = json_trim_range(text, raw_range.0, raw_range.1)
+    if json_op == 1 || json_op == 3 {
+        let out = ""
+        out.push(text[trimmed.0..trimmed.1])
+        if is_jsonb {
+            .Jsonb(out)
+        } else {
+            .Json(out)
+        }
+    } else {
+        if trimmed.1 > trimmed.0 && text.byte(trimmed.0) == 34 {
+            let parsed = match jsonb_parse_string_raw(text, trimmed.0 + 1) {
+                .Some(value) => value,
+                .None => return Value.Null,
+            }
+            let (unescaped, after) = parsed
+            if after > trimmed.1 {
+                return Value.Null
+            }
+            return .Text(unescaped)
+        }
+        let out = ""
+        out.push(text[trimmed.0..trimmed.1])
+        if out == "null" {
+            return Value.Null
+        }
+        .Text(out)
+    }
+}
+
+pub fn json_has_key(left: view Value, key: str) -> bool {
+    let text = match left {
+        .Json(value) => value,
+        .Jsonb(value) => value,
+        _ => return false,
+    }
+    let end = text.len()
+    let i = json_skip_ws(text, 0)
+    if i >= end {
+        return false
+    }
+    let byte = text.byte(i)
+    if byte == 123 {
+        return json_object_member_range(text, 0, end, key) is .Some(_)
+    }
+    if byte != 91 {
+        return false
+    }
+    let position = json_skip_ws(text, i + 1)
+    if position < end && text.byte(position) == 93 {
+        return false
+    }
+    let cursor = position
+    loop {
+        let value_start = json_skip_ws(text, cursor)
+        let value_end = match json_parse_value(text, value_start, 0) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        let trimmed = json_trim_range(text, value_start, value_end)
+        if trimmed.1 > trimmed.0 && text.byte(trimmed.0) == 34 {
+            let parsed = match jsonb_parse_string_raw(text, trimmed.0 + 1) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            let (unescaped, _) = parsed
+            if unescaped == key {
+                return true
+            }
+        }
+        let after_value = json_skip_ws(text, value_end)
+        if after_value >= end {
+            return false
+        }
+        if text.byte(after_value) == 44 {
+            cursor = json_skip_ws(text, after_value + 1)
+            continue
+        }
+        return false
+    }
+}
+
 pub fn format_time(micros: i64) -> str {
     let total_seconds = micros / 1_000_000
     let fraction = micros % 1_000_000

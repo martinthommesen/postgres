@@ -66,7 +66,7 @@ test "lexer reports positions for malformed input" {
     assert((try lex("SELECT 'oops")) is .Err(.Syntax { message: "unterminated quoted string", position: 7 }))
     assert((try lex("\"\"")) is .Err(.Syntax { message: "zero-length delimited identifier", position: 0 }))
     assert((try lex("/* one /* two */")) is .Err(.Syntax { message: "unterminated /* comment", position: 0 }))
-    assert((try lex("1 ?")) is .Err(.Syntax { message: "invalid character", position: 2 }))
+    assert((try lex("1 `")) is .Err(.Syntax { message: "invalid character", position: 2 }))
     assert((try lex("999999999999999999999999")) is .Err(.InvalidNumber { position: 0 }))
     let parameter = require_tokens("$1")
     assert(parameter[0].kind == .Param(1))

@@ -1252,6 +1252,8 @@ pub struct Condition {
     pub value: Value
     pub second: Value
     pub values: Vec<Value>
+    pub json_op: u8
+    pub json_key: Value
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
@@ -3292,8 +3294,8 @@ fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [
     parse_column_condition(tokens, after_name, params, column, columns[column].type_oid)?
 }
 
-fn make_condition(column: u64, op: u8, move value: Value) -> Condition {
-    Condition { column, op, value, second: Value.Null, values: Vec.new<Value>() }
+fn make_condition(column: u64, op: u8, move value: Value, json_op: u8, move json_key: Value) -> Condition {
+    Condition { column, op, value, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }
 }
 
 fn coerce_predicate_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
@@ -3307,25 +3309,62 @@ fn coerce_predicate_value(move value: Value, type_oid: u32) -> Value fails { Sql
 }
 
 fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Value>], column: u64, column_oid: u32) -> (Condition, u64) fails { SqlError } {
-    if tokens[after_column].kind == .Ident("is") {
-        let cursor = after_column + 1
-        let negated = tokens[cursor].kind == .Ident("not")
-        if negated {
+    let cursor = after_column
+    let json_op: u8 = 0
+    let json_key: Value = Value.Null
+    if tokens[cursor].kind == .Symbol(45) && tokens[cursor + 1].kind == .Symbol(62) {
+        if tokens[cursor + 2].kind == .Symbol(62) {
+            json_op = 2
+            cursor += 3
+        } else {
+            json_op = 1
+            cursor += 2
+        }
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        json_key = key
+        cursor = next
+    } else if tokens[cursor].kind == .Symbol(35) && tokens[cursor + 1].kind == .Symbol(62) {
+        if tokens[cursor + 2].kind == .Symbol(62) {
+            json_op = 4
+            cursor += 3
+        } else {
+            json_op = 3
+            cursor += 2
+        }
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        json_key = key
+        cursor = next
+    }
+    if tokens[cursor].kind == .Symbol(63) {
+        let op: u8 = 20
+        cursor += 1
+        if tokens[cursor].kind == .Symbol(124) {
+            op = 21
+            cursor += 1
+        } else if tokens[cursor].kind == .Symbol(38) {
+            op = 22
             cursor += 1
         }
-        if tokens[cursor].kind == .Ident("null") {
-            let op: u8 = if negated { 7 } else { 6 }
-            return (make_condition(column, op, Value.Null), cursor + 1)
-        }
-        if tokens[cursor].kind == .Ident("distinct") && tokens[cursor + 1].kind == .Ident("from") {
-            let (value, next) = eval_expression(tokens, cursor + 2, params)?
-            let coerced = coerce_predicate_value(value, column_oid)?
-            let op: u8 = if negated { 17 } else { 16 }
-            return (make_condition(column, op, coerced), next)
-        }
-        fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[cursor].start }
+        let (key, next) = eval_expression(tokens, cursor, params)?
+        return (Condition { column, op, value: key, second: Value.Null, values: Vec.new<Value>(), json_op, json_key }, next)
     }
-    let cursor = after_column
+    let effective_oid: u32 = if json_op == 2 || json_op == 4 { 25 } else { column_oid }
+    if tokens[cursor].kind == .Ident("is") {
+        let is_cursor = cursor + 1
+        let negated = tokens[is_cursor].kind == .Ident("not")
+        let after_is = if negated { is_cursor + 1 } else { is_cursor }
+        if tokens[after_is].kind == .Ident("null") {
+            let op: u8 = if negated { 7 } else { 6 }
+            return (make_condition(column, op, Value.Null, json_op, json_key), after_is + 1)
+        }
+        if tokens[after_is].kind == .Ident("distinct") && tokens[after_is + 1].kind == .Ident("from") {
+            let (value, next) = eval_expression(tokens, after_is + 2, params)?
+            let coerced = coerce_predicate_value(value, effective_oid)?
+            let op: u8 = if negated { 17 } else { 16 }
+            return (make_condition(column, op, coerced, json_op, json_key), next)
+        }
+        fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[after_is].start }
+    }
     let negated = tokens[cursor].kind == .Ident("not") && (tokens[cursor + 1].kind == .Ident("like") || tokens[cursor + 1].kind == .Ident("ilike") || tokens[cursor + 1].kind == .Ident("between") || tokens[cursor + 1].kind == .Ident("in"))
     if negated {
         cursor += 1
@@ -3340,7 +3379,7 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         } else {
             8
         }
-        return (make_condition(column, op, value), next)
+        return (make_condition(column, op, value, json_op, json_key), next)
     }
     if tokens[cursor].kind == .Ident("between") {
         let (lower, after_lower) = eval_expression(tokens, cursor + 1, params)?
@@ -3348,10 +3387,10 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
             fail .Syntax { message: "expected AND in BETWEEN", position: tokens[after_lower].start }
         }
         let (upper, next) = eval_expression(tokens, after_lower + 1, params)?
-        let coerced_lower = coerce_predicate_value(lower, column_oid)?
-        let coerced_upper = coerce_predicate_value(upper, column_oid)?
+        let coerced_lower = coerce_predicate_value(lower, effective_oid)?
+        let coerced_upper = coerce_predicate_value(upper, effective_oid)?
         let op: u8 = if negated { 13 } else { 12 }
-        return (Condition { column, op, value: coerced_lower, second: coerced_upper, values: Vec.new<Value>() }, next)
+        return (Condition { column, op, value: coerced_lower, second: coerced_upper, values: Vec.new<Value>(), json_op, json_key }, next)
     }
     if tokens[cursor].kind == .Ident("in") {
         if tokens[cursor + 1].kind != .Symbol(40) {
@@ -3365,7 +3404,7 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
         let at = item_cursor
         loop {
             let (value, next) = eval_expression(tokens, at, params)?
-            let coerced = coerce_predicate_value(value, column_oid)?
+            let coerced = coerce_predicate_value(value, effective_oid)?
             list.push(coerced)
             at = next
             if tokens[at].kind == .Symbol(44) {
@@ -3379,12 +3418,12 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
             fail .Syntax { message: "expected , or ) in IN list", position: tokens[at].start }
         }
         let op: u8 = if negated { 15 } else { 14 }
-        return (Condition { column, op, value: Value.Null, second: Value.Null, values: list }, at)
+        return (Condition { column, op, value: Value.Null, second: Value.Null, values: list, json_op, json_key }, at)
     }
-    let (op, after_op) = parse_comparison(tokens, after_column)?
+    let (op, after_op) = parse_comparison(tokens, cursor)?
     let (value, next) = eval_expression(tokens, after_op, params)?
-    let coerced = coerce_predicate_value(value, column_oid)?
-    (make_condition(column, op, coerced), next)
+    let coerced = coerce_predicate_value(value, effective_oid)?
+    (make_condition(column, op, coerced, json_op, json_key), next)
 }
 
 fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
@@ -3418,6 +3457,70 @@ fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
 }
 
 fn compare_condition(left: view Value, condition: view Condition) -> bool {
+    if condition.json_op != 0 {
+        let extracted = json_extract_condition_value(left, condition.json_op, condition.json_key)
+        return compare_condition_base(extracted, condition)
+    }
+    compare_condition_base(left, condition)
+}
+
+fn json_key_list(value: view Value) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    match value {
+        .Array(elements, _) => {
+            for i in 0..elements.len() {
+                match elements[i] {
+                    .Text(text) => out.push(text.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        },
+        .Text(text) => {
+            let parsed = match parse_array_text(text, 25) {
+                .Some(parsed_keys) => parsed_keys,
+                .None => return .None,
+            }
+            for i in 0..parsed.len() {
+                match parsed[i] {
+                    .Text(item) => out.push(item.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+fn compare_condition_base(left: view Value, condition: view Condition) -> bool {
+    if condition.op == 20 {
+        let key = match condition.value {
+            .Text(text) => text,
+            _ => return false,
+        }
+        return json_has_key(left, key)
+    }
+    if condition.op == 21 || condition.op == 22 {
+        let keys = match json_key_list(condition.value) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if condition.op == 21 {
+            for i in 0..keys.len() {
+                if json_has_key(left, keys[i]) {
+                    return true
+                }
+            }
+            return false
+        }
+        for i in 0..keys.len() {
+            if !json_has_key(left, keys[i]) {
+                return false
+            }
+        }
+        return true
+    }
     if condition.op == 12 || condition.op == 13 {
         if left is .Null || condition.value is .Null || condition.second is .Null {
             return false

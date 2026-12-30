@@ -483,6 +483,40 @@ test "type casts and literal coercion" {
     assert(bad_cast is .Err(.Runtime { code: "22P02", .. }))
 }
 
+test "json and jsonb extraction and key operators in where" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb, raw json)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO docs VALUES (1, '{\"a\": 1, \"b\": [10, 20, {\"c\": \"x\"}], \"n\": null}', '{\"x\": {\"y\": 5}}'), (2, '{\"a\": 2, \"b\": [30], \"s\": \"hello\"}', '{\"x\": {\"y\": 6}}'), (3, '[1, \"a\", {\"k\": \"v\"}]', '[1, 2]'), (4, NULL, NULL)", empty_params())?
+    let arrow_text = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ->> 'a' = '1' ORDER BY id", empty_params())?)
+    assert(arrow_text.rows.len() == 1)
+    assert(value_text(arrow_text.rows[0][0]) == .Some("1"))
+    let arrow_json = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc -> 'a' = '1'::jsonb ORDER BY id", empty_params())?)
+    assert(arrow_json.rows.len() == 1)
+    let path_text = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc #>> '{b,0}' = '10' ORDER BY id", empty_params())?)
+    assert(path_text.rows.len() == 1)
+    let path_json = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc #> '{b,2}' = '{\"c\": \"x\"}'::jsonb ORDER BY id", empty_params())?)
+    assert(path_json.rows.len() == 1)
+    let array_index = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ->> 0 = '1' ORDER BY id", empty_params())?)
+    assert(array_index.rows.len() == 1)
+    assert(value_text(array_index.rows[0][0]) == .Some("3"))
+    let exists = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ? 'a' ORDER BY id", empty_params())?)
+    assert(exists.rows.len() == 3)
+    assert(value_text(exists.rows[0][0]) == .Some("1"))
+    assert(value_text(exists.rows[1][0]) == .Some("2"))
+    assert(value_text(exists.rows[2][0]) == .Some("3"))
+    let exists_null = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ? 'n' ORDER BY id", empty_params())?)
+    assert(exists_null.rows.len() == 1)
+    let any_key = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ?| ARRAY['a','s'] ORDER BY id", empty_params())?)
+    assert(any_key.rows.len() == 3)
+    assert(value_text(any_key.rows[2][0]) == .Some("3"))
+    let all_keys = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc ?& ARRAY['a','b'] ORDER BY id", empty_params())?)
+    assert(all_keys.rows.len() == 2)
+    assert(value_text(all_keys.rows[0][0]) == .Some("1"))
+    assert(value_text(all_keys.rows[1][0]) == .Some("2"))
+    let raw_path = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE raw #>> '{x,y}' = '5' ORDER BY id", empty_params())?)
+    assert(raw_path.rows.len() == 1)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
