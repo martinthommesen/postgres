@@ -2129,6 +2129,7 @@ fn find_update_assignment_end(tokens: [Token], start: u64) -> u64 {
             .Symbol(91) => depth += 1,
             .Symbol(93) => if depth > 0 { depth -= 1 },
             .Symbol(44) => if depth == 0 { break },
+            .Symbol(59) => if depth == 0 { break },
             .Ident(name) => if depth == 0 && (name == "where" || name == "returning" || name == "from") { break },
             .End => break,
             _ => (),
@@ -2136,6 +2137,228 @@ fn find_update_assignment_end(tokens: [Token], start: u64) -> u64 {
         i += 1
     }
     i
+}
+
+fn find_predicate_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .Ident(name) => if depth == 0 && name == "returning" { break },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn predicate_group_inside(tokens: [Token], open: u64, close: u64) -> bool {
+    let depth: u64 = 0
+    let i = open + 1
+    while i < close {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            _ => if depth == 0 {
+                match tokens[i].kind {
+                    .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => return true,
+                    .Ident(name) => if name == "and" || name == "or" || name == "not" || name == "is" || name == "like" || name == "ilike" || name == "in" || name == "between" { return true },
+                    _ => (),
+                }
+            },
+        }
+        i += 1
+    }
+    false
+}
+
+fn sql_and(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (.Some(false), _) => .Some(false),
+        (_, .Some(false)) => .Some(false),
+        (.Some(true), .Some(true)) => .Some(true),
+        _ => .None,
+    }
+}
+
+fn sql_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (.Some(true), _) => .Some(true),
+        (_, .Some(true)) => .Some(true),
+        (.Some(false), .Some(false)) => .Some(false),
+        _ => .None,
+    }
+}
+
+fn sql_not(value: Option<bool>) -> Option<bool> {
+    match value {
+        .Some(flag) => .Some(!flag),
+        .None => .None,
+    }
+}
+
+fn eval_row_predicate_or(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Option<bool>, u64) fails { SqlError } {
+    let (left, next) = eval_row_predicate_and(tokens, at, params, source, row)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Ident("or") {
+        let (right, after) = eval_row_predicate_and(tokens, cursor + 1, params, source, row)?
+        value = sql_or(value, right)
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_row_predicate_and(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Option<bool>, u64) fails { SqlError } {
+    let (left, next) = eval_row_predicate_not(tokens, at, params, source, row)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Ident("and") {
+        let (right, after) = eval_row_predicate_not(tokens, cursor + 1, params, source, row)?
+        value = sql_and(value, right)
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_row_predicate_not(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Option<bool>, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("not") {
+        let (inner, next) = eval_row_predicate_not(tokens, at + 1, params, source, row)?
+        return (sql_not(inner), next)
+    }
+    eval_row_predicate_leaf(tokens, at, params, source, row)?
+}
+
+fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Option<bool>, u64) fails { SqlError } {
+    if tokens[at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, at)?
+        if predicate_group_inside(tokens, at, close) {
+            let (inner, after_inner) = eval_row_predicate_or(tokens, at + 1, params, source, row)?
+            if after_inner != close {
+                fail .Syntax { message: "expected closing parenthesis in predicate", position: tokens[after_inner].start }
+            }
+            return (inner, close + 1)
+        }
+    }
+    let (left, after_left) = eval_correlated_expr(tokens, at, params, source, row)?
+    let cursor = after_left
+    if tokens[cursor].kind == .Ident("is") {
+        let negated = tokens[cursor + 1].kind == .Ident("not")
+        let test_start = if negated { cursor + 2 } else { cursor + 1 }
+        if tokens[test_start].kind == .Ident("null") {
+            let result = left is .Null
+            return (.Some(if negated { !result } else { result }), test_start + 1)
+        }
+        if tokens[test_start].kind == .Ident("distinct") && tokens[test_start + 1].kind == .Ident("from") {
+            let (right, after_right) = eval_correlated_expr(tokens, test_start + 2, params, source, row)?
+            let both_null = left is .Null && right is .Null
+            let equal = if left is .Null || right is .Null {
+                false
+            } else {
+                compare_values(left, 0, right)
+            }
+            let distinct = !both_null && !equal
+            return (.Some(if negated { !distinct } else { distinct }), after_right)
+        }
+        fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[test_start].start }
+    }
+    let negated_word = tokens[cursor].kind == .Ident("not")
+    let op_cursor = if negated_word { cursor + 1 } else { cursor }
+    let keyword = match tokens[op_cursor].kind {
+        .Ident(word) => word.clone(),
+        _ => "",
+    }
+    if keyword == "like" || keyword == "ilike" {
+        let (right, after_right) = eval_correlated_expr(tokens, op_cursor + 1, params, source, row)?
+        if left is .Null || right is .Null {
+            return (.None, after_right)
+        }
+        let ignore_case = keyword == "ilike"
+        let op: u8 = if negated_word {
+            if ignore_case { 11 } else { 9 }
+        } else if ignore_case {
+            10
+        } else {
+            8
+        }
+        return (.Some(compare_values(left, op, right)), after_right)
+    }
+    if keyword == "in" {
+        if tokens[op_cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after IN", position: tokens[op_cursor + 1].start }
+        }
+        let close = find_matching_paren(tokens, op_cursor + 1)?
+        let cursor_in = op_cursor + 2
+        let found_equal = false
+        let found_null = left is .Null
+        if cursor_in != close {
+            loop {
+                let (item, after_item) = eval_correlated_expr(tokens, cursor_in, params, source, row)?
+                if item is .Null {
+                    found_null = true
+                } else if !(left is .Null) && compare_values(left, 0, item) {
+                    found_equal = true
+                }
+                cursor_in = after_item
+                if tokens[cursor_in].kind == .Symbol(44) {
+                    cursor_in += 1
+                    continue
+                }
+                if cursor_in != close {
+                    fail .Syntax { message: "expected comma or ) in IN list", position: tokens[cursor_in].start }
+                }
+                break
+            }
+        }
+        let result: Option<bool> = if found_equal {
+            .Some(true)
+        } else if found_null {
+            .None
+        } else {
+            .Some(false)
+        }
+        return (if negated_word { sql_not(result) } else { result }, close + 1)
+    }
+    if keyword == "between" {
+        let (low, after_low) = eval_correlated_expr(tokens, op_cursor + 1, params, source, row)?
+        if tokens[after_low].kind != .Ident("and") {
+            fail .Syntax { message: "expected AND in BETWEEN", position: tokens[after_low].start }
+        }
+        let (high, after_high) = eval_correlated_expr(tokens, after_low + 1, params, source, row)?
+        let lower_bound: Option<bool> = if left is .Null || low is .Null {
+            .None
+        } else {
+            .Some(compare_values(left, 5, low))
+        }
+        let upper_bound: Option<bool> = if left is .Null || high is .Null {
+            .None
+        } else {
+            .Some(compare_values(left, 3, high))
+        }
+        let result = sql_and(lower_bound, upper_bound)
+        return (if negated_word { sql_not(result) } else { result }, after_high)
+    }
+    let comparison_symbol = match tokens[cursor].kind {
+        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,
+        _ => false,
+    }
+    if comparison_symbol {
+        let (op, after_op) = parse_comparison(tokens, cursor)?
+        let (right, after_right) = eval_correlated_expr(tokens, after_op, params, source, row)?
+        if left is .Null || right is .Null {
+            return (.None, after_right)
+        }
+        return (.Some(compare_values(left, op, right)), after_right)
+    }
+    match left {
+        .Bool(flag) => (.Some(flag), cursor),
+        .Null => (.None, cursor),
+        _ => fail .Runtime { code: "42804", message: "argument of WHERE must be type boolean" },
+    }
 }
 
 fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
@@ -2178,19 +2401,13 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
-    let conditions = Vec.new<Condition>()
-    if tokens[at].kind == .Ident("where") {
-        at += 1
-        loop {
-            let (condition, next_condition) = parse_condition(tokens, at, params, db.tables[table_index].columns)?
-            conditions.push(condition)
-            at = next_condition
-            if tokens[at].kind == .Ident("and") {
-                at += 1
-                continue
-            }
-            break
-        }
+    let has_where = tokens[at].kind == .Ident("where")
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    if has_where {
+        where_start = at + 1
+        where_end = find_predicate_end(tokens, where_start)
+        at = where_end
     }
     let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
     let returning = parsed_returning.0
@@ -2226,9 +2443,14 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = for condition in conditions {
-            if !compare_condition(db.tables[table_index].rows[row_index].values[condition.column], condition) {
-                break false
+        let matches = if has_where {
+            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, db.tables[table_index].rows[row_index].values)?
+            if after_predicate != where_end {
+                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+            }
+            match result {
+                .Some(true) => true,
+                _ => false,
             }
         } else {
             true
@@ -2301,33 +2523,42 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
-    let conditions = Vec.new<Condition>()
-    if tokens[at].kind == .Ident("where") {
-        at += 1
-        loop {
-            let (condition, next_condition) = parse_condition(tokens, at, params, db.tables[table_index].columns)?
-            conditions.push(condition)
-            at = next_condition
-            if tokens[at].kind == .Ident("and") {
-                at += 1
-                continue
-            }
-            break
-        }
+    let has_where = tokens[at].kind == .Ident("where")
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    if has_where {
+        where_start = at + 1
+        where_end = find_predicate_end(tokens, where_start)
+        at = where_end
     }
     let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
     let returning = parsed_returning.0
     at = parsed_returning.1
     finish_statement(tokens, at)?
+    let source_columns = Vec.new<ColumnDef>()
+    for column in db.tables[table_index].columns {
+        source_columns.push(clone_column_def(column))
+    }
+    let source = JoinSourceData {
+        table: table_name.clone()
+        alias: ""
+        columns: source_columns
+        rows: Vec.new<Vec<Value>>()
+    }
     let targets = Vec.new<u64>()
     let version_count = db.tables[table_index].rows.len()
     for row_index in 0..version_count {
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = for condition in conditions {
-            if !compare_condition(db.tables[table_index].rows[row_index].values[condition.column], condition) {
-                break false
+        let matches = if has_where {
+            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, db.tables[table_index].rows[row_index].values)?
+            if after_predicate != where_end {
+                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+            }
+            match result {
+                .Some(true) => true,
+                _ => false,
             }
         } else {
             true

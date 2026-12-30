@@ -63,8 +63,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
-  `UPDATE` with row-referencing `SET` expressions and compound `WHERE`
-  predicates, `DELETE` with compound `WHERE` predicates,
+  `UPDATE` with row-referencing `SET` expressions, `UPDATE`/`DELETE` with
+  boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
+  left-hand expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`),
   `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`/
   `DO UPDATE` with `EXCLUDED` references, and `INSERT ... SELECT` (including
   column lists, defaults, filters, ordering, limits, derived tables, and set

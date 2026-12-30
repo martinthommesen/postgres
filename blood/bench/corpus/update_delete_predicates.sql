@@ -1,0 +1,10 @@
+CREATE TABLE diff_pred (id integer PRIMARY KEY, n integer, label text, note text);
+INSERT INTO diff_pred VALUES (1,10,'Alpha',NULL),(2,20,'beta','x'),(3,30,'Gamma',NULL),(4,40,'delta','y');
+UPDATE diff_pred SET note = 'hit' WHERE n = 10 OR n = 30;
+UPDATE diff_pred SET n = n + 1 WHERE NOT (id = 2) AND (label ILIKE 'a%' OR label IN ('Gamma','delta'));
+UPDATE diff_pred SET note = NULL WHERE n BETWEEN 20 AND 40 AND label NOT LIKE 'b%';
+UPDATE diff_pred SET note = 'd' WHERE note IS DISTINCT FROM 'x';
+SELECT id, n, label, note FROM diff_pred ORDER BY id;
+DELETE FROM diff_pred WHERE (n < 15 OR n > 40) AND label IS NOT NULL;
+DELETE FROM diff_pred WHERE length(label) > 5 OR n + 1 = 21;
+SELECT id, n, label, note FROM diff_pred ORDER BY id;
