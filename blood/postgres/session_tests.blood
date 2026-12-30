@@ -39,6 +39,31 @@ test "startup emits auth, parameters, key data, and ready for query" {
     assert(frame_at(frames, 9).payload[0] == TX_IDLE)
 }
 
+test "password challenge and success frames follow authentication flow" {
+    let challenge = startup_password_challenge(PROTOCOL_V30, []) catch {
+        _ => {
+            assert(false)
+            Vec.new<Vec<u8>>()
+        }
+    }
+    assert(challenge.len() == 1)
+    let auth = frame_at(challenge, 0)
+    assert(auth.tag == MSG_AUTHENTICATION)
+    assert(std.bytes.eq(auth.payload, [0, 0, 0, 3]))
+    let success = startup_success_responses(7, 8) catch {
+        _ => {
+            assert(false)
+            Vec.new<Vec<u8>>()
+        }
+    }
+    assert(success.len() == 10)
+    assert(std.bytes.eq(frame_at(success, 0).payload, [0, 0, 0, 0]))
+    assert(frame_at(success, 9).tag == MSG_READY_FOR_QUERY)
+    assert(password_matches([115, 101, 99, 114, 101, 116, 0], "secret"))
+    assert(!password_matches([119, 114, 111, 110, 103, 0], "secret"))
+    assert(!password_matches([115, 101, 99, 114, 101, 116], "secret"))
+}
+
 test "newer minor versions and unknown options negotiate protocol 3.2" {
     let frames = require_responses(PROTOCOL_GREASE, ["_pq_.unknown"], 1, 2)
     assert(frames.len() == 11)

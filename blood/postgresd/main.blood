@@ -14,6 +14,7 @@ pub fn main() -> u8 {
 struct ConnectionArg {
     shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>
     fd: std.os.Fd
+    password: str
 }
 
 fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads } {
@@ -24,6 +25,10 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
     let data_dir = match std.sys.Env.var("BLOOD_PG_DATA") {
         .Some(text) => text.clone(),
         .None => "blood-pgdata",
+    }
+    let password = match std.sys.Env.var("BLOOD_PG_PASSWORD") {
+        .Some(text) => text.clone(),
+        .None => "",
     }
     let address = std.sys.SocketAddr.unspecified(port)
     let options = std.sys.ListenOptions {
@@ -47,7 +52,9 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
         let fd = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue,
         }
-        let arg = ConnectionArg { shared: shared.share(), fd }
+        let password_copy = ""
+        password_copy.push(password)
+        let arg = ConnectionArg { shared: shared.share(), fd, password: password_copy }
         let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, connection_thread)
         match spawned {
             .Ok(thread) => threads.push(thread),
@@ -81,17 +88,18 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
 }
 
 fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs } {
-    serve_connection(move arg.shared, move arg.fd) catch {
+    serve_connection(move arg.shared, move arg.fd, arg.password) catch {
         std.sys.IoError { .. } => false,
         postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
     }
 }
 
-fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     defer std.sys.Net.close_quiet(move fd)
     defer std.sync.Shared.release_mutex(move shared)
     let started = false
+    let awaiting_password = false
     while !started {
         let raw = read_startup_packet(fd)?
         let packet = postgres.protocol.decode_startup_packet(raw)?
@@ -117,8 +125,14 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 options.push(name.clone())
             }
         }
-        let frames = postgres.protocol.startup_responses(startup.version, options, 4242, 0x12345678)?
-        send_frames(fd, frames)?
+        if password.is_empty() {
+            let frames = postgres.protocol.startup_responses(startup.version, options, 4242, 0x12345678)?
+            send_frames(fd, frames)?
+        } else {
+            let frames = postgres.protocol.startup_password_challenge(startup.version, options)?
+            send_frames(fd, frames)?
+            awaiting_password = true
+        }
         started = true
     }
 
@@ -140,6 +154,22 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
         let payload = read_exact(fd, declared - 4)?
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }
         let message = postgres.protocol.decode_frontend(move frame)?
+        if awaiting_password {
+            if message is .Password(payload) {
+                if postgres.protocol.password_matches(payload, password) {
+                    let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
+                    send_frames(fd, frames)?
+                    awaiting_password = false
+                    continue
+                }
+                let error = postgres.protocol.error_response("28P01", "password authentication failed for user", 0)?
+                std.sys.Net.send(fd, error)?
+                return true
+            }
+            let error = postgres.protocol.error_response("08P01", "expected password response", 0)?
+            std.sys.Net.send(fd, error)?
+            return false
+        }
         if message is .Terminate {
             return true
         }

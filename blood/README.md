@@ -36,15 +36,17 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `psql`/libpq clients. Each connection runs on its own OS thread with a
   per-session transaction handle, while shared `PersistentDb` access is
   serialized by a mutex. Data is stored in `BLOOD_PG_DATA` (default
-  `blood-pgdata`) as `wal.log`.
+  `blood-pgdata`) as `wal.log`. Setting `BLOOD_PG_PASSWORD` enables
+  `AuthenticationCleartextPassword` (use only on trusted links; TLS is not yet
+  implemented).
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
 expressions, self joins and joins combined with grouping, multi-column grouping
-and wider HAVING expressions, most SQL and types, authentication, TLS, COPY,
-replication, and broader performance benchmarking against the C server are
-still pending.
+and wider HAVING expressions, most SQL and types, SCRAM/MD5/TLS authentication,
+COPY, replication, and broader performance benchmarking against the C server
+are still pending.
 
 ## Verify
 
