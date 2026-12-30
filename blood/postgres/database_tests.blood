@@ -2939,10 +2939,14 @@ test "CREATE VIEW DROP VIEW and view expansion" {
     let renamed = require_rows(execute_statement(mut db, "SELECT x, y FROM vrenamed ORDER BY x", empty_params())?)
     assert(renamed.rows.len() == 2)
     assert(value_text(renamed.rows[1][1]) == .Some("20"))
-    let _ = execute_statement(mut db, "CREATE VIEW vchained AS SELECT x, y AS doubled FROM vrenamed", empty_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW vchained AS SELECT x, y * 2 AS doubled FROM vrenamed", empty_params())?
     let chained = require_rows(execute_statement(mut db, "SELECT x, doubled FROM vchained ORDER BY x", empty_params())?)
     assert(chained.rows.len() == 2)
-    assert(value_text(chained.rows[0][1]) == .Some("10"))
+    assert(value_text(chained.rows[0][1]) == .Some("20"))
+    let computed = require_rows(execute_statement(mut db, "SELECT x, doubled + 1 AS total FROM vchained ORDER BY x", empty_params())?)
+    assert(value_text(computed.rows[0][1]) == .Some("21"))
+    let derived_expr = require_rows(execute_statement(mut db, "SELECT id, v * 3 AS tripled FROM (SELECT id, v FROM vbase WHERE id <= 2) AS d ORDER BY id", empty_params())?)
+    assert(value_text(derived_expr.rows[1][1]) == .Some("60"))
     let _ = execute_statement(mut db, "CREATE OR REPLACE VIEW vhigh AS SELECT id, grp, v FROM vbase WHERE v > 20", empty_params())?
     let replaced = require_rows(execute_statement(mut db, "SELECT count(*) FROM vhigh", empty_params())?)
     assert(value_text(replaced.rows[0][0]) == .Some("2"))
