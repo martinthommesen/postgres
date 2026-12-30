@@ -2574,6 +2574,9 @@ test "jsonb_path_exists and jsonb_path_match functions" {
     let constants = eval_select("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1')")?
     assert(value_text(constants[0].value) == .Some("t"))
     assert(value_text(constants[1].value) == .Some("t"))
+    let jsonpath_casts = eval_select("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'::jsonpath), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1'::jsonpath)")?
+    assert(value_text(jsonpath_casts[0].value) == .Some("t"))
+    assert(value_text(jsonpath_casts[1].value) == .Some("t"))
 }
 
 test "jsonb_path_query_first and jsonb_path_query_array" {

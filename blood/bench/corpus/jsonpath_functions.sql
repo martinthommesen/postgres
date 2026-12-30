@@ -12,3 +12,5 @@ SELECT jsonb_path_query(doc, '$.items[*] ? (@.price > 10).price') FROM diff_jp W
 SELECT * FROM jsonb_path_query('{"a":[1,2,3]}'::jsonb, '$.a[*]');
 SELECT q.value FROM jsonb_path_query('{"a":[1,2,3]}'::jsonb, '$.a[*]') AS q(value);
 SELECT * FROM jsonb_path_query('{"items":[{"p":5},{"p":15}]}'::jsonb, '$.items[*] ? (@.p > 10).p');
+SELECT id FROM diff_jp WHERE jsonb_path_exists(doc, '$.a'::jsonpath) ORDER BY id;
+SELECT jsonb_path_match('{"a":1}'::jsonb, '$.a == 1'::jsonpath);

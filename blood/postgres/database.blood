@@ -11426,7 +11426,7 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                 } else {
                     fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
                 }
-            } else if type_oid == 25 {
+            } else if type_oid == 25 || type_oid == 4072 {
                 .Text(text)
             } else if type_oid == 1082 {
                 let days = match parse_date_text(text) {
@@ -11756,6 +11756,8 @@ fn type_oid_for(name: str, _position: u64) -> u32 fails { SqlError } {
         3802
     } else if name == "interval" {
         1186
+    } else if name == "jsonpath" {
+        4072
     } else {
         let message = "type \"${name}\" does not exist"
         fail .Runtime { code: "42704", message }
