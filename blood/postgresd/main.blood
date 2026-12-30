@@ -130,6 +130,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     defer transport_close(move transport)
     defer std.sync.Shared.release_mutex(move shared)
     let started = false
+    let replication_mode = false
     let tls_active = false
     let auth_stage: u8 = 0
     let username = ""
@@ -166,6 +167,11 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             let (name, value) = entry
             if name == "user" {
                 username = value.clone()
+            }
+            if name == "replication" {
+                if value != "false" && value != "0" && value != "off" {
+                    replication_mode = true
+                }
             }
             if name.starts_with("_pq_.") {
                 options.push(name.clone())
@@ -275,10 +281,35 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             transport_send(mut transport, error)?
             return false
         }
+        if replication_mode && message is .CopyDone {
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_COMMAND_COMPLETE, postgres.protocol.encode_command_complete("COPY 0")?))
+            frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?))
+            send_frames(mut transport, frames)?
+            continue
+        }
         if message is .Terminate {
             return true
         }
         if message is .Query(sql) {
+            if replication_mode {
+                let lowered = std.text.ascii_lower_str(sql.trim())
+                if lowered.starts_with("identify_system") {
+                    let frames = postgres.protocol.replication_identify_frames("postgres")?
+                    send_frames(mut transport, frames)?
+                    continue
+                }
+                if lowered.starts_with("start_replication") {
+                    let frames = shared.with_mutex { mut db =>
+                        postgres.protocol.replication_start_frames(db, 1)?
+                    }
+                    send_frames(mut transport, frames)?
+                    continue
+                }
+                let error = postgres.protocol.error_response("42601", "unsupported replication command", 0)?
+                transport_send(mut transport, error)?
+                continue
+            }
             let copy_spec = postgres.sql.parse_copy(sql)?
             if copy_spec is .Some(spec) {
                 if spec.direction == 0 {

@@ -240,10 +240,12 @@ fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.
         if record_checksum(lsn, payload) != checksum {
             break
         }
-        let record = match decode_record(payload) {
+        let decoded = match decode_record(payload) {
             .Some(value) => value,
             .None => break,
         }
+        let record = decoded
+        record.lsn = lsn
         if lsn < start_lsn {
             at = payload_start + payload_len
             valid_end = at
@@ -267,8 +269,19 @@ fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.
 }
 
 pub struct WalRecord {
+    pub lsn: u64
     pub sql: str
     pub params: Vec<Option<Value>>
+}
+
+pub fn PersistentDb.replication_records(db: view PersistentDb, from_lsn: u64) -> Vec<WalRecord> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let loaded = load_wal(db.wal.path, from_lsn)?
+    let (_, records) = loaded
+    records
+}
+
+pub fn wal_record_bytes(record: view WalRecord) -> Vec<u8> {
+    encode_record(record.sql, record.params)
 }
 
 fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
@@ -376,7 +389,7 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
     if at != payload.len() {
         return .None
     }
-    .Some(WalRecord { sql, params })
+    .Some(WalRecord { lsn: 0, sql, params })
 }
 
 fn record_checksum(lsn: u64, payload: [u8]) -> u64 {

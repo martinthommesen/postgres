@@ -1,0 +1,37 @@
+namespace postgres.protocol
+
+fn repl_frame(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE t (id int PRIMARY KEY)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", Vec.new<Option<postgres.sql.Value>>())?
+
+        let identify = replication_identify_frames("postgres")?
+        assert(identify.len() == 4)
+        assert(repl_frame(identify, 0).tag == MSG_ROW_DESCRIPTION)
+        assert(repl_frame(identify, 1).tag == MSG_DATA_ROW)
+        assert(repl_frame(identify, 2).tag == MSG_COMMAND_COMPLETE)
+        assert(repl_frame(identify, 3).tag == MSG_READY_FOR_QUERY)
+
+        let start = replication_start_frames(pdb, 1)?
+        assert(start.len() >= 3)
+        assert(repl_frame(start, 0).tag == MSG_COPY_BOTH_RESPONSE)
+        let first = repl_frame(start, 1)
+        assert(first.tag == MSG_COPY_DATA)
+        assert(first.payload.len() > 32)
+        assert(first.payload[0] == 119)
+        assert(std.bytes.load_u64_be(first.payload, 1) == 1)
+    }
+}

@@ -24,8 +24,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `CREATE [UNIQUE] INDEX`,
   `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`AVG`/
   `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and aggregate `HAVING`,
-  `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol, `BEGIN`,
-  `COMMIT`, and `ROLLBACK`.
+  `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol,
+  replication-mode startup with `IDENTIFY_SYSTEM` and `START_REPLICATION`
+  WAL streaming over `CopyBothResponse`/XLogData, `BEGIN`, `COMMIT`, and
+  `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
   with text and basic binary parameters.
@@ -53,8 +55,9 @@ but database access is serialized by one engine mutex (no row-level locking),
 and ON UPDATE referential actions, multi-column check expressions,
 self joins and joins combined with grouping, wider HAVING
 expressions, remaining types (numeric/decimal, date/time,
-JSON, arrays, bytea) and SQL features, TLS 1.2, replication, and broader
-performance benchmarking against the C server are still pending.
+JSON, arrays, bytea) and SQL features, TLS 1.2, continuous/live replication
+and PostgreSQL physical WAL-format compatibility, and broader performance
+benchmarking against the C server are still pending.
 
 ## Verify
 

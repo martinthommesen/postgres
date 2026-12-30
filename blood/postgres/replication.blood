@@ -1,0 +1,37 @@
+namespace postgres.protocol
+
+pub fn replication_identify_frames(database: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let columns = [
+        Column { name: "systemid", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "timeline", table_oid: 0, column_id: 0, type_oid: 23, type_size: 4, type_modifier: -1, format: 0 },
+        Column { name: "xlogpos", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "dbname", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+    ]
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, encode_row_description(columns)?))
+    let values = [Option.Some("blood"), Option.Some("1"), Option.Some("0/0"), Option.Some(database.clone())]
+    frames.push(encode_frame(MSG_DATA_ROW, encode_data_row(values)?))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("IDENTIFY_SYSTEM")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn replication_start_frames(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let records = pdb.replication_records(from_lsn) catch {
+        std.sys.IoError { .. } => fail .InvalidMessage,
+        postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
+    }
+    let frames = Vec.new<Vec<u8>>()
+    let empty_formats = Vec.new<u16>()
+    frames.push(encode_frame(MSG_COPY_BOTH_RESPONSE, encode_copy_response(0, empty_formats)?))
+    for record in records {
+        let payload = std.bytes.Bytes.with_capacity(32 + record.sql.len())
+        payload.push_byte(119)
+        payload.push_u64_be(record.lsn)
+        payload.push_u64_be(record.lsn + 1)
+        payload.push_u64_be(0)
+        payload.push_bytes(postgres.sql.wal_record_bytes(record))
+        frames.push(encode_frame(MSG_COPY_DATA, payload.into_vec()))
+    }
+    frames
+}
