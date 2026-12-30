@@ -71,7 +71,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   select-list arithmetic/cast/literal/`CASE` expressions with aliases and
   `||` concatenation for text, arrays, and jsonb,
   searched and simple `CASE` in projections, predicates, and updates, multi-key
-  `ORDER BY` with explicit `NULLS FIRST`/`NULLS LAST` and select-list aliases,
+  `ORDER BY` with expressions, explicit `NULLS FIRST`/`NULLS LAST`, and
+  select-list aliases,
   `UPDATE` with row-referencing `SET` expressions and `FROM` sources,
   `DELETE ... USING` other tables, `UPDATE`/`DELETE` with
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary

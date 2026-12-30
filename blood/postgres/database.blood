@@ -3707,6 +3707,27 @@ pub struct OrderKey {
     pub column: u64
     pub desc: bool
     pub nulls_first: bool
+    pub expr_is: bool
+    pub expr_start: u64
+    pub expr_end: u64
+}
+
+fn find_order_item_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(44) => if depth == 0 { break },
+            .Symbol(59) => if depth == 0 { break },
+            .Ident(name) => if depth == 0 && (name == "asc" || name == "desc" || name == "nulls" || name == "limit" || name == "offset" || name == "for") { break },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
 }
 
 fn has_top_level_table_function(tokens: [Token]) -> bool {
@@ -5166,31 +5187,56 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         }
         at += 1
         loop {
-            let (order_name, next) = read_name(tokens, at)?
-            at = next
-            let found_column = find_column(table.columns, order_name)
-            let column_index: u64 = match found_column {
-                .Some(index) => index,
-                .None => {
-                    let resolved: Option<u64> = .None
+            let item_start = at
+            let expr_end = find_order_item_end(tokens, item_start)
+            if expr_end == item_start {
+                fail .Syntax { message: "expected ORDER BY expression", position: tokens[item_start].start }
+            }
+            let simple_name = ""
+            if expr_end == item_start + 1 {
+                match tokens[item_start].kind {
+                    .Ident(name) => simple_name = name.clone(),
+                    .QuotedIdent(name) => simple_name = name.clone(),
+                    _ => (),
+                }
+            }
+            let column_index: u64 = 0
+            let expr_is = false
+            let expr_start: u64 = 0
+            let expr_end_key: u64 = 0
+            let resolved = false
+            if simple_name != "" {
+                let found_column = find_column(table.columns, simple_name)
+                if found_column is .Some(index) {
+                    column_index = index
+                    resolved = true
+                } else {
                     for i in 0..aliases.len() {
-                        if aliases[i] == order_name && !item_expr_is[i] && item_functions[i] == 0 && item_subscripts[i].len() == 0 {
-                            let found_alias = find_column(table.columns, requested[i])
-                            if found_alias is .Some(index) {
-                                resolved = .Some(index)
+                        if aliases[i] == simple_name {
+                            if item_expr_is[i] {
+                                expr_is = true
+                                expr_start = item_expr_starts[i]
+                                expr_end_key = item_expr_ends[i]
+                                resolved = true
                                 break
+                            } else if item_functions[i] == 0 && item_subscripts[i].len() == 0 {
+                                let found_alias = find_column(table.columns, requested[i])
+                                if found_alias is .Some(index) {
+                                    column_index = index
+                                    resolved = true
+                                    break
+                                }
                             }
                         }
                     }
-                    match resolved {
-                        .Some(index) => index,
-                        .None => {
-                            let message = "column \"${order_name}\" does not exist"
-                            fail .Runtime { code: "42703", message }
-                        },
-                    }
-                },
+                }
             }
+            if !resolved {
+                expr_is = true
+                expr_start = item_start
+                expr_end_key = expr_end
+            }
+            at = expr_end
             let desc = false
             if tokens[at].kind == .Ident("desc") {
                 desc = true
@@ -5210,7 +5256,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                     fail .Syntax { message: "expected FIRST or LAST after NULLS", position: tokens[at + 1].start }
                 }
             }
-            order_keys.push(OrderKey { column: column_index, desc, nulls_first })
+            order_keys.push(OrderKey { column: column_index, desc, nulls_first, expr_is, expr_start, expr_end: expr_end_key })
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -5597,10 +5643,28 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         filtered = kept
     }
     if order_keys.len() > 0 {
+        let order_values = Vec.with_capacity<Vec<Value>>(filtered.len())
+        for row_index in 0..filtered.len() {
+            let key_values = Vec.with_capacity<Value>(order_keys.len())
+            for k in 0..order_keys.len() {
+                let key = order_keys[k]
+                if key.expr_is {
+                    let evaluated = eval_correlated_expr(tokens, key.expr_start, params, projection_source, filtered[row_index])?
+                    if evaluated.1 != key.expr_end {
+                        fail .Unsupported { feature: "ORDER BY expression", position: tokens[evaluated.1].start }
+                    }
+                    key_values.push(evaluated.0)
+                } else {
+                    key_values.push(clone_value(filtered[row_index][key.column]))
+                }
+            }
+            order_values.push(key_values)
+        }
         for i in 1..filtered.len() {
             let cursor = i
-            while cursor > 0 && compare_rows_order(filtered[cursor - 1], filtered[cursor], order_keys) > 0 {
+            while cursor > 0 && compare_order_key_values(order_values[cursor - 1], order_values[cursor], order_keys) > 0 {
                 std.Vec.swap(mut filtered, cursor - 1, cursor)
+                std.Vec.swap(mut order_values, cursor - 1, cursor)
                 cursor -= 1
             }
         }
@@ -9828,9 +9892,10 @@ priv fn compare_order_nulls(left: view Value, right: view Value, desc: bool, nul
     }
 }
 
-fn compare_rows_order(left: [Value], right: [Value], keys: [OrderKey]) -> i64 {
-    for key in keys {
-        let ordering = compare_order_nulls(left[key.column], right[key.column], key.desc, key.nulls_first)
+fn compare_order_key_values(left_keys: [Value], right_keys: [Value], keys: [OrderKey]) -> i64 {
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let ordering = compare_order_nulls(left_keys[i], right_keys[i], key.desc, key.nulls_first)
         if ordering != 0 {
             return ordering
         }
