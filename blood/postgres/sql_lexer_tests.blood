@@ -23,6 +23,13 @@ test "lexes keywords, identifiers, numbers, and punctuation" {
     assert(tokens[5].kind == .End)
 }
 
+test "lexes floating point and scientific notation literals" {
+    let tokens = require_tokens("1.5, 2.0e2, 1.25e-2")
+    assert(tokens[0].kind == .Float(1.5))
+    assert(tokens[2].kind == .Float(200.0))
+    assert(tokens[4].kind == .Float(0.0125))
+}
+
 test "single-quoted strings unescape doubled quotes" {
     let tokens = require_tokens("SELECT 'it''s', ''")
     assert(tokens[1].kind == .String("it's"))

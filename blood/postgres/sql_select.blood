@@ -4,6 +4,7 @@ pub enum Value {
     Null
     Bool(bool)
     Int(i64)
+    Float(f64)
     Text(str)
 }
 
@@ -78,6 +79,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
                 20
             }
         },
+        .Float(_) => 701,
         .Text(_) => 25,
     }
 }
@@ -93,6 +95,7 @@ pub fn value_type_size(value: view Value) -> i16 {
                 8
             }
         },
+        .Float(_) => 8,
         .Text(_) => -1,
     }
 }
@@ -102,8 +105,19 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Null => .None,
         .Bool(flag) => .Some(if flag { "t" } else { "f" }),
         .Int(n) => .Some(std.text.show(n)),
+        .Float(number) => .Some(format_float(number)),
         .Text(text) => .Some(text.clone()),
     }
+}
+
+pub fn format_float(number: f64) -> str {
+    let raw = std.text.show(number)
+    if raw.ends_with(".0") {
+        let trimmed = ""
+        trimmed.push(raw[0..raw.len() - 2])
+        return trimmed
+    }
+    raw
 }
 
 fn read_alias(tokens: [Token], at: u64) -> str fails { SqlError } {
@@ -155,9 +169,12 @@ fn parse_term(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64)
 fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     if tokens[at].kind == .Symbol(45) {
         let (value, next) = parse_unary(tokens, at + 1, params)?
+        if value is .Float(number) {
+            return (.Float(-number), next)
+        }
         let n = match value {
             .Int(v) => v,
-            _ => fail .Unsupported { feature: "unary minus on non-integer", position: tokens[at].start },
+            _ => fail .Unsupported { feature: "unary minus on non-numeric", position: tokens[at].start },
         }
         let negated = std.i64.checked_neg(n) catch { _ => fail .NumericOverflow }
         return (.Int(negated), next)
@@ -171,6 +188,7 @@ fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64
 fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
         .Int(n) => (.Int(n), at + 1),
+        .Float(number) => (.Float(number), at + 1),
         .Param(index) => {
             if index.to_u64() > params.len() {
                 fail .MissingParameter { index }
@@ -213,11 +231,43 @@ pub fn clone_value(value: view Value) -> Value {
         .Null => .Null,
         .Bool(flag) => .Bool(flag),
         .Int(number) => .Int(number),
+        .Float(number) => .Float(number),
         .Text(text) => .Text(text.clone()),
     }
 }
 
 fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+    if left is .Float(_) || right is .Float(_) {
+        if op == 37 {
+            fail .Unsupported { feature: "modulo on floating point", position: 0 }
+        }
+        let a = match left {
+            .Float(number) => number,
+            .Int(number) => number.to_f64(),
+            _ => fail .Unsupported { feature: "non-numeric arithmetic", position: 0 },
+        }
+        let b = match right {
+            .Float(number) => number,
+            .Int(number) => number.to_f64(),
+            _ => fail .Unsupported { feature: "non-numeric arithmetic", position: 0 },
+        }
+        if op == 43 {
+            return .Float(a + b)
+        }
+        if op == 45 {
+            return .Float(a - b)
+        }
+        if op == 42 {
+            return .Float(a * b)
+        }
+        if op == 47 {
+            if b == 0.0 {
+                fail .DivisionByZero
+            }
+            return .Float(a / b)
+        }
+        fail .Syntax { message: "unknown operator", position: 0 }
+    }
     let (a, b) = match (left, right) {
         (.Int(a), .Int(b)) => (a, b),
         _ => fail .Unsupported { feature: "non-integer arithmetic", position: 0 },

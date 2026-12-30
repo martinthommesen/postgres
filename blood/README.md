@@ -9,7 +9,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` messages: auth, parameter status, row description,
   data row, error fields, ready-for-query, and completion payloads.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
-- `postgres.sql`: SQL lexer with byte positions and nested comments, constant
+- `postgres.sql`: SQL lexer with byte positions and nested comments, integer
+  and `double precision`/`float8` values with mixed arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
@@ -44,9 +45,10 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
 expressions, self joins and joins combined with grouping, multi-column grouping
-and wider HAVING expressions, most SQL and types, SCRAM/MD5/TLS authentication,
-COPY, replication, and broader performance benchmarking against the C server
-are still pending.
+and wider HAVING expressions, remaining types (numeric/decimal, date/time,
+JSON, arrays, bytea) and SQL features, SCRAM/MD5/TLS authentication, COPY,
+replication, and broader performance benchmarking against the C server are
+still pending.
 
 ## Verify
 

@@ -133,6 +133,25 @@ test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve float8 values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, value double precision)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Float(2.75))]
+        let _ = pdb.execute("INSERT INTO t VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, 3.5)", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, value FROM t ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("2.75"))
+        assert(value_text(rows.rows[1][1]) == .Some("3.5"))
+    }
+}
+
 test "checkpoint snapshots preserve foreign keys" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

@@ -16,6 +16,7 @@ pub enum TokenKind {
     Ident(str)
     QuotedIdent(str)
     Int(i64)
+    Float(f64)
     Param(u32)
     String(str)
     Symbol(u8)
@@ -57,11 +58,41 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
             while at < len && is_digit(sql.byte(at)) {
                 at += 1
             }
-            let text = sql[start..at]
-            let value = std.num.parse_i64(text) catch {
-                _ => fail .InvalidNumber { position: start }
+            let is_float = false
+            if at + 1 < len && sql.byte(at) == 46 && is_digit(sql.byte(at + 1)) {
+                is_float = true
+                at += 2
+                while at < len && is_digit(sql.byte(at)) {
+                    at += 1
+                }
             }
-            tokens.push(Token { kind: .Int(value), start, end: at })
+            if at < len && (sql.byte(at) == 101 || sql.byte(at) == 69) {
+                let exponent_start = at
+                at += 1
+                if at < len && (sql.byte(at) == 43 || sql.byte(at) == 45) {
+                    at += 1
+                }
+                if at < len && is_digit(sql.byte(at)) {
+                    is_float = true
+                    while at < len && is_digit(sql.byte(at)) {
+                        at += 1
+                    }
+                } else {
+                    at = exponent_start
+                }
+            }
+            let text = sql[start..at]
+            if is_float {
+                let value = std.num.parse_f64(text) catch {
+                    _ => fail .InvalidNumber { position: start }
+                }
+                tokens.push(Token { kind: .Float(value), start, end: at })
+            } else {
+                let value = std.num.parse_i64(text) catch {
+                    _ => fail .InvalidNumber { position: start }
+                }
+                tokens.push(Token { kind: .Int(value), start, end: at })
+            }
         } else if is_ident_start(b) {
             let start = at
             at += 1

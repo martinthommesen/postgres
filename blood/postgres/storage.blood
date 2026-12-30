@@ -293,6 +293,10 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                     out.push_byte(2)
                     out.push_u64_be(std.i64.cast_unsigned(number))
                 },
+                .Float(number) => {
+                    out.push_byte(4)
+                    out.push_u64_be(std.f64.to_bits(number))
+                },
                 .Text(text) => {
                     out.push_byte(3)
                     out.push_u32_be(text.len().to_u32())
@@ -358,6 +362,13 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let text = postgres.protocol.own_utf8(payload[at..at + length])?
             at += length
             params.push(.Some(.Text(text)))
+        } else if tag == 4 {
+            if at + 8 > payload.len() {
+                return .None
+            }
+            let number = std.f64.from_bits(std.bytes.load_u64_be(payload, at))
+            at += 8
+            params.push(.Some(.Float(number)))
         } else {
             return .None
         }
@@ -533,6 +544,7 @@ fn append_sql_literal(mut out: str, value: view Value) {
             }
         },
         .Int(number) => out.push(std.text.show(number)),
+        .Float(number) => out.push(format_float(number)),
         .Text(text) => {
             let escaped = text.replace("'", "''")
             out.push("'")
@@ -565,6 +577,8 @@ fn type_name_for(type_oid: u32) -> str {
         "bigint"
     } else if type_oid == 23 {
         "integer"
+    } else if type_oid == 701 {
+        "double precision"
     } else {
         "text"
     }

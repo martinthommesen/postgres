@@ -423,6 +423,26 @@ test "left, right, and full outer joins null-extend unmatched rows" {
     assert(value_text(full.rows[3][1]) is .None)
 }
 
+test "double precision columns support storage, indexing, checks, and sums" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE measurements (id int PRIMARY KEY, value double precision DEFAULT 1.5 CHECK (value >= 0.5))", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO measurements (id) VALUES (1)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO measurements VALUES (2, 2.25), (3, 3)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX idx_measurements_value ON measurements (value)", empty_params())?
+    let rejected = try execute_statement(mut db, "INSERT INTO measurements VALUES (4, 0.25)", empty_params())
+    assert(rejected is .Err(.Runtime { code: "23514", .. }))
+
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, value FROM measurements WHERE value >= 2.0 ORDER BY value", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(rows.columns[1].type_oid == 701)
+    assert(value_text(rows.rows[0][1]) == .Some("2.25"))
+    assert(value_text(rows.rows[1][1]) == .Some("3"))
+    let summed = require_rows(move execute_statement(mut db, "SELECT sum(value), min(value), max(value) FROM measurements", empty_params())?)
+    assert(value_text(summed.rows[0][0]) == .Some("6.75"))
+    assert(value_text(summed.rows[0][1]) == .Some("1.5"))
+    assert(value_text(summed.rows[0][2]) == .Some("3"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

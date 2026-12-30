@@ -67,6 +67,16 @@ test "parameters bind text and integer values" {
     assert((try eval_select("SELECT $1")) is .Err(.MissingParameter { index: 1 }))
 }
 
+test "float arithmetic mixes with integers and reports float8 metadata" {
+    let columns = require_select("SELECT 1.5 + 2, 10 / 4.0, -2.5 * 2, 2.0e2")
+    assert(value_type_oid(columns[0].value) == 701)
+    assert(value_type_size(columns[0].value) == 8)
+    assert(column_text(columns[0]) == .Some("3.5"))
+    assert(column_text(columns[1]) == .Some("2.5"))
+    assert(column_text(columns[2]) == .Some("-5"))
+    assert(column_text(columns[3]) == .Some("200"))
+}
+
 test "unsupported SQL and arithmetic errors are reported" {
     assert((try eval_select("")) is .Err(.Unsupported { feature: "only SELECT is implemented", position: 0 }))
     assert((try eval_select("SELECT 1 FROM t")) is .Err(.Unsupported { feature: "FROM", position: 9 }))
