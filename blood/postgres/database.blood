@@ -90,8 +90,16 @@ pub struct Publication {
     pub tables: Vec<PublicationTable>
 }
 
+pub struct ViewDef {
+    pub name: str
+    pub columns: Vec<str>
+    pub tokens: Vec<Token>
+    pub sql: str
+}
+
 pub struct Database {
     pub tables: Vec<Table>
+    pub views: Vec<ViewDef>
     pub publications: Vec<Publication>
     pub in_transaction: bool
     pub current_xid: u64
@@ -136,6 +144,7 @@ pub fn is_constant_select_sql(sql: str) -> bool {
 pub fn Database.new() -> Database {
     Database {
         tables: Vec.new<Table>()
+        views: Vec.new<ViewDef>()
         publications: Vec.new<Publication>()
         in_transaction: false
         current_xid: 0
@@ -667,10 +676,214 @@ fn execute_constant_select(tokens: [Token], params: [Option<Value>]) -> Statemen
     .Rows(ResultSet { columns: info, rows })
 }
 
+fn find_view(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.views.len() {
+        if db.views[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn tokens_reference_relation(tokens: [Token], name: str) -> bool {
+    let depth: u64 = 0
+    let in_from = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if depth == 0 {
+                if lowered == "from" {
+                    in_from = true
+                } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" {
+                    in_from = false
+                }
+            }
+            let prev_is_table_position = if i == 0 {
+                false
+            } else {
+                match tokens[i - 1].kind {
+                    .Ident(previous) => previous == "from" || previous == "join",
+                    .Symbol(44) => depth == 0 && in_from,
+                    _ => false,
+                }
+            }
+            if prev_is_table_position && lowered == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn tokens_reference_any_view(tokens: [Token], db: view Database) -> bool {
+    for i in 0..db.views.len() {
+        if tokens_reference_relation(tokens, db.views[i].name) {
+            return true
+        }
+    }
+    false
+}
+
+fn view_definitions(db: view Database, skip_name: str) -> Vec<CteDefinition> {
+    let defs = Vec.with_capacity<CteDefinition>(db.views.len())
+    for i in 0..db.views.len() {
+        let view = db.views[i]
+        if view.name == skip_name {
+            continue
+        }
+        let columns = Vec.with_capacity<str>(view.columns.len())
+        for j in 0..view.columns.len() {
+            columns.push(view.columns[j].clone())
+        }
+        defs.push(CteDefinition { name: view.name.clone(), tokens: clone_token_vec(view.tokens), columns })
+    }
+    defs
+}
+
+fn clone_token_vec(tokens: [Token]) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    for i in 0..tokens.len() {
+        out.push(clone_token(tokens[i]))
+    }
+    out
+}
+
+fn execute_create_view(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let or_replace = false
+    if tokens[at].kind == .Ident("or") {
+        if tokens[at + 1].kind != .Ident("replace") {
+            fail .Syntax { message: "expected REPLACE after OR", position: tokens[at + 1].start }
+        }
+        or_replace = true
+        at += 2
+    }
+    if tokens[at].kind != .Ident("view") {
+        fail .Syntax { message: "expected VIEW", position: tokens[at].start }
+    }
+    at += 1
+    let (raw_name, after_name) = read_name(tokens, at)?
+    let name = std.text.ascii_lower_str(raw_name)
+    at = after_name
+    let columns = Vec.new<str>()
+    if tokens[at].kind == .Symbol(40) {
+        at += 1
+        loop {
+            let (column_name, after_column) = read_name(tokens, at)?
+            columns.push(std.text.ascii_lower_str(column_name))
+            at = after_column
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in view column list", position: tokens[at].start }
+        }
+    }
+    if tokens[at].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in CREATE VIEW", position: tokens[at].start }
+    }
+    at += 1
+    if tokens[at].kind != .Ident("select") {
+        fail .Unsupported { feature: "non-SELECT view definition", position: tokens[at].start }
+    }
+    let body = Vec.new<Token>()
+    let body_end: u64 = 0
+    for i in at..tokens.len() {
+        match tokens[i].kind {
+            .End => break,
+            .Symbol(59) => break,
+            _ => {
+                body.push(clone_token(tokens[i]))
+                body_end = tokens[i].end
+            },
+        }
+    }
+    body.push(Token { kind: .End, start: body_end, end: body_end })
+    let existing = find_view(db, name)
+    if existing is .Some(_) && !or_replace {
+        let message = "relation \"${name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    if find_table(db.tables, name) is .Some(_) {
+        let message = "relation \"${name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    if tokens_reference_relation(body, name) {
+        fail .Unsupported { feature: "recursive views", position: tokens[at].start }
+    }
+    let definitions = view_definitions(db, name)
+    let expanded = substitute_cte_references(body, definitions)
+    let view = ViewDef { name: name.clone(), columns, tokens: expanded, sql: sql.clone() }
+    match existing {
+        .Some(index) => db.views[index] = view,
+        .None => db.views.push(view),
+    }
+    .Command("CREATE VIEW")
+}
+
+fn execute_drop_view(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") {
+        if tokens[at + 1].kind != .Ident("exists") {
+            fail .Syntax { message: "expected EXISTS after IF", position: tokens[at + 1].start }
+        }
+        if_exists = true
+        at += 2
+    }
+    loop {
+        let (raw_name, after_name) = read_name(tokens, at)?
+        let name = std.text.ascii_lower_str(raw_name)
+        at = after_name
+        let existing = find_view(db, name)
+        match existing {
+            .Some(index) => {
+                let _ = std.Vec.try_remove(mut db.views, index)
+            },
+            .None => {
+                if !if_exists {
+                    let message = "view \"${name}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                }
+            },
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    .Command("DROP VIEW")
+}
+
 fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let keyword = match tokens[0].kind {
         .Ident(name) => name.clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
+    if keyword == "select" && db.views.len() > 0 && tokens_reference_any_view(tokens, db) {
+        let definitions = view_definitions(db, "")
+        let expanded = substitute_cte_references(tokens, definitions)
+        return execute_with_xid(mut db, expanded, sql, params, xid, snapshot)?
     }
     if keyword == "select" {
         if find_top_level_set_operator(tokens) is .Some(_) {
@@ -703,6 +916,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         if tokens[1].kind == .Ident("table") {
             return execute_create_table(mut db, tokens, params, xid, snapshot)?
         }
+        if tokens[1].kind == .Ident("view") || (tokens[1].kind == .Ident("or") && tokens[2].kind == .Ident("replace") && tokens[3].kind == .Ident("view")) {
+            return execute_create_view(mut db, tokens, sql)?
+        }
         if tokens[1].kind == .Ident("publication") {
             return execute_create_publication(mut db, tokens, sql)?
         }
@@ -711,6 +927,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
     if keyword == "drop" {
         if tokens[1].kind == .Ident("table") {
             return execute_drop_table(mut db, tokens)?
+        }
+        if tokens[1].kind == .Ident("view") {
+            return execute_drop_view(mut db, tokens)?
         }
         if tokens[1].kind == .Ident("publication") {
             return execute_drop_publication(mut db, tokens)?

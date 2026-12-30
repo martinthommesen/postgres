@@ -962,6 +962,9 @@ fn dump_statements(db: view Database) -> Vec<str> {
             statements.push(create_index)
         }
     }
+    for view in db.views {
+        statements.push(view.sql.clone())
+    }
     for publication in db.publications {
         let create_publication = "CREATE PUBLICATION "
         create_publication.push(quote_ident(publication.name))

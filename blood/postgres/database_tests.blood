@@ -2923,6 +2923,36 @@ test "SQL POSITION SUBSTRING FROM/FOR and TRIM syntax" {
     assert(value_text(filtered.rows[0][0]) == .Some("1"))
 }
 
+test "CREATE VIEW DROP VIEW and view expansion" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE vbase (id int PRIMARY KEY, grp text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO vbase VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'b',40)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW vhigh AS SELECT id, grp, v FROM vbase WHERE v >= 20", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, v FROM vhigh ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][0]) == .Some("2"))
+    assert(value_text(rows.rows[2][1]) == .Some("40"))
+    let filtered = require_rows(execute_statement(mut db, "SELECT grp, count(*), sum(v) FROM vhigh WHERE grp = 'b' GROUP BY grp", empty_params())?)
+    assert(value_text(filtered.rows[0][1]) == .Some("2"))
+    assert(value_text(filtered.rows[0][2]) == .Some("70"))
+    let _ = execute_statement(mut db, "CREATE VIEW vrenamed(x, y) AS SELECT id, v FROM vbase WHERE id <= 2", empty_params())?
+    let renamed = require_rows(execute_statement(mut db, "SELECT x, y FROM vrenamed ORDER BY x", empty_params())?)
+    assert(renamed.rows.len() == 2)
+    assert(value_text(renamed.rows[1][1]) == .Some("20"))
+    let _ = execute_statement(mut db, "CREATE VIEW vchained AS SELECT x, y AS doubled FROM vrenamed", empty_params())?
+    let chained = require_rows(execute_statement(mut db, "SELECT x, doubled FROM vchained ORDER BY x", empty_params())?)
+    assert(chained.rows.len() == 2)
+    assert(value_text(chained.rows[0][1]) == .Some("10"))
+    let _ = execute_statement(mut db, "CREATE OR REPLACE VIEW vhigh AS SELECT id, grp, v FROM vbase WHERE v > 20", empty_params())?
+    let replaced = require_rows(execute_statement(mut db, "SELECT count(*) FROM vhigh", empty_params())?)
+    assert(value_text(replaced.rows[0][0]) == .Some("2"))
+    let joined = require_rows(execute_statement(mut db, "SELECT vbase.id, vhigh.v FROM vbase JOIN vhigh ON vbase.id = vhigh.id ORDER BY vbase.id", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[0][1]) == .Some("30"))
+    let _ = execute_statement(mut db, "DROP VIEW vchained, vrenamed", empty_params())?
+    let _ = execute_statement(mut db, "DROP VIEW IF EXISTS vchained", empty_params())?
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

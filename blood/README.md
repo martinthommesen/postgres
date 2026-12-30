@@ -134,6 +134,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   (`proto_version`, `binary`, `streaming`, `messages`),
   `TRUNCATE TABLE` with multi-table, `CASCADE`, and transactional rollback support,
   `WITH` and `WITH RECURSIVE` common table expressions (including column lists),
+  `CREATE [OR REPLACE] VIEW ... AS SELECT` and `DROP VIEW`,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`

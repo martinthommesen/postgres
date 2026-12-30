@@ -133,6 +133,27 @@ test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve views" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE vt (id int, v int)", no_params())?
+        let _ = pdb.execute("INSERT INTO vt VALUES (1,10),(2,20),(3,30)", no_params())?
+        let _ = pdb.execute("CREATE VIEW vv AS SELECT id, v FROM vt WHERE v >= 20", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("CREATE VIEW vv2 AS SELECT id FROM vv WHERE v > 20", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let first = storage_require_rows(reopened.execute("SELECT count(*), sum(v) FROM vv", no_params())?)
+        assert(value_text(first.rows[0][0]) == .Some("2"))
+        assert(value_text(first.rows[0][1]) == .Some("50"))
+        let second = storage_require_rows(reopened.execute("SELECT id FROM vv2", no_params())?)
+        assert(second.rows.len() == 1)
+        assert(value_text(second.rows[0][0]) == .Some("3"))
+    }
+}
+
 test "WAL and checkpoint snapshots preserve float8 values" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
