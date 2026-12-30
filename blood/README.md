@@ -32,7 +32,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   subqueries, derived tables in `FROM` and joins with aliases and column
   aliases, aggregates/grouping/HAVING over derived tables, `LATERAL` derived
   tables in `CROSS`/`LEFT`/comma joins, `UNION`/`UNION ALL`/`INTERSECT`/
-  `EXCEPT` set operations, and numeric `avg(integer)` output, element coercion,
+  `EXCEPT` set operations with precedence and trailing `ORDER BY`/`LIMIT`/
+  `OFFSET`, and numeric `avg(integer)` output, element coercion,
   arbitrary-precision decimal comparison/arithmetic with exponent input and
   `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
   hex/escape input, microsecond
@@ -97,10 +98,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, lateral sources in multi-source comma join trees, set-operation
-precedence and trailing ORDER BY/LIMIT, subqueries across join/group/constant
-select paths, mixed explicit-JOIN and comma join trees, broader set-returning
-functions, full JSONPath filter/method language,
+expressions, lateral sources in multi-source comma join trees, subqueries
+across join/group/constant select paths, mixed explicit-JOIN and comma join
+trees, broader set-returning functions, full JSONPath filter/method language,
 additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance

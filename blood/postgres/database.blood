@@ -247,8 +247,8 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
     if keyword == "select" {
-        if find_top_level_set_operator(tokens) is .Some(info) {
-            return execute_set_operation(db, tokens, params, xid, snapshot, info)?
+        if find_top_level_set_operator(tokens) is .Some(_) {
+            return execute_set_operation(db, tokens, params, xid, snapshot)?
         }
         if has_top_level_multi_comma_join(tokens) {
             return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
@@ -1561,6 +1561,12 @@ struct SetOperatorInfo {
 
 fn find_top_level_set_operator(tokens: [Token]) -> Option<SetOperatorInfo> {
     let depth: u64 = 0
+    let found = false
+    let best_index: u64 = 0
+    let best_kind: u8 = 0
+    let best_precedence: u8 = 0
+    let best_all = false
+    let best_right_start: u64 = 0
     for i in 0..tokens.len() {
         match tokens[i].kind {
             .Symbol(40) => depth += 1,
@@ -1578,6 +1584,7 @@ fn find_top_level_set_operator(tokens: [Token]) -> Option<SetOperatorInfo> {
                     } else {
                         2
                     }
+                    let precedence: u8 = if name == "intersect" { 2 } else { 1 }
                     let mut_start = i + 1
                     let all = false
                     if tokens[mut_start].kind == .Ident("all") {
@@ -1586,13 +1593,187 @@ fn find_top_level_set_operator(tokens: [Token]) -> Option<SetOperatorInfo> {
                     } else if tokens[mut_start].kind == .Ident("distinct") {
                         mut_start += 1
                     }
-                    return .Some(SetOperatorInfo { index: i, kind, all, right_start: mut_start })
+                    if !found || precedence < best_precedence || (precedence == best_precedence && i > best_index) {
+                        found = true
+                        best_index = i
+                        best_kind = kind
+                        best_precedence = precedence
+                        best_all = all
+                        best_right_start = mut_start
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if found {
+        .Some(SetOperatorInfo { index: best_index, kind: best_kind, all: best_all, right_start: best_right_start })
+    } else {
+        .None
+    }
+}
+
+fn last_top_level_set_operator_index(tokens: [Token]) -> u64 {
+    let depth: u64 = 0
+    let last: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && (name == "union" || name == "intersect" || name == "except") {
+                    last = i
+                }
+            },
+            _ => {},
+        }
+    }
+    last
+}
+
+fn find_set_trailing_clause(tokens: [Token], after_index: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in after_index + 1..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 {
+                    if name == "limit" || name == "offset" {
+                        return .Some(i)
+                    }
+                    if name == "order" && tokens[i + 1].kind == .Ident("by") {
+                        return .Some(i)
+                    }
                 }
             },
             _ => {},
         }
     }
     .None
+}
+
+fn compare_set_order_rows(left: [Value], right: [Value], items: [MultiOrderItem]) -> i64 {
+    for i in 0..items.len() {
+        let item = items[i]
+        let ordering = compare_order(left[item.index], right[item.index], item.desc)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    0
+}
+
+fn apply_set_trailing_clause(tokens: [Token], at: u64, params: [Option<Value>], move result: ResultSet) -> ResultSet fails { SqlError } {
+    let columns = result.columns
+    let rows = result.rows
+    let cursor = at
+    let order_items = Vec.new<MultiOrderItem>()
+    if tokens[cursor].kind == .Ident("order") {
+        cursor += 1
+        if tokens[cursor].kind != .Ident("by") {
+            fail .Syntax { message: "expected BY", position: tokens[cursor].start }
+        }
+        cursor += 1
+        loop {
+            let column_index: u64 = 0
+            if tokens[cursor].kind is .Int(position) {
+                if position < 1 || position.to_u64() > columns.len() {
+                    fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+                }
+                column_index = (position - 1).to_u64()
+                cursor += 1
+            } else {
+                let (order_name, after_order) = read_name(tokens, cursor)?
+                cursor = after_order
+                let found = find_output_info(columns, order_name)
+                column_index = match found {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${order_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+            }
+            let desc = false
+            if tokens[cursor].kind == .Ident("desc") {
+                desc = true
+                cursor += 1
+            } else if tokens[cursor].kind == .Ident("asc") {
+                cursor += 1
+            }
+            order_items.push(MultiOrderItem { index: column_index, desc })
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    loop {
+        if tokens[cursor].kind == .Ident("limit") {
+            cursor += 1
+            let (value, next) = eval_expression(tokens, cursor, params)?
+            cursor = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
+                    }
+                    limit = .Some(number.to_u64())
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
+            }
+        } else if tokens[cursor].kind == .Ident("offset") {
+            cursor += 1
+            let (value, next) = eval_expression(tokens, cursor, params)?
+            cursor = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
+                    }
+                    offset = number.to_u64()
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
+            }
+        } else {
+            break
+        }
+    }
+    finish_statement(tokens, cursor)?
+    if order_items.len() > 0 {
+        for i in 1..rows.len() {
+            let position = i
+            while position > 0 && compare_set_order_rows(rows[position - 1], rows[position], order_items) > 0 {
+                std.Vec.swap(mut rows, position - 1, position)
+                position -= 1
+            }
+        }
+    }
+    let start = if offset > rows.len() { rows.len() } else { offset }
+    let end = match limit {
+        .Some(maximum) => {
+            let remaining = rows.len() - start
+            if maximum > remaining { rows.len() } else { start + maximum }
+        },
+        .None => rows.len(),
+    }
+    let rows_out = Vec.new<Vec<Value>>()
+    for i in start..end {
+        rows_out.push(clone_row_values(rows[i]))
+    }
+    ResultSet { columns, rows: rows_out }
 }
 
 fn set_rows_equal(left: [Value], right: [Value]) -> bool {
@@ -1614,16 +1795,38 @@ fn set_rows_equal(left: [Value], right: [Value]) -> bool {
     true
 }
 
-fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot, info: view SetOperatorInfo) -> StatementResult fails { SqlError } {
+fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let last_operator = last_top_level_set_operator_index(tokens)
+    let clause_start = match find_set_trailing_clause(tokens, last_operator) {
+        .Some(index) => index,
+        .None => tokens.len(),
+    }
+    let body_tokens = Vec.with_capacity<Token>(if clause_start == tokens.len() { tokens.len() } else { clause_start + 1 })
+    if clause_start == tokens.len() {
+        for i in 0..tokens.len() {
+            body_tokens.push(clone_token(tokens[i]))
+        }
+    } else {
+        for i in 0..clause_start {
+            body_tokens.push(clone_token(tokens[i]))
+        }
+        let end_position = tokens[clause_start].start
+        body_tokens.push(Token { kind: .End, start: end_position, end: end_position })
+    }
+    let info_opt = find_top_level_set_operator(body_tokens)
+    let info = match info_opt {
+        .Some(value) => value,
+        .None => fail .Syntax { message: "expected set operator", position: tokens[0].start },
+    }
     let left_tokens = Vec.with_capacity<Token>(info.index + 1)
     for i in 0..info.index {
-        left_tokens.push(clone_token(tokens[i]))
+        left_tokens.push(clone_token(body_tokens[i]))
     }
-    let operator_start = tokens[info.index].start
+    let operator_start = body_tokens[info.index].start
     left_tokens.push(Token { kind: .End, start: operator_start, end: operator_start })
-    let right_tokens = Vec.with_capacity<Token>(tokens.len() - info.right_start)
-    for i in info.right_start..tokens.len() {
-        right_tokens.push(clone_token(tokens[i]))
+    let right_tokens = Vec.with_capacity<Token>(body_tokens.len() - info.right_start)
+    for i in info.right_start..body_tokens.len() {
+        right_tokens.push(clone_token(body_tokens[i]))
     }
     let left_result = execute_subquery_tokens(db, left_tokens, params, xid, snapshot)?
     let right_result = execute_subquery_tokens(db, right_tokens, params, xid, snapshot)?
@@ -1729,12 +1932,17 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
             }
         }
     }
-    .Rows(ResultSet { columns: left_set.columns, rows })
+    let result_set = ResultSet { columns: left_set.columns, rows }
+    if clause_start < tokens.len() {
+        let final_set = apply_set_trailing_clause(tokens, clause_start, params, move result_set)?
+        return .Rows(final_set)
+    }
+    .Rows(result_set)
 }
 
 fn execute_subquery_tokens(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    if find_top_level_set_operator(tokens) is .Some(info) {
-        return execute_set_operation(db, tokens, params, xid, snapshot, info)?
+    if find_top_level_set_operator(tokens) is .Some(_) {
+        return execute_set_operation(db, tokens, params, xid, snapshot)?
     }
     if has_top_level_multi_comma_join(tokens) {
         return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
