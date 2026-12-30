@@ -3331,6 +3331,71 @@ fn substring_string_value(text: str, start: i64, count: Option<i64>) -> Value {
     Value.Text(utf8_slice_chars(text, begin_index, length))
 }
 
+fn overlay_strings(text: str, placing: str, start: i64, length: Option<i64>) -> str fails { SqlError } {
+    if start <= 0 {
+        fail .Runtime { code: "22011", message: "negative substring length not allowed" }
+    }
+    let replace_length = match length {
+        .Some(count) => count,
+        .None => utf8_character_count(placing).to_i64(),
+    }
+    if start > 2147483647 || replace_length > 2147483647 || replace_length < -2147483648 {
+        fail .Runtime { code: "22003", message: "integer out of range" }
+    }
+    let suffix_position = start + replace_length
+    if suffix_position > 2147483647 || suffix_position < -2147483648 {
+        fail .Runtime { code: "22003", message: "integer out of range" }
+    }
+    let total = utf8_character_count(text).to_i64()
+    let prefix_count = start - 1
+    let prefix = if prefix_count >= total {
+        text.clone()
+    } else {
+        utf8_slice_chars(text, 0, prefix_count.to_u64())
+    }
+    let suffix = if suffix_position <= 1 {
+        text.clone()
+    } else if suffix_position > total {
+        ""
+    } else {
+        let suffix_start = (suffix_position - 1).to_u64()
+        let suffix_count = (total - suffix_position + 1).to_u64()
+        utf8_slice_chars(text, suffix_start, suffix_count)
+    }
+    let out = ""
+    out.push(prefix)
+    out.push(placing)
+    out.push(suffix)
+    out
+}
+
+fn overlay_text_value(text: view Value, placing: view Value, start: view Value, length: Option<Value>) -> Value fails { SqlError } {
+    if text is .Null || placing is .Null || start is .Null {
+        return Value.Null
+    }
+    let text_content = match text {
+        .Text(value) => value.clone(),
+        _ => fail .Runtime { code: "42883", message: "function overlay requires a text input" },
+    }
+    let placing_content = match placing {
+        .Text(value) => value.clone(),
+        _ => fail .Runtime { code: "42883", message: "function overlay requires a text replacement" },
+    }
+    let start_position = match start {
+        .Int(value) => value,
+        _ => fail .Runtime { code: "42883", message: "function overlay requires an integer start" },
+    }
+    let length_count: Option<i64> = match length {
+        .None => .None,
+        .Some(length_value) => match length_value {
+            .Null => return Value.Null,
+            .Int(value) => .Some(value),
+            _ => fail .Runtime { code: "42883", message: "function overlay requires an integer length" },
+        },
+    }
+    Value.Text(overlay_strings(text_content, placing_content, start_position, length_count)?)
+}
+
 fn sql_quote_literal(text: str) -> str {
     let out = "'"
     let chunk: u64 = 0
@@ -7986,6 +8051,40 @@ fn parse_array_brackets(tokens: [Token], at: u64, params: [Option<Value>]) -> (V
     (.Array(elements, final_oid), cursor)
 }
 
+fn overlay_argument(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
+    if source.columns.len() == 0 && row.len() == 0 {
+        return parse_expr(tokens, at, params)?
+    }
+    eval_correlated_expr(tokens, at, params, source, row)?
+}
+
+fn parse_overlay(tokens: [Token], start: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
+    let (text, first) = overlay_argument(tokens, start, params, source, row)?
+    let commas = tokens[first].kind == .Symbol(44)
+    if !commas && tokens[first].kind != .Ident("placing") {
+        fail .Syntax { message: "expected PLACING in OVERLAY", position: tokens[first].start }
+    }
+    let (placing, second) = overlay_argument(tokens, first + 1, params, source, row)?
+    if commas && tokens[second].kind != .Symbol(44) {
+        fail .Runtime { code: "42883", message: "function overlay does not exist" }
+    }
+    if !commas && tokens[second].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM in OVERLAY", position: tokens[second].start }
+    }
+    let (position, next) = overlay_argument(tokens, second + 1, params, source, row)?
+    let cursor = next
+    let length: Option<Value> = .None
+    if (commas && tokens[cursor].kind == .Symbol(44)) || (!commas && tokens[cursor].kind == .Ident("for")) {
+        let parsed = overlay_argument(tokens, cursor + 1, params, source, row)?
+        length = .Some(parsed.0)
+        cursor = parsed.1
+    }
+    if tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after OVERLAY", position: tokens[cursor].start }
+    }
+    (overlay_text_value(text, placing, position, length)?, cursor + 1)
+}
+
 fn parse_special_function(function_name: str, tokens: [Token], start: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     if function_name == "position" {
         let (needle, after_needle) = parse_expr(tokens, start, params)?
@@ -7999,6 +8098,9 @@ fn parse_special_function(function_name: str, tokens: [Token], start: u64, param
         let args = Vec.new<Value>()
         args.push(needle)
         return (scalar_function_value(haystack, 55, args), after_haystack + 1)
+    }
+    if function_name == "overlay" {
+        return parse_overlay(tokens, start, params, empty_group_source(), Vec.new<Value>())?
     }
     if function_name == "substring" || function_name == "substr" {
         let (text_value, after_text) = parse_expr(tokens, start, params)?
@@ -8092,7 +8194,7 @@ fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Val
         },
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
-            if (name == "position" || name == "substring" || name == "substr" || name == "trim") && tokens[at + 1].kind == .Symbol(40) {
+            if (name == "position" || name == "substring" || name == "substr" || name == "trim" || name == "overlay") && tokens[at + 1].kind == .Symbol(40) {
                 return parse_special_function(name, tokens, at + 2, params)?
             }
             if name == "extract" && tokens[at + 1].kind == .Symbol(40) {

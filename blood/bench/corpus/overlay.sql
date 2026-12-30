@@ -1,0 +1,14 @@
+SELECT overlay('abcdef' placing '45' from 4), overlay('yabadoo' placing 'daba' from 5), overlay('yabadoo' placing 'daba' from 5 for 0), overlay('babosa' placing 'ubb' from 2 for 4);
+SELECT overlay('héllo' placing 'Ω' from 2 for 2), overlay('a😀bc' placing 'X' from 3 for 1), overlay('日本語' placing 'X' from 2), overlay('abcdef' placing 'é😀' from 3);
+SELECT overlay('abc' placing 'X' from 1 for 0), overlay('abc' placing 'X' from 4), overlay('abcdef' placing 'XY' from 3), overlay('abc' placing '' from 2 for 1);
+SELECT overlay(NULL placing 'x' from 1), overlay('abc' placing NULL from 1), overlay('abc' placing 'x' from NULL), overlay('abc' placing 'x' from 1 for NULL);
+CREATE TABLE diff_overlay (id integer PRIMARY KEY, label text);
+INSERT INTO diff_overlay VALUES (1,'abcdef'),(2,'héllo'),(3,'日本語'),(4,NULL),(5,'');
+SELECT id, overlay(label placing 'X' from 2) FROM diff_overlay ORDER BY id;
+SELECT id, overlay(label placing 'ZZ' from 2 for 2) AS edited FROM diff_overlay ORDER BY id;
+SELECT id FROM diff_overlay WHERE overlay(label placing 'X' from 2) = 'aXcdef' ORDER BY id;
+SELECT id, overlay(label, 'Y', 2, 1) FROM diff_overlay ORDER BY id;
+UPDATE diff_overlay SET label = overlay(label placing 'Q' from 1 for 1) WHERE id = 1;
+SELECT id, label FROM diff_overlay ORDER BY id;
+SELECT id, overlay(label placing 'X' from id for 1) FROM diff_overlay WHERE id > 1 ORDER BY id;
+UPDATE diff_overlay SET label = overlay(label placing 'T' from id for 1) WHERE id = 2 RETURNING overlay(label placing 'Z' from id);
