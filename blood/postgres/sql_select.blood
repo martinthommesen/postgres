@@ -23,6 +23,17 @@ pub struct ResultColumn {
     pub value: Value
 }
 
+pub struct SelectSetColumn {
+    pub name: str
+    pub type_oid: u32
+    pub type_size: i16
+}
+
+pub struct SelectSetResult {
+    pub columns: Vec<SelectSetColumn>
+    pub rows: Vec<Vec<Value>>
+}
+
 pub fn eval_select(sql: str) -> Vec<ResultColumn> fails { SqlError } {
     eval_select_with_params(sql, Vec.new<Option<Value>>())?
 }
@@ -83,6 +94,181 @@ pub fn eval_select_tokens(tokens: [Token], params: [Option<Value>]) -> Vec<Resul
         }
     }
     results
+}
+
+pub fn scalar_type_size_for_oid(type_oid: u32) -> i16 {
+    if type_oid == 16 {
+        1
+    } else if type_oid == 1186 {
+        16
+    } else if type_oid == 20 || type_oid == 701 || type_oid == 1114 || type_oid == 1083 {
+        8
+    } else if type_oid == 23 || type_oid == 1082 {
+        4
+    } else {
+        -1
+    }
+}
+
+pub fn unnest_array_values(value: view Value) -> Vec<Value> {
+    let out = Vec.new<Value>()
+    match value {
+        .Array(elements, _) => {
+            for i in 0..elements.len() {
+                let element = elements[i]
+                if element is .Array(_, _) || element is .BoundedArray(_, _, _) {
+                    let inner = unnest_array_values(element)
+                    for j in 0..inner.len() {
+                        out.push(clone_value(inner[j]))
+                    }
+                } else {
+                    out.push(clone_value(element))
+                }
+            }
+        },
+        .BoundedArray(elements, _, _) => {
+            for i in 0..elements.len() {
+                let element = elements[i]
+                if element is .Array(_, _) || element is .BoundedArray(_, _, _) {
+                    let inner = unnest_array_values(element)
+                    for j in 0..inner.len() {
+                        out.push(clone_value(inner[j]))
+                    }
+                } else {
+                    out.push(clone_value(element))
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn eval_select_set_tokens(tokens: [Token], params: [Option<Value>]) -> SelectSetResult fails { SqlError } {
+    if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
+        fail .Unsupported { feature: "only SELECT is implemented", position: 0 }
+    }
+    let columns = Vec.new<SelectSetColumn>()
+    let scalars = Vec.new<Value>()
+    let item_lists = Vec.new<Option<Vec<Value>>>()
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("distinct") || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
+    loop {
+        if tokens[at].kind == .End {
+            fail .Syntax { message: "SELECT requires an expression", position: tokens[at].start }
+        }
+        let is_unnest = tokens[at].kind is .Ident("unnest") && tokens[at + 1].kind == .Symbol(40)
+        let name = "?column?"
+        let type_oid: u32 = 25
+        let type_size: i16 = -1
+        let scalar_value = Value.Null
+        let expanded: Option<Vec<Value>> = .None
+        if is_unnest {
+            let (argument, after_argument) = eval_expression(tokens, at + 2, params)?
+            if tokens[after_argument].kind != .Symbol(41) {
+                fail .Syntax { message: "expected ) after unnest argument", position: tokens[after_argument].start }
+            }
+            at = after_argument + 1
+            name = "unnest"
+            expanded = .Some(unnest_array_values(argument))
+            match argument {
+                .Array(_, element_oid) => {
+                    type_oid = element_oid
+                    type_size = scalar_type_size_for_oid(element_oid)
+                },
+                .BoundedArray(_, element_oid, _) => {
+                    type_oid = element_oid
+                    type_size = scalar_type_size_for_oid(element_oid)
+                },
+                _ => (),
+            }
+        } else {
+            let (value, next) = parse_expr(tokens, at, params)?
+            at = next
+            scalar_value = value
+            type_oid = value_type_oid(scalar_value)
+            type_size = value_type_size(scalar_value)
+        }
+        if tokens[at].kind == .Ident("as") {
+            at += 1
+            name = read_alias(tokens, at)?
+            at += 1
+        } else if tokens[at].kind is .Ident(label) {
+            if label == "from" {
+                fail .Unsupported { feature: "FROM", position: tokens[at].start }
+            }
+            if label == "where" || label == "order" || label == "limit" || label == "group" || label == "having" || label == "union" {
+                fail .Unsupported { feature: label.clone(), position: tokens[at].start }
+            }
+            name = label.clone()
+            at += 1
+        } else if tokens[at].kind is .QuotedIdent(label) {
+            name = label.clone()
+            at += 1
+        }
+        columns.push(SelectSetColumn { name, type_oid, type_size })
+        scalars.push(scalar_value)
+        item_lists.push(expanded)
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        } else if tokens[at].kind == .Symbol(59) {
+            at += 1
+            if tokens[at].kind != .End {
+                fail .Unsupported { feature: "multiple statements", position: tokens[at].start }
+            }
+            break
+        } else if tokens[at].kind == .End {
+            break
+        } else {
+            fail .Syntax { message: "expected comma or end of statement", position: tokens[at].start }
+        }
+    }
+    let has_set = for i in 0..item_lists.len() {
+        if item_lists[i] is .Some(_) {
+            break true
+        }
+    } else {
+        false
+    }
+    let rows = Vec.new<Vec<Value>>()
+    if has_set {
+        let row_count: u64 = 0
+        for i in 0..item_lists.len() {
+            match item_lists[i] {
+                .Some(list) => {
+                    if list.len() > row_count {
+                        row_count = list.len()
+                    }
+                },
+                .None => (),
+            }
+        }
+        for r in 0..row_count {
+            let row = Vec.with_capacity<Value>(columns.len())
+            for i in 0..item_lists.len() {
+                match item_lists[i] {
+                    .Some(list) => {
+                        if r < list.len() {
+                            row.push(clone_value(list[r]))
+                        } else {
+                            row.push(Value.Null)
+                        }
+                    },
+                    .None => row.push(clone_value(scalars[i])),
+                }
+            }
+            rows.push(row)
+        }
+    } else {
+        let row = Vec.with_capacity<Value>(columns.len())
+        for i in 0..scalars.len() {
+            row.push(clone_value(scalars[i]))
+        }
+        rows.push(row)
+    }
+    SelectSetResult { columns, rows }
 }
 
 pub fn array_oid_for_element(element_oid: u32) -> Option<u32> {
@@ -4856,6 +5042,9 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                 .None => fail .Unsupported { feature: "array type", position: tokens[next_pos].start },
             }
             next_pos += 2
+            while tokens[next_pos].kind == .Symbol(91) && tokens[next_pos + 1].kind == .Symbol(93) {
+                next_pos += 2
+            }
         }
         let coerced = coerce_value(current, type_oid)?
         current = if typmod != -1 {

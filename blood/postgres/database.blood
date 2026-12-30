@@ -227,20 +227,17 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
 }
 
 fn execute_constant_select(tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
-    let columns = eval_select_tokens(tokens, params)?
-    let info = Vec.with_capacity<ResultColumnInfo>(columns.len())
-    let row = Vec.with_capacity<Value>(columns.len())
-    for column in move columns {
+    let result = eval_select_set_tokens(tokens, params)?
+    let info = Vec.with_capacity<ResultColumnInfo>(result.columns.len())
+    for column in result.columns {
         info.push(ResultColumnInfo {
-            name: column.name
-            type_oid: value_type_oid(column.value)
-            type_size: value_type_size(column.value)
+            name: column.name.clone()
+            type_oid: column.type_oid
+            type_size: column.type_size
             type_modifier: -1
         })
-        row.push(column.value)
     }
-    let rows = Vec.new<Vec<Value>>()
-    rows.push(row)
+    let rows = result.rows
     .Rows(ResultSet { columns: info, rows })
 }
 
@@ -1314,29 +1311,47 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let subscripts = Vec.new<ArraySubscript>()
             let function_args = Vec.new<Value>()
             if tokens[at].kind is .Ident(candidate) && tokens[at + 1].kind == .Symbol(40) {
-                let code = scalar_function_code(candidate)
-                if code != 0 {
-                    function_code = code
+                if candidate == "unnest" {
+                    function_code = 34
                     function_name = candidate.clone()
-                    let (name, after_arg) = read_name(tokens, at + 2)?
-                    column_name = name
-                    let arg_cursor = after_arg
-                    while tokens[arg_cursor].kind == .Symbol(44) {
-                        let (arg_value, next_arg) = eval_expression(tokens, arg_cursor + 1, params)?
+                    if tokens[at + 2].kind is .Ident(_) && tokens[at + 3].kind == .Symbol(41) {
+                        let (name, after_arg) = read_name(tokens, at + 2)?
+                        column_name = name
+                        at = after_arg + 1
+                    } else {
+                        function_code = 35
+                        let (arg_value, after_arg) = eval_expression(tokens, at + 2, params)?
+                        if tokens[after_arg].kind != .Symbol(41) {
+                            fail .Syntax { message: "expected ) after unnest argument", position: tokens[after_arg].start }
+                        }
                         function_args.push(arg_value)
-                        arg_cursor = next_arg
+                        at = after_arg + 1
                     }
-                    if tokens[arg_cursor].kind != .Symbol(41) {
-                        fail .Syntax { message: "expected ) after function argument", position: tokens[arg_cursor].start }
-                    }
-                    at = arg_cursor + 1
                 } else {
-                    let (name, after) = read_name(tokens, at)?
-                    column_name = name
-                    at = after
-                    let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
-                    subscripts = parsed_subscripts.0
-                    at = parsed_subscripts.1
+                    let code = scalar_function_code(candidate)
+                    if code != 0 {
+                        function_code = code
+                        function_name = candidate.clone()
+                        let (name, after_arg) = read_name(tokens, at + 2)?
+                        column_name = name
+                        let arg_cursor = after_arg
+                        while tokens[arg_cursor].kind == .Symbol(44) {
+                            let (arg_value, next_arg) = eval_expression(tokens, arg_cursor + 1, params)?
+                            function_args.push(arg_value)
+                            arg_cursor = next_arg
+                        }
+                        if tokens[arg_cursor].kind != .Symbol(41) {
+                            fail .Syntax { message: "expected ) after function argument", position: tokens[arg_cursor].start }
+                        }
+                        at = arg_cursor + 1
+                    } else {
+                        let (name, after) = read_name(tokens, at)?
+                        column_name = name
+                        at = after
+                        let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+                        subscripts = parsed_subscripts.0
+                        at = parsed_subscripts.1
+                    }
                 }
             } else {
                 let (name, after) = read_name(tokens, at)?
@@ -1476,17 +1491,21 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         }
     } else {
         for i in 0..requested.len() {
-            let found_column = find_column(table.columns, requested[i])
-            let column_index = match found_column {
-                .Some(index) => index,
-                .None => {
-                    let message = "column \"${requested[i]}\" does not exist"
-                    fail .Runtime { code: "42703", message }
-                },
+            let function_code = item_functions[i]
+            let column_index: u64 = if function_code == 35 {
+                0
+            } else {
+                let found_column = find_column(table.columns, requested[i])
+                match found_column {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${requested[i]}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
             }
             let column = table.columns[column_index]
             let subscripts = item_subscripts[i]
-            let function_code = item_functions[i]
             let has_slice = for j in 0..subscripts.len() {
                 if subscripts[j].is_slice {
                     break true
@@ -1497,7 +1516,30 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let out_oid = column.type_oid
             let out_size = column.type_size
             let out_typmod = column.typmod
-            if function_code == 8 || function_code == 11 || function_code == 20 || function_code == 28 || function_code == 43 || function_code == 44 || function_code == 47 {
+            if function_code == 34 {
+                match element_oid_for_array(column.type_oid) {
+                    .Some(element_oid) => {
+                        out_oid = element_oid
+                        out_size = scalar_type_size_for_oid(element_oid)
+                        out_typmod = -1
+                    },
+                    .None => (),
+                }
+            } else if function_code == 35 {
+                match item_function_args[i][0] {
+                    .Array(_, element_oid) => {
+                        out_oid = element_oid
+                        out_size = scalar_type_size_for_oid(element_oid)
+                        out_typmod = -1
+                    },
+                    .BoundedArray(_, element_oid, _) => {
+                        out_oid = element_oid
+                        out_size = scalar_type_size_for_oid(element_oid)
+                        out_typmod = -1
+                    },
+                    _ => (),
+                }
+            } else if function_code == 8 || function_code == 11 || function_code == 20 || function_code == 28 || function_code == 43 || function_code == 44 || function_code == 47 {
                 out_oid = 25
                 out_size = -1
                 out_typmod = -1
@@ -1569,20 +1611,64 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     }
     let projected = Vec.new<Vec<Value>>()
     for row_index in 0..filtered.len() {
-        let output = Vec.with_capacity<Value>(projection.len())
+        let base_values = Vec.with_capacity<Value>(projection.len())
+        let expanded_lists = Vec.with_capacity<Option<Vec<Value>>>(projection.len())
+        let any_unnest = false
         for item_index in 0..projection.len() {
             let column_index = projection[item_index]
             let subscripts = projection_subscripts[item_index]
             let function_code = projection_functions[item_index]
-            if function_code != 0 {
-                output.push(scalar_function_value(filtered[row_index][column_index], function_code, projection_function_args[item_index]))
-            } else if subscripts.len() > 0 {
-                output.push(array_extract_value(filtered[row_index][column_index], subscripts))
+            if function_code == 34 {
+                any_unnest = true
+                base_values.push(Value.Null)
+                expanded_lists.push(.Some(unnest_array_values(filtered[row_index][column_index])))
+            } else if function_code == 35 {
+                any_unnest = true
+                base_values.push(Value.Null)
+                expanded_lists.push(.Some(unnest_array_values(projection_function_args[item_index][0])))
             } else {
-                output.push(clone_value(filtered[row_index][column_index]))
+                expanded_lists.push(.None)
+                if function_code != 0 {
+                    base_values.push(scalar_function_value(filtered[row_index][column_index], function_code, projection_function_args[item_index]))
+                } else if subscripts.len() > 0 {
+                    base_values.push(array_extract_value(filtered[row_index][column_index], subscripts))
+                } else {
+                    base_values.push(clone_value(filtered[row_index][column_index]))
+                }
             }
         }
-        projected.push(output)
+        let row_count: u64 = if any_unnest {
+            let max_len: u64 = 0
+            for i in 0..expanded_lists.len() {
+                match expanded_lists[i] {
+                    .Some(list) => {
+                        if list.len() > max_len {
+                            max_len = list.len()
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            max_len
+        } else {
+            1
+        }
+        for r in 0..row_count {
+            let output = Vec.with_capacity<Value>(projection.len())
+            for i in 0..expanded_lists.len() {
+                match expanded_lists[i] {
+                    .Some(list) => {
+                        if r < list.len() {
+                            output.push(clone_value(list[r]))
+                        } else {
+                            output.push(Value.Null)
+                        }
+                    },
+                    .None => output.push(clone_value(base_values[i])),
+                }
+            }
+            projected.push(output)
+        }
     }
     if distinct {
         projected = deduplicate_rows(projected)
