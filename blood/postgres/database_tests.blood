@@ -809,6 +809,32 @@ test "jsonb_set, jsonb_insert, and jsonb_pretty" {
     assert(value_text(matched.rows[1][0]) == .Some("4"))
 }
 
+test "json path existence operators work in where predicates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO docs VALUES (1, '{\"a\":1,\"b\":[10,20],\"c\":{\"d\":\"x\"}}'), (2, '{\"a\":2,\"b\":[]}'), (3, 'null'), (4, NULL)", empty_params())?
+    let a = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.a' ORDER BY id", empty_params())?)
+    assert(a.rows.len() == 2)
+    assert(value_text(a.rows[0][0]) == .Some("1"))
+    assert(value_text(a.rows[1][0]) == .Some("2"))
+    let missing = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.missing' ORDER BY id", empty_params())?)
+    assert(missing.rows.len() == 0)
+    let index = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.b[0]' ORDER BY id", empty_params())?)
+    assert(index.rows.len() == 1)
+    let out_index = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.b[5]' ORDER BY id", empty_params())?)
+    assert(out_index.rows.len() == 0)
+    let wildcard = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.b[*]' ORDER BY id", empty_params())?)
+    assert(wildcard.rows.len() == 1)
+    let nested = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$.c.d' ORDER BY id", empty_params())?)
+    assert(nested.rows.len() == 1)
+    let predicate = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @@ '$.b[*] > 15' ORDER BY id", empty_params())?)
+    assert(predicate.rows.len() == 1)
+    let equality = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @@ '$.a == 2' ORDER BY id", empty_params())?)
+    assert(equality.rows.len() == 1)
+    let root = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc @? '$' ORDER BY id", empty_params())?)
+    assert(root.rows.len() == 3)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

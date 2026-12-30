@@ -3694,6 +3694,14 @@ fn parse_column_condition_with(tokens: [Token], after_column: u64, params: [Opti
     } else {
         column_oid
     }
+    if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(63) {
+        let (value, next) = eval_expression(tokens, cursor + 2, params)?
+        return (Condition { column, op: 25, value, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_subscripts: clone_subscripts(array_subscripts) }, next)
+    }
+    if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(64) {
+        let (value, next) = eval_expression(tokens, cursor + 2, params)?
+        return (Condition { column, op: 26, value, second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_subscripts: clone_subscripts(array_subscripts) }, next)
+    }
     if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62) {
         let (value, next) = eval_expression(tokens, cursor + 2, params)?
         let coerced = coerce_predicate_value(value, effective_oid)?
@@ -3984,6 +3992,18 @@ fn json_key_list(value: view Value) -> Option<Vec<str>> {
 }
 
 fn compare_condition_base(left: view Value, condition: view Condition) -> bool {
+    if condition.op == 25 || condition.op == 26 {
+        let text = match left {
+            .Json(value) => value,
+            .Jsonb(value) => value,
+            _ => return false,
+        }
+        let path = match condition.value {
+            .Text(value) => value,
+            _ => return false,
+        }
+        return jsonpath_exists(text, path)
+    }
     if condition.op == 23 || condition.op == 24 {
         let left_text = match left {
             .Json(value) => value,
