@@ -13,6 +13,10 @@ pub struct ResultColumn {
 }
 
 pub fn eval_select(sql: str) -> Vec<ResultColumn> fails { SqlError } {
+    eval_select_with_params(sql, Vec.new<Option<Value>>())?
+}
+
+pub fn eval_select_with_params(sql: str, params: [Option<Value>]) -> Vec<ResultColumn> fails { SqlError } {
     let tokens = lex(sql)?
     if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
         fail .Unsupported { feature: "only SELECT is implemented", position: 0 }
@@ -23,7 +27,7 @@ pub fn eval_select(sql: str) -> Vec<ResultColumn> fails { SqlError } {
         if tokens[at].kind == .End {
             fail .Syntax { message: "SELECT requires an expression", position: tokens[at].start }
         }
-        let (value, next) = parse_expr(tokens, at)?
+        let (value, next) = parse_expr(tokens, at, params)?
         at = next
         let name = "?column?"
         if tokens[at].kind == .Ident("as") {
@@ -110,8 +114,8 @@ fn read_alias(tokens: [Token], at: u64) -> str fails { SqlError } {
     }
 }
 
-fn parse_expr(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
-    let (left, next) = parse_term(tokens, at)?
+fn parse_expr(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = parse_term(tokens, at, params)?
     let cursor = next
     let value = left
     loop {
@@ -122,15 +126,15 @@ fn parse_expr(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
             .Symbol(byte) => byte,
             _ => 0,
         }
-        let (right, after) = parse_term(tokens, cursor + 1)?
+        let (right, after) = parse_term(tokens, cursor + 1, params)?
         value = arithmetic(value, op, right)?
         cursor = after
     }
     (value, cursor)
 }
 
-fn parse_term(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
-    let (left, next) = parse_unary(tokens, at)?
+fn parse_term(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = parse_unary(tokens, at, params)?
     let cursor = next
     let value = left
     loop {
@@ -141,16 +145,16 @@ fn parse_term(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
             .Symbol(byte) => byte,
             _ => 0,
         }
-        let (right, after) = parse_unary(tokens, cursor + 1)?
+        let (right, after) = parse_unary(tokens, cursor + 1, params)?
         value = arithmetic(value, op, right)?
         cursor = after
     }
     (value, cursor)
 }
 
-fn parse_unary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     if tokens[at].kind == .Symbol(45) {
-        let (value, next) = parse_unary(tokens, at + 1)?
+        let (value, next) = parse_unary(tokens, at + 1, params)?
         let n = match value {
             .Int(v) => v,
             _ => fail .Unsupported { feature: "unary minus on non-integer", position: tokens[at].start },
@@ -159,14 +163,24 @@ fn parse_unary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
         return (.Int(negated), next)
     }
     if tokens[at].kind == .Symbol(43) {
-        return parse_unary(tokens, at + 1)?
+        return parse_unary(tokens, at + 1, params)?
     }
-    parse_primary(tokens, at)?
+    parse_primary(tokens, at, params)?
 }
 
-fn parse_primary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
+fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
         .Int(n) => (.Int(n), at + 1),
+        .Param(index) => {
+            if index.to_u64() > params.len() {
+                fail .MissingParameter { index }
+            }
+            let value: Value = match params[index.to_u64() - 1] {
+                .Some(bound) => clone_value(bound),
+                .None => Value.Null,
+            }
+            (value, at + 1)
+        },
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
             if name == "null" {
@@ -180,13 +194,22 @@ fn parse_primary(tokens: [Token], at: u64) -> (Value, u64) fails { SqlError } {
             }
         },
         .Symbol(40) => {
-            let (value, next) = parse_expr(tokens, at + 1)?
+            let (value, next) = parse_expr(tokens, at + 1, params)?
             if tokens[next].kind != .Symbol(41) {
                 fail .Syntax { message: "expected closing parenthesis", position: tokens[next].start }
             }
             (value, next + 1)
         },
         _ => fail .Syntax { message: "expected expression", position: tokens[at].start },
+    }
+}
+
+fn clone_value(value: view Value) -> Value {
+    match value {
+        .Null => .Null,
+        .Bool(flag) => .Bool(flag),
+        .Int(number) => .Int(number),
+        .Text(text) => .Text(text.clone()),
     }
 }
 

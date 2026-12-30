@@ -52,6 +52,21 @@ test "large integers use int8 metadata" {
     assert(value_type_size(columns[1].value) == 4)
 }
 
+test "parameters bind text and integer values" {
+    let params: [Option<Value>] = [Option.Some(Value.Int(40)), Option.Some(Value.Text("two")), Option.None]
+    let columns = eval_select_with_params("SELECT $1 + 2, $2, $3", params) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+    assert(columns.len() == 3)
+    assert(column_text(columns[0]) == .Some("42"))
+    assert(column_text(columns[1]) == .Some("two"))
+    assert(column_text(columns[2]) is .None)
+    assert((try eval_select("SELECT $1")) is .Err(.MissingParameter { index: 1 }))
+}
+
 test "unsupported SQL and arithmetic errors are reported" {
     assert((try eval_select("")) is .Err(.Unsupported { feature: "only SELECT is implemented", position: 0 }))
     assert((try eval_select("SELECT 1 FROM t")) is .Err(.Unsupported { feature: "FROM", position: 9 }))

@@ -45,11 +45,24 @@ test "comments and nested block comments are whitespace" {
     assert(tokens[1].start == 40)
 }
 
+test "lexes positional parameters" {
+    let tokens = require_tokens("SELECT $1 + $23")
+    assert(tokens[1].kind == .Param(1))
+    assert(tokens[1].start == 7)
+    assert(tokens[1].end == 9)
+    assert(tokens[3].kind == .Param(23))
+    assert(tokens[3].start == 12)
+    assert(tokens[3].end == 15)
+}
+
 test "lexer reports positions for malformed input" {
     assert((try lex("SELECT 'oops")) is .Err(.Syntax { message: "unterminated quoted string", position: 7 }))
     assert((try lex("\"\"")) is .Err(.Syntax { message: "zero-length delimited identifier", position: 0 }))
     assert((try lex("/* one /* two */")) is .Err(.Syntax { message: "unterminated /* comment", position: 0 }))
     assert((try lex("1 ?")) is .Err(.Syntax { message: "invalid character", position: 2 }))
     assert((try lex("999999999999999999999999")) is .Err(.InvalidNumber { position: 0 }))
-    assert((try lex("$1")) is .Err(.Unsupported { feature: "parameters and dollar quoting", position: 0 }))
+    let parameter = require_tokens("$1")
+    assert(parameter[0].kind == .Param(1))
+    assert((try lex("$0")) is .Err(.Syntax { message: "there is no parameter $0", position: 0 }))
+    assert((try lex("$")) is .Err(.Unsupported { feature: "dollar quoting", position: 0 }))
 }
