@@ -6,6 +6,7 @@ struct AggregateCall {
     distinct: bool
     column: u64
     argument: Option<Vec<Token>>
+    predicate_argument: bool
     input_oid: u32
     result_oid: u32
     order_keys: Vec<OrderKey>
@@ -148,7 +149,73 @@ fn aggregate_argument_end(tokens: [Token], start: u64, close: u64) -> u64 {
     close
 }
 
-fn input_expression_oid(expr: [Token], source: view JoinSourceData, params: [Option<Value>]) -> u32 fails { SqlError } {
+fn matching_paren_before(tokens: [Token], open: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    return i
+                }
+            },
+            _ => (),
+        }
+    }
+    end
+}
+
+fn predicate_token_at_top(tokens: [Token], at: u64) -> bool {
+    match tokens[at].kind {
+        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) | .Symbol(126) => true,
+        .Ident(name) => name == "and" || name == "or" || name == "not" || name == "is" || name == "isnull" || name == "notnull" || name == "like" || name == "ilike" || name == "in" || name == "between",
+        _ => false,
+    }
+}
+
+fn expression_is_predicate(tokens: [Token], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    if tokens[start].kind == .Symbol(40) {
+        let close = matching_paren_before(tokens, start, end)
+        if close == end - 1 {
+            return expression_is_predicate(tokens, start + 1, close)
+        }
+    }
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Ident(name) => {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" && case_depth > 0 {
+                    case_depth -= 1
+                } else if depth == 0 && bracket_depth == 0 && case_depth == 0 && predicate_token_at_top(tokens, i) {
+                    return true
+                }
+            },
+            _ => if depth == 0 && bracket_depth == 0 && case_depth == 0 && predicate_token_at_top(tokens, i) {
+                return true
+            },
+        }
+    }
+    false
+}
+
+fn input_expression_oid(expr: [Token], source: view JoinSourceData, params: [Option<Value>], predicate: bool) -> u32 fails { SqlError } {
+    if predicate {
+        return 16
+    }
     let slots = Vec.with_capacity<u64>(source.columns.len() + source.extra_columns.len())
     for i in 0..source.columns.len() + source.extra_columns.len() { slots.push(i) }
     group_expression_oid(expr, slots, Vec.new<AggregateCall>(), source, params)?
@@ -165,6 +232,7 @@ fn parse_aggregate_call(tokens: [Token], at: u64, source: view JoinSourceData, p
     let column: u64 = 0
     let input: u32 = 0
     let argument: Option<Vec<Token>> = .None
+    let predicate_argument = false
     if star {
         if distinct || cursor != open + 1 {
             fail .Syntax { message: "unexpected *", position: tokens[cursor].start }
@@ -187,7 +255,9 @@ fn parse_aggregate_call(tokens: [Token], at: u64, source: view JoinSourceData, p
                 let (unknown, _) = read_name(expr, 0)?
                 fail .Runtime { code: "42703", message: "column \"${unknown}\" does not exist" }
             }
-            input = input_expression_oid(expr, source, params)?
+            let predicate = expression_is_predicate(expr, 0, expr.len() - 1)
+            input = input_expression_oid(expr, source, params, predicate)?
+            predicate_argument = predicate
             column = source.columns.len() + source.extra_columns.len()
             argument = .Some(expr)
         }
@@ -207,7 +277,7 @@ fn parse_aggregate_call(tokens: [Token], at: u64, source: view JoinSourceData, p
         .None => .None,
     }
     let result_oid = aggregate_result_oid(name, input)?
-    (AggregateCall { name, star, distinct, column, argument, input_oid: input, result_oid, order_keys, filter }, end)
+    (AggregateCall { name, star, distinct, column, argument, predicate_argument, input_oid: input, result_oid, order_keys, filter }, end)
 }
 
 fn reduce_aggregate(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails { SqlError } {
@@ -305,9 +375,23 @@ fn evaluate_aggregate(call: view AggregateCall, rows: [Vec<Value>], params: [Opt
         }
         let input = clone_row_values(row)
         if call.argument is .Some(expr) {
-            let (value, next) = eval_correlated_expr(expr, 0, params, source, row)?
-            if expr[next].kind != .End {
-                fail .Syntax { message: "unexpected token in aggregate argument", position: expr[next].start }
+            let value: Value = .Null
+            if call.predicate_argument {
+                let (truth, next) = eval_row_predicate_or(expr, 0, params, source, row)?
+                if expr[next].kind != .End {
+                    fail .Syntax { message: "unexpected token in aggregate argument", position: expr[next].start }
+                }
+                value = match truth {
+                    .Some(true) => .Bool(true),
+                    .Some(false) => .Bool(false),
+                    .None => .Null,
+                }
+            } else {
+                let (evaluated, next) = eval_correlated_expr(expr, 0, params, source, row)?
+                if expr[next].kind != .End {
+                    fail .Syntax { message: "unexpected token in aggregate argument", position: expr[next].start }
+                }
+                value = evaluated
             }
             input.push(value)
         }
@@ -340,8 +424,63 @@ fn expression_column(tokens: [Token], start: u64, at: u64, source: view JoinSour
     .Some((group_source_column(source, prefix, name)?, next))
 }
 
+fn input_syntax_keyword(name: str) -> bool {
+    name == "and" || name == "or" || name == "not" || name == "is" || name == "isnull" || name == "notnull"
+        || name == "null" || name == "true" || name == "false" || name == "unknown"
+        || name == "case" || name == "when" || name == "then" || name == "else" || name == "end"
+        || name == "like" || name == "ilike" || name == "in" || name == "between" || name == "symmetric"
+        || name == "distinct" || name == "from" || name == "as"
+        || name == "asc" || name == "desc" || name == "nulls" || name == "first" || name == "last"
+        || name == "all" || name == "order" || name == "by" || name == "filter" || name == "where"
+        || name == "both" || name == "leading" || name == "trailing" || name == "placing" || name == "for"
+}
+
+fn input_token_is_column(tokens: [Token], start: u64, at: u64) -> bool {
+    let token = tokens[at]
+    let is_ident = token.kind is .Ident(_)
+    let is_quoted = token.kind is .QuotedIdent(_)
+    if !is_ident && !is_quoted {
+        return false
+    }
+    if tokens[at + 1].kind == .Symbol(40) {
+        return false
+    }
+    if is_ident && tokens[at + 1].kind is .String(_) {
+        return false
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Symbol(58) {
+        return false
+    }
+    if at >= start + 3 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return false
+    }
+    if is_ident && at >= start + 1 && tokens[at - 1].kind == .Ident("as") {
+        return false
+    }
+    if is_ident && at >= start + 2 && tokens[at - 2].kind == .Ident("as") && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return false
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Ident("extract") && tokens[at - 1].kind == .Symbol(40) {
+        return false
+    }
+    if is_ident {
+        let name = match token.kind {
+            .Ident(value) => value.clone(),
+            _ => "",
+        }
+        if name == "array" && tokens[at + 1].kind == .Symbol(91) {
+            return false
+        }
+        if input_syntax_keyword(name) {
+            return false
+        }
+    }
+    true
+}
+
 // Aggregate arguments and FILTER see input rows, even for an implicit group
-// over an empty relation. Resolve ambiguity before evaluating any rows.
+// over an empty relation. Resolve ambiguity and missing names before evaluating
+// any rows, including references in nested expressions and CASE branches.
 fn bind_input_expression(tokens: [Token], start: u64, end: u64, source: view JoinSourceData) -> Vec<Token> fails { SqlError } {
     let out = Vec.new<Token>()
     let at = start
@@ -353,6 +492,10 @@ fn bind_input_expression(tokens: [Token], start: u64, end: u64, source: view Joi
             out.push(Token { kind: .BoundColumn(column.0), start: tokens[at].start, end: tokens[column.1 - 1].end })
             at = column.1
         } else {
+            if input_token_is_column(tokens, start, at) {
+                let (unknown, _) = read_name(tokens, at)?
+                fail .Runtime { code: "42703", message: "column \"${unknown}\" does not exist" }
+            }
             out.push(clone_token(tokens[at]))
             at += 1
         }
