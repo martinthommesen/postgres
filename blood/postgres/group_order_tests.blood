@@ -1,0 +1,84 @@
+namespace postgres.sql
+
+fn group_order_seed(mut db: Database) -> () fails { SqlError } {
+    let _ = execute_statement(mut db, "CREATE TABLE group_order (id int PRIMARY KEY, grp text, g int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO group_order VALUES (1,'a',1,10),(2,'a',1,20),(3,'b',2,5),(4,'c',3,NULL),(5,'d',4,15),(6,'d',4,NULL),(7,'e',5,5)", empty_params())?
+}
+
+test "grouped ORDER BY evaluates aggregate calls with direction and NULLS" {
+    let db = Database.new()
+    group_order_seed(mut db)?
+    let desc = require_rows(execute_statement(mut db, "SELECT grp, sum(v) FROM group_order GROUP BY grp ORDER BY sum(v) DESC, grp", empty_params())?)
+    assert(desc.rows.len() == 5)
+    assert(desc.rows[0][0] is .Text("c") && desc.rows[0][1] is .Null)
+    assert(desc.rows[1][0] is .Text("a") && desc.rows[1][1] is .Int(30))
+    assert(desc.rows[2][0] is .Text("d") && desc.rows[2][1] is .Int(15))
+    assert(desc.rows[3][0] is .Text("b") && desc.rows[3][1] is .Int(5))
+    assert(desc.rows[4][0] is .Text("e") && desc.rows[4][1] is .Int(5))
+    let asc_first = require_rows(execute_statement(mut db, "SELECT grp, sum(v) FROM group_order GROUP BY grp ORDER BY sum(v) ASC NULLS FIRST, grp", empty_params())?)
+    assert(asc_first.rows[0][0] is .Text("c"))
+    assert(asc_first.rows[1][0] is .Text("b"))
+    assert(asc_first.rows[2][0] is .Text("e"))
+    assert(asc_first.rows[3][0] is .Text("d"))
+    assert(asc_first.rows[4][0] is .Text("a"))
+    let desc_last = require_rows(execute_statement(mut db, "SELECT grp, sum(v) FROM group_order GROUP BY grp ORDER BY sum(v) DESC NULLS LAST, grp", empty_params())?)
+    assert(desc_last.rows[0][0] is .Text("a"))
+    assert(desc_last.rows[4][0] is .Text("c"))
+    let hidden = require_rows(execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY count(*) DESC, grp", empty_params())?)
+    assert(hidden.rows[0][0] is .Text("a") && hidden.rows[1][0] is .Text("d"))
+    assert(hidden.rows[2][0] is .Text("b") && hidden.rows[3][0] is .Text("c") && hidden.rows[4][0] is .Text("e"))
+    let distinct = require_rows(execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY count(DISTINCT v) DESC, sum(v) NULLS LAST, grp", empty_params())?)
+    assert(distinct.rows[0][0] is .Text("a"))
+    assert(distinct.rows[4][0] is .Text("c"))
+    let arithmetic = require_rows(execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY sum(v) + count(*) DESC NULLS LAST, grp", empty_params())?)
+    assert(arithmetic.rows[0][0] is .Text("a"))
+    assert(arithmetic.rows[1][0] is .Text("d"))
+    assert(arithmetic.rows[2][0] is .Text("b"))
+    assert(arithmetic.rows[3][0] is .Text("e"))
+    assert(arithmetic.rows[4][0] is .Text("c"))
+}
+
+test "grouped ORDER BY resolves qualified grouped columns and grouped expressions" {
+    let db = Database.new()
+    group_order_seed(mut db)?
+    let qualified = require_rows(execute_statement(mut db, "SELECT d.grp, sum(d.v) FROM group_order d GROUP BY d.grp ORDER BY d.grp DESC", empty_params())?)
+    assert(qualified.rows.len() == 5)
+    assert(qualified.rows[0][0] is .Text("e") && qualified.rows[4][0] is .Text("a"))
+    let hidden_key = require_rows(execute_statement(mut db, "SELECT sum(d.v) FROM group_order d GROUP BY d.grp ORDER BY d.grp", empty_params())?)
+    assert(hidden_key.rows.len() == 5)
+    assert(hidden_key.rows[0][0] is .Int(30) && hidden_key.rows[2][0] is .Null && hidden_key.rows[4][0] is .Int(5))
+    let concat = require_rows(execute_statement(mut db, "SELECT d.grp FROM group_order d GROUP BY d.grp ORDER BY d.grp || '!' DESC", empty_params())?)
+    assert(concat.rows[0][0] is .Text("e") && concat.rows[4][0] is .Text("a"))
+    let shifted = require_rows(execute_statement(mut db, "SELECT g FROM group_order GROUP BY g ORDER BY g + 10 DESC", empty_params())?)
+    assert(shifted.rows.len() == 5)
+    assert(shifted.rows[0][0] is .Int(5) && shifted.rows[4][0] is .Int(1))
+    let negated = require_rows(execute_statement(mut db, "SELECT g, count(*) FROM group_order GROUP BY g ORDER BY g * -1", empty_params())?)
+    assert(negated.rows[0][0] is .Int(5) && negated.rows[0][1] is .Int(1))
+    assert(negated.rows[4][0] is .Int(1) && negated.rows[4][1] is .Int(2))
+    let parity = require_rows(execute_statement(mut db, "SELECT g FROM group_order GROUP BY g ORDER BY g % 2, g DESC", empty_params())?)
+    assert(parity.rows[0][0] is .Int(4) && parity.rows[1][0] is .Int(2))
+    assert(parity.rows[2][0] is .Int(5) && parity.rows[3][0] is .Int(3) && parity.rows[4][0] is .Int(1))
+}
+
+test "grouped ORDER BY preserves ordinals aliases and pagination" {
+    let db = Database.new()
+    group_order_seed(mut db)?
+    let ordinal = require_rows(execute_statement(mut db, "SELECT grp AS label, sum(v) AS total FROM group_order GROUP BY grp ORDER BY 2 DESC NULLS LAST, 1", empty_params())?)
+    assert(ordinal.rows[0][0] is .Text("a") && ordinal.rows[4][0] is .Text("c"))
+    let alias = require_rows(execute_statement(mut db, "SELECT grp AS label, sum(v) AS total FROM group_order GROUP BY grp ORDER BY total ASC NULLS FIRST, label DESC", empty_params())?)
+    assert(alias.rows[0][0] is .Text("c") && alias.rows[0][1] is .Null)
+    assert(alias.rows[1][0] is .Text("e") && alias.rows[2][0] is .Text("b"))
+    let label = require_rows(execute_statement(mut db, "SELECT grp AS label, sum(v) AS total FROM group_order GROUP BY grp ORDER BY label", empty_params())?)
+    assert(label.rows[0][0] is .Text("a") && label.rows[4][0] is .Text("e"))
+    let page = require_rows(execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY sum(v) DESC NULLS LAST, grp LIMIT 3 OFFSET 1", empty_params())?)
+    assert(page.rows.len() == 3)
+    assert(page.rows[0][0] is .Text("d") && page.rows[1][0] is .Text("b") && page.rows[2][0] is .Text("e"))
+}
+
+test "grouped ORDER BY rejects ungrouped unknown and out of range positions" {
+    let db = Database.new()
+    group_order_seed(mut db)?
+    assert((try execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY id", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY missing", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    assert((try execute_statement(mut db, "SELECT grp FROM group_order GROUP BY grp ORDER BY 3", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+}
