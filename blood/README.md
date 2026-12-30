@@ -80,9 +80,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   INSERT/UPDATE/DELETE/TRUNCATE WAL records (`Begin`/`Relation`/`Insert`/
   `Update`/`Delete`/`Truncate`/`Commit`) with explicit transaction grouping
   across WAL `BEGIN`/`COMMIT` markers, `CREATE`/`DROP PUBLICATION` with column
-  lists and simple row filters, publication filter transition handling for
-  UPDATE (update/delete/insert), and `publication_names` filtering of logical
-  streams,
+  lists and row filters with `AND`/`OR`/`NOT` and parentheses, publication
+  filter transition handling for UPDATE (update/delete/insert), and
+  `publication_names` filtering of logical streams,
   `TRUNCATE TABLE` with multi-table and transactional rollback support,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
@@ -119,7 +119,7 @@ explicit-JOIN and comma join trees, broader set-returning functions, full
 JSONPath filter/method language,
 additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, full pgoutput logical
-decoding (DDL/complex publication expressions/streaming-in-progress
+decoding (DDL/arbitrary publication expressions/streaming-in-progress
 transactions), PostgreSQL physical WAL-format compatibility and logical
 decoding plugins, and broader performance benchmarking against the C server
 are still pending.
