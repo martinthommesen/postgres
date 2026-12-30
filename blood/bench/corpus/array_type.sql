@@ -44,3 +44,5 @@ SELECT id FROM diff_arrays WHERE nums[6:8] = '{}'::int[] ORDER BY id;
 SELECT id FROM diff_arrays WHERE words[1:2] = ARRAY['a','b c'] ORDER BY id;
 SELECT id FROM diff_matrices WHERE m[1:2] = '{{1,2},{3,4}}'::int[] ORDER BY id;
 SELECT id FROM diff_matrices WHERE m[1:1] = '{{1,2}}'::int[] ORDER BY id;
+SELECT id, nums[1], nums[2:3], words[1] FROM diff_arrays ORDER BY id;
+SELECT id, m[1][2], m[1:1] FROM diff_matrices ORDER BY id;
