@@ -4606,6 +4606,58 @@ fn jsonpath_parse_operator(path: str, at: u64) -> Option<(u8, u64)> {
     .None
 }
 
+fn jsonpath_floor_ceil_text(raw: str, floor_mode: bool) -> Option<str> {
+    if !jsonpath_is_number_text(raw) {
+        return .None
+    }
+    let negative = raw.byte(0) == 45
+    let start: u64 = if negative { 1 } else { 0 }
+    let dot: Option<u64> = .None
+    for i in start..raw.len() {
+        if raw.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let dot_pos = match dot {
+        .Some(value) => value,
+        .None => return .Some(raw.clone()),
+    }
+    let int_part = raw[start..dot_pos].clone()
+    let int_value = std.num.parse_i64(int_part) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow => return .None,
+    }
+    let frac_nonzero = for i in dot_pos + 1..raw.len() {
+        if raw.byte(i) != 48 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !frac_nonzero {
+        if int_value == 0 {
+            return .Some("0")
+        }
+        if negative {
+            let out = "-"
+            out.push(std.text.show(int_value))
+            return .Some(out)
+        }
+        return .Some(std.text.show(int_value))
+    }
+    if floor_mode {
+        if negative {
+            return .Some(std.text.show(-(int_value + 1)))
+        }
+        return .Some(std.text.show(int_value))
+    }
+    if negative {
+        return .Some(std.text.show(-int_value))
+    }
+    .Some(std.text.show(int_value + 1))
+}
+
 fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Option<Vec<str>> {
     let out = Vec.new<str>()
     for i in 0..ranges.len() {
@@ -4653,6 +4705,55 @@ fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Opt
                 out.push(raw[1..raw.len()].clone())
             } else {
                 out.push(raw)
+            }
+        } else if method == "floor" || method == "ceiling" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            let rounded = match jsonpath_floor_ceil_text(raw, method == "floor") {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            out.push(rounded)
+        } else if method == "number" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            if jsonpath_is_number_text(raw) {
+                out.push(raw)
+            } else if first == 34 {
+                let parsed_string = jsonb_parse_string_raw(raw, 1)?
+                let decoded = parsed_string.0
+                let canonical = parse_jsonb_text(decoded)?
+                if !jsonpath_is_number_text(canonical) {
+                    return .None
+                }
+                out.push(canonical)
+            } else {
+                return .None
+            }
+        } else if method == "string" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            if first == 34 {
+                out.push(raw)
+            } else if first == 123 || first == 91 {
+                return .None
+            } else {
+                let quoted = "\""
+                quoted.push(raw)
+                quoted.push("\"")
+                out.push(quoted)
+            }
+        } else if method == "boolean" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            if raw == "true" || raw == "false" {
+                out.push(raw)
+            } else if first == 34 {
+                let parsed_string = jsonb_parse_string_raw(raw, 1)?
+                let decoded = parsed_string.0
+                if decoded == "true" || decoded == "false" {
+                    out.push(decoded)
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
             }
         } else {
             return .None

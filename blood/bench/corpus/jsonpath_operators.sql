@@ -36,3 +36,9 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*].price.double() > 20
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == "string"' ORDER BY id;
 INSERT INTO diff_jsonpath_filter VALUES (5, '{"nums":[-5,10]}');
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id;
+INSERT INTO diff_jsonpath_filter VALUES (6, '{"price":1.7,"flag":true,"num":"123"}');
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.floor() == 1' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.ceiling() == 2' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.flag.boolean() == true' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.num.number() == 123' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.string() == "1.7"' ORDER BY id;

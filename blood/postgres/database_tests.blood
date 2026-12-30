@@ -1654,10 +1654,21 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     let filtered_type = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == \"string\"' ORDER BY id", empty_params())?)
     assert(filtered_type.rows.len() == 2)
     let _ = execute_statement(mut db, "CREATE TABLE jm (id int PRIMARY KEY, doc jsonb)", empty_params())?
-    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}'), (2, '{\"price\":1.7,\"flag\":true,\"num\":\"123\"}')", empty_params())?
     let absolute = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id", empty_params())?)
     assert(absolute.rows.len() == 1)
     assert(value_text(absolute.rows[0][0]) == .Some("1"))
+    let floored = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.floor() == 1' ORDER BY id", empty_params())?)
+    assert(floored.rows.len() == 1)
+    assert(value_text(floored.rows[0][0]) == .Some("2"))
+    let ceilinged = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.ceiling() == 2' ORDER BY id", empty_params())?)
+    assert(ceilinged.rows.len() == 1)
+    let boolean_value = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.flag.boolean() == true' ORDER BY id", empty_params())?)
+    assert(boolean_value.rows.len() == 1)
+    let number_value = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.num.number() == 123' ORDER BY id", empty_params())?)
+    assert(number_value.rows.len() == 1)
+    let string_value = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.string() == \"1.7\"' ORDER BY id", empty_params())?)
+    assert(string_value.rows.len() == 1)
 }
 
 test "multi-source comma joins with qualified columns and filters" {
