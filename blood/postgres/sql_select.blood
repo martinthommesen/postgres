@@ -7157,7 +7157,7 @@ pub fn clone_value(value: view Value) -> Value {
     }
 }
 
-fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+pub fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
     if left is .Interval(_, _, _) || right is .Interval(_, _, _) {
         let result = match (left, right) {
             (.Interval(am, ad, au), .Interval(bm, bd, bu)) => {

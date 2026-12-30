@@ -2119,6 +2119,25 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     .Command(tag)
 }
 
+fn find_update_assignment_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => depth += 1,
+            .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(44) => if depth == 0 { break },
+            .Ident(name) => if depth == 0 && (name == "where" || name == "returning" || name == "from") { break },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
 fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let (table_name, next) = read_name(tokens, at)?
@@ -2128,7 +2147,8 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     at += 1
     let assignment_columns = Vec.new<str>()
-    let assignment_values = Vec.new<Value>()
+    let assignment_starts = Vec.new<u64>()
+    let assignment_ends = Vec.new<u64>()
     loop {
         let (column_name, next) = read_name(tokens, at)?
         at = next
@@ -2136,31 +2156,19 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Syntax { message: "expected = in SET", position: tokens[at].start }
         }
         at += 1
-        let (value, next) = eval_expression(tokens, at, params)?
-        at = next
+        let rhs_end = find_update_assignment_end(tokens, at)
+        if rhs_end == at {
+            fail .Syntax { message: "expected expression in SET", position: tokens[at].start }
+        }
         assignment_columns.push(column_name)
-        assignment_values.push(value)
+        assignment_starts.push(at)
+        assignment_ends.push(rhs_end)
+        at = rhs_end
         if tokens[at].kind == .Symbol(44) {
             at += 1
             continue
         }
         break
-    }
-    let has_where = tokens[at].kind == .Ident("where")
-    let condition_name = ""
-    let where_value: Value = Value.Null
-    if has_where {
-        at += 1
-        let (name, next) = read_name(tokens, at)?
-        condition_name = name
-        at = next
-        if tokens[at].kind != .Symbol(61) {
-            fail .Syntax { message: "expected = in WHERE", position: tokens[at].start }
-        }
-        at += 1
-        let (value, next) = eval_expression(tokens, at, params)?
-        where_value = value
-        at = next
     }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
@@ -2170,12 +2178,25 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let conditions = Vec.new<Condition>()
+    if tokens[at].kind == .Ident("where") {
+        at += 1
+        loop {
+            let (condition, next_condition) = parse_condition(tokens, at, params, db.tables[table_index].columns)?
+            conditions.push(condition)
+            at = next_condition
+            if tokens[at].kind == .Ident("and") {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
     let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
     let returning = parsed_returning.0
     at = parsed_returning.1
     finish_statement(tokens, at)?
     let target_columns = Vec.new<u64>()
-    let converted_values = Vec.new<Value>()
     for i in 0..assignment_columns.len() {
         let found_column = find_column(db.tables[table_index].columns, assignment_columns[i])
         let column_index = match found_column {
@@ -2185,21 +2206,17 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 fail .Runtime { code: "42703", message }
             },
         }
-        let target_column = db.tables[table_index].columns[column_index]
-        let converted = apply_numeric_typmod(coerce_value(clone_value(assignment_values[i]), target_column.type_oid)?, target_column.typmod)?
         target_columns.push(column_index)
-        converted_values.push(converted)
     }
-    let where_column: u64 = 0
-    if has_where {
-        let found_column = find_column(db.tables[table_index].columns, condition_name)
-        where_column = match found_column {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${condition_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
+    let source_columns = Vec.new<ColumnDef>()
+    for column in db.tables[table_index].columns {
+        source_columns.push(clone_column_def(column))
+    }
+    let source = JoinSourceData {
+        table: table_name.clone()
+        alias: ""
+        columns: source_columns
+        rows: Vec.new<Vec<Value>>()
     }
     let old_indices = Vec.new<u64>()
     let old_rows = Vec.new<Vec<Value>>()
@@ -2209,20 +2226,29 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = !has_where || compare_values(db.tables[table_index].rows[row_index].values[where_column], 0, where_value)
+        let matches = for condition in conditions {
+            if !compare_condition(db.tables[table_index].rows[row_index].values[condition.column], condition) {
+                break false
+            }
+        } else {
+            true
+        }
         if !matches {
             continue
         }
         if db.tables[table_index].rows[row_index].xmax != 0 && db.tables[table_index].rows[row_index].xmax != xid {
             fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
         }
-        let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].values.len())
-        for value in db.tables[table_index].rows[row_index].values {
-            row.push(clone_value(value))
-        }
+        let row = clone_row_values(db.tables[table_index].rows[row_index].values)
         for i in 0..target_columns.len() {
             let column_index = target_columns[i]
-            let replacement = clone_value(converted_values[i])
+            let evaluated = eval_correlated_expr(tokens, assignment_starts[i], params, source, row)?
+            if evaluated.1 != assignment_ends[i] {
+                fail .Unsupported { feature: "update assignment expression", position: tokens[evaluated.1].start }
+            }
+            let target_column = db.tables[table_index].columns[column_index]
+            let converted = apply_numeric_typmod(coerce_value(evaluated.0, target_column.type_oid)?, target_column.typmod)?
+            let replacement = converted
             let _ = std.mem.replace(mut row[column_index], replacement)
         }
         validate_constraints(db, table_index, row, .Some(row_index), xid, snapshot)?
@@ -2267,22 +2293,6 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     at += 1
     let (table_name, next) = read_name(tokens, at)?
     at = next
-    let has_where = tokens[at].kind == .Ident("where")
-    let condition_name = ""
-    let where_value: Value = Value.Null
-    if has_where {
-        at += 1
-        let (name, next) = read_name(tokens, at)?
-        condition_name = name
-        at = next
-        if tokens[at].kind != .Symbol(61) {
-            fail .Syntax { message: "expected = in WHERE", position: tokens[at].start }
-        }
-        at += 1
-        let (value, next) = eval_expression(tokens, at, params)?
-        where_value = value
-        at = next
-    }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -2291,28 +2301,37 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let conditions = Vec.new<Condition>()
+    if tokens[at].kind == .Ident("where") {
+        at += 1
+        loop {
+            let (condition, next_condition) = parse_condition(tokens, at, params, db.tables[table_index].columns)?
+            conditions.push(condition)
+            at = next_condition
+            if tokens[at].kind == .Ident("and") {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
     let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
     let returning = parsed_returning.0
     at = parsed_returning.1
     finish_statement(tokens, at)?
-    let where_column: u64 = 0
-    if has_where {
-        let found_column = find_column(db.tables[table_index].columns, condition_name)
-        where_column = match found_column {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${condition_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-    }
     let targets = Vec.new<u64>()
     let version_count = db.tables[table_index].rows.len()
     for row_index in 0..version_count {
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = !has_where || compare_values(db.tables[table_index].rows[row_index].values[where_column], 0, where_value)
+        let matches = for condition in conditions {
+            if !compare_condition(db.tables[table_index].rows[row_index].values[condition.column], condition) {
+                break false
+            }
+        } else {
+            true
+        }
         if !matches {
             continue
         }
@@ -5205,38 +5224,7 @@ fn resolve_lateral_column(source: view JoinSourceData, prefix: str, name: str) -
 }
 
 fn correlated_arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
-    let a = match left {
-        .Int(number) => number,
-        _ => fail .Unsupported { feature: "non-integer correlated arithmetic", position: 0 },
-    }
-    let b = match right {
-        .Int(number) => number,
-        _ => fail .Unsupported { feature: "non-integer correlated arithmetic", position: 0 },
-    }
-    if op == 43 {
-        let result = std.i64.checked_add(a, b) catch { _ => fail .NumericOverflow }
-        return .Int(result)
-    }
-    if op == 45 {
-        let result = std.i64.checked_sub(a, b) catch { _ => fail .NumericOverflow }
-        return .Int(result)
-    }
-    if op == 42 {
-        let result = std.i64.checked_mul(a, b) catch { _ => fail .NumericOverflow }
-        return .Int(result)
-    }
-    if b == 0 {
-        fail .DivisionByZero
-    }
-    if op == 47 {
-        let result = std.i64.checked_div(a, b) catch { _ => fail .NumericOverflow }
-        return .Int(result)
-    }
-    if op == 37 {
-        let result = std.i64.checked_rem(a, b) catch { _ => fail .NumericOverflow }
-        return .Int(result)
-    }
-    fail .Syntax { message: "unknown correlated operator", position: 0 }
+    arithmetic(left, op, right)?
 }
 
 fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
@@ -5279,6 +5267,40 @@ fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>
                 (.Bool(true), at + 1)
             } else if name == "false" {
                 (.Bool(false), at + 1)
+            } else if tokens[at + 1].kind == .Symbol(40) {
+                let function_code = scalar_function_code(name)
+                if function_code == 0 {
+                    fail .Unsupported { feature: "correlated function", position: tokens[at].start }
+                }
+                let parsed_args = Vec.new<Value>()
+                let cursor = at + 2
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                } else {
+                    loop {
+                        let (arg, next_arg) = eval_correlated_expr(tokens, cursor, params, source, row)?
+                        parsed_args.push(arg)
+                        cursor = next_arg
+                        if tokens[cursor].kind == .Symbol(44) {
+                            cursor += 1
+                            continue
+                        }
+                        if tokens[cursor].kind == .Symbol(41) {
+                            cursor += 1
+                            break
+                        }
+                        fail .Syntax { message: "expected comma or ) in function call", position: tokens[cursor].start }
+                    }
+                }
+                if parsed_args.len() == 0 {
+                    fail .Syntax { message: "function ${name} requires arguments", position: tokens[at].start }
+                }
+                let first = clone_value(parsed_args[0])
+                let rest = Vec.with_capacity<Value>(parsed_args.len() - 1)
+                for i in 1..parsed_args.len() {
+                    rest.push(clone_value(parsed_args[i]))
+                }
+                (scalar_function_value(first, function_code, rest), cursor)
             } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                 let elements = Vec.new<Value>()
                 let cursor = at + 2
