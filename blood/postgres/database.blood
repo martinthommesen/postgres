@@ -1924,6 +1924,18 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 out_oid = 1009
                 out_size = -1
                 out_typmod = -1
+            } else if (function_code >= 50 && function_code <= 54) || (function_code >= 56 && function_code <= 61) || (function_code >= 63 && function_code <= 65) || function_code == 67 {
+                out_oid = 25
+                out_size = -1
+                out_typmod = -1
+            } else if function_code == 55 || function_code == 66 {
+                out_oid = 23
+                out_size = 4
+                out_typmod = -1
+            } else if function_code == 62 {
+                out_oid = 16
+                out_size = 1
+                out_typmod = -1
             } else if function_code == 45 || function_code == 46 {
                 out_oid = column.type_oid
                 out_size = column.type_size
@@ -4147,6 +4159,12 @@ fn parse_column_condition_with(tokens: [Token], after_column: u64, params: [Opti
         3802
     } else if json_op == 48 {
         1009
+    } else if (json_op >= 50 && json_op <= 54) || (json_op >= 56 && json_op <= 61) || (json_op >= 63 && json_op <= 65) || json_op == 67 {
+        25
+    } else if json_op == 55 || json_op == 66 {
+        23
+    } else if json_op == 62 {
+        16
     } else if json_op == 32 || json_op == 33 {
         match array_oid_for_element(column_oid) {
             .Some(oid) => oid,
@@ -4163,6 +4181,18 @@ fn parse_column_condition_with(tokens: [Token], after_column: u64, params: [Opti
         }
     } else {
         column_oid
+    }
+    if effective_oid == 16 {
+        let bare_predicate = match tokens[cursor].kind {
+            .End => true,
+            .Symbol(41) => true,
+            .Symbol(44) => true,
+            .Ident(name) => name == "and" || name == "order" || name == "limit" || name == "offset" || name == "group" || name == "having" || name == "where",
+            _ => false,
+        }
+        if bare_predicate {
+            return (Condition { column, op: 0, value: Value.Bool(true), second: Value.Null, values: Vec.new<Value>(), json_op, json_key, array_subscripts: clone_subscripts(array_subscripts) }, cursor)
+        }
     }
     if tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(63) {
         let (value, next) = eval_expression(tokens, cursor + 2, params)?

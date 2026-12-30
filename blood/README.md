@@ -35,8 +35,11 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   existence operators (`@?`, `@@`), JSONB functions (`jsonb_typeof`,
   `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
   `jsonb_insert`), scalar functions (`length`, `char_length`, `octet_length`,
-  `lower`, `upper`, `abs`, `coalesce`, `concat`) on arbitrary expressions,
-  projections, predicates, and INSERT expressions, ordering,
+  `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,
+  `left`, `right`, `replace`, `strpos`, `split_part`, `repeat`, `reverse`,
+  `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
+  `ascii`, `chr`) on arbitrary expressions, projections, predicates, and
+  INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
   numeric arithmetic, constant
@@ -45,7 +48,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
   `IS NOT NULL`, `LIKE`/`ILIKE` with `NOT` and `%`/`_`/backslash escapes,
-  `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `IS [NOT] DISTINCT FROM`,
+  `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `IS [NOT] DISTINCT FROM`, bare
+  boolean function predicates,
   column `NOT NULL`,
   `UNIQUE`, `PRIMARY KEY` (including composite table-level keys), `DEFAULT`,
   `CHECK`, column `REFERENCES` and table-level composite `FOREIGN KEY`
