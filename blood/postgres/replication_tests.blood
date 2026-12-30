@@ -326,6 +326,38 @@ test "publication complex row filters" {
     }
 }
 
+test "publication row filters support IS NULL LIKE IN BETWEEN" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pfr (id int PRIMARY KEY, name text, n int)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (1, 'a', 1)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (2, NULL, 2)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (3, 'b', 3)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (4, 'abc', 4)", params)?
+        let table = pdb.db.tables[0]
+        assert(row_matches_filter(table, table.rows[0].values, "name IS NULL") == false)
+        assert(row_matches_filter(table, table.rows[1].values, "name IS NULL") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "name IS NOT NULL") == false)
+        assert(row_matches_filter(table, table.rows[0].values, "name IS NOT NULL AND name LIKE 'a%'") == true)
+        assert(row_matches_filter(table, table.rows[3].values, "name IS NOT NULL AND name LIKE 'a%'") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "name IS NOT NULL AND name LIKE 'a%'") == false)
+        assert(row_matches_filter(table, table.rows[0].values, "n IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "n IN (1,3)") == false)
+        assert(row_matches_filter(table, table.rows[2].values, "n IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "n NOT IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "n NOT IN (1,3)") == false)
+        assert(row_matches_filter(table, table.rows[1].values, "n BETWEEN 2 AND 3") == true)
+        assert(row_matches_filter(table, table.rows[3].values, "n BETWEEN 2 AND 3") == false)
+        assert(row_matches_filter(table, table.rows[3].values, "n NOT BETWEEN 2 AND 3") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "name ILIKE 'A%' OR n = 3") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "name ILIKE 'A%' OR n = 3") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "name ILIKE 'A%' OR n = 3") == false)
+    }
+}
+
 test "replication LSN parsing and identify position" {
     match parse_lsn_text("0/017258E8") {
         .Some(value) => assert(format_lsn(value) == "0/017258E8"),

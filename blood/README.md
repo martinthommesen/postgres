@@ -118,7 +118,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   INSERT/UPDATE/DELETE/TRUNCATE WAL records (`Begin`/`Relation`/`Insert`/
   `Update`/`Delete`/`Truncate`/`Commit`) with explicit transaction grouping
   across WAL `BEGIN`/`COMMIT` markers, `CREATE`/`DROP PUBLICATION` with column
-  lists and row filters with `AND`/`OR`/`NOT` and parentheses, publication
+  lists and row filters with `AND`/`OR`/`NOT`, parentheses, `IS [NOT] NULL`,
+  `LIKE`/`ILIKE`, `IN`, and `BETWEEN`, publication
   filter transition handling for UPDATE (update/delete/insert),
   `publication_names` filtering of logical streams, and requested LSN
   parsing/stream start positions,

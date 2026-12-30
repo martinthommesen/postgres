@@ -869,6 +869,104 @@ fn filter_primary(tokens: [postgres.sql.Token], at: u64, table: postgres.sql.Tab
         .None => return (false, at + 1),
     }
     let cursor = at + 1
+    if tokens[cursor].kind == .Ident("is") {
+        let negated_is = tokens[cursor + 1].kind == .Ident("not")
+        let test_start = if negated_is { cursor + 2 } else { cursor + 1 }
+        if tokens[test_start].kind == .Ident("null") {
+            let result = row[column_index] is .Null
+            return (if negated_is { !result } else { result }, test_start + 1)
+        }
+        return (false, cursor + 1)
+    }
+    let negated = tokens[cursor].kind == .Ident("not") && (tokens[cursor + 1].kind == .Ident("like") || tokens[cursor + 1].kind == .Ident("ilike") || tokens[cursor + 1].kind == .Ident("in") || tokens[cursor + 1].kind == .Ident("between"))
+    let op_cursor = if negated { cursor + 1 } else { cursor }
+    if tokens[op_cursor].kind == .Ident("like") || tokens[op_cursor].kind == .Ident("ilike") {
+        let ilike = tokens[op_cursor].kind == .Ident("ilike")
+        let parsed = match filter_literal_value(tokens, op_cursor + 1) {
+            .Some(value) => value,
+            .None => return (false, op_cursor + 1),
+        }
+        let (value, after_value) = parsed
+        let left = row[column_index]
+        if left is .Null || value is .Null {
+            return (false, after_value)
+        }
+        let op: u8 = if ilike {
+            if negated { 11 } else { 10 }
+        } else if negated {
+            9
+        } else {
+            8
+        }
+        return (postgres.sql.compare_values(left, op, value), after_value)
+    }
+    if tokens[op_cursor].kind == .Ident("in") {
+        if tokens[op_cursor + 1].kind != .Symbol(40) {
+            return (false, op_cursor + 1)
+        }
+        let list = Vec.new<postgres.sql.Value>()
+        let item_cursor = op_cursor + 2
+        if tokens[item_cursor].kind == .Symbol(41) {
+            return (false, item_cursor + 1)
+        }
+        let at_item = item_cursor
+        loop {
+            let parsed = match filter_literal_value(tokens, at_item) {
+                .Some(value) => value,
+                .None => return (false, at_item),
+            }
+            let (value, after_value) = parsed
+            list.push(value)
+            at_item = after_value
+            if tokens[at_item].kind == .Symbol(44) {
+                at_item += 1
+                continue
+            }
+            if tokens[at_item].kind == .Symbol(41) {
+                at_item += 1
+                break
+            }
+            return (false, at_item)
+        }
+        let found = false
+        let has_null = false
+        let left = row[column_index]
+        for i in 0..list.len() {
+            if list[i] is .Null {
+                has_null = true
+            } else if !(left is .Null) && postgres.sql.compare_values(left, 0, list[i]) {
+                found = true
+            }
+        }
+        if negated {
+            if left is .Null || has_null {
+                return (false, at_item)
+            }
+            return (!found, at_item)
+        }
+        return (found, at_item)
+    }
+    if tokens[op_cursor].kind == .Ident("between") {
+        let lower_parsed = match filter_literal_value(tokens, op_cursor + 1) {
+            .Some(value) => value,
+            .None => return (false, op_cursor + 1),
+        }
+        let (lower, after_lower) = lower_parsed
+        if tokens[after_lower].kind != .Ident("and") {
+            return (false, after_lower)
+        }
+        let upper_parsed = match filter_literal_value(tokens, after_lower + 1) {
+            .Some(value) => value,
+            .None => return (false, after_lower + 1),
+        }
+        let (upper, after_upper) = upper_parsed
+        let left = row[column_index]
+        if left is .Null || lower is .Null || upper is .Null {
+            return (false, after_upper)
+        }
+        let within = postgres.sql.compare_values(left, 5, lower) && postgres.sql.compare_values(left, 3, upper)
+        return (if negated { !within } else { within }, after_upper)
+    }
     let op: u8 = 0
     let after_op: u64 = 0
     if tokens[cursor].kind == .Symbol(61) {
