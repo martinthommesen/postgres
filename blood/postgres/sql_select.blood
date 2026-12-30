@@ -2142,6 +2142,9 @@ fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64
         if value is .Numeric(text) {
             return (.Numeric(numeric_negate_text(text)), next)
         }
+        if value is .Interval(months, days, micros) {
+            return (.Interval(-months, -days, -micros), next)
+        }
         let n = match value {
             .Int(v) => v,
             _ => fail .Unsupported { feature: "unary minus on non-numeric", position: tokens[at].start },
@@ -2360,6 +2363,35 @@ pub fn clone_value(value: view Value) -> Value {
 }
 
 fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError } {
+    if left is .Interval(_, _, _) || right is .Interval(_, _, _) {
+        let result = match (left, right) {
+            (.Interval(am, ad, au), .Interval(bm, bd, bu)) => {
+                if op == 43 {
+                    Value.Interval(am + bm, ad + bd, au + bu)
+                } else if op == 45 {
+                    Value.Interval(am - bm, ad - bd, au - bu)
+                } else {
+                    fail .Unsupported { feature: "interval operator", position: 0 }
+                }
+            },
+            (.Interval(months, days, micros), .Int(factor)) => {
+                if op == 42 {
+                    Value.Interval(months * factor, days * factor, micros * factor)
+                } else {
+                    fail .Unsupported { feature: "interval operator", position: 0 }
+                }
+            },
+            (.Int(factor), .Interval(months, days, micros)) => {
+                if op == 42 {
+                    Value.Interval(factor * months, factor * days, factor * micros)
+                } else {
+                    fail .Unsupported { feature: "interval operator", position: 0 }
+                }
+            },
+            _ => fail .Unsupported { feature: "interval arithmetic", position: 0 },
+        }
+        return result
+    }
     if left is .Numeric(_) || right is .Numeric(_) {
         let left_text = match left {
             .Numeric(text) => text,

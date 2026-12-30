@@ -375,6 +375,16 @@ test "interval parsing, formatting, comparisons, indexes, and validation" {
     assert(value_type_oid(constant[0].value) == 1186)
     let invalid = try execute_statement(mut db, "INSERT INTO spans VALUES (12, '1 fortnight')", empty_params())
     assert(invalid is .Err(.Runtime { code: "22007", .. }))
+    let added = eval_select("SELECT INTERVAL '1 day' + INTERVAL '2 hours'")?
+    assert(value_text(added[0].value) == .Some("1 day 02:00:00"))
+    let subtracted = eval_select("SELECT INTERVAL '1 day' - INTERVAL '2 hours'")?
+    assert(value_text(subtracted[0].value) == .Some("1 day -02:00:00"))
+    let negated = eval_select("SELECT -INTERVAL '1 day'")?
+    assert(value_text(negated[0].value) == .Some("-1 days"))
+    let scaled = eval_select("SELECT INTERVAL '1 hour' * 2")?
+    assert(value_text(scaled[0].value) == .Some("02:00:00"))
+    let scaled_left = eval_select("SELECT 2 * INTERVAL '1 hour'")?
+    assert(value_text(scaled_left[0].value) == .Some("02:00:00"))
 }
 
 test "array types, literals, formatting, comparisons, indexes, and validation" {
