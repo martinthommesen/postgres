@@ -186,6 +186,53 @@ test "pgoutput groups explicit WAL transactions" {
     }
 }
 
+test "publications filter pgoutput and persist" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pa (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE pb (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_a FOR TABLE pa", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_all FOR ALL TABLES", params)?
+        let _ = pdb.execute("INSERT INTO pa VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO pb VALUES (2, 'b')", params)?
+
+        let only_a = replication_logical_batch_filtered(pdb, 1, ["pub_a"])?
+        assert(only_a.frames.len() == 4)
+        assert(repl_frame(only_a.frames, 0).payload[25] == 66)
+        assert(repl_frame(only_a.frames, 2).payload[25] == 73)
+        let no_pub = replication_logical_batch_filtered(pdb, 1, ["missing"])?
+        assert(no_pub.frames.len() == 0)
+        let all_pub = replication_logical_batch_filtered(pdb, 1, ["pub_all"])?
+        assert(all_pub.frames.len() == 8)
+        let unfiltered = replication_logical_batch(pdb, 1)?
+        assert(unfiltered.frames.len() == 8)
+
+        let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0 (proto_version '1', publication_names 'pub_a,pub_b')")?
+        match start {
+            .Some(command) => {
+                assert(command.publications.len() == 2)
+                assert(command.publications[0] == "pub_a")
+                assert(command.publications[1] == "pub_b")
+            },
+            .None => assert(false),
+        }
+
+        let duplicate = try pdb.execute("CREATE PUBLICATION pub_a FOR TABLE pa", params)
+        assert(duplicate is .Err(.Runtime { code: "42710", .. }))
+        let _ = pdb.execute("DROP PUBLICATION pub_a", params)?
+        let missing = try pdb.execute("DROP PUBLICATION pub_a", params)
+        assert(missing is .Err(.Runtime { code: "42704", .. }))
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        assert(reopened.db.publications.len() == 1)
+        assert(reopened.db.publications[0].name == "pub_all")
+        assert(reopened.db.publications[0].all_tables)
+    }
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

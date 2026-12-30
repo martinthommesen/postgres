@@ -386,10 +386,14 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let parsed_start = postgres.protocol.parse_start_replication(sql)?
                     let logical_stream = false
                     let slot_name = ""
+                    let start_publications = Vec.new<str>()
                     match parsed_start {
                         .Some(command) => {
                             logical_stream = command.logical
                             slot_name = command.slot
+                            for i in 0..command.publications.len() {
+                                start_publications.push(command.publications[i].clone())
+                            }
                         },
                         .None => (),
                     }
@@ -412,7 +416,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     while !stream_done {
                         let batch = shared.with_mutex { mut db =>
                             if logical_stream {
-                                postgres.protocol.replication_logical_batch(db, next_lsn)?
+                                postgres.protocol.replication_logical_batch_filtered(db, next_lsn, start_publications)?
                             } else {
                                 postgres.protocol.replication_wal_batch(db, next_lsn)?
                             }

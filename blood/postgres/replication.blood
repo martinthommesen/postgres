@@ -163,12 +163,32 @@ pub fn parse_drop_replication_slot(sql: str) -> Option<str> fails { postgres.sql
 pub struct StartReplicationCommand {
     pub slot: str
     pub logical: bool
+    pub publications: Vec<str>
+}
+
+fn split_publication_names(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 44 {
+            let piece = text[start..i].clone()
+            let trimmed = piece.trim()
+            if trimmed.len() > 0 {
+                out.push(trimmed.clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
 }
 
 pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fails { postgres.sql.SqlError } {
     let tokens = postgres.sql.lex(sql)?
     let slot = ""
     let logical = false
+    let publications = Vec.new<str>()
     let i: u64 = 1
     while i < tokens.len() {
         match tokens[i].kind {
@@ -186,6 +206,21 @@ pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fail
                     logical = true
                 } else if word == "physical" {
                     logical = false
+                } else if word == "publication_names" && i + 1 < tokens.len() {
+                    let next = tokens[i + 1].kind
+                    let value = match next {
+                        .String(text) => text.clone(),
+                        .Ident(text) => text.clone(),
+                        .QuotedIdent(text) => text.clone(),
+                        _ => "",
+                    }
+                    if value != "" {
+                        let names = split_publication_names(value)
+                        for j in 0..names.len() {
+                            publications.push(names[j].clone())
+                        }
+                    }
+                    i += 1
                 }
             },
             .End => break,
@@ -193,7 +228,7 @@ pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fail
         }
         i += 1
     }
-    .Some(StartReplicationCommand { slot, logical })
+    .Some(StartReplicationCommand { slot, logical, publications })
 }
 
 struct DecodedInsert {
@@ -660,17 +695,58 @@ fn logical_xlog_frame(lsn: u64, data: Vec<u8>) -> Vec<u8> {
     encode_frame(MSG_COPY_DATA, payload.into_vec())
 }
 
-fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOperation, lsn: u64, db: postgres.sql.Database) {
+fn publication_allows_table(db: view postgres.sql.Database, publications: [str], table_name: str) -> bool {
+    if publications.len() == 0 {
+        return true
+    }
+    for p in 0..publications.len() {
+        for i in 0..db.publications.len() {
+            let publication = db.publications[i]
+            if publication.name == publications[p] {
+                if publication.all_tables {
+                    return true
+                }
+                for t in 0..publication.tables.len() {
+                    if publication.tables[t] == table_name {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn operation_has_published_tables(db: view postgres.sql.Database, publication_db: view postgres.sql.Database, operation: view DecodedOperation, publications: [str]) -> bool {
+    if operation.kind == 4 {
+        for i in 0..operation.tables.len() {
+            let table_index = operation.tables[i]
+            if publication_allows_table(publication_db, publications, db.tables[table_index].name) {
+                return true
+            }
+        }
+        false
+    } else {
+        publication_allows_table(publication_db, publications, db.tables[operation.table_index].name)
+    }
+}
+
+fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOperation, lsn: u64, db: postgres.sql.Database, publication_db: view postgres.sql.Database, publications: [str]) {
     if operation.kind == 4 {
         let relation_ids = Vec.new<u32>()
         for i in 0..operation.tables.len() {
             let table_index = operation.tables[i]
+            let table = db.tables[table_index]
+            if !publication_allows_table(publication_db, publications, table.name) {
+                continue
+            }
             let relation_id = (table_index + 1).to_u32()
             relation_ids.push(relation_id)
-            let table = db.tables[table_index]
             frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table)))
         }
-        frames.push(logical_xlog_frame(lsn, pgoutput_truncate_payload(relation_ids)))
+        if relation_ids.len() > 0 {
+            frames.push(logical_xlog_frame(lsn, pgoutput_truncate_payload(relation_ids)))
+        }
     } else {
         let table_index = operation.table_index
         let relation_id = (table_index + 1).to_u32()
@@ -693,6 +769,10 @@ fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOpe
 }
 
 pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    replication_logical_batch_filtered(pdb, from_lsn, Vec.new<str>())?
+}
+
+pub fn replication_logical_batch_filtered(pdb: view postgres.sql.PersistentDb, from_lsn: u64, publications: [str]) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
     let records = pdb.replication_records(1) catch {
         std.sys.IoError { .. } => fail .InvalidMessage,
         postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
@@ -746,16 +826,18 @@ pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: 
             postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Option.None,
         }
         if decoded is .Some(operation) {
-            if in_explicit_tx {
-                if !tx_has_changes {
-                    frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_begin_payload(tx_begin_lsn)))
-                    tx_has_changes = true
+            if operation_has_published_tables(replay_db, pdb.db, operation, publications) {
+                if in_explicit_tx {
+                    if !tx_has_changes {
+                        frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_begin_payload(tx_begin_lsn)))
+                        tx_has_changes = true
+                    }
+                    append_logical_operation(mut frames, operation, record.lsn, replay_db, pdb.db, publications)
+                } else {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload(record.lsn)))
+                    append_logical_operation(mut frames, operation, record.lsn, replay_db, pdb.db, publications)
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
                 }
-                append_logical_operation(mut frames, operation, record.lsn, replay_db)
-            } else {
-                frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload(record.lsn)))
-                append_logical_operation(mut frames, operation, record.lsn, replay_db)
-                frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
             }
         }
         let _ = postgres.sql.execute_statement(mut replay_db, record.sql, record.params) catch {

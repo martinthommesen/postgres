@@ -943,6 +943,23 @@ fn dump_statements(db: view Database) -> Vec<str> {
             statements.push(create_index)
         }
     }
+    for publication in db.publications {
+        let create_publication = "CREATE PUBLICATION "
+        create_publication.push(quote_ident(publication.name))
+        if publication.all_tables {
+            create_publication.push(" FOR ALL TABLES;")
+        } else {
+            create_publication.push(" FOR TABLE ")
+            for i in 0..publication.tables.len() {
+                if i > 0 {
+                    create_publication.push(", ")
+                }
+                create_publication.push(quote_ident(publication.tables[i]))
+            }
+            create_publication.push(";")
+        }
+        statements.push(create_publication)
+    }
     statements
 }
 

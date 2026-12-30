@@ -78,8 +78,15 @@ const TX_ACTIVE: u8 = 1
 const TX_COMMITTED: u8 = 2
 const TX_ABORTED: u8 = 3
 
+pub struct Publication {
+    pub name: str
+    pub all_tables: bool
+    pub tables: Vec<str>
+}
+
 pub struct Database {
     pub tables: Vec<Table>
+    pub publications: Vec<Publication>
     pub in_transaction: bool
     pub current_xid: u64
     pub next_xid: u64
@@ -123,6 +130,7 @@ pub fn is_constant_select_sql(sql: str) -> bool {
 pub fn Database.new() -> Database {
     Database {
         tables: Vec.new<Table>()
+        publications: Vec.new<Publication>()
         in_transaction: false
         current_xid: 0
         next_xid: 1
@@ -277,11 +285,17 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         if tokens[1].kind == .Ident("table") {
             return execute_create_table(mut db, tokens, params, xid, snapshot)?
         }
+        if tokens[1].kind == .Ident("publication") {
+            return execute_create_publication(mut db, tokens)?
+        }
         return execute_create_index(mut db, tokens, xid, snapshot)?
     }
     if keyword == "drop" {
         if tokens[1].kind == .Ident("table") {
             return execute_drop_table(mut db, tokens)?
+        }
+        if tokens[1].kind == .Ident("publication") {
+            return execute_drop_publication(mut db, tokens)?
         }
         return execute_drop_index(mut db, tokens)?
     }
@@ -396,6 +410,82 @@ fn row_visible(db: view Database, row: view RowVersion, snapshot: view Snapshot,
         return false
     }
     !xid_visible(db, row.xmax, snapshot, own_xid)
+}
+
+fn find_publication(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.publications.len() {
+        if db.publications[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn execute_create_publication(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let (name, after_name) = read_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Ident("for") {
+        fail .Syntax { message: "expected FOR", position: tokens[at].start }
+    }
+    at += 1
+    let all_tables = false
+    let tables = Vec.new<str>()
+    if tokens[at].kind == .Ident("all") && tokens[at + 1].kind == .Ident("tables") {
+        all_tables = true
+        at += 2
+    } else if tokens[at].kind == .Ident("table") {
+        at += 1
+        loop {
+            let (table_name, after_table) = read_name(tokens, at)?
+            at = after_table
+            if find_table(db.tables, table_name) is .None {
+                let message = "relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            }
+            tables.push(table_name)
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
+        }
+    } else {
+        fail .Syntax { message: "expected ALL TABLES or TABLE", position: tokens[at].start }
+    }
+    finish_statement(tokens, at)?
+    if find_publication(db, name) is .Some(_) {
+        let message = "publication \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    db.publications.push(Publication { name, all_tables, tables })
+    .Command("CREATE PUBLICATION")
+}
+
+fn execute_drop_publication(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        at += 2
+        true
+    } else {
+        false
+    }
+    let (name, after_name) = read_name(tokens, at)?
+    finish_statement(tokens, after_name)?
+    let found = find_publication(db, name)
+    match found {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut db.publications, index)
+            .Command("DROP PUBLICATION")
+        },
+        .None => {
+            if if_exists {
+                return .Command("DROP PUBLICATION")
+            }
+            let message = "publication \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
 }
 
 fn execute_truncate(mut db: Database, tokens: [Token], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
