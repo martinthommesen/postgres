@@ -3080,21 +3080,7 @@ fn build_returning_result(tokens: [Token], params: [Option<Value>], table_name: 
     let columns = Vec.with_capacity<ResultColumnInfo>(spec.columns.len())
     for i in 0..spec.columns.len() {
         if spec.expr_is[i] {
-            let sample_row = if rows.len() > 0 {
-                clone_row_values(rows[0])
-            } else {
-                make_lateral_sample_row(table_columns)
-            }
-            let evaluated = projection_type_sample(tokens, spec.expr_starts[i], spec.expr_ends[i], params, source, sample_row)?
-            if evaluated.1 != spec.expr_ends[i] {
-                fail .Unsupported { feature: "RETURNING expression", position: tokens[evaluated.1].start }
-            }
-            columns.push(ResultColumnInfo {
-                name: spec.labels[i].clone()
-                type_oid: value_type_oid(evaluated.0)
-                type_size: value_type_size(evaluated.0)
-                type_modifier: -1
-            })
+            columns.push(projection_info(tokens, spec.expr_starts[i], spec.expr_ends[i], spec.labels[i], params, source)?)
         } else {
             let column = table_columns[spec.columns[i]]
             columns.push(ResultColumnInfo {
@@ -5832,17 +5818,7 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
     } else {
         for i in 0..requested.len() {
             if item_expr_is[i] {
-                let sample_row = make_lateral_sample_row(columns)
-                let evaluated = projection_type_sample(tokens, item_expr_starts[i], item_expr_ends[i], params, projection_source, sample_row)?
-                if evaluated.1 != item_expr_ends[i] {
-                    fail .Unsupported { feature: "select expression", position: tokens[evaluated.1].start }
-                }
-                out_columns.push(ResultColumnInfo {
-                    name: aliases[i].clone()
-                    type_oid: value_type_oid(evaluated.0)
-                    type_size: value_type_size(evaluated.0)
-                    type_modifier: -1
-                })
+                out_columns.push(projection_info(tokens, item_expr_starts[i], item_expr_ends[i], aliases[i], params, projection_source)?)
                 projection.push(0)
                 continue
             }
@@ -6342,19 +6318,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             if item_expr_is[i] {
                 let expr_start = item_expr_starts[i]
                 let expr_end = item_expr_ends[i]
-                let sample_row = make_lateral_sample_row(table.columns)
-                let evaluated = projection_type_sample(tokens, expr_start, expr_end, params, projection_source, sample_row)?
-                if evaluated.1 != expr_end {
-                    fail .Unsupported { feature: "select expression", position: tokens[evaluated.1].start }
-                }
-                let out_oid = value_type_oid(evaluated.0)
-                let out_size = value_type_size(evaluated.0)
-                columns.push(ResultColumnInfo {
-                    name: aliases[i].clone()
-                    type_oid: out_oid
-                    type_size: out_size
-                    type_modifier: -1
-                })
+                columns.push(projection_info(tokens, expr_start, expr_end, aliases[i], params, projection_source)?)
                 projection.push(0)
                 projection_subscripts.push(Vec.new<ArraySubscript>())
                 projection_functions.push(0)
@@ -6464,11 +6428,18 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 out_oid = 16
                 out_size = 1
                 out_typmod = -1
-            } else if function_code == 45 || function_code == 46 || function_code == 70 || function_code == 71 || function_code == 72 || (function_code >= 73 && function_code <= 77) || function_code == 81 {
+            } else if function_code == 45 || function_code == 46 || function_code == 70 || function_code == 71 || function_code == 72 {
                 out_oid = column.type_oid
                 out_size = column.type_size
                 out_typmod = column.typmod
-            } else if (function_code >= 78 && function_code <= 80) || (function_code >= 82 && function_code <= 84) {
+            } else if function_code == 73 || function_code == 74 || function_code == 76 || function_code == 77 || function_code == 80 || function_code == 81 {
+                let math_oid = math_projection_function_oid(function_code, column.type_oid, item_function_args[i])
+                if math_oid != 0 {
+                    out_oid = math_oid
+                    out_size = type_size_for_oid(math_oid)
+                    out_typmod = -1
+                }
+            } else if function_code == 78 || function_code == 79 || function_code == 82 || function_code == 83 || function_code == 84 {
                 out_oid = 701
                 out_size = 8
                 out_typmod = -1
@@ -6781,7 +6752,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             } else {
                 expanded_lists.push(.None)
                 if function_code != 0 {
-                    base_values.push(scalar_function_value(current_row[column_index], function_code, projection_function_args[item_index]))
+                    base_values.push(scalar_function_value(current_row[column_index], function_code, projection_function_args[item_index])?)
                 } else if subscripts.len() > 0 {
                     base_values.push(array_extract_value(current_row[column_index], subscripts))
                 } else {
@@ -8324,7 +8295,7 @@ fn eval_correlated_special_function(function_name: str, tokens: [Token], start: 
         }
         let args = Vec.new<Value>()
         args.push(needle)
-        return (scalar_function_value(haystack, 55, args), after_haystack + 1)
+        return (scalar_function_value(haystack, 55, args)?, after_haystack + 1)
     }
     if function_name == "substring" || function_name == "substr" {
         let (text_value, after_text) = eval_correlated_expr(tokens, start, params, source, row)?
@@ -8349,7 +8320,7 @@ fn eval_correlated_special_function(function_name: str, tokens: [Token], start: 
         if tokens[cursor].kind != .Symbol(41) {
             fail .Syntax { message: "expected ) after SUBSTRING", position: tokens[cursor].start }
         }
-        return (scalar_function_value(text_value, 50, args), cursor + 1)
+        return (scalar_function_value(text_value, 50, args)?, cursor + 1)
     }
     if function_name == "trim" {
         let mut_cursor = start
@@ -8397,7 +8368,7 @@ fn eval_correlated_special_function(function_name: str, tokens: [Token], start: 
         if mut_chars is .Some(chars_value) {
             args.push(chars_value)
         }
-        return (scalar_function_value(mut_text, mut_mode, args), mut_after + 1)
+        return (scalar_function_value(mut_text, mut_mode, args)?, mut_after + 1)
     }
     fail .Unsupported { feature: "special function ${function_name}", position: tokens[start].start }
 }
@@ -8629,7 +8600,7 @@ fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>
                 for i in 1..parsed_args.len() {
                     rest.push(clone_value(parsed_args[i]))
                 }
-                (scalar_function_value(first, function_code, rest), cursor)
+                (scalar_function_value(first, function_code, rest)?, cursor)
             } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                 let elements = Vec.new<Value>()
                 let cursor = at + 2
@@ -8861,12 +8832,38 @@ fn parse_lateral_derived_template(tokens: [Token], at: u64) -> (LateralDerivedTe
     (LateralDerivedTemplate { tokens: inner_tokens, alias, column_aliases }, cursor)
 }
 
-fn projection_type_sample(tokens: [Token], start: u64, end: u64, params: [Option<Value>], source: view JoinSourceData, sample: [Value]) -> (Value, u64) fails { SqlError } {
-    // A fabricated integer zero is not a valid OVERLAY position.
-    if tokens[start].kind == .Ident("overlay") && tokens[start + 1].kind == .Symbol(40) && find_matching_paren(tokens, start + 1)? + 1 == end {
-        return (.Text(""), end)
+fn math_projection_function_name(function_code: u8) -> str {
+    if function_code == 73 { return "round" }
+    if function_code == 74 { return "ceil" }
+    if function_code == 76 { return "floor" }
+    if function_code == 77 { return "trunc" }
+    if function_code == 80 { return "mod" }
+    if function_code == 81 { return "sign" }
+    ""
+}
+
+fn math_projection_function_oid(function_code: u8, first_oid: u32, args: [Value]) -> u32 {
+    let name = math_projection_function_name(function_code)
+    if name == "" {
+        return 0
     }
-    eval_correlated_expr(tokens, start, params, source, sample)?
+    let oids = Vec.with_capacity<u32>(args.len() + 1)
+    oids.push(first_oid)
+    for arg in args {
+        if arg is .Null {
+            oids.push(705)
+        } else {
+            oids.push(value_type_oid(arg))
+        }
+    }
+    group_type_function_oid(name, oids)
+}
+
+fn projection_info(tokens: [Token], start: u64, end: u64, label: str, params: [Option<Value>], source: view JoinSourceData) -> ResultColumnInfo fails { SqlError } {
+    let expr = bind_input_expression(tokens, start, end, source)?
+    let inferred = input_expression_oid(expr, source, params, expression_is_predicate(expr, 0, expr.len() - 1))?
+    let oid: u32 = if inferred == 0 { 25 } else { inferred }
+    ResultColumnInfo { name: label.clone(), type_oid: oid, type_size: type_size_for_oid(oid), type_modifier: -1 }
 }
 
 fn make_lateral_sample_row(columns: [ColumnDef]) -> Vec<Value> {

@@ -2612,7 +2612,7 @@ fn json_trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
 
 pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value, args: [Value]) -> Value {
     if json_op >= 8 {
-        return scalar_function_value(left, json_op, args)
+        return scalar_function_value(left, json_op, args) ?? Value.Null
     }
     let text = match left {
         .Json(value) => value,
@@ -4167,6 +4167,96 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
             Value.Null
         }
     } else if function_code >= 73 && function_code <= 84 {
+        if left is .Null {
+            return Value.Null
+        }
+        if function_code == 73 {
+            let has_digits = args.len() >= 1
+            let digits: i64 = 0
+            if has_digits {
+                match args[0] {
+                    .Null => return Value.Null,
+                    .Int(value) => digits = value,
+                    _ => return Value.Null,
+                }
+            }
+            match left {
+                .Numeric(text) => return Value.Numeric(numeric_round_text(text, digits)),
+                .Int(number) => {
+                    if has_digits {
+                        return Value.Numeric(numeric_round_text(std.text.show(number), digits))
+                    }
+                    return Value.Float(std.f64.round_ties_even(number.to_f64()))
+                },
+                .Float(number) => {
+                    if has_digits {
+                        let factor = std.f64.pow(10.0, digits.to_f64())
+                        return Value.Float(std.f64.round(number * factor) / factor)
+                    }
+                    return Value.Float(std.f64.round_ties_even(number))
+                },
+                _ => return Value.Null,
+            }
+        }
+        if function_code == 74 || function_code == 76 {
+            match left {
+                .Numeric(text) => {
+                    if function_code == 74 {
+                        return Value.Numeric(numeric_ceil_text(text))
+                    }
+                    return Value.Numeric(numeric_floor_text(text))
+                },
+                .Int(number) => {
+                    if function_code == 74 {
+                        return Value.Float(std.f64.ceil(number.to_f64()))
+                    }
+                    return Value.Float(std.f64.floor(number.to_f64()))
+                },
+                .Float(number) => {
+                    if function_code == 74 {
+                        return Value.Float(std.f64.ceil(number))
+                    }
+                    return Value.Float(std.f64.floor(number))
+                },
+                _ => return Value.Null,
+            }
+        }
+        if function_code == 77 {
+            let has_digits = args.len() >= 1
+            let digits: i64 = 0
+            if has_digits {
+                match args[0] {
+                    .Null => return Value.Null,
+                    .Int(value) => digits = value,
+                    _ => return Value.Null,
+                }
+            }
+            match left {
+                .Numeric(text) => return Value.Numeric(numeric_trunc_text(text, digits)),
+                .Int(number) => {
+                    if has_digits {
+                        return Value.Numeric(numeric_trunc_text(std.text.show(number), digits))
+                    }
+                    return Value.Float(std.f64.trunc(number.to_f64()))
+                },
+                .Float(number) => return Value.Float(std.f64.trunc(number)),
+                _ => return Value.Null,
+            }
+        }
+        if function_code == 81 {
+            match left {
+                .Numeric(text) => return Value.Numeric(numeric_sign_text(text)),
+                .Int(number) => {
+                    let signed = if number < 0 { -1.0 } else if number > 0 { 1.0 } else { 0.0 }
+                    return Value.Float(signed)
+                },
+                .Float(number) => {
+                    let signed = if number < 0.0 { -1.0 } else if number > 0.0 { 1.0 } else { 0.0 }
+                    return Value.Float(signed)
+                },
+                _ => return Value.Null,
+            }
+        }
         let numeric_arg: Option<f64> = match left {
             .Int(number) => .Some(number.to_f64()),
             .Float(number) => .Some(number),
@@ -4180,44 +4270,7 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
             .Some(value) => value,
             .None => return Value.Null,
         }
-        if function_code == 73 {
-            let rounded = if args.len() >= 1 {
-                match args[0] {
-                    .Int(digits) => {
-                        let factor = std.f64.pow(10.0, digits.to_f64())
-                        std.f64.round(number * factor) / factor
-                    },
-                    _ => std.f64.round(number),
-                }
-            } else if left is .Float(_) {
-                std.f64.round_ties_even(number)
-            } else {
-                std.f64.round(number)
-            }
-            if left is .Int(_) && args.len() == 0 {
-                Value.Int(std.f64.to_i64(rounded))
-            } else {
-                Value.Float(rounded)
-            }
-        } else if function_code == 74 {
-            if left is .Int(_) {
-                clone_value(left)
-            } else {
-                Value.Float(std.f64.ceil(number))
-            }
-        } else if function_code == 76 {
-            if left is .Int(_) {
-                clone_value(left)
-            } else {
-                Value.Float(std.f64.floor(number))
-            }
-        } else if function_code == 77 {
-            if left is .Int(_) {
-                clone_value(left)
-            } else {
-                Value.Float(std.f64.trunc(number))
-            }
-        } else if function_code == 78 {
+        if function_code == 78 {
             if number < 0.0 {
                 Value.Null
             } else {
@@ -4236,47 +4289,6 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
                     _ => return Value.Null,
                 }
                 Value.Float(std.f64.pow(number, exponent))
-            }
-        } else if function_code == 80 {
-            if args.len() < 1 {
-                Value.Null
-            } else {
-                let divisor = match args[0] {
-                    .Int(value) => value.to_f64(),
-                    .Float(value) => value,
-                    .Numeric(text) => std.num.parse_f64(text) catch {
-                        std.Malformed { .. } => return Value.Null,
-                    },
-                    _ => return Value.Null,
-                }
-                if divisor == 0.0 {
-                    Value.Null
-                } else if left is .Int(_) && args[0] is .Int(_) {
-                    let a = match left {
-                        .Int(value) => value,
-                        _ => 0,
-                    }
-                    let b = match args[0] {
-                        .Int(value) => value,
-                        _ => 1,
-                    }
-                    Value.Int(a % b)
-                } else {
-                    Value.Float(number - divisor * std.f64.trunc(number / divisor))
-                }
-            }
-        } else if function_code == 81 {
-            let signed = if number < 0.0 {
-                -1.0
-            } else if number > 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-            if left is .Int(_) {
-                Value.Int(std.f64.to_i64(signed))
-            } else {
-                Value.Float(signed)
             }
         } else if function_code == 82 {
             if number <= 0.0 {
@@ -5101,7 +5113,13 @@ fn scalar_array_fill(left: view Value, args: [Value]) -> Value {
     }
 }
 
-pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value fails { SqlError } {
+    if function_code == 80 {
+        if args.len() != 1 {
+            fail .Runtime { code: "42883", message: "mod requires two arguments" }
+        }
+        return arithmetic(clone_value(left), 37, clone_value(args[0]))?
+    }
     if function_code >= 40 {
         return scalar_generic_function_value(left, function_code, args)
     }
@@ -8150,7 +8168,7 @@ fn parse_special_function(function_name: str, tokens: [Token], start: u64, param
         }
         let args = Vec.new<Value>()
         args.push(needle)
-        return (scalar_function_value(haystack, 55, args), after_haystack + 1)
+        return (scalar_function_value(haystack, 55, args)?, after_haystack + 1)
     }
     if function_name == "overlay" {
         return parse_overlay(tokens, start, params, empty_group_source(), Vec.new<Value>())?
@@ -8178,7 +8196,7 @@ fn parse_special_function(function_name: str, tokens: [Token], start: u64, param
         if tokens[cursor].kind != .Symbol(41) {
             fail .Syntax { message: "expected ) after SUBSTRING", position: tokens[cursor].start }
         }
-        return (scalar_function_value(text_value, 50, args), cursor + 1)
+        return (scalar_function_value(text_value, 50, args)?, cursor + 1)
     }
     if function_name == "trim" {
         let mut_cursor = start
@@ -8226,7 +8244,7 @@ fn parse_special_function(function_name: str, tokens: [Token], start: u64, param
         if mut_chars is .Some(chars_value) {
             args.push(chars_value)
         }
-        return (scalar_function_value(mut_text, mut_mode, args), mut_after + 1)
+        return (scalar_function_value(mut_text, mut_mode, args)?, mut_after + 1)
     }
     fail .Unsupported { feature: "special function ${function_name}", position: tokens[start].start }
 }
@@ -8297,13 +8315,13 @@ fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Val
                     for i in 1..args.len() {
                         rest.push(clone_value(args[i]))
                     }
-                    return (scalar_function_value(coerced, function_code, rest), cursor)
+                    return (scalar_function_value(coerced, function_code, rest)?, cursor)
                 }
                 let rest = Vec.with_capacity<Value>(args.len() - 1)
                 for i in 1..args.len() {
                     rest.push(clone_value(args[i]))
                 }
-                return (scalar_function_value(left_value, function_code, rest), cursor)
+                return (scalar_function_value(left_value, function_code, rest)?, cursor)
             } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                 return parse_array_brackets(tokens, at + 1, params)?
             } else if name == "date" && tokens[at + 1].kind is .String(literal) {

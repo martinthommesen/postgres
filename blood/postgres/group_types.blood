@@ -1,6 +1,17 @@
 namespace postgres.sql
 
 fn group_type_arithmetic(left: u32, op: u8, right: u32) -> u32 {
+    // 705 is the unknown pseudo-type used for an untyped NULL literal. It
+    // adopts the type of the known operand in binary arithmetic.
+    if left == 705 && right == 705 {
+        return 0
+    }
+    if left == 705 {
+        return right
+    }
+    if right == 705 {
+        return left
+    }
     if left == 0 || right == 0 {
         return 0
     }
@@ -93,10 +104,10 @@ fn group_type_concat(left: u32, right: u32) -> u32 {
 }
 
 fn group_type_common(left: u32, right: u32) -> u32 {
-    if left == 0 {
+    if left == 0 || left == 705 {
         return right
     }
-    if right == 0 {
+    if right == 0 || right == 705 {
         return left
     }
     if left == right {
@@ -260,17 +271,27 @@ fn group_type_function_oid(name: str, args: [u32]) -> u32 {
         return oid
     }
     if name == "nullif" {
-        if first != 0 {
+        if first != 0 && first != 705 {
             return first
         }
-        if args.len() > 1 {
+        if args.len() > 1 && args[1] != 705 {
             return args[1]
         }
         return 0
     }
     if name == "round" || name == "ceil" || name == "ceiling" || name == "floor" || name == "trunc" || name == "sign" {
-        if first == 23 || first == 20 || first == 701 || first == 1700 {
-            return first
+        if first == 1700 {
+            return 1700
+        }
+        if first == 701 {
+            return 701
+        }
+        let has_scale_arg = (name == "round" || name == "trunc") && args.len() >= 2
+        if first == 23 || first == 20 || first == 705 {
+            if has_scale_arg {
+                return 1700
+            }
+            return 701
         }
         return 0
     }
@@ -470,7 +491,7 @@ fn group_type_array_brackets(tokens: [Token], at: u64, keys: [u64], calls: [Aggr
                 next = cursor + 1
             }
         }
-        if elem_oid == 0 && value_oid != 0 {
+        if elem_oid == 0 && value_oid != 0 && value_oid != 705 {
             elem_oid = value_oid
         }
         cursor = next
@@ -625,7 +646,7 @@ fn group_type_base(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall]
         },
         .Ident(name) => {
             if name == "null" {
-                return (0, at + 1)
+                return (705, at + 1)
             }
             if name == "true" || name == "false" {
                 return (16, at + 1)
@@ -780,6 +801,9 @@ fn group_expression_oid(expr: [Token], keys: [u64], calls: [AggregateCall], sour
     }
     let parsed = group_type_expr(expr, 0, keys, calls, source, params)?
     if parsed.1 < expr.len() && expr[parsed.1].kind == .End {
+        if parsed.0 == 705 {
+            return 0
+        }
         return parsed.0
     }
     0
