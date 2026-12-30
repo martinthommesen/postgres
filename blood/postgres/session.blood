@@ -157,7 +157,7 @@ pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Opt
                 break
             },
         }
-        if !step.internal { batch.accept(move result)? }
+        if !step.internal { batch.accept(step.sql, move result)? }
     }
     batch.finish(tx_status(db))?
     move batch.frames
@@ -188,12 +188,20 @@ pub fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
 
 pub fn encode_result_frames(move result: postgres.sql.StatementResult, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
-    append_result_frames(mut frames, move result)?
+    append_result_frames(mut frames, "SELECT", move result)?
     push_ready(mut frames, status)?
     frames
 }
 
-fn append_result_frames(mut frames: Vec<Vec<u8>>, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
+fn row_command_tag(sql: str, count: u64) -> str {
+    let command = postgres.sql.keyword_from_sql(sql) ?? "select"
+    if command == "insert" { return "INSERT 0 ${count}" }
+    if command == "update" { return "UPDATE ${count}" }
+    if command == "delete" { return "DELETE ${count}" }
+    "SELECT ${count}"
+}
+
+fn append_result_frames(mut frames: Vec<Vec<u8>>, sql: str, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
     match move result {
         .Rows(set) => {
             let description = build_result_description(set.columns)?
@@ -203,7 +211,7 @@ fn append_result_frames(mut frames: Vec<Vec<u8>>, move result: postgres.sql.Stat
                 let payload = build_result_row(row)?
                 frames.push(encode_frame(MSG_DATA_ROW, payload))
             }
-            let tag = encode_command_complete("SELECT ${count}")?
+            let tag = encode_command_complete(row_command_tag(sql, count))?
             frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
         },
         .Command(tag) => {

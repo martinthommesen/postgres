@@ -152,6 +152,15 @@ test "portal close and rebind release materialized rows" {
     let partial = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
     assert(partial.len() == 2)
     assert(ps_frame(partial, 1).tag == MSG_PORTAL_SUSPENDED)
+    let duplicate = try session.bind(BindCommand {
+        portal: "p"
+        statement: "s"
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })
+    assert(duplicate is .Err(.Runtime { code: "42P03", .. }))
+    let _ = session.close(CloseCommand { kind: 80, name: "p" })
     let _ = session.bind(BindCommand {
         portal: "p"
         statement: "s"
@@ -188,7 +197,8 @@ test "portal command executes once and is not suspended by max_rows" {
     assert(std.bytes.eq(ps_frame(first, 0).payload, encode_command_complete("INSERT 0 1")?))
     let second = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
     assert(second.len() == 1)
-    assert(ps_frame(second, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(ps_frame(second, 0).tag == MSG_ERROR_RESPONSE)
+    assert(ps_error_code(ps_frame(second, 0)) == "55000")
     let selected = postgres.protocol.statement_responses(mut db, "SELECT id FROM t", ps_params())?
     assert(selected.len() == 4)
 }
@@ -237,6 +247,7 @@ test "persistent portal suspend materializes and resumes without rerunning query
         assert(ps_frame(second, 1).tag == MSG_COMMAND_COMPLETE)
         assert(std.bytes.eq(ps_frame(second, 1).payload, encode_command_complete("SELECT 1")?))
 
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Close(CloseCommand { kind: 80, name: "p" }))?
         let exact = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand {
             portal: "p"
             statement: "s"

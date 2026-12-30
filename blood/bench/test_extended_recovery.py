@@ -47,13 +47,65 @@ class ExtendedConn(harness.PgConn):
         return self._read()
 
 
-@unittest.skipUnless(
-    harness.env_bins("BLOOD_DIFF_INITDB", "BLOOD_DIFF_PG_CTL")
-    or os.environ.get("BLOOD_DIFF_BLOOD_BIN"),
-    "set BLOOD_DIFF_INITDB/PG_CTL and/or BLOOD_DIFF_BLOOD_BIN to run extended recovery integration tests",
-)
-class ExtendedRecoveryIntegrationTests(unittest.TestCase):
-    def run_for_each_server(self, setup_sql, check):
+def parse_parameter_description(payload):
+    count = struct.unpack("!H", payload[:2])[0]
+    return [
+        struct.unpack("!I", payload[2 + 4 * i:6 + 4 * i])[0]
+        for i in range(count)
+    ]
+
+
+def field_shape(fields):
+    return [
+        (field[0], field[3], field[4], field[5], field[6])
+        for field in fields
+    ]
+
+
+def read_events(conn, until_ready=False, count=None, field_shape=None):
+    """Read wire frames into compact, exact event tuples."""
+    events = []
+    while True:
+        if count is not None and len(events) >= count:
+            break
+        tag, payload = conn._frame()
+        if tag == b"1":
+            events.append(("parse",))
+        elif tag == b"2":
+            events.append(("bind",))
+        elif tag == b"t":
+            events.append(("parameters", parse_parameter_description(payload)))
+        elif tag == b"T":
+            fields = harness.parse_row_description(payload)
+            if field_shape is not None:
+                shape = field_shape(fields)
+            else:
+                shape = [(field[0], field[3]) for field in fields]
+            events.append(("row_description", shape))
+        elif tag == b"n":
+            events.append(("no_data",))
+        elif tag == b"E":
+            events.append(("error", harness.parse_error(payload).get("C")))
+        elif tag == b"C":
+            events.append((
+                "command",
+                payload.rstrip(b"\x00").decode("utf-8", "replace"),
+            ))
+        elif tag == b"D":
+            events.append(("data", harness.parse_data_row(payload)))
+        elif tag == b"s":
+            events.append(("suspended",))
+        elif tag == b"Z":
+            events.append(("ready", payload[:1].decode("ascii")))
+            if until_ready or count is None:
+                break
+        else:
+            events.append((tag.decode("ascii", "replace"), payload))
+    return events
+
+
+class ExtendedIntegrationTestCase(unittest.TestCase):
+    def run_for_each_server(self, setup_sql, check, pass_port=False):
         for name, server in harness.available_servers():
             with self.subTest(server=name), server() as port:
                 conn = ExtendedConn(port)
@@ -61,7 +113,10 @@ class ExtendedRecoveryIntegrationTests(unittest.TestCase):
                     for sql in setup_sql:
                         res = conn.query(sql)
                         self.assertEqual(res.errors, [], res.errors)
-                    check(conn)
+                    if pass_port:
+                        check(conn, port)
+                    else:
+                        check(conn)
                 finally:
                     conn.close()
 
@@ -72,11 +127,18 @@ class ExtendedRecoveryIntegrationTests(unittest.TestCase):
 
     def assert_count(self, conn, table, count):
         res = conn.query(f"SELECT count(*) FROM {table}")
-        self.assertEqual(res.errors, [])
+        self.assertEqual(res.errors, [], res.errors)
         self.assertEqual(res.tags, ["SELECT 1"])
         self.assertEqual(res.rows, [[str(count).encode()]])
         self.assertEqual(res.statuses, ["I"])
 
+
+@unittest.skipUnless(
+    harness.env_bins("BLOOD_DIFF_INITDB", "BLOOD_DIFF_PG_CTL")
+    or os.environ.get("BLOOD_DIFF_BLOOD_BIN"),
+    "set BLOOD_DIFF_INITDB/PG_CTL and/or BLOOD_DIFF_BLOOD_BIN to run extended recovery integration tests",
+)
+class ExtendedRecoveryIntegrationTests(ExtendedIntegrationTestCase):
     def test_missing_relation_in_extended_transaction_rolls_back(self):
         def check(conn):
             res = conn.query("BEGIN")
@@ -86,12 +148,11 @@ class ExtendedRecoveryIntegrationTests(unittest.TestCase):
             self.assertEqual(res.tags, ["INSERT 0 1"])
             self.assertEqual(res.statuses, ["T"])
 
-            # C fails at Parse; a server may defer the same error to Describe.
             conn.parse("missing", "SELECT id FROM missing_ext_tx WHERE id = $1", [23])
             conn.bind("missing_portal", "missing", [b"1"])
             conn.describe("S", "missing")
             conn.sync()
-            self.assert_single_error(conn.read(), "42P01", "E")
+            self.assertEqual(read_events(conn), [("error", "42P01"), ("ready", "E")])
 
             res = conn.query("COMMIT")
             self.assertEqual(res.errors, [])

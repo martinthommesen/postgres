@@ -4,11 +4,14 @@ pub struct PreparedStatement {
     pub name: str
     pub query: str
     pub param_types: Vec<u32>
+    columns: Option<Vec<postgres.sql.ResultColumnInfo>>
 }
 
 pub struct Portal {
     pub name: str
     pub query: str
+    param_types: Vec<u32>
+    columns: Option<Vec<postgres.sql.ResultColumnInfo>>
     pub params: Vec<Option<postgres.sql.Value>>
     pub result_formats: Vec<u16>
     pub result: Option<postgres.sql.StatementResult>
@@ -65,14 +68,14 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
     }
     let responses = match message {
         .Parse(command) => {
-            let result = try session.parse(command)
+            let result = try session.prepare(db, db.current_xid, command)
             match result {
                 .Ok(frames) => frames,
                 .Err(error) => extended_sql_error_frame(mut session, error)?,
             }
         },
         .Bind(command) => {
-            let result = try session.bind(command)
+            let result = try session.bind_in_catalog(db, db.current_xid, command)
             match result {
                 .Ok(frames) => frames,
                 .Err(error) => extended_sql_error_frame(mut session, error)?,
@@ -138,7 +141,8 @@ fn dispatch_extended(mut session: ExtendedSession, mut pdb: postgres.sql.Persist
             if dbs.failed && !is_transaction_end(command.query) {
                 return persistent_failed_transaction(mut session)?
             }
-            let result = try session.parse(command)
+            let xid = match dbs.tx { .Some(tx) => tx.xid, .None => 0 }
+            let result = try session.prepare(pdb.db, xid, command)
             match result {
                 .Ok(frames) => frames,
                 .Err(error) => extended_sql_error_frame(mut session, error)?,
@@ -154,7 +158,8 @@ fn dispatch_extended(mut session: ExtendedSession, mut pdb: postgres.sql.Persist
                     return persistent_failed_transaction(mut session)?
                 }
             }
-            let result = try session.bind(command)
+            let xid = match dbs.tx { .Some(tx) => tx.xid, .None => 0 }
+            let result = try session.bind_in_catalog(pdb.db, xid, command)
             match result {
                 .Ok(frames) => frames,
                 .Err(error) => extended_sql_error_frame(mut session, error)?,
@@ -256,6 +261,9 @@ pub fn ExtendedSession.execute_persistent(mut session: ExtendedSession, mut pdb:
             return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
         },
     }
+    if session.portals[index].result is .Some(.Command(_)) {
+        return extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?
+    }
     if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
         let result = match try pdb.execute_session(mut dbs, session.portals[index].query, session.portals[index].params) {
             .Ok(value) => value,
@@ -309,8 +317,12 @@ fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, 
             }
             let available = set.rows.len() - portal.sent
             let count = if max_rows > 0 && max_rows.to_u64() < available { max_rows.to_u64() } else { available }
+            let columns = match portal.columns {
+                .Some(declared) => declared,
+                .None => set.columns,
+            }
             for i in portal.sent..portal.sent + count {
-                let payload = portal_row(set.rows[i], set.columns, portal.result_formats) catch {
+                let payload = portal_row(set.rows[i], columns, portal.result_formats) catch {
                     error => return extended_sql_error_frame(mut session, error)?,
                 }
                 frames.push(encode_frame(MSG_DATA_ROW, payload))
@@ -319,7 +331,7 @@ fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, 
             if max_rows > 0 && count == max_rows.to_u64() {
                 frames.push(encode_frame(MSG_PORTAL_SUSPENDED, Vec.new<u8>()))
             } else {
-                frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("SELECT ${count}")?))
+                frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(row_command_tag(portal.query, count))?))
             }
             session.portals[index].sent += count
         },
@@ -327,24 +339,69 @@ fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, 
     frames
 }
 
-pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+fn ExtendedSession.new_statement(mut session: ExtendedSession, move command: ParseCommand) -> PreparedStatement fails { postgres.sql.SqlError } {
+    if find_statement(session.statements, command.statement) is .Some(found) {
+        if command.statement != "" {
+            fail .Runtime { code: "42P05", message: "prepared statement \"${command.statement}\" already exists" }
+        }
+        let _ = Vec.try_remove(mut session.statements, found)
+    }
     let statements = postgres.sql.split_statements(command.query)?
     if statements.len() > 1 {
         fail .Runtime { code: "42601", message: "cannot insert multiple commands into a prepared statement" }
     }
     let query = if statements.len() == 0 { "" } else { statements[0].clone() }
-    let index = find_statement(session.statements, command.statement)
-    if index is .Some(found) {
-        let _ = Vec.try_remove(mut session.statements, found)
-    }
-    session.statements.push(PreparedStatement {
+    PreparedStatement {
         name: command.statement
         query
         param_types: command.param_types
-    })
+        columns: .None
+    }
+}
+
+fn ExtendedSession.prepare(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let statement = session.new_statement(command)?
+    statement.param_types = postgres.sql.infer_parameter_types(db, xid, statement.query, statement.param_types)?
+    statement.columns = .Some(postgres.sql.describe_query(db, xid, statement.query, statement.param_types)?)
+    session.save_statement(move statement)
+}
+
+// The low-level embedded API accepts an already typed Parse without a database.
+// Both wire dispatchers analyze the statement against the session catalog.
+pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let statement = session.new_statement(command)?
+    session.save_statement(move statement)
+}
+
+fn ExtendedSession.save_statement(mut session: ExtendedSession, move statement: PreparedStatement) -> Vec<Vec<u8>> {
+    session.statements.push(statement)
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_PARSE_COMPLETE, encode_parse_complete()))
     frames
+}
+
+// A prepared statement can outlive both the transaction and the schema it
+// was parsed against. Clients rely on the original result types at Bind.
+fn ExtendedSession.bind_in_catalog(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    if find_statement(session.statements, command.statement) is .Some(index) {
+        let statement = session.statements[index]
+        if statement.columns is .Some(original) {
+            let current = postgres.sql.describe_query(db, xid, statement.query, statement.param_types)?
+            let changed = original.len() != current.len()
+            if !changed {
+                for i in 0..current.len() {
+                    if current[i].type_oid != original[i].type_oid || current[i].type_modifier != original[i].type_modifier {
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if changed {
+                fail .Runtime { code: "0A000", message: "cached plan must not change result type" }
+            }
+        }
+    }
+    session.bind(command)?
 }
 
 pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
@@ -357,34 +414,44 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
         },
     }
     let query = session.statements[found].query.clone()
+    let types = session.statements[found].param_types.clone()
+    if command.param_formats.len() > 1 && command.param_formats.len() != command.params.len() {
+        fail .Runtime { code: "08P01", message: "bind message has wrong number of parameter formats" }
+    }
+    if command.params.len() != types.len() {
+        fail .Runtime { code: "08P01", message: "bind message supplies ${command.params.len()} parameters, but prepared statement requires ${types.len()}" }
+    }
+    if find_portal(session.portals, command.portal) is .Some(index) {
+        if command.portal != "" {
+            fail .Runtime { code: "42P03", message: "portal \"${command.portal}\" already exists" }
+        }
+        let _ = Vec.try_remove(mut session.portals, index)
+    }
+    if command.result_formats.len() > 1 && session.statements[found].columns is .Some(columns) && command.result_formats.len() != columns.len() {
+        fail .Runtime { code: "08P01", message: "bind message has wrong number of result formats" }
+    }
     for code in command.result_formats {
         if code > 1 {
             fail .Runtime { code: "22023", message: "unsupported format code: ${code}" }
         }
     }
-    let types = session.statements[found].param_types.clone()
     let bound = Vec.with_capacity<Option<postgres.sql.Value>>(command.params.len())
     for i in 0..command.params.len() {
-        let oid = if i < types.len() { types[i] } else { 25 }
         let format = if command.param_formats.len() == 0 {
             0
         } else if command.param_formats.len() == 1 {
             command.param_formats[0]
-        } else if i < command.param_formats.len() {
-            command.param_formats[i]
         } else {
-            fail .Runtime { code: "08P01", message: "bind message has too few parameter formats" }
+            command.param_formats[i]
         }
-        let value = decode_param(oid, format, command.params[i])?
+        let value = decode_param(types[i], format, command.params[i])?
         bound.push(value)
-    }
-    let existing = find_portal(session.portals, command.portal)
-    if existing is .Some(index) {
-        let _ = Vec.try_remove(mut session.portals, index)
     }
     session.portals.push(Portal {
         name: command.portal
         query
+        param_types: types
+        columns: session.statements[found].columns.clone()
         params: bound
         result_formats: command.result_formats
         result: .None
@@ -396,11 +463,13 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
 }
 
 pub fn ExtendedSession.describe(mut session: ExtendedSession, mut db: postgres.sql.Database, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
-    session.describe_with_tx(mut db, .None, command)?
+    let tx: Option<postgres.sql.Transaction> = if db.in_transaction { .Some(postgres.sql.Transaction { xid: db.current_xid }) } else { .None }
+    session.describe_with_tx(mut db, tx, command)?
 }
 
 fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgres.sql.Database, tx: Option<postgres.sql.Transaction>, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
+    let xid = match tx { .Some(transaction) => transaction.xid, .None => 0 }
     if command.kind == 83 {
         let found = find_statement(session.statements, command.name)
         let index = match found {
@@ -413,27 +482,13 @@ fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgr
         let statement = session.statements[index]
         let parameters = encode_parameter_description(statement.param_types)?
         frames.push(encode_frame(MSG_PARAMETER_DESCRIPTION, parameters))
-        if is_empty_query(statement.query) || !is_select_statement(statement.query) {
-            frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
-            return frames
-        }
-        let defaults = Vec.with_capacity<Option<postgres.sql.Value>>(statement.param_types.len())
-        for oid in statement.param_types {
-            defaults.push(.Some(default_param(oid)))
-        }
-        let result = match try execute_describe_select(mut db, tx, statement.query, defaults) {
-            .Ok(value) => value,
-            .Err(error) => return extended_sql_error_frame(mut session, error)?,
-        }
-        let set = match result {
-            .Rows(value) => value,
-            .Command(_) => {
-                frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
-                return frames
+        let columns = match statement.columns {
+            .Some(known) => known,
+            .None => postgres.sql.describe_query(db, xid, statement.query, statement.param_types) catch {
+                error => return extended_sql_error_frame(mut session, error)?,
             },
         }
-        let description = build_result_description(set.columns)?
-        frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+        frames.push(description_frame(columns, [])?)
         return frames
     }
     let found = find_portal(session.portals, command.name)
@@ -445,41 +500,28 @@ fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgr
         },
     }
     let portal = session.portals[index]
-    if portal.result is .Some(.Rows(set)) {
-        return session.describe_portal_columns(set.columns, portal.result_formats)?
-    }
-    if is_empty_query(portal.query) || !is_select_statement(portal.query) {
-        frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
+    if portal.columns is .None && portal.result is .Some(.Rows(set)) {
+        frames.push(description_frame(set.columns, portal.result_formats)?)
         return frames
     }
-    let result = match try execute_describe_select(mut db, tx, portal.query, portal.params) {
-        .Ok(value) => value,
-        .Err(error) => return extended_sql_error_frame(mut session, error)?,
-    }
-    let set = match result {
-        .Rows(value) => value,
-        .Command(_) => {
-            frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
-            return frames
+    let columns = match portal.columns {
+        .Some(known) => known,
+        .None => postgres.sql.describe_query(db, xid, portal.query, portal.param_types) catch {
+            error => return extended_sql_error_frame(mut session, error)?,
         },
     }
-    session.describe_portal_columns(set.columns, portal.result_formats)?
-}
-
-fn ExtendedSession.describe_portal_columns(mut session: ExtendedSession, columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<Vec<u8>> fails { ProtocolError } {
-    if formats.len() > 1 && formats.len() != columns.len() {
+    if portal.result_formats.len() > 1 && portal.result_formats.len() != columns.len() {
         return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?
     }
-    let frames = Vec.new<Vec<u8>>()
-    frames.push(encode_frame(MSG_ROW_DESCRIPTION, describe_result_formats(columns, formats)?))
+    frames.push(description_frame(columns, portal.result_formats)?)
     frames
 }
 
-fn execute_describe_select(mut db: postgres.sql.Database, transaction: Option<postgres.sql.Transaction>, sql: str, params: [Option<postgres.sql.Value>]) -> postgres.sql.StatementResult fails { postgres.sql.SqlError } {
-    if transaction is .Some(tx) {
-        return postgres.sql.execute_in_transaction(mut db, tx, sql, params)?
+fn description_frame(columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<u8> fails { ProtocolError } {
+    if columns.is_empty() {
+        return encode_frame(MSG_NO_DATA, encode_no_data())
     }
-    postgres.sql.execute_statement(mut db, sql, params)?
+    encode_frame(MSG_ROW_DESCRIPTION, describe_result_formats(columns, formats)?)
 }
 
 pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sql.Database, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
@@ -490,6 +532,9 @@ pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sq
             return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
         },
     }
+    if session.portals[index].result is .Some(.Command(_)) {
+        return extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?
+    }
     if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
         let result = match try postgres.sql.execute_statement(mut db, session.portals[index].query, session.portals[index].params) {
             .Ok(value) => value,
@@ -498,13 +543,6 @@ pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sq
         session.portals[index].result = .Some(result)
     }
     session.emit_portal_result(index, command.max_rows)?
-}
-
-fn is_select_statement(sql: str) -> bool {
-    let tokens = postgres.sql.lex(sql) catch {
-        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
-    }
-    tokens[0].kind == .Ident("select")
 }
 
 pub fn ExtendedSession.close(mut session: ExtendedSession, move command: CloseCommand) -> Vec<Vec<u8>> {
@@ -540,16 +578,6 @@ fn find_portal(portals: [Portal], name: str) -> Option<u64> {
         }
     }
     .None
-}
-
-fn default_param(oid: u32) -> postgres.sql.Value {
-    if oid == 16 {
-        .Bool(false)
-    } else if oid == 20 || oid == 23 || oid == 21 {
-        .Int(0)
-    } else {
-        .Null
-    }
 }
 
 fn push_four_decimal_digits(mut out: str, value: u16) {

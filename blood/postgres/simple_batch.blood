@@ -53,11 +53,11 @@ fn SimpleBatch.next(mut batch: SimpleBatch, idle: bool) -> Option<BatchStep> {
     .Some(BatchStep { sql, internal: false })
 }
 
-fn SimpleBatch.accept(mut batch: SimpleBatch, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
+fn SimpleBatch.accept(mut batch: SimpleBatch, sql: str, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
     if result is .Command(tag) && (tag == "BEGIN" || tag == "COMMIT" || tag == "ROLLBACK") {
         batch.implicit = false
     }
-    append_result_frames(mut batch.frames, move result)?
+    append_result_frames(mut batch.frames, sql, move result)?
 }
 
 fn SimpleBatch.finish(mut batch: SimpleBatch, status: u8) -> () fails { ProtocolError } {
@@ -117,7 +117,7 @@ pub fn SimpleBatch.run(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentD
                 break
             },
         }
-        if !step.internal { batch.accept(move result)? }
+        if !step.internal { batch.accept(step.sql, move result)? }
     }
     batch.finish(session_tx_status(dbs))?
     .None

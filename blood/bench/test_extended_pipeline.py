@@ -8,36 +8,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_copy_transactions as harness
-from test_extended_recovery import ExtendedConn
-
-
-def read_events(conn, until_ready=False, count=None):
-    """Read wire frames into compact, exact event tuples."""
-    events = []
-    while True:
-        if count is not None and len(events) >= count:
-            break
-        tag, payload = conn._frame()
-        if tag == b"1":
-            events.append(("parse",))
-        elif tag == b"2":
-            events.append(("bind",))
-        elif tag == b"E":
-            events.append(("error", harness.parse_error(payload).get("C")))
-        elif tag == b"C":
-            events.append(("command", payload.rstrip(b"\x00").decode("utf-8", "replace")))
-        elif tag == b"T":
-            fields = harness.parse_row_description(payload)
-            events.append(("row_description", [(f[0], f[3]) for f in fields]))
-        elif tag == b"D":
-            events.append(("data", harness.parse_data_row(payload)))
-        elif tag == b"Z":
-            events.append(("ready", payload[:1].decode("ascii")))
-            if until_ready:
-                break
-        else:
-            events.append((tag.decode("ascii", "replace"), payload))
-    return events
+from test_extended_recovery import (
+    ExtendedConn,
+    ExtendedIntegrationTestCase,
+    read_events,
+)
 
 
 @unittest.skipUnless(
@@ -45,31 +20,7 @@ def read_events(conn, until_ready=False, count=None):
     or os.environ.get("BLOOD_DIFF_BLOOD_BIN"),
     "set BLOOD_DIFF_INITDB/PG_CTL and/or BLOOD_DIFF_BLOOD_BIN to run extended pipeline integration tests",
 )
-class ExtendedPipelineIntegrationTests(unittest.TestCase):
-    def run_for_each_server(self, setup_sql, check):
-        for name, server in harness.available_servers():
-            with self.subTest(server=name), server() as port:
-                conn = ExtendedConn(port)
-                try:
-                    for sql in setup_sql:
-                        res = conn.query(sql)
-                        self.assertEqual(res.errors, [], res.errors)
-                    check(conn, port)
-                finally:
-                    conn.close()
-
-    def assert_single_error(self, res, code, status):
-        self.assertEqual([e.get("C") for e in res.errors], [code], res.errors)
-        self.assertEqual(res.statuses, [status])
-        self.assertEqual(res.tags, [])
-
-    def assert_count(self, conn, table, count):
-        res = conn.query(f"SELECT count(*) FROM {table}")
-        self.assertEqual(res.errors, [], res.errors)
-        self.assertEqual(res.tags, ["SELECT 1"])
-        self.assertEqual(res.rows, [[str(count).encode()]])
-        self.assertEqual(res.statuses, ["I"])
-
+class ExtendedPipelineIntegrationTests(ExtendedIntegrationTestCase):
     def test_implicit_pipeline_rolls_back_first_insert_on_duplicate(self):
         def check(conn, port):
             conn.parse("", "INSERT INTO ext_pipe_dup (id) VALUES ($1)", [23])
@@ -97,7 +48,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_dup (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
     def test_implicit_pipeline_rolls_back_first_insert_on_bind_error(self):
         def check(conn, port):
@@ -128,7 +79,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_bind (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
     def test_implicit_pipeline_visibility_after_flush_then_sync(self):
         def check(conn, port):
@@ -155,7 +106,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_vis (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
     def test_explicit_transaction_stays_open_through_sync_and_failed_status(self):
         def check(conn, port):
@@ -210,7 +161,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_tx (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
     def test_simple_query_before_sync_ends_implicit_transaction(self):
         def check(conn, port):
@@ -241,7 +192,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_simple (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
     def test_disconnect_after_flush_rolls_back_implicit_transaction(self):
         def check(conn, port):
@@ -268,7 +219,7 @@ class ExtendedPipelineIntegrationTests(unittest.TestCase):
 
         self.run_for_each_server([
             "CREATE TABLE ext_pipe_disc (id integer PRIMARY KEY)",
-        ], check)
+        ], check, pass_port=True)
 
 
 if __name__ == "__main__":

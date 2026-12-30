@@ -542,32 +542,33 @@ fn group_column_info(expr: [Token], alias: str, keys: [u64], calls: [AggregateCa
     let name = "?column?"
     let oid: u32 = 0
     let typmod: i32 = -1
-    if expr[0].kind is .BoundColumn(slot) {
-        let cast_end: u64 = 1
-        while expr[cast_end].kind == .Symbol(58) && expr[cast_end + 1].kind == .Symbol(58) {
-            let (_, next) = group_type_cast(expr, cast_end)?
-            if next <= cast_end { break }
-            cast_end = next
+    // Only a cast of the entire projection carries its modifier to the
+    // result. An enclosing operation such as addition discards that scale.
+    let cast_end: u64 = 0
+    if expr.len() > 4 {
+        let (_, base_end) = group_type_base(expr, 0, keys, calls, source, params)?
+        let at = base_end
+        while at > 0 && at + 1 < expr.len() && expr[at].kind == .Symbol(58) && expr[at + 1].kind == .Symbol(58) {
+            let (_, next, modifier) = group_type_cast_details(expr, at)?
+            if next <= at { break }
+            if next == expr.len() - 1 {
+                typmod = modifier
+                cast_end = next
+            }
+            at = next
         }
-        if cast_end > 1 && expr[cast_end].kind == .End {
+    }
+    if expr[0].kind is .BoundColumn(slot) {
+        if cast_end > 0 {
             name = if slot < keys.len() { group_input_column(source, keys[slot]).name } else { calls[slot - keys.len()].name.clone() }
         }
         if slot < keys.len() {
             let column = group_input_column(source, keys[slot])
-            let (subscripts, end) = parse_array_subscripts(expr, 1, params)?
+            let (subscript_oid, end) = group_type_subscripts(expr, 1, column.type_oid)
             if expr[end].kind == .End {
                 name = column.name.clone()
-                oid = column.type_oid
-                typmod = column.typmod
-                if subscripts.len() > 0 {
-                    typmod = -1
-                    let slice = for subscript in subscripts {
-                        if subscript.is_slice { break true }
-                    } else { false }
-                    if !slice && element_oid_for_array(oid) is .Some(element) {
-                        oid = element
-                    }
-                }
+                oid = subscript_oid
+                if end == 1 { typmod = column.typmod }
             }
         } else if expr[1].kind == .End {
             let call = calls[slot - keys.len()]

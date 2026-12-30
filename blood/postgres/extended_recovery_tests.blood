@@ -110,7 +110,7 @@ test "extended recovery ignores pipelined INSERT after duplicate error until Syn
     }
 }
 
-test "extended Describe missing table fails transaction and failed COMMIT rolls back" {
+test "extended Parse missing table fails transaction and failed COMMIT rolls back" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
@@ -123,11 +123,11 @@ test "extended Describe missing table fails transaction and failed COMMIT rolls 
         let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", er_params())?
 
         let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("missing", "SELECT id FROM missing_table WHERE id = $1", [23u32].to_vec()))?
-        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        er_assert_error(parsed, "42P01")
         let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("missing_portal", "missing", [Option.Some([49u8].to_vec())].to_vec()))?
-        assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+        assert(bound.len() == 0)
         let described = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "missing"))?
-        er_assert_error(described, "42P01")
+        assert(described.len() == 0)
         assert(dbs.failed)
         assert(dbs.tx is .Some(_))
         assert(dbs.pending.len() == 0)
@@ -315,7 +315,7 @@ test "extended Describe does not execute mutating statements" {
     }
 }
 
-test "extended Describe uses the transaction snapshot for own rows" {
+test "extended Describe reports types without evaluating expressions against visible rows" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
@@ -348,7 +348,9 @@ test "extended Describe uses the transaction snapshot for own rows" {
         let bound_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("div_portal", "div", Vec.new<Option<Vec<u8>>>()))?
         assert(er_frame(bound_div, 0).tag == MSG_BIND_COMPLETE)
         let described_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "div"))?
-        er_assert_error(described_div, "22012")
+        assert(er_frame(described_div, 1).tag == MSG_ROW_DESCRIPTION && !dbs.failed)
+        let executed_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("div_portal"))?
+        er_assert_error(executed_div, "22012")
         assert(dbs.failed)
         er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
         let _ = pdb.execute_session(mut dbs, "ROLLBACK", er_params())?
@@ -369,11 +371,11 @@ test "in-memory extended handler converts errors to frames and ignores until Syn
     er_assert_sync(synced, TX_IDLE)
 
     let parsed = handle_extended(mut session, mut db, er_parse("s2", "SELECT id FROM missing_table", Vec.new<u32>()))?
-    assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+    er_assert_error(parsed, "42P01")
     let bound = handle_extended(mut session, mut db, er_bind("p2", "s2", Vec.new<Option<Vec<u8>>>()))?
-    assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+    assert(bound.len() == 0)
     let described = handle_extended(mut session, mut db, er_describe(83, "s2"))?
-    er_assert_error(described, "42P01")
+    assert(described.len() == 0)
     assert(session.skip_until_sync)
     er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
     let _ = postgres.sql.execute_statement(mut db, "BEGIN", er_params())?

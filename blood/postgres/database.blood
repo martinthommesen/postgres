@@ -4605,6 +4605,7 @@ fn clone_token(token: view Token) -> Token {
             .Int(number) => .Int(number),
             .Float(number) => .Float(number),
             .Param(index) => .Param(index),
+            .ParamType(oid) => .ParamType(oid),
             .BoundColumn(index) => .BoundColumn(index),
             .String(text) => .String(text.clone()),
             .Symbol(byte) => .Symbol(byte),

@@ -1,0 +1,45 @@
+namespace postgres.sql
+
+test "Describe binds parameters, aggregates and typed expressions without evaluation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE readings (id int, n numeric, labels text[])", [])?
+    let _ = execute_statement(mut db, "INSERT INTO readings VALUES (0, NULL, NULL)", [])?
+    let before = db.next_xid
+    let columns = describe_query(db, 0, "SELECT 1 / id, $1, labels[$2], round(n), n + NULL, $1 > 0 AS positive FROM readings", [20u32, 23])?
+    let expected = [23u32, 20, 25, 1700, 1700, 16]
+    assert(columns.len() == expected.len())
+    for i in 0..expected.len() { assert(columns[i].type_oid == expected[i]) }
+    assert(columns[1].name == "?column?" && columns[5].name == "positive")
+    let aggregate = describe_query(db, 0, "SELECT sum(id + $1), count(*), bool_or(id > 0), array_agg(id ORDER BY id) FROM readings", [20u32])?
+    assert(aggregate[0].type_oid == 1700 && aggregate[1].type_oid == 20)
+    assert(aggregate[2].type_oid == 16 && aggregate[3].type_oid == 1007)
+    let deletion = describe_query(db, 0, "DELETE FROM readings RETURNING id, 1 / id AS ratio", [])?
+    assert(deletion.len() == 2 && deletion[1].type_oid == 23 && deletion[1].name == "ratio")
+    assert(db.next_xid == before && db.tables[0].rows[0].xmax == 0)
+}
+
+test "Describe resolves derived tables, views, CTEs, joins and table functions without generating rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE events (id int, label text)", [])?
+    let _ = execute_statement(mut db, "CREATE VIEW reading_ids (k) AS SELECT id FROM events", [])?
+    let joined = describe_query(db, 0, "SELECT v.*, e.label FROM reading_ids v JOIN events e ON v.k = e.id", [])?
+    assert(joined.len() == 2 && joined[0].name == "k" && joined[0].type_oid == 23 && joined[1].type_oid == 25)
+    let derived = describe_query(db, 0, "WITH q(a, b) AS (SELECT $1, 4 / id FROM events) SELECT a, b FROM q", [1082u32])?
+    assert(derived.len() == 2 && derived[0].type_oid == 1082 && derived[1].type_oid == 23)
+    let recursive = describe_query(db, 0, "WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM q WHERE n < 10) SELECT sum(n) FROM q", [])?
+    assert(recursive[0].type_oid == 20)
+    let series = describe_query(db, 0, "SELECT * FROM generate_series(1, 2147483647) WITH ORDINALITY AS s(i, j)", [])?
+    assert(series.len() == 2 && series[0].type_oid == 23 && series[1].type_oid == 20)
+    let set_columns = describe_query(db, 0, "SELECT 1 AS x UNION ALL SELECT $1", [20u32])?
+    assert(set_columns[0].type_oid == 20 && set_columns[0].name == "x")
+}
+
+test "Describe uses the caller's uncommitted schema" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "BEGIN", [])?
+    let _ = execute_statement(mut db, "CREATE TABLE private_table (id bigint, n numeric(9,2))", [])?
+    let columns = describe_query(db, db.current_xid, "INSERT INTO private_table VALUES (1, 2) RETURNING *", [])?
+    assert(columns.len() == 2 && columns[0].type_oid == 20 && columns[1].type_modifier == encode_numeric_typmod(9, 2))
+    assert((try describe_query(db, 0, "SELECT * FROM private_table", [])) is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", [])?
+}

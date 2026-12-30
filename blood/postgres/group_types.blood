@@ -248,6 +248,16 @@ fn group_type_skip_case_boundary(tokens: [Token], start: u64) -> u64 {
 
 fn group_type_function_oid(name: str, args: [u32]) -> u32 {
     let first: u32 = if args.len() > 0 { args[0] } else { 0 }
+    if name == "unnest" {
+        return match element_oid_for_array(first) { .Some(oid) => oid, .None => 0 }
+    }
+    if name == "generate_series" {
+        if first == 1082 || first == 1114 { return 1114 }
+        if args.len() > 1 { return group_type_common(first, args[1]) }
+        return first
+    }
+    if name == "jsonb_object_keys" || name == "jsonb_array_elements_text" { return 25 }
+    if name == "jsonb_array_elements" { return 3802 }
     if name == "length" || name == "char_length" || name == "octet_length" || name == "strpos" || name == "ascii" || name == "array_length" || name == "array_lower" || name == "array_upper" || name == "array_ndims" || name == "cardinality" || name == "array_position" || name == "jsonb_array_length" {
         return 23
     }
@@ -516,14 +526,19 @@ fn group_type_array_brackets(tokens: [Token], at: u64, keys: [u64], calls: [Aggr
 }
 
 fn group_type_cast(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
+    let (oid, next, _) = group_type_cast_details(tokens, at)?
+    (oid, next)
+}
+
+fn group_type_cast_details(tokens: [Token], at: u64) -> (u32, u64, i32) fails { SqlError } {
     let type_token = at + 2
     if type_token >= tokens.len() {
-        return (0, at)
+        return (0, at, -1)
     }
     let raw_name = match tokens[type_token].kind {
         .Ident(name) => name.clone(),
         .QuotedIdent(name) => name.clone(),
-        _ => return (0, at),
+        _ => return (0, at, -1),
     }
     let type_name = raw_name
     let cursor = type_token + 1
@@ -532,8 +547,10 @@ fn group_type_cast(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
         cursor += 1
     }
     let oid = type_oid_for(type_name, tokens[type_token].start)?
+    let modifier: i32 = -1
     if (type_name == "numeric" || type_name == "decimal") && cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
         let parsed_typmod = parse_numeric_typmod(tokens, cursor)?
+        modifier = parsed_typmod.0
         cursor = parsed_typmod.1
     }
     let result_oid = oid
@@ -547,7 +564,7 @@ fn group_type_cast(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
             cursor += 2
         }
     }
-    (result_oid, cursor)
+    (result_oid, cursor, modifier)
 }
 
 fn group_type_subscripts(tokens: [Token], at: u64, base_oid: u32) -> (u32, u64) {
@@ -618,6 +635,7 @@ fn group_type_base(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall]
         },
         .Float(_) => (701, at + 1),
         .String(_) => (25, at + 1),
+        .ParamType(oid) => (oid, at + 1),
         .Param(index) => {
             let oid: u32 = 0
             if index > 0 && index.to_u64() <= params.len() {
