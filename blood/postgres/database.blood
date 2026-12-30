@@ -163,8 +163,133 @@ pub fn abort_transaction(mut db: Database, tx: Transaction) -> () fails { SqlErr
     db.tx_status[tx.xid] = TX_ABORTED
 }
 
+fn find_cte_definition(ctes: [(str, Vec<Token>)], name: str) -> Option<u64> {
+    for i in 0..ctes.len() {
+        if ctes[i].0 == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn cte_followed_by_alias(tokens: [Token], at: u64) -> bool {
+    if at >= tokens.len() {
+        return false
+    }
+    match tokens[at].kind {
+        .Ident(name) => {
+            if name == "as" {
+                return true
+            }
+            name != "where" && name != "join" && name != "inner" && name != "left" && name != "right" && name != "full" && name != "cross" && name != "on" && name != "order" && name != "limit" && name != "offset" && name != "group" && name != "having" && name != "union" && name != "set" && name != "returning" && name != "values"
+        },
+        _ => false,
+    }
+}
+
+fn substitute_cte_references(tokens: [Token], ctes: [(str, Vec<Token>)]) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let depth: u64 = 0
+    let in_from = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            out.push(clone_token(token))
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            out.push(clone_token(token))
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if depth == 0 {
+                if lowered == "from" {
+                    in_from = true
+                } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" {
+                    in_from = false
+                }
+            }
+            let prev_is_table_position = if i == 0 {
+                false
+            } else {
+                match tokens[i - 1].kind {
+                    .Ident(previous) => previous == "from" || previous == "join",
+                    .Symbol(44) => depth == 0 && in_from,
+                    _ => false,
+                }
+            }
+            if prev_is_table_position {
+                let found = find_cte_definition(ctes, lowered)
+                if found is .Some(index) {
+                    let definition = ctes[index].1
+                    out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                    for j in 0..definition.len() {
+                        if definition[j].kind != .End {
+                            out.push(clone_token(definition[j]))
+                        }
+                    }
+                    out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                    if !cte_followed_by_alias(tokens, i + 1) {
+                        out.push(Token { kind: .Ident("as"), start: token.end, end: token.end })
+                        out.push(Token { kind: .Ident(lowered), start: token.end, end: token.end })
+                    }
+                    continue
+                }
+            }
+        }
+        out.push(clone_token(token))
+    }
+    out
+}
+
+fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } {
+    if tokens.len() == 0 || tokens[0].kind != .Ident("with") {
+        return .None
+    }
+    let cursor: u64 = 1
+    let ctes = Vec.new<(str, Vec<Token>)>()
+    loop {
+        let (name, after_name) = read_name(tokens, cursor)?
+        cursor = after_name
+        if tokens[cursor].kind == .Symbol(40) {
+            fail .Unsupported { feature: "WITH column list", position: tokens[cursor].start }
+        }
+        if tokens[cursor].kind != .Ident("as") {
+            fail .Syntax { message: "expected AS in WITH clause", position: tokens[cursor].start }
+        }
+        cursor += 1
+        if tokens[cursor].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after AS", position: tokens[cursor].start }
+        }
+        let close_index = find_matching_paren(tokens, cursor)?
+        let inner = copy_subquery_tokens(tokens, cursor, close_index)
+        let expanded_inner = substitute_cte_references(inner, ctes)
+        ctes.push((std.text.ascii_lower_str(name), expanded_inner))
+        cursor = close_index + 1
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    let main_tokens = Vec.with_capacity<Token>(tokens.len() - cursor)
+    for i in cursor..tokens.len() {
+        main_tokens.push(clone_token(tokens[i]))
+    }
+    .Some(substitute_cte_references(main_tokens, ctes))
+}
+
 pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let tokens = lex(sql)?
+    let tokens = match expand_with_tokens(tokens)? {
+        .Some(value) => value,
+        .None => tokens,
+    }
     let keyword = match tokens[0].kind {
         .Ident(name) => name.clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
@@ -181,6 +306,10 @@ pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, param
 
 pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let tokens = lex(sql)?
+    let tokens = match expand_with_tokens(tokens)? {
+        .Some(value) => value,
+        .None => tokens,
+    }
     if tokens.len() == 0 || tokens[0].kind == .End {
         fail .Runtime { code: "42601", message: "empty statement" }
     }

@@ -2852,6 +2852,28 @@ test "COUNT and SUM DISTINCT aggregates" {
     assert(value_text(distinct_groups.rows[0][0]) == .Some("3"))
 }
 
+test "WITH common table expressions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE wc (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO wc VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let filtered = require_rows(execute_statement(mut db, "WITH filtered AS (SELECT id, v FROM wc WHERE v > 10) SELECT id, v FROM filtered ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 2)
+    assert(value_text(filtered.rows[0][0]) == .Some("2"))
+    assert(value_text(filtered.rows[1][1]) == .Some("30"))
+    let chained = require_rows(execute_statement(mut db, "WITH a AS (SELECT id, v FROM wc WHERE v >= 20), b AS (SELECT id, v FROM a WHERE v = 20) SELECT id, v FROM b ORDER BY id", empty_params())?)
+    assert(chained.rows.len() == 1)
+    assert(value_text(chained.rows[0][0]) == .Some("2"))
+    assert(value_text(chained.rows[0][1]) == .Some("20"))
+    let aliased = require_rows(execute_statement(mut db, "WITH x AS (SELECT id FROM wc WHERE id = 1) SELECT id FROM x AS y ORDER BY id", empty_params())?)
+    assert(aliased.rows.len() == 1)
+    let aggregated = require_rows(execute_statement(mut db, "WITH filtered AS (SELECT id, v FROM wc WHERE v > 10) SELECT count(*), sum(v) FROM filtered", empty_params())?)
+    assert(value_text(aggregated.rows[0][0]) == .Some("2"))
+    assert(value_text(aggregated.rows[0][1]) == .Some("50"))
+    let joined = require_rows(execute_statement(mut db, "WITH f AS (SELECT id, v FROM wc WHERE v >= 20) SELECT wc.id, f.v FROM wc JOIN f ON wc.id = f.id ORDER BY wc.id", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[0][0]) == .Some("2"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
