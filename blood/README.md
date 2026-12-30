@@ -183,8 +183,9 @@ python3 bench/compare.py --blood-bin /tmp/postgresd \
 ```
 
 The harness measures simple selects, table-scan aggregates, indexed lookups,
-and filtered aggregates with `LIKE`/`BETWEEN`; it is a microbenchmark, not yet
-a full PostgreSQL benchmark suite.
+filtered aggregates with `LIKE`/`BETWEEN`, join selects with `ORDER BY`/`LIMIT`,
+ordered top-N queries, expression/CASE filters, and transactional write batches.
+It is still far from a complete PostgreSQL benchmark suite.
 
 ## Differential regression corpora
 

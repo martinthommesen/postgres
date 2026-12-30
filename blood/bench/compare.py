@@ -78,6 +78,11 @@ def main():
     parser.add_argument("--scan-queries", type=int, default=300)
     parser.add_argument("--lookup-queries", type=int, default=2000)
     parser.add_argument("--filter-queries", type=int, default=200)
+    parser.add_argument("--join-queries", type=int, default=300)
+    parser.add_argument("--order-queries", type=int, default=300)
+    parser.add_argument("--expr-queries", type=int, default=200)
+    parser.add_argument("--write-batches", type=int, default=20)
+    parser.add_argument("--updates-per-batch", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.repeats < 1:
@@ -101,6 +106,9 @@ def main():
         values = ", ".join(f"({i}, {i * 2})" for i in range(1, args.lookup_rows + 1))
         lines.append(f"INSERT INTO lookup VALUES {values};")
         lines.append("CREATE INDEX idx_lookup_v ON lookup (v);")
+        lines.append("CREATE TABLE write_bench (id integer PRIMARY KEY, v integer);")
+        write_values = ", ".join(f"({i}, {i})" for i in range(1, 101))
+        lines.append(f"INSERT INTO write_bench VALUES {write_values};")
         setup.write_text("\n".join(lines) + "\n")
 
         workloads = {}
@@ -122,6 +130,34 @@ def main():
             "WHERE label LIKE 'row-1%' AND v BETWEEN 0 AND 1500;\n" * args.filter_queries
         )
         workloads["filtered_aggregate"] = filtered
+        join_query = (
+            "SELECT bench.id, lookup.v FROM bench JOIN lookup "
+            "ON bench.id = lookup.id WHERE lookup.v > 100 "
+            "ORDER BY bench.id LIMIT 50;\n"
+        )
+        join_file = tmp / "join.sql"
+        join_file.write_text(join_query * args.join_queries)
+        workloads["join_select"] = join_file
+        order_file = tmp / "order.sql"
+        order_file.write_text("SELECT id, v FROM bench ORDER BY v DESC, id LIMIT 20;\n" * args.order_queries)
+        workloads["order_limit"] = order_file
+        expression_file = tmp / "expression.sql"
+        expression_file.write_text(
+            "SELECT id, v * 2 + 1 AS doubled, "
+            "CASE WHEN v > 500 THEN 'hi' ELSE 'lo' END AS band "
+            "FROM bench WHERE id % 7 = 0 ORDER BY id;\n" * args.expr_queries
+        )
+        workloads["expression_filter"] = expression_file
+        write_lines = []
+        for batch in range(args.write_batches):
+            write_lines.append("BEGIN;")
+            for step in range(args.updates_per_batch):
+                target = ((batch * args.updates_per_batch + step) % 100) + 1
+                write_lines.append(f"UPDATE write_bench SET v = v + 1 WHERE id = {target};")
+            write_lines.append("COMMIT;")
+        write_file = tmp / "write.sql"
+        write_file.write_text("\n".join(write_lines) + "\n")
+        workloads["write_batch"] = write_file
 
         pg_port = free_port()
         blood_port = free_port()
