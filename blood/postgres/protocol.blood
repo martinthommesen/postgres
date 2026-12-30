@@ -19,6 +19,7 @@ pub enum ProtocolError {
     InvalidStartup
     MissingTerminator
     InvalidUtf8
+    InvalidMessage
 }
 
 pub struct Frame {
