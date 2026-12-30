@@ -113,6 +113,29 @@ test "update and delete modify matching rows and report counts" {
     assert(bad_type is .Err(.Runtime { code: "42804", .. }))
 }
 
+test "select supports comparisons, AND, ORDER BY, LIMIT, and OFFSET" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'c', true), (2, 'a', false), (3, 'b', true), (4, 'd', false)", empty_params())?
+    let result = require_rows(move execute_statement(mut db, "SELECT id, label FROM t WHERE id >= 2 AND active = false ORDER BY id DESC LIMIT 1 OFFSET 1", empty_params())?)
+    assert(result.rows.len() == 1)
+    assert(value_text(result.rows[0][0]) == .Some("2"))
+    assert(value_text(result.rows[0][1]) == .Some("a"))
+
+    let ordered = require_rows(move execute_statement(mut db, "SELECT label FROM t ORDER BY label ASC", empty_params())?)
+    assert(ordered.rows.len() == 4)
+    assert(value_text(ordered.rows[0][0]) == .Some("a"))
+    assert(value_text(ordered.rows[3][0]) == .Some("d"))
+
+    let limited = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id <> 2 AND id != 3 LIMIT 2", empty_params())?)
+    assert(limited.rows.len() == 2)
+    assert(value_text(limited.rows[0][0]) == .Some("1"))
+    assert(value_text(limited.rows[1][0]) == .Some("4"))
+
+    let negative = try execute_statement(mut db, "SELECT id FROM t LIMIT -1", empty_params())
+    assert(negative is .Err(.Runtime { code: "2201W", .. }))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

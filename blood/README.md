@@ -11,8 +11,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
 - `postgres.sql`: SQL lexer with byte positions and nested comments, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
-  `CREATE TABLE`, `DROP TABLE`, `INSERT`, `SELECT ... FROM ... [WHERE col = expr]`,
-  `BEGIN`, `COMMIT`, and `ROLLBACK`.
+  `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
+  `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
+  comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
   with text and basic binary parameters.
