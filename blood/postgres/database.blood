@@ -5094,7 +5094,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 .Ident(name) => {
                     if name == "unnest" {
                         false
-                    } else if name == "date_part" || name == "date_trunc" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "to_jsonb" || name == "regexp_like" || name == "jsonb_path_exists" || name == "jsonb_path_match" {
+                    } else if name == "date_part" || name == "date_trunc" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "to_jsonb" || name == "regexp_like" || name == "jsonb_path_exists" || name == "jsonb_path_match" || name == "jsonb_path_query_first" || name == "jsonb_path_query_array" {
                         true
                     } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                         true

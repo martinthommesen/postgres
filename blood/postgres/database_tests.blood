@@ -2576,6 +2576,26 @@ test "jsonb_path_exists and jsonb_path_match functions" {
     assert(value_text(constants[1].value) == .Some("t"))
 }
 
+test "jsonb_path_query_first and jsonb_path_query_array" {
+    let constants = eval_select("SELECT jsonb_path_query_first('{\"a\": {\"b\": 2}}', '$.a.b'), jsonb_path_query_array('{\"a\": [1,2,3]}', '$.a[*]'), jsonb_path_query_first('{\"a\": 1}', '$.missing'), jsonb_path_query_array('{\"a\": 1}', '$.missing')")?
+    assert(value_text(constants[0].value) == .Some("2"))
+    assert(value_text(constants[1].value) == .Some("[1, 2, 3]"))
+    assert(value_text(constants[2].value) is .None)
+    assert(value_text(constants[3].value) == .Some("[]"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE jq (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jq VALUES (1,'{\"a\": 1, \"items\": [{\"price\": 5}, {\"price\": 15}]}'),(2,'{\"a\": 2, \"items\": []}'),(3,NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, jsonb_path_query_first(doc, '$.a'), jsonb_path_query_array(doc, '$.items[*].price') FROM jq ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("1"))
+    assert(value_text(rows.rows[0][2]) == .Some("[5, 15]"))
+    assert(value_text(rows.rows[1][1]) == .Some("2"))
+    assert(value_text(rows.rows[1][2]) == .Some("[]"))
+    assert(value_text(rows.rows[2][1]) is .None)
+    assert(value_text(rows.rows[2][2]) is .None)
+    let filtered = require_rows(execute_statement(mut db, "SELECT jsonb_path_query_array(doc, '$.items[*] ? (@.price > 10).price') FROM jq WHERE id = 1", empty_params())?)
+    assert(value_text(filtered.rows[0][0]) == .Some("[15]"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
