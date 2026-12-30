@@ -1,0 +1,143 @@
+namespace postgres.sql
+
+fn boolean_input_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn boolean_input_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn boolean_input_wrapped(byte: u8, text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(byte)
+    bytes.push_str(text)
+    bytes.push_byte(byte)
+    bytes.to_str() catch {
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "boolean text input matches PostgreSQL whitespace case prefixes and 1 0" {
+    assert(parse_boolean_text("true") is .Some(true))
+    assert(parse_boolean_text("TRUE") is .Some(true))
+    assert(parse_boolean_text("TrUe") is .Some(true))
+    assert(parse_boolean_text("t") is .Some(true))
+    assert(parse_boolean_text("T") is .Some(true))
+    assert(parse_boolean_text("tr") is .Some(true))
+    assert(parse_boolean_text("tru") is .Some(true))
+    assert(parse_boolean_text("false") is .Some(false))
+    assert(parse_boolean_text("FALSE") is .Some(false))
+    assert(parse_boolean_text("f") is .Some(false))
+    assert(parse_boolean_text("fa") is .Some(false))
+    assert(parse_boolean_text("fal") is .Some(false))
+    assert(parse_boolean_text("fals") is .Some(false))
+    assert(parse_boolean_text("yes") is .Some(true))
+    assert(parse_boolean_text("YES") is .Some(true))
+    assert(parse_boolean_text("y") is .Some(true))
+    assert(parse_boolean_text("ye") is .Some(true))
+    assert(parse_boolean_text("no") is .Some(false))
+    assert(parse_boolean_text("N") is .Some(false))
+    assert(parse_boolean_text("on") is .Some(true))
+    assert(parse_boolean_text("ON") is .Some(true))
+    assert(parse_boolean_text("off") is .Some(false))
+    assert(parse_boolean_text("OF") is .Some(false))
+    assert(parse_boolean_text("oFf") is .Some(false))
+    assert(parse_boolean_text("1") is .Some(true))
+    assert(parse_boolean_text("0") is .Some(false))
+    assert(parse_boolean_text(" true ") is .Some(true))
+    assert(parse_boolean_text("\ttrue\t") is .Some(true))
+    assert(parse_boolean_text("\nfalse\n") is .Some(false))
+    assert(parse_boolean_text("\rYES\r") is .Some(true))
+    assert(parse_boolean_text(boolean_input_wrapped(11, "NO")) is .Some(false))
+    assert(parse_boolean_text(boolean_input_wrapped(12, "ON")) is .Some(true))
+    assert(parse_boolean_text(boolean_input_wrapped(32, "off")) is .Some(false))
+    assert(parse_boolean_text(" \r\n\toff \t\n\r ") is .Some(false))
+    assert(parse_boolean_text(" 1 ") is .Some(true))
+    assert(parse_boolean_text(" 0 ") is .Some(false))
+}
+
+test "boolean text input rejects ambiguous and malformed values" {
+    let invalid = ["", " ", "o", " o ", "onx", "offx", "truex", "falsex", "yesx", "nox", "01", "10", "2", "null", "tr ue", "true true", "tru e", "of f"]
+    for i in 0..invalid.len() {
+        assert(parse_boolean_text(invalid[i]) is .None)
+    }
+}
+
+test "boolean casts and text parameters use PostgreSQL input syntax" {
+    let values = eval_select("SELECT 'true'::boolean, 'TRUE'::boolean, 't'::boolean, 'tr'::boolean, 'tru'::boolean, 'false'::boolean, 'fa'::boolean, 'fals'::boolean, 'yes'::boolean, 'ye'::boolean, 'y'::boolean, 'no'::boolean, 'n'::boolean, 'on'::boolean, 'off'::boolean, 'of'::boolean, '1'::boolean, '0'::boolean, '  TrUe  '::boolean, '\tno\n'::boolean, '\rYES\r'::boolean")?
+    assert(values[0].value is .Bool(true))
+    assert(values[1].value is .Bool(true))
+    assert(values[2].value is .Bool(true))
+    assert(values[3].value is .Bool(true))
+    assert(values[4].value is .Bool(true))
+    assert(values[5].value is .Bool(false))
+    assert(values[6].value is .Bool(false))
+    assert(values[7].value is .Bool(false))
+    assert(values[8].value is .Bool(true))
+    assert(values[9].value is .Bool(true))
+    assert(values[10].value is .Bool(true))
+    assert(values[11].value is .Bool(false))
+    assert(values[12].value is .Bool(false))
+    assert(values[13].value is .Bool(true))
+    assert(values[14].value is .Bool(false))
+    assert(values[15].value is .Bool(false))
+    assert(values[16].value is .Bool(true))
+    assert(values[17].value is .Bool(false))
+    assert(values[18].value is .Bool(true))
+    assert(values[19].value is .Bool(false))
+    assert(values[20].value is .Bool(true))
+    let invalid_cast = try eval_select("SELECT 'truex'::boolean")
+    assert(invalid_cast is .Err(.Runtime { code: "22P02", .. }))
+    let invalid_o = try eval_select("SELECT ' o '::boolean")
+    assert(invalid_o is .Err(.Runtime { code: "22P02", .. }))
+    let params: [Option<Value>] = [Option.Some(Value.Text(" YeS "))]
+    let parameterized = eval_select_with_params("SELECT $1::boolean", params)?
+    assert(parameterized[0].value is .Bool(true))
+}
+
+test "boolean INSERT text uses PostgreSQL input syntax" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE bool_in (id int, flag boolean)", boolean_input_params())?
+    let _ = execute_statement(mut db, "INSERT INTO bool_in VALUES (1, 'true'), (2, ' YES '), (3, 'of'), (4, '1'), (5, ' 0 '), (6, 'Fals'), (7, 'On'), (8, 'N'), (9, NULL)", boolean_input_params())?
+    let rows = boolean_input_rows(move execute_statement(mut db, "SELECT id, flag FROM bool_in ORDER BY id", boolean_input_params())?)
+    assert(rows.rows.len() == 9)
+    assert(rows.rows[0][1] is .Bool(true))
+    assert(rows.rows[1][1] is .Bool(true))
+    assert(rows.rows[2][1] is .Bool(false))
+    assert(rows.rows[3][1] is .Bool(true))
+    assert(rows.rows[4][1] is .Bool(false))
+    assert(rows.rows[5][1] is .Bool(false))
+    assert(rows.rows[6][1] is .Bool(true))
+    assert(rows.rows[7][1] is .Bool(false))
+    assert(rows.rows[8][1] is .Null)
+    let bad_insert = try execute_statement(mut db, "INSERT INTO bool_in VALUES (10, 'o')", boolean_input_params())
+    match bad_insert {
+        .Err(.Runtime { code, message }) => {
+            assert(code == "22P02")
+            assert(message == "invalid input syntax for type boolean: \"o\"")
+        },
+        _ => assert(false),
+    }
+}
+
+test "boolean COPY and array conversion use PostgreSQL input syntax" {
+    assert(copy_convert_value(.Some("  TrUe "), 16)? is .Bool(true))
+    assert(copy_convert_value(.Some("of"), 16)? is .Bool(false))
+    assert(copy_convert_value(.Some("1"), 16)? is .Bool(true))
+    assert(copy_convert_value(.Some(" 0 "), 16)? is .Bool(false))
+    assert(copy_convert_value(.None, 16)? is .Null)
+    let invalid_copy = try copy_convert_value(.Some("o"), 16)
+    assert(invalid_copy is .Err(.Runtime { code: "22P02", .. }))
+    let array = eval_select("SELECT '{yes,no,of,on,1,0,TRUE,FALSE}'::boolean[]")?
+    assert(value_text(array[0].value) == .Some("{t,f,f,t,t,f,t,f}"))
+}

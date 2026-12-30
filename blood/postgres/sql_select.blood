@@ -7811,6 +7811,68 @@ fn date_days_in_month(year: i64, month: i64) -> i64 {
     }
 }
 
+fn boolean_input_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 11 || byte == 12 || byte == 13
+}
+
+fn boolean_text_prefix(text: str, start: u64, length: u64, word: str) -> bool {
+    if length > word.len() {
+        return false
+    }
+    for i in 0..length {
+        let byte = text.byte(start + i)
+        let lowered = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        if lowered != word.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_boolean_text(text: str) -> Option<bool> {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && boolean_input_space(text.byte(start)) {
+        start += 1
+    }
+    let mut_stop = end
+    while mut_stop > start && boolean_input_space(text.byte(mut_stop - 1)) {
+        mut_stop -= 1
+    }
+    let length = mut_stop - start
+    if length == 0 {
+        return .None
+    }
+    if length == 1 {
+        let first = text.byte(start)
+        if first == 49 {
+            return .Some(true)
+        }
+        if first == 48 {
+            return .Some(false)
+        }
+    }
+    if boolean_text_prefix(text, start, length, "true") {
+        return .Some(true)
+    }
+    if boolean_text_prefix(text, start, length, "false") {
+        return .Some(false)
+    }
+    if boolean_text_prefix(text, start, length, "yes") {
+        return .Some(true)
+    }
+    if boolean_text_prefix(text, start, length, "no") {
+        return .Some(false)
+    }
+    if length >= 2 && boolean_text_prefix(text, start, length, "on") {
+        return .Some(true)
+    }
+    if length >= 2 && boolean_text_prefix(text, start, length, "off") {
+        return .Some(false)
+    }
+    .None
+}
+
 pub fn parse_date_text(text: str) -> Option<i64> {
     if text.len() != 10 || text.byte(4) != 45 || text.byte(7) != 45 {
         return .None

@@ -7503,26 +7503,37 @@ pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -
     if spec.format == 1 {
         return copy_parse_csv_rows(data, expected_columns, spec.header, spec.delimiter, spec.quote, spec.escape, spec.null_text)?
     }
+    copy_parse_text_rows(data, expected_columns, spec.delimiter, spec.null_text)?
+}
+
+fn copy_parse_text_rows(data: [u8], expected_columns: u64, delimiter: u8, null_text: str) -> Vec<Vec<Option<str>>> fails { SqlError } {
     let rows = Vec.new<Vec<Option<str>>>()
     let at: u64 = 0
+    let eol: u8 = 0
     while at < data.len() {
-        let line_end = std.bytes.find_byte(data, at, data.len(), 10)
-        let line = data[at..line_end]
-        if line_end == data.len() {
-            at = data.len()
-        } else {
-            at = line_end + 1
+        if at + 1 < data.len() && data[at] == 92 && data[at + 1] == 46 && (at + 2 == data.len() || data[at + 2] == 10 || data[at + 2] == 13) {
+            break
         }
         let fields = Vec.new<Option<str>>()
-        let field_start: u64 = 0
         loop {
-            let tab = std.bytes.find_byte(line, field_start, line.len(), spec.delimiter)
-            let field = line[field_start..tab]
-            fields.push(copy_unescape_field(field, spec.null_text)?)
-            if tab == line.len() {
-                break
+            let start = at
+            while at < data.len() && data[at] != delimiter && data[at] != 10 && data[at] != 13 {
+                if data[at] == 92 && at + 1 < data.len() { at += 1 }
+                at += 1
             }
-            field_start = tab + 1
+            fields.push(copy_unescape_field(data[start..at], null_text)?)
+            if at == data.len() { break }
+            let separator = data[at]
+            at += 1
+            if separator == delimiter { continue }
+            let crlf = separator == 13 && at < data.len() && data[at] == 10
+            let style: u8 = if crlf { 2 } else { separator }
+            if eol != 0 && eol != style {
+                fail .Runtime { code: "22P04", message: "inconsistent line endings in COPY data" }
+            }
+            eol = style
+            if crlf { at += 1 }
+            break
         }
         if fields.len() != expected_columns {
             fail .Runtime { code: "22P04", message: "wrong number of fields in COPY data" }
@@ -7530,6 +7541,20 @@ pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -
         rows.push(fields)
     }
     rows
+}
+
+fn copy_is_hex_digit(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 70) || (byte >= 97 && byte <= 102)
+}
+
+fn copy_hex_value(byte: u8) -> u32 {
+    if byte >= 48 && byte <= 57 {
+        return (byte - 48).to_u32()
+    }
+    if byte >= 65 && byte <= 70 {
+        return (byte - 55).to_u32()
+    }
+    (byte - 87).to_u32()
 }
 
 fn copy_unescape_field(field: [u8], null_text: str) -> Option<str> fails { SqlError } {
@@ -7540,34 +7565,73 @@ fn copy_unescape_field(field: [u8], null_text: str) -> Option<str> fails { SqlEr
     let i: u64 = 0
     while i < field.len() {
         let byte = field[i]
-        if byte == 92 && i + 1 < field.len() {
-            let next = field[i + 1]
-            if next == 116 {
-                out.push_byte(9)
-            } else if next == 110 {
-                out.push_byte(10)
-            } else if next == 114 {
-                out.push_byte(13)
-            } else if next == 92 {
-                out.push_byte(92)
-            } else if next == 98 {
-                out.push_byte(8)
-            } else if next == 102 {
-                out.push_byte(12)
-            } else if next == 118 {
-                out.push_byte(11)
+        if byte == 92 {
+            if i + 1 >= field.len() {
+                // PostgreSQL drops a trailing backslash at end of line.
+                i += 1
             } else {
-                out.push_byte(next)
+                let next = field[i + 1]
+                if next >= 48 && next <= 55 {
+                    let value: u32 = (next - 48).to_u32()
+                    let digits: u64 = 1
+                    i += 2
+                    while digits < 3 && i < field.len() {
+                        let digit = field[i]
+                        if digit >= 48 && digit <= 55 {
+                            value = value * 8 + (digit - 48).to_u32()
+                            i += 1
+                            digits += 1
+                        } else {
+                            break
+                        }
+                    }
+                    out.push_byte((value % 256).to_u8())
+                } else if next == 120 {
+                    if i + 2 < field.len() && copy_is_hex_digit(field[i + 2]) {
+                        let value: u32 = copy_hex_value(field[i + 2])
+                        i += 3
+                        if i < field.len() && copy_is_hex_digit(field[i]) {
+                            value = value * 16 + copy_hex_value(field[i])
+                            i += 1
+                        }
+                        out.push_byte((value % 256).to_u8())
+                    } else {
+                        out.push_byte(120)
+                        i += 2
+                    }
+                } else {
+                    if next == 98 {
+                        out.push_byte(8)
+                    } else if next == 102 {
+                        out.push_byte(12)
+                    } else if next == 110 {
+                        out.push_byte(10)
+                    } else if next == 114 {
+                        out.push_byte(13)
+                    } else if next == 116 {
+                        out.push_byte(9)
+                    } else if next == 118 {
+                        out.push_byte(11)
+                    } else {
+                        out.push_byte(next)
+                    }
+                    i += 2
+                }
             }
-            i += 2
         } else {
             out.push_byte(byte)
             i += 1
         }
     }
-    match postgres.protocol.own_utf8(out.view_of()) {
+    let bytes = out.view_of()
+    for k in 0..bytes.len() {
+        if bytes[k] == 0 {
+            fail .Runtime { code: "22021", message: "invalid byte sequence in COPY data" }
+        }
+    }
+    match postgres.protocol.own_utf8(bytes) {
         .Some(text) => .Some(text),
-        .None => fail .Runtime { code: "22P04", message: "invalid byte sequence in COPY data" },
+        .None => fail .Runtime { code: "22021", message: "invalid byte sequence in COPY data" },
     }
 }
 
@@ -7596,13 +7660,14 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
         return .Float(number)
     }
     if type_oid == 16 {
-        if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
-            return .Bool(true)
+        let flag = match parse_boolean_text(text) {
+            .Some(value) => value,
+            .None => {
+                let message = "invalid input syntax for type boolean: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
         }
-        if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
-            return .Bool(false)
-        }
-        fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+        return .Bool(flag)
     }
     if type_oid == 1082 {
         let days = match parse_date_text(text) {
@@ -11907,12 +11972,12 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                 }
                 .Float(number)
             } else if type_oid == 16 {
-                if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
-                    .Bool(true)
-                } else if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
-                    .Bool(false)
-                } else {
-                    fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+                match parse_boolean_text(text) {
+                    .Some(flag) => .Bool(flag),
+                    .None => {
+                        let message = "invalid input syntax for type boolean: \"${text}\""
+                        fail .Runtime { code: "22P02", message }
+                    },
                 }
             } else if type_oid == 25 || type_oid == 4072 {
                 .Text(text)

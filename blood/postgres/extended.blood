@@ -604,13 +604,14 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
         return .Some(.Int(number))
     }
     if oid == 16 {
-        if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
-            return .Some(.Bool(true))
+        let flag = match postgres.sql.parse_boolean_text(text) {
+            .Some(parsed) => parsed,
+            .None => {
+                let message = "invalid input syntax for type boolean: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
         }
-        if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
-            return .Some(.Bool(false))
-        }
-        fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+        return .Some(.Bool(flag))
     }
     if oid == 1082 {
         let days = match postgres.sql.parse_date_text(text) {
