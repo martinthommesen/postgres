@@ -481,32 +481,25 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 transport_send(mut transport, error)?
                 continue
             }
-            let copy_spec: Option<postgres.sql.CopySpec> = if dbs.failed {
-                .None
-            } else {
-                postgres.sql.parse_copy(sql) catch {
-                    error => {
-                        let frames = shared.with_mutex { mut db =>
-                            postgres.protocol.copy_failure(mut db, mut dbs, error)?
-                        }
-                        send_frames(mut transport, frames)?
-                        continue
-                    },
-                }
-            }
-            if copy_spec is .Some(spec) {
-                if spec.direction == 0 {
+            let batch = postgres.protocol.SimpleBatch.new(sql) catch {
+                error => {
                     let frames = shared.with_mutex { mut db =>
-                        postgres.protocol.copy_out_responses(mut db, mut dbs, spec)?
+                        postgres.protocol.copy_failure(mut db, mut dbs, error)?
                     }
                     send_frames(mut transport, frames)?
                     continue
+                },
+            }
+            loop {
+                let copy_spec = shared.with_mutex { mut db =>
+                    batch.run(mut db, mut dbs, Vec.new<Option<postgres.sql.Value>>())?
                 }
-                let (ready, start) = shared.with_mutex { mut db =>
-                    postgres.protocol.copy_in_start_frames(mut db, mut dbs, spec)?
+                send_frames(mut transport, batch.frames)?
+                let spec = match move copy_spec {
+                    .Some(value) => value,
+                    .None => break,
                 }
-                send_frames(mut transport, start)?
-                if !ready { continue }
+                batch.frames = Vec.new<Vec<u8>>()
                 let copy_data = std.bytes.Bytes.with_capacity(1024)
                 let copy_done = false
                 while !copy_done {
@@ -529,19 +522,19 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                         continue
                     }
                     if copy_message is .CopyDone {
-                        let frames = shared.with_mutex { mut db =>
-                            postgres.protocol.copy_in_responses(mut db, mut dbs, spec, copy_data.view_of())?
+                        shared.with_mutex { mut db =>
+                            let frames = postgres.protocol.copy_in_responses(mut db, mut dbs, spec, copy_data.view_of())?
+                            batch.accept_copy(mut db, mut dbs, move frames)
                         }
-                        send_frames(mut transport, frames)?
                         copy_done = true
                         continue
                     }
                     if copy_message is .CopyFail(reason) {
                         let error = postgres.sql.SqlError.Runtime { code: "57014", message: "COPY from stdin failed: ${reason}" }
-                        let frames = shared.with_mutex { mut db =>
-                            postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                        shared.with_mutex { mut db =>
+                            let frames = postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                            batch.accept_copy(mut db, mut dbs, move frames)
                         }
-                        send_frames(mut transport, frames)?
                         copy_done = true
                         continue
                     }
@@ -550,19 +543,14 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     }
                     return false
                 }
-                continue
             }
-            let frames = shared.with_mutex { mut db =>
-                postgres.protocol.persistent_statement_responses(mut db, mut dbs, sql, Vec.new<Option<postgres.sql.Value>>())?
-            }
-            send_frames(mut transport, frames)?
             if dbs.tx is .None && postgres.sql.is_constant_select_sql(sql) {
                 cached_query = Vec.new<u8>()
                 for i in 0..sql.len() {
                     cached_query.push(sql.byte(i))
                 }
                 cached_query.push(0)
-                cached_output = coalesce_frames(frames)
+                cached_output = coalesce_frames(batch.frames)
                 cache_valid = true
             }
             continue

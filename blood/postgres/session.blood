@@ -136,39 +136,44 @@ pub fn simple_query_responses(sql: str) -> Vec<Vec<u8>> fails { ProtocolError } 
 }
 
 pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
-    let frames = Vec.new<Vec<u8>>()
-    if is_empty_query(sql) {
-        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
-        push_ready(mut frames, tx_status(db))?
-        return frames
-    }
-    let result = postgres.sql.execute_statement(mut db, sql, params) catch {
+    let batch = SimpleBatch.new(sql) catch {
         error => {
-            let frame = encode_sql_error(error)?
-            frames.push(frame)
+            if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(encode_sql_error(error)?)
             push_ready(mut frames, tx_status(db))?
             return frames
         }
     }
-    encode_result_frames(move result, tx_status(db))?
+    while batch.next(!db.in_transaction) is .Some(step) {
+        let result = postgres.sql.execute_statement(mut db, step.sql, params) catch {
+            error => {
+                if batch.implicit {
+                    postgres.sql.abort_xid(mut db, db.current_xid)
+                    db.in_transaction = false
+                    db.current_xid = 0
+                }
+                batch.frames.push(encode_sql_error(error)?)
+                break
+            },
+        }
+        if !step.internal { batch.accept(move result)? }
+    }
+    batch.finish(tx_status(db))?
+    move batch.frames
 }
 
 pub fn persistent_statement_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
-    let frames = Vec.new<Vec<u8>>()
-    if is_empty_query(sql) {
-        frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
-        push_ready(mut frames, session_tx_status(dbs))?
-        return frames
+    let batch = SimpleBatch.new(sql) catch {
+        error => return copy_failure(mut pdb, mut dbs, error)?,
     }
-    let result = pdb.execute_session(mut dbs, sql, params) catch {
-        error => {
-            let frame = encode_sql_error(error)?
-            frames.push(frame)
-            push_ready(mut frames, session_tx_status(dbs))?
-            return frames
-        }
+    if batch.run(mut pdb, mut dbs, params)? is .Some(_) {
+        let last = batch.frames.len() - 1
+        let _ = std.Vec.try_remove(mut batch.frames, last)
+        batch.reject(mut pdb, mut dbs, .Runtime { code: "0A000", message: "COPY FROM STDIN requires a client connection" })?
+        batch.finish(session_tx_status(dbs))?
     }
-    encode_result_frames(move result, session_tx_status(dbs))?
+    move batch.frames
 }
 
 pub fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
@@ -183,6 +188,12 @@ pub fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
 
 pub fn encode_result_frames(move result: postgres.sql.StatementResult, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
+    append_result_frames(mut frames, move result)?
+    push_ready(mut frames, status)?
+    frames
+}
+
+fn append_result_frames(mut frames: Vec<Vec<u8>>, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
     match move result {
         .Rows(set) => {
             let description = build_result_description(set.columns)?
@@ -200,8 +211,6 @@ pub fn encode_result_frames(move result: postgres.sql.StatementResult, status: u
             frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
         },
     }
-    push_ready(mut frames, status)?
-    frames
 }
 
 pub fn build_result_description(columns: [postgres.sql.ResultColumnInfo]) -> Vec<u8> fails { ProtocolError } {

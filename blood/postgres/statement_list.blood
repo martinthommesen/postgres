@@ -1,0 +1,31 @@
+namespace postgres.sql
+
+pub fn split_statements(sql: str) -> Vec<str> fails { SqlError } {
+    let tokens = lex(sql)?
+    let statements = Vec.new<str>()
+    let start: u64 = 0
+    let end: u64 = 0
+    let has_tokens = false
+    for token in tokens {
+        match token.kind {
+            .End => break,
+            .Symbol(59) => {
+                if has_tokens {
+                    statements.push(sql[start..end].clone())
+                }
+                has_tokens = false
+            },
+            _ => {
+                if !has_tokens {
+                    start = token.start
+                    has_tokens = true
+                }
+                end = token.end
+            },
+        }
+    }
+    if has_tokens {
+        statements.push(sql[start..end].clone())
+    }
+    statements
+}

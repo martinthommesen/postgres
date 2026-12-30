@@ -233,14 +233,18 @@ fn emit_portal_result(mut portal: Portal, max_rows: u32) -> Vec<Vec<u8>> fails {
 }
 
 pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
-    let _ = postgres.sql.lex(command.query)?
+    let statements = postgres.sql.split_statements(command.query)?
+    if statements.len() > 1 {
+        fail .Runtime { code: "42601", message: "cannot insert multiple commands into a prepared statement" }
+    }
+    let query = if statements.len() == 0 { "" } else { statements[0].clone() }
     let index = find_statement(session.statements, command.statement)
     if index is .Some(found) {
         let _ = Vec.try_remove(mut session.statements, found)
     }
     session.statements.push(PreparedStatement {
         name: command.statement
-        query: command.query
+        query
         param_types: command.param_types
     })
     let frames = Vec.new<Vec<u8>>()
