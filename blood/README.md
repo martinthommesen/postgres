@@ -87,3 +87,13 @@ python3 bench/compare.py --blood-bin /tmp/postgresd \
 
 The harness measures simple selects, table-scan aggregates, and indexed lookups;
 it is a microbenchmark, not yet a full PostgreSQL benchmark suite.
+
+## Differential regression corpora
+
+`bench/differential.py` runs the SQL files in `bench/corpus/` against both the
+Blood server and a temporary C PostgreSQL cluster and diffs their output:
+
+```sh
+python3 bench/differential.py --blood-bin /tmp/postgresd \
+  --psql /path/to/psql --initdb /path/to/initdb --pg-ctl /path/to/pg_ctl
+```

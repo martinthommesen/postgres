@@ -505,6 +505,11 @@ test "inner joins resolve qualified columns with WHERE, ORDER BY, and LIMIT" {
     assert(all_columns.rows.len() == 3)
     assert(value_text(all_columns.rows[0][4]) == .Some("alice"))
 
+    let source_order = require_rows(move execute_statement(mut db, "SELECT e.name FROM departments AS d JOIN employees AS e ON d.id = e.dept_id ORDER BY e.id DESC", empty_params())?)
+    assert(source_order.rows.len() == 3)
+    assert(value_text(source_order.rows[0][0]) == .Some("carol"))
+    assert(value_text(source_order.rows[2][0]) == .Some("alice"))
+
     let ambiguous = try execute_statement(mut db, "SELECT name FROM departments AS d JOIN employees AS e ON d.id = e.dept_id", empty_params())
     assert(ambiguous is .Err(.Runtime { code: "42703", .. }))
 }
