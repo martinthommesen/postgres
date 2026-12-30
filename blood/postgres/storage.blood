@@ -20,6 +20,7 @@ pub struct Wal {
     pub path: str
     pub next_lsn: u64
     pub sync_ordered: bool
+    pub needs_recovery: bool
 }
 
 pub struct ReplicationSlot {
@@ -33,7 +34,7 @@ pub struct ReplicationSlot {
 pub struct PersistentDb {
     pub db: Database
     pub wal: Wal
-    pub pending: Vec<PendingWrite>
+    pub default_session: DbSession
     pub dir: str
     pub slots: Vec<ReplicationSlot>
 }
@@ -201,11 +202,24 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
             fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
         }
         if keyword == "begin" {
-            fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
+            return .Command("BEGIN")
         }
         if keyword == "commit" {
-            commit_transaction(mut db.db, tx)?
-            flush_session_pending(mut db, mut session)?
+            if status_of(db.db, tx.xid) != TX_ACTIVE {
+                session = DbSession.new()
+                fail .Runtime { code: "25000", message: "transaction is not active" }
+            }
+            if session.pending.len() > 0 {
+                db.wal.append_transaction(session.pending) catch {
+                    std.sys.IoError { .. } => {
+                        abort_xid(mut db.db, tx.xid)
+                        session = DbSession.new()
+                        fail .Runtime { code: "58030", message: "could not write WAL" }
+                    },
+                }
+            }
+            commit_xid(mut db.db, tx.xid)
+            session.pending = Vec.new<PendingWrite>()
             session.tx = .None
             return .Command("COMMIT")
         }
@@ -215,14 +229,17 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
             session.tx = .None
             return .Command("ROLLBACK")
         }
-        let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
+        if keyword == "checkpoint" {
+            fail_session(mut db, mut session)
+            fail .Runtime { code: "25001", message: "CHECKPOINT cannot run inside a transaction block" }
+        }
         let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
             error => {
                 fail_session(mut db, mut session)
                 fail error
             },
         }
-        if mutating {
+        if writes_database(keyword) {
             queue_session_write(mut session, sql, params)
         }
         return result
@@ -244,14 +261,28 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
         }
         return .Command("CHECKPOINT")
     }
-    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
-    let result = execute_statement(mut db.db, sql, params)?
-    if mutating {
-        db.wal.append(sql, params) catch {
-            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-        }
+    if !writes_database(keyword) {
+        return execute_statement(mut db.db, sql, params)?
     }
+    let tx = begin_transaction(mut db.db)
+    let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+        error => {
+            abort_xid(mut db.db, tx.xid)
+            fail error
+        },
+    }
+    let _ = db.wal.append(sql, params) catch {
+        std.sys.IoError { .. } => {
+            abort_xid(mut db.db, tx.xid)
+            fail .Runtime { code: "58030", message: "could not write WAL" }
+        },
+    }
+    commit_xid(mut db.db, tx.xid)
     result
+}
+
+fn writes_database(keyword: str) -> bool {
+    keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
 }
 
 fn queue_session_write(mut session: DbSession, sql: str, params: [Option<Value>]) {
@@ -259,16 +290,6 @@ fn queue_session_write(mut session: DbSession, sql: str, params: [Option<Value>]
     owned_sql.push(sql)
     let owned_params = clone_params(params)
     session.pending.push(PendingWrite { sql: owned_sql, params: owned_params })
-}
-
-fn flush_session_pending(mut db: PersistentDb, mut session: DbSession) -> () needs { std.sys.Fs } fails { SqlError } {
-    let entries = std.mem.take(mut session.pending)
-    if entries.len() == 0 {
-        return
-    }
-    db.wal.append_transaction(entries) catch {
-        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-    }
 }
 
 pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { std.sys.IoError, StorageError, SqlError } {
@@ -293,14 +314,17 @@ pub fn PersistentDb.open_with_sync(dir: str, sync_ordered: bool) -> PersistentDb
     let slots = load_replication_slots("${dir}/replication_slots.pgslots")?
     PersistentDb {
         db
-        wal: Wal { path, next_lsn, sync_ordered }
-        pending: Vec.new<PendingWrite>()
+        wal: Wal { path, next_lsn, sync_ordered, needs_recovery: false }
+        default_session: DbSession.new()
         dir: owned_dir
         slots
     }
 }
 
 pub fn PersistentDb.checkpoint(mut db: PersistentDb) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if db.wal.needs_recovery {
+        fail std.sys.IoError { kind: .Invalid, path: db.wal.path.clone() }
+    }
     let statements = dump_statements(db.db)
     let base_lsn = db.wal.next_lsn - 1
     let checkpoint_path = "${db.dir}/checkpoint.pgsnap"
@@ -310,54 +334,33 @@ pub fn PersistentDb.checkpoint(mut db: PersistentDb) -> u64 needs { std.sys.Fs }
 }
 
 pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
-    let keyword = keyword_from_sql(sql)?
-    if keyword == "commit" {
-        let result = execute_statement(mut db.db, sql, params)?
-        db.flush_pending()?
-        return result
+    let session = std.mem.replace(mut db.default_session, DbSession.new())
+    let result = try db.execute_session(mut session, sql, params)
+    db.default_session = session
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => fail error,
     }
-    if keyword == "rollback" {
-        let result = execute_statement(mut db.db, sql, params)?
-        db.pending = Vec.new<PendingWrite>()
-        return result
-    }
-    if keyword == "begin" {
-        return execute_statement(mut db.db, sql, params)?
-    }
-    if keyword == "checkpoint" {
-        if db.db.in_transaction {
-            fail .Runtime { code: "25001", message: "CHECKPOINT cannot run inside a transaction block" }
-        }
-        let _ = db.checkpoint() catch {
-            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write checkpoint" },
-        }
-        return .Command("CHECKPOINT")
-    }
-    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
-    let in_transaction = db.db.in_transaction
-    let result = execute_statement(mut db.db, sql, params)?
-    if mutating {
-        if in_transaction {
-            let owned_sql = ""
-            owned_sql.push(sql)
-            let owned_params = clone_params(params)
-            db.pending.push(PendingWrite { sql: owned_sql, params: owned_params })
-        } else {
-            db.wal.append(sql, params) catch {
-                std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-            }
-        }
-    }
-    result
 }
 
-fn PersistentDb.flush_pending(mut db: PersistentDb) -> () needs { std.sys.Fs } fails { SqlError } {
-    let entries = std.mem.take(mut db.pending)
-    if entries.len() == 0 {
-        return
+fn Wal.write_batch(mut wal: Wal, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if wal.needs_recovery {
+        fail std.sys.IoError { kind: .Invalid, path: wal.path.clone() }
     }
-    db.wal.append_transaction(entries) catch {
-        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+    let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = std.sys.Fs.size(fd)?
+    let synced = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, if wal.sync_ordered { std.os.SyncMode.Ordered } else { std.os.SyncMode.Stable })?
+    }
+    if synced is .Err(error) {
+        // Never append past a torn batch. If repair fails, require recovery.
+        wal.needs_recovery = true
+        std.sys.Fs.truncate(fd, start)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        wal.needs_recovery = false
+        fail error
     }
 }
 
@@ -381,14 +384,7 @@ fn Wal.append_transaction(mut wal: Wal, entries: [PendingWrite]) -> () needs { s
     }
     push_wal_record(mut bytes, lsn, "COMMIT", Vec.new<Option<Value>>())
     lsn += 1
-    let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, bytes.view_of())?
-    if wal.sync_ordered {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-    } else {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    }
+    wal.write_batch(bytes.view_of())?
     wal.next_lsn = lsn
 }
 
@@ -396,14 +392,7 @@ fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { st
     let lsn = wal.next_lsn
     let bytes = std.bytes.Bytes.with_capacity(WAL_RECORD_HEADER + 64)
     push_wal_record(mut bytes, lsn, sql, params)
-    let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, bytes.view_of())?
-    if wal.sync_ordered {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-    } else {
-        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    }
+    wal.write_batch(bytes.view_of())?
     wal.next_lsn += 1
     lsn
 }
@@ -1234,9 +1223,20 @@ fn keyword_from_sql(sql: str) -> str fails { SqlError } {
         let keyword = lower.into_str() catch {
             _ => fail .Syntax { message: "invalid character", position: start }
         }
-        return keyword
+        if keyword != "with" { return keyword }
     }
     let tokens = lex(sql)?
+    if tokens[0].kind == .Ident("with") {
+        let depth: u64 = 0
+        for i in 1..tokens.len() {
+            match tokens[i].kind {
+                .Symbol(40) => depth += 1,
+                .Symbol(41) => if depth > 0 { depth -= 1 },
+                .Ident(name) => if depth == 0 && (name == "select" || writes_database(name)) { return name.clone() },
+                _ => {},
+            }
+        }
+    }
     match tokens[0].kind {
         .Ident(name) => name.clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
