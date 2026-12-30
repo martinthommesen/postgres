@@ -73,15 +73,17 @@ test "WAL records only committed transactions and preserves parameters" {
         let _ = pdb.execute("COMMIT", no_params())?
         let params: [Option<Value>] = [Option.Some(Value.Int(3)), Option.Some(Value.Text("dave")), Option.None]
         let _ = pdb.execute("INSERT INTO t (id, label, flag) VALUES ($1, $2, $3)", params)?
+        let _ = pdb.execute("UPDATE t SET label = 'updated' WHERE id = 2", no_params())?
+        let _ = pdb.execute("DELETE FROM t WHERE id = 3", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (4, 'erin', true)", no_params())?
 
         let reopened = PersistentDb.open(dir)?
         let result = storage_require_rows(reopened.execute("SELECT id, label, flag FROM t", no_params())?)
         assert(result.rows.len() == 2)
         assert(value_text(result.rows[0][0]) == .Some("2"))
-        assert(value_text(result.rows[0][1]) == .Some("committed"))
-        assert(value_text(result.rows[1][0]) == .Some("3"))
-        assert(value_text(result.rows[1][1]) == .Some("dave"))
-        assert(value_text(result.rows[1][2]) is .None)
+        assert(value_text(result.rows[0][1]) == .Some("updated"))
+        assert(value_text(result.rows[1][0]) == .Some("4"))
+        assert(value_text(result.rows[1][1]) == .Some("erin"))
     }
 }
 

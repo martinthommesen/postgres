@@ -79,6 +79,12 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
     if keyword == "insert" {
         return execute_insert(mut db, tokens, params)?
     }
+    if keyword == "update" {
+        return execute_update(mut db, tokens, params)?
+    }
+    if keyword == "delete" {
+        return execute_delete(mut db, tokens, params)?
+    }
     if keyword == "begin" {
         if db.in_transaction {
             fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
@@ -286,6 +292,161 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>]) ->
     }
     let tag = "INSERT 0 ${count}"
     .Command(tag)
+}
+
+fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let (table_name, next) = read_name(tokens, at)?
+    at = next
+    if tokens[at].kind != .Ident("set") {
+        fail .Syntax { message: "expected SET", position: tokens[at].start }
+    }
+    at += 1
+    let assignment_columns = Vec.new<str>()
+    let assignment_values = Vec.new<Value>()
+    loop {
+        let (column_name, next) = read_name(tokens, at)?
+        at = next
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in SET", position: tokens[at].start }
+        }
+        at += 1
+        let (value, next) = eval_expression(tokens, at, params)?
+        at = next
+        assignment_columns.push(column_name)
+        assignment_values.push(value)
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    let has_where = tokens[at].kind == .Ident("where")
+    let condition_name = ""
+    let where_value: Value = Value.Null
+    if has_where {
+        at += 1
+        let (name, next) = read_name(tokens, at)?
+        condition_name = name
+        at = next
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in WHERE", position: tokens[at].start }
+        }
+        at += 1
+        let (value, next) = eval_expression(tokens, at, params)?
+        where_value = value
+        at = next
+    }
+    finish_statement(tokens, at)?
+    let found = find_table(db.tables, table_name)
+    let table_index = match found {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let target_columns = Vec.new<u64>()
+    let converted_values = Vec.new<Value>()
+    for i in 0..assignment_columns.len() {
+        let found_column = find_column(db.tables[table_index].columns, assignment_columns[i])
+        let column_index = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${assignment_columns[i]}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        let converted = coerce_value(clone_value(assignment_values[i]), db.tables[table_index].columns[column_index].type_oid)?
+        target_columns.push(column_index)
+        converted_values.push(converted)
+    }
+    let where_column: u64 = 0
+    if has_where {
+        let found_column = find_column(db.tables[table_index].columns, condition_name)
+        where_column = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${condition_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+    }
+    let updated: u64 = 0
+    for row_index in 0..db.tables[table_index].rows.len() {
+        let matches = !has_where || values_equal(db.tables[table_index].rows[row_index][where_column], where_value)
+        if matches {
+            for i in 0..target_columns.len() {
+                let column_index = target_columns[i]
+                let replacement = clone_value(converted_values[i])
+                let _ = std.mem.replace(mut db.tables[table_index].rows[row_index][column_index], replacement)
+            }
+            updated += 1
+        }
+    }
+    .Command("UPDATE ${updated}")
+}
+
+fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let (table_name, next) = read_name(tokens, at)?
+    at = next
+    let has_where = tokens[at].kind == .Ident("where")
+    let condition_name = ""
+    let where_value: Value = Value.Null
+    if has_where {
+        at += 1
+        let (name, next) = read_name(tokens, at)?
+        condition_name = name
+        at = next
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in WHERE", position: tokens[at].start }
+        }
+        at += 1
+        let (value, next) = eval_expression(tokens, at, params)?
+        where_value = value
+        at = next
+    }
+    finish_statement(tokens, at)?
+    let found = find_table(db.tables, table_name)
+    let table_index = match found {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let where_column: u64 = 0
+    if has_where {
+        let found_column = find_column(db.tables[table_index].columns, condition_name)
+        where_column = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${condition_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+    }
+    let kept = Vec.new<Vec<Value>>()
+    let removed: u64 = 0
+    for row_index in 0..db.tables[table_index].rows.len() {
+        let matches = !has_where || values_equal(db.tables[table_index].rows[row_index][where_column], where_value)
+        if matches {
+            removed += 1
+        } else {
+            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
+            for value in db.tables[table_index].rows[row_index] {
+                row.push(clone_value(value))
+            }
+            kept.push(row)
+        }
+    }
+    db.tables[table_index].rows = kept
+    .Command("DELETE ${removed}")
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {

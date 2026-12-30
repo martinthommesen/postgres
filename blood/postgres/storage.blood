@@ -59,7 +59,7 @@ pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Valu
     if keyword == "begin" {
         return execute_statement(mut db.db, sql, params)?
     }
-    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert"
+    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete"
     let in_transaction = db.db.in_transaction
     let result = execute_statement(mut db.db, sql, params)?
     if mutating {
