@@ -2896,6 +2896,33 @@ test "WITH RECURSIVE common table expressions" {
     assert(value_text(reachable.rows[3][0]) == .Some("4"))
 }
 
+test "SQL POSITION SUBSTRING FROM/FOR and TRIM syntax" {
+    let constants = eval_select("SELECT position('bar' in 'foobar'), substring('hello' from 2 for 3), substring('hello' from 3), substring('hello', 2, 2), trim(both 'x' from 'xxabcxx'), trim(leading 'x' from 'xxabc'), trim(trailing 'x' from 'abcxx'), trim('  hi  '), trim(from '  hi  '), trim('xxhixx', 'x')")?
+    assert(value_text(constants[0].value) == .Some("4"))
+    assert(value_text(constants[1].value) == .Some("ell"))
+    assert(value_text(constants[2].value) == .Some("llo"))
+    assert(value_text(constants[3].value) == .Some("el"))
+    assert(value_text(constants[4].value) == .Some("abc"))
+    assert(value_text(constants[5].value) == .Some("abc"))
+    assert(value_text(constants[6].value) == .Some("abc"))
+    assert(value_text(constants[7].value) == .Some("hi"))
+    assert(value_text(constants[8].value) == .Some("hi"))
+    assert(value_text(constants[9].value) == .Some("hi"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ss (id int PRIMARY KEY, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss VALUES (1,'foobar'),(2,'  spaced  ')", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, position('bar' in label), substring(label from 1 for 3), trim(label) FROM ss ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("4"))
+    assert(value_text(rows.rows[0][2]) == .Some("foo"))
+    assert(value_text(rows.rows[0][3]) == .Some("foobar"))
+    assert(value_text(rows.rows[1][1]) == .Some("0"))
+    assert(value_text(rows.rows[1][2]) == .Some("  s"))
+    assert(value_text(rows.rows[1][3]) == .Some("spaced"))
+    let filtered = require_rows(execute_statement(mut db, "SELECT id FROM ss WHERE position('bar' in label) > 0 ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
