@@ -215,6 +215,10 @@ pub struct StartReplicationCommand {
     pub logical: bool
     pub publications: Vec<str>
     pub from_lsn: u64
+    pub proto_version: u64
+    pub binary: bool
+    pub streaming: str
+    pub messages: bool
 }
 
 fn split_publication_names(text: str) -> Vec<str> {
@@ -240,6 +244,10 @@ pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fail
     let slot = ""
     let logical = false
     let publications = Vec.new<str>()
+    let proto_version: u64 = 1
+    let binary = false
+    let streaming = "off"
+    let messages = false
     let i: u64 = 1
     while i < tokens.len() {
         match tokens[i].kind {
@@ -272,6 +280,49 @@ pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fail
                         }
                     }
                     i += 1
+                } else if word == "proto_version" && i + 1 < tokens.len() {
+                    let next = tokens[i + 1].kind
+                    let value_text = match next {
+                        .String(text) => text.clone(),
+                        .Ident(text) => text.clone(),
+                        .Int(number) => std.text.show(number),
+                        _ => "",
+                    }
+                    let version = std.num.parse_u64(value_text) catch {
+                        std.Malformed { .. } => 1,
+                        std.Overflow => 1,
+                    }
+                    proto_version = version
+                    i += 1
+                } else if word == "binary" && i + 1 < tokens.len() {
+                    let next = tokens[i + 1].kind
+                    let value_text = match next {
+                        .String(text) => text.clone(),
+                        .Ident(text) => text.clone(),
+                        _ => "",
+                    }
+                    let lowered = std.text.ascii_lower_str(value_text)
+                    binary = lowered == "true" || lowered == "on" || lowered == "1"
+                    i += 1
+                } else if word == "streaming" && i + 1 < tokens.len() {
+                    let next = tokens[i + 1].kind
+                    let value_text = match next {
+                        .String(text) => text.clone(),
+                        .Ident(text) => text.clone(),
+                        _ => "",
+                    }
+                    streaming = std.text.ascii_lower_str(value_text)
+                    i += 1
+                } else if word == "messages" && i + 1 < tokens.len() {
+                    let next = tokens[i + 1].kind
+                    let value_text = match next {
+                        .String(text) => text.clone(),
+                        .Ident(text) => text.clone(),
+                        _ => "",
+                    }
+                    let lowered = std.text.ascii_lower_str(value_text)
+                    messages = lowered == "true" || lowered == "on" || lowered == "1"
+                    i += 1
                 }
             },
             .End => break,
@@ -283,7 +334,7 @@ pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fail
         .Some(value) => value,
         .None => 0,
     }
-    .Some(StartReplicationCommand { slot, logical, publications, from_lsn })
+    .Some(StartReplicationCommand { slot, logical, publications, from_lsn, proto_version, binary, streaming, messages })
 }
 
 struct DecodedInsert {

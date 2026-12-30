@@ -122,8 +122,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   lists and row filters with `AND`/`OR`/`NOT`, parentheses, `IS [NOT] NULL`,
   `LIKE`/`ILIKE`, `IN`, and `BETWEEN`, publication
   filter transition handling for UPDATE (update/delete/insert),
-  `publication_names` filtering of logical streams, and requested LSN
-  parsing/stream start positions,
+  `publication_names` filtering of logical streams, requested LSN
+  parsing/stream start positions, and pgoutput option parsing
+  (`proto_version`, `binary`, `streaming`, `messages`),
   `TRUNCATE TABLE` with multi-table and transactional rollback support,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and

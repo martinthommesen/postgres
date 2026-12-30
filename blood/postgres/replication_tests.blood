@@ -358,6 +358,35 @@ test "publication row filters support IS NULL LIKE IN BETWEEN" {
     }
 }
 
+test "pgoutput START_REPLICATION option parsing" {
+    let parsed = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/00000010 (proto_version '2', publication_names 'pub_a,pub_b', binary 'true', streaming 'on', messages 'true')")?
+    match parsed {
+        .Some(command) => {
+            assert(command.slot == "s1")
+            assert(command.logical)
+            assert(command.from_lsn == 16)
+            assert(command.proto_version == 2)
+            assert(command.publications.len() == 2)
+            assert(command.publications[0] == "pub_a")
+            assert(command.publications[1] == "pub_b")
+            assert(command.binary)
+            assert(command.streaming == "on")
+            assert(command.messages)
+        },
+        .None => assert(false),
+    }
+    let defaults = parse_start_replication("START_REPLICATION SLOT s2 LOGICAL 0/0")?
+    match defaults {
+        .Some(command) => {
+            assert(command.proto_version == 1)
+            assert(!command.binary)
+            assert(command.streaming == "off")
+            assert(!command.messages)
+        },
+        .None => assert(false),
+    }
+}
+
 test "replication LSN parsing and identify position" {
     match parse_lsn_text("0/017258E8") {
         .Some(value) => assert(format_lsn(value) == "0/017258E8"),
