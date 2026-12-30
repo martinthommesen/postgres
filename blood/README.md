@@ -22,7 +22,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   precision, interval unit/time/ISO-8601 parsing and interval arithmetic, JSON
   validation, jsonb canonical key ordering and duplicate-key handling,
   JSON/JSONB extraction/key/containment/mutation operators (`->`, `->>`,
-  `#>`, `#>>`, `?`, `?|`, `?&`, `@>`, `<@`, `||`, `-`, `#-`), ordering,
+  `#>`, `#>>`, `?`, `?|`, `?&`, `@>`, `<@`, `||`, `-`, `#-`), JSONB functions
+  (`jsonb_typeof`, `jsonb_array_length`, `jsonb_strip_nulls`) in projections
+  and predicates, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
   numeric arithmetic, constant
@@ -71,8 +73,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, non-default array lower-bound syntax, JSONB mutation functions and
-remaining operators, broader SQL features, TLS 1.2, PostgreSQL physical
+expressions, non-default array lower-bound syntax, remaining JSONB functions
+(`jsonb_set`, `jsonb_insert`, `jsonb_pretty`) and operators, broader SQL
+features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

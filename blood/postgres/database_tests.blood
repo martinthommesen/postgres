@@ -744,6 +744,38 @@ test "grouped projections support array subscripts and slices" {
     assert(value_text(having.rows[1][0]) is .None)
 }
 
+test "jsonb functions work in projections and where predicates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO docs VALUES (1, '{\"a\":1,\"b\":null,\"c\":{\"d\":null,\"e\":2},\"f\":[null,{\"g\":null,\"h\":3}]}'), (2, '[1,2,3]'), (3, '\"x\"'), (4, 'null'), (5, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, jsonb_typeof(doc) AS kind, jsonb_array_length(doc) AS len FROM docs ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 5)
+    assert(value_text(rows.rows[0][1]) == .Some("object"))
+    assert(value_text(rows.rows[0][2]) is .None)
+    assert(value_text(rows.rows[1][1]) == .Some("array"))
+    assert(value_text(rows.rows[1][2]) == .Some("3"))
+    assert(value_text(rows.rows[2][1]) == .Some("string"))
+    assert(value_text(rows.rows[3][1]) == .Some("null"))
+    assert(value_text(rows.rows[4][1]) is .None)
+    assert(rows.columns[1].type_oid == 25)
+    assert(rows.columns[1].type_size == -1)
+    assert(rows.columns[2].type_oid == 23)
+    assert(rows.columns[2].type_size == 4)
+    let stripped = require_rows(move execute_statement(mut db, "SELECT jsonb_strip_nulls(doc) FROM docs WHERE id = 1", empty_params())?)
+    assert(value_text(stripped.rows[0][0]) == .Some("{\"a\": 1, \"c\": {\"e\": 2}, \"f\": [null, {\"h\": 3}]}"))
+    assert(stripped.columns[0].type_oid == 3802)
+    let objects = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE jsonb_typeof(doc) = 'object' ORDER BY id", empty_params())?)
+    assert(objects.rows.len() == 1)
+    assert(value_text(objects.rows[0][0]) == .Some("1"))
+    let arrays = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE jsonb_typeof(doc) = 'array' ORDER BY id", empty_params())?)
+    assert(arrays.rows.len() == 1)
+    assert(value_text(arrays.rows[0][0]) == .Some("2"))
+    let lengths = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE jsonb_array_length(doc) = 3 ORDER BY id", empty_params())?)
+    assert(lengths.rows.len() == 1)
+    let stripped_where = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE jsonb_strip_nulls(doc) = '{\"a\": 1, \"c\": {\"e\": 2}, \"f\": [null, {\"h\": 3}]}'::jsonb ORDER BY id", empty_params())?)
+    assert(stripped_where.rows.len() == 1)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

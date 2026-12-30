@@ -2244,6 +2244,9 @@ fn json_trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
 }
 
 pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value) -> Value {
+    if json_op >= 8 {
+        return jsonb_function_value(left, json_op)
+    }
     let text = match left {
         .Json(value) => value,
         .Jsonb(value) => value,
@@ -2508,6 +2511,112 @@ fn jsonb_contains_range(left_text: str, left_start: u64, left_end: u64, right_te
 
 pub fn jsonb_contains_text(left: str, right: str) -> bool {
     jsonb_contains_range(left, 0, left.len(), right, 0, right.len())
+}
+
+pub fn jsonb_function_code(name: str) -> u8 {
+    if name == "jsonb_typeof" {
+        8
+    } else if name == "jsonb_array_length" {
+        9
+    } else if name == "jsonb_strip_nulls" {
+        10
+    } else {
+        0
+    }
+}
+
+fn jsonb_type_name(text: str) -> str {
+    let trimmed = json_trim_range(text, 0, text.len())
+    if trimmed.1 <= trimmed.0 {
+        return ""
+    }
+    let byte = text.byte(trimmed.0)
+    if byte == 123 {
+        "object"
+    } else if byte == 91 {
+        "array"
+    } else if byte == 34 {
+        "string"
+    } else if byte == 116 || byte == 102 {
+        "boolean"
+    } else if byte == 110 {
+        "null"
+    } else {
+        "number"
+    }
+}
+
+fn jsonb_strip_nulls_range(text: str, start: u64, end: u64) -> str {
+    let trimmed = json_trim_range(text, start, end)
+    if trimmed.1 <= trimmed.0 {
+        return jsonb_substring(text, trimmed.0, trimmed.1)
+    }
+    let byte = text.byte(trimmed.0)
+    if byte == 123 {
+        let members = match jsonb_collect_object_members(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let out = "{"
+        let written: u64 = 0
+        for i in 0..members.len() {
+            let stripped = jsonb_strip_nulls_range(text, members[i].value_start, members[i].value_end)
+            if stripped == "null" {
+                continue
+            }
+            if written > 0 {
+                out.push(", ")
+            }
+            out.push(text[members[i].key_start..members[i].key_end])
+            out.push(": ")
+            out.push(stripped)
+            written += 1
+        }
+        out.push("}")
+        return out
+    }
+    if byte == 91 {
+        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return jsonb_substring(text, trimmed.0, trimmed.1),
+        }
+        let out = "["
+        for i in 0..elements.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(jsonb_strip_nulls_range(text, elements[i].0, elements[i].1))
+        }
+        out.push("]")
+        return out
+    }
+    jsonb_substring(text, trimmed.0, trimmed.1)
+}
+
+pub fn jsonb_function_value(left: view Value, function_code: u8) -> Value {
+    let text = match left {
+        .Json(value) => value,
+        .Jsonb(value) => value,
+        _ => return Value.Null,
+    }
+    if function_code == 8 {
+        return Value.Text(jsonb_type_name(text))
+    }
+    if function_code == 9 {
+        let trimmed = json_trim_range(text, 0, text.len())
+        if trimmed.1 <= trimmed.0 || text.byte(trimmed.0) != 91 {
+            return Value.Null
+        }
+        let elements = match jsonb_collect_array_elements(text, trimmed.0, trimmed.1) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        return Value.Int(elements.len().to_i64())
+    }
+    if function_code == 10 {
+        return Value.Jsonb(jsonb_strip_nulls_range(text, 0, text.len()))
+    }
+    Value.Null
 }
 
 struct JsonbMemberRange {

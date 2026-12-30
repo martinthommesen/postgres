@@ -1302,16 +1302,43 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     let requested = Vec.new<str>()
     let aliases = Vec.new<str>()
     let item_subscripts = Vec.new<Vec<ArraySubscript>>()
+    let item_functions = Vec.new<u8>()
     if star {
         at += 1
     } else {
         loop {
-            let (column_name, next) = read_name(tokens, at)?
-            at = next
-            let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
-            let subscripts = parsed_subscripts.0
-            at = parsed_subscripts.1
-            let alias = column_name.clone()
+            let function_code: u8 = 0
+            let function_name: str = ""
+            let column_name: str = ""
+            let subscripts = Vec.new<ArraySubscript>()
+            if tokens[at].kind is .Ident(candidate) && tokens[at + 1].kind == .Symbol(40) {
+                let code = jsonb_function_code(candidate)
+                if code != 0 {
+                    function_code = code
+                    function_name = candidate.clone()
+                    let (name, after_arg) = read_name(tokens, at + 2)?
+                    if tokens[after_arg].kind != .Symbol(41) {
+                        fail .Syntax { message: "expected ) after function argument", position: tokens[after_arg].start }
+                    }
+                    column_name = name
+                    at = after_arg + 1
+                } else {
+                    let (name, after) = read_name(tokens, at)?
+                    column_name = name
+                    at = after
+                    let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+                    subscripts = parsed_subscripts.0
+                    at = parsed_subscripts.1
+                }
+            } else {
+                let (name, after) = read_name(tokens, at)?
+                column_name = name
+                at = after
+                let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+                subscripts = parsed_subscripts.0
+                at = parsed_subscripts.1
+            }
+            let alias = if function_code != 0 { function_name } else { column_name.clone() }
             if tokens[at].kind == .Ident("as") {
                 let (label, after) = read_name(tokens, at + 1)?
                 alias = label
@@ -1320,6 +1347,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             requested.push(column_name)
             aliases.push(alias)
             item_subscripts.push(subscripts)
+            item_functions.push(function_code)
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -1421,6 +1449,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     let columns = Vec.new<ResultColumnInfo>()
     let projection = Vec.new<u64>()
     let projection_subscripts = Vec.new<Vec<ArraySubscript>>()
+    let projection_functions = Vec.new<u8>()
     if star {
         for i in 0..table.columns.len() {
             let column = table.columns[i]
@@ -1432,6 +1461,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             })
             projection.push(i)
             projection_subscripts.push(Vec.new<ArraySubscript>())
+            projection_functions.push(0)
         }
     } else {
         for i in 0..requested.len() {
@@ -1445,6 +1475,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             }
             let column = table.columns[column_index]
             let subscripts = item_subscripts[i]
+            let function_code = item_functions[i]
             let has_slice = for j in 0..subscripts.len() {
                 if subscripts[j].is_slice {
                     break true
@@ -1455,7 +1486,19 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let out_oid = column.type_oid
             let out_size = column.type_size
             let out_typmod = column.typmod
-            if subscripts.len() > 0 {
+            if function_code == 8 {
+                out_oid = 25
+                out_size = -1
+                out_typmod = -1
+            } else if function_code == 9 {
+                out_oid = 23
+                out_size = 4
+                out_typmod = -1
+            } else if function_code == 10 {
+                out_oid = 3802
+                out_size = -1
+                out_typmod = -1
+            } else if subscripts.len() > 0 {
                 if has_slice {
                     out_oid = column.type_oid
                     out_size = -1
@@ -1479,6 +1522,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             })
             projection.push(column_index)
             projection_subscripts.push(clone_subscripts(subscripts))
+            projection_functions.push(function_code)
         }
     }
 
@@ -1498,7 +1542,10 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         for item_index in 0..projection.len() {
             let column_index = projection[item_index]
             let subscripts = projection_subscripts[item_index]
-            if subscripts.len() > 0 {
+            let function_code = projection_functions[item_index]
+            if function_code != 0 {
+                output.push(jsonb_function_value(filtered[row_index][column_index], function_code))
+            } else if subscripts.len() > 0 {
                 output.push(array_extract_value(filtered[row_index][column_index], subscripts))
             } else {
                 output.push(clone_value(filtered[row_index][column_index]))
@@ -3433,7 +3480,29 @@ fn select_row_matches(db: view Database, table: view Table, row_index: u64, cond
 }
 
 fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [ColumnDef]) -> (Condition, u64) fails { SqlError } {
-    let (column_name, after_name) = read_name(tokens, at)?
+    let column_name: str = ""
+    let after_name: u64 = 0
+    let function_code: u8 = 0
+    if tokens[at].kind is .Ident(candidate) && tokens[at + 1].kind == .Symbol(40) {
+        let code = jsonb_function_code(candidate)
+        if code != 0 {
+            function_code = code
+            let (name, after_arg) = read_name(tokens, at + 2)?
+            if tokens[after_arg].kind != .Symbol(41) {
+                fail .Syntax { message: "expected ) after function argument", position: tokens[after_arg].start }
+            }
+            column_name = name
+            after_name = after_arg + 1
+        } else {
+            let (name, after) = read_name(tokens, at)?
+            column_name = name
+            after_name = after
+        }
+    } else {
+        let (name, after) = read_name(tokens, at)?
+        column_name = name
+        after_name = after
+    }
     let found_column = find_column(columns, column_name)
     let column = match found_column {
         .Some(index) => index,
@@ -3442,7 +3511,7 @@ fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [
             fail .Runtime { code: "42703", message }
         },
     }
-    parse_column_condition(tokens, after_name, params, column, columns[column].type_oid)?
+    parse_column_condition_with(tokens, after_name, params, column, columns[column].type_oid, function_code, Value.Null)?
 }
 
 fn clone_subscripts(values: [ArraySubscript]) -> Vec<ArraySubscript> {
@@ -3524,9 +3593,13 @@ fn parse_array_subscripts(tokens: [Token], at: u64, params: [Option<Value>]) -> 
 }
 
 fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Value>], column: u64, column_oid: u32) -> (Condition, u64) fails { SqlError } {
+    parse_column_condition_with(tokens, after_column, params, column, column_oid, 0, Value.Null)?
+}
+
+fn parse_column_condition_with(tokens: [Token], after_column: u64, params: [Option<Value>], column: u64, column_oid: u32, initial_json_op: u8, move initial_json_key: Value) -> (Condition, u64) fails { SqlError } {
     let cursor = after_column
-    let json_op: u8 = 0
-    let json_key: Value = Value.Null
+    let json_op: u8 = initial_json_op
+    let json_key: Value = initial_json_key
     let parsed_subscripts = parse_array_subscripts(tokens, cursor, params)?
     let array_subscripts = parsed_subscripts.0
     cursor = parsed_subscripts.1
@@ -3579,8 +3652,12 @@ fn parse_column_condition(tokens: [Token], after_column: u64, params: [Option<Va
     } else {
         false
     }
-    let effective_oid: u32 = if json_op == 2 || json_op == 4 {
+    let effective_oid: u32 = if json_op == 2 || json_op == 4 || json_op == 8 {
         25
+    } else if json_op == 9 {
+        23
+    } else if json_op == 10 {
+        3802
     } else if array_subscripts.len() > 0 {
         if has_slice {
             column_oid
