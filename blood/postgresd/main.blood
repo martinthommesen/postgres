@@ -126,7 +126,7 @@ fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.s
 }
 
 fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
-    let transport = Transport.Plain(fd)
+    let transport = Transport.Plain(fd, std.bytes.Bytes.new())
     defer transport_close(move transport)
     defer std.sync.Shared.release_mutex(move shared)
     let started = false

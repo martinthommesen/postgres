@@ -1,14 +1,17 @@
 namespace postgresd
 
 pub enum Transport {
-    Plain(std.os.Fd)
+    Plain(std.os.Fd, std.bytes.Bytes)
     Tls(tls.io.Stream, std.bytes.Bytes)
     Closed
 }
 
 pub fn transport_close(move transport: Transport) needs { std.sys.Net } {
     match move transport {
-        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Plain(fd, pending) => {
+            pending.zeroize()
+            std.sys.Net.close_quiet(move fd)
+        },
         .Tls(stream, pending) => {
             pending.zeroize()
             stream.close()
@@ -26,11 +29,12 @@ fn transport_set(mut transport: Transport, move next: Transport) needs { std.sys
 pub fn transport_send(mut transport: Transport, bytes: [u8]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
-        .Plain(fd) => {
+        .Plain(fd, pending) => {
             let sent = try std.sys.Net.send(fd, bytes)
             match sent {
-                .Ok(_) => transport_set(mut transport, .Plain(fd)),
+                .Ok(_) => transport_set(mut transport, .Plain(fd, pending)),
                 .Err(error) => {
+                    pending.zeroize()
                     std.sys.Net.close_quiet(move fd)
                     fail error
                 },
@@ -64,22 +68,27 @@ pub fn transport_send(mut transport: Transport, bytes: [u8]) -> () needs { std.s
 pub fn transport_read_tag(mut transport: Transport) -> Option<u8> needs { std.sys.Net } fails { std.sys.IoError } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
-        .Plain(fd) => {
-            let buffer = std.bytes.Bytes.with_capacity(1)
-            let received = try std.sys.Net.recv_upto(fd, mut buffer, 1)
-            match received {
-                .Ok(got) => {
-                    transport_set(mut transport, .Plain(fd))
-                    if got == 0 {
-                        return .None
-                    }
-                    .Some(buffer.byte(0))
-                },
-                .Err(error) => {
-                    std.sys.Net.close_quiet(move fd)
-                    fail error
-                },
+        .Plain(fd, pending) => {
+            if pending.len() == 0 {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                match received {
+                    .Ok(got) => {
+                        if got == 0 {
+                            transport_set(mut transport, .Plain(fd, pending))
+                            return .None
+                        }
+                    },
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
             }
+            let byte = pending.byte(0)
+            pending.consume(1)
+            transport_set(mut transport, .Plain(fd, pending))
+            .Some(byte)
         },
         .Tls(stream, pending) => {
             if pending.len() > 0 {
@@ -120,24 +129,27 @@ pub fn transport_read_tag(mut transport: Transport) -> Option<u8> needs { std.sy
 pub fn transport_read_exact(mut transport: Transport, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
-        .Plain(fd) => {
-            let buffer = std.bytes.Bytes.with_capacity(count)
-            while buffer.len() < count {
-                let received = try std.sys.Net.recv_upto(fd, mut buffer, count - buffer.len())
+        .Plain(fd, pending) => {
+            while pending.len() < count {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
                 let got = match received {
                     .Ok(value) => value,
                     .Err(error) => {
+                        pending.zeroize()
                         std.sys.Net.close_quiet(move fd)
                         fail error
                     },
                 }
                 if got == 0 {
+                    pending.zeroize()
                     std.sys.Net.close_quiet(move fd)
                     fail postgres.protocol.ProtocolError.Truncated
                 }
             }
-            transport_set(mut transport, .Plain(fd))
-            buffer.into_vec()
+            let result = pending.view_range(0, count).to_vec()
+            pending.consume(count)
+            transport_set(mut transport, .Plain(fd, pending))
+            result
         },
         .Tls(stream, pending) => {
             let active = stream
@@ -167,7 +179,7 @@ pub fn transport_read_exact(mut transport: Transport, count: u64) -> Vec<u8> nee
 
 pub fn transport_wait_readable(transport: view Transport, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let borrowed = match transport {
-        .Plain(fd) => fd.borrow(),
+        .Plain(fd, pending) => fd.borrow(),
         .Tls(stream) => stream.borrow_fd(),
         .Closed => return false,
     }
@@ -199,7 +211,12 @@ pub fn transport_wait_readable(transport: view Transport, timeout_ns: u64) -> bo
 pub fn transport_upgrade_tls(mut transport: Transport, cert_path: str, key_path: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
-        .Plain(fd) => {
+        .Plain(fd, pending) => {
+            if pending.len() > 0 {
+                pending.zeroize()
+                std.sys.Net.close_quiet(move fd)
+                return false
+            }
             let cert = std.sys.Fs.read(cert_path) catch {
                 std.sys.IoError { .. } => {
                     std.sys.Net.close_quiet(move fd)
