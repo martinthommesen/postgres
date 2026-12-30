@@ -42,3 +42,12 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.ceiling() == 2' ORDER 
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.flag.boolean() == true' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.num.number() == 123' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.string() == "1.7"' ORDER BY id;
+INSERT INTO diff_jsonpath_filter VALUES (7, '{"name":"banana"}');
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name starts with "ban"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name starts with "nan"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "^ban"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "nan"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "NAN"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "NAN" flag "i"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "b.*a"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "[a-c]+"' ORDER BY id;

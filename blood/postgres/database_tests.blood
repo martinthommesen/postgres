@@ -1654,7 +1654,7 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     let filtered_type = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == \"string\"' ORDER BY id", empty_params())?)
     assert(filtered_type.rows.len() == 2)
     let _ = execute_statement(mut db, "CREATE TABLE jm (id int PRIMARY KEY, doc jsonb)", empty_params())?
-    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}'), (2, '{\"price\":1.7,\"flag\":true,\"num\":\"123\"}')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}'), (2, '{\"price\":1.7,\"flag\":true,\"num\":\"123\"}'), (3, '{\"name\":\"banana\"}')", empty_params())?
     let absolute = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id", empty_params())?)
     assert(absolute.rows.len() == 1)
     assert(value_text(absolute.rows[0][0]) == .Some("1"))
@@ -1669,6 +1669,23 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     assert(number_value.rows.len() == 1)
     let string_value = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.string() == \"1.7\"' ORDER BY id", empty_params())?)
     assert(string_value.rows.len() == 1)
+    let starts = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name starts with \"ban\"' ORDER BY id", empty_params())?)
+    assert(starts.rows.len() == 1)
+    assert(value_text(starts.rows[0][0]) == .Some("3"))
+    let starts_false = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name starts with \"nan\"' ORDER BY id", empty_params())?)
+    assert(starts_false.rows.len() == 0)
+    let regex = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"^ban\"' ORDER BY id", empty_params())?)
+    assert(regex.rows.len() == 1)
+    let regex_sub = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"nan\"' ORDER BY id", empty_params())?)
+    assert(regex_sub.rows.len() == 1)
+    let regex_case = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"NAN\"' ORDER BY id", empty_params())?)
+    assert(regex_case.rows.len() == 0)
+    let regex_insensitive = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"NAN\" flag \"i\"' ORDER BY id", empty_params())?)
+    assert(regex_insensitive.rows.len() == 1)
+    let regex_dot = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"b.*a\"' ORDER BY id", empty_params())?)
+    assert(regex_dot.rows.len() == 1)
+    let regex_class = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"[a-c]+\"' ORDER BY id", empty_params())?)
+    assert(regex_class.rows.len() == 1)
 }
 
 test "INSERT DEFAULT VALUES and ON CONFLICT DO NOTHING" {

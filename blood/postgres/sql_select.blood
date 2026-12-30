@@ -4762,6 +4762,249 @@ fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Opt
     .Some(out)
 }
 
+fn jsonpath_ascii_fold(byte: u8, ignore_case: bool) -> u8 {
+    if ignore_case && byte >= 65 && byte <= 90 {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
+fn regex_token_end(pat: str, p: u64) -> Option<u64> {
+    if p >= pat.len() {
+        return .None
+    }
+    let byte = pat.byte(p)
+    if byte == 92 {
+        if p + 1 >= pat.len() {
+            return .None
+        }
+        return .Some(p + 2)
+    }
+    if byte == 91 {
+        let close = p + 1
+        while close < pat.len() {
+            if pat.byte(close) == 92 {
+                close += 2
+                continue
+            }
+            if pat.byte(close) == 93 {
+                return .Some(close + 1)
+            }
+            close += 1
+        }
+        return .None
+    }
+    .Some(p + 1)
+}
+
+fn regex_class_matches(pat: str, start: u64, end: u64, byte: u8, ignore_case: bool) -> bool {
+    let negated = start < end && pat.byte(start) == 94
+    let mut_pos = if negated { start + 1 } else { start }
+    let target = jsonpath_ascii_fold(byte, ignore_case)
+    let matched = false
+    while mut_pos < end {
+        if pat.byte(mut_pos) == 92 && mut_pos + 1 < end {
+            if jsonpath_ascii_fold(pat.byte(mut_pos + 1), ignore_case) == target {
+                matched = true
+            }
+            mut_pos += 2
+            continue
+        }
+        if mut_pos + 2 < end && pat.byte(mut_pos + 1) == 45 {
+            let low = jsonpath_ascii_fold(pat.byte(mut_pos), ignore_case)
+            let high = jsonpath_ascii_fold(pat.byte(mut_pos + 2), ignore_case)
+            if target >= low && target <= high {
+                matched = true
+            }
+            mut_pos += 3
+            continue
+        }
+        if jsonpath_ascii_fold(pat.byte(mut_pos), ignore_case) == target {
+            matched = true
+        }
+        mut_pos += 1
+    }
+    if negated {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn regex_token_matches(pat: str, token_start: u64, token_end: u64, byte: u8, ignore_case: bool) -> bool {
+    let first = pat.byte(token_start)
+    if first == 46 {
+        return true
+    }
+    if first == 91 {
+        return regex_class_matches(pat, token_start + 1, token_end - 1, byte, ignore_case)
+    }
+    if first == 92 && token_start + 1 < token_end {
+        return jsonpath_ascii_fold(pat.byte(token_start + 1), ignore_case) == jsonpath_ascii_fold(byte, ignore_case)
+    }
+    jsonpath_ascii_fold(first, ignore_case) == jsonpath_ascii_fold(byte, ignore_case)
+}
+
+fn regex_match_here(pat: str, p: u64, text: str, t: u64, ignore_case: bool) -> bool {
+    if p >= pat.len() {
+        return true
+    }
+    if pat.byte(p) == 36 && p + 1 == pat.len() {
+        return t == text.len()
+    }
+    let token_end = match regex_token_end(pat, p) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let quantifier = if token_end < pat.len() { pat.byte(token_end) } else { 0 }
+    if quantifier == 42 || quantifier == 43 || quantifier == 63 {
+        let next_p = token_end + 1
+        if quantifier != 43 {
+            if regex_match_here(pat, next_p, text, t, ignore_case) {
+                return true
+            }
+        }
+        if quantifier == 63 {
+            if t < text.len() && regex_token_matches(pat, p, token_end, text.byte(t), ignore_case) {
+                return regex_match_here(pat, next_p, text, t + 1, ignore_case)
+            }
+            return false
+        }
+        let cursor = t
+        if quantifier == 43 {
+            if cursor >= text.len() || !regex_token_matches(pat, p, token_end, text.byte(cursor), ignore_case) {
+                return false
+            }
+            cursor += 1
+        }
+        loop {
+            if regex_match_here(pat, next_p, text, cursor, ignore_case) {
+                return true
+            }
+            if cursor < text.len() && regex_token_matches(pat, p, token_end, text.byte(cursor), ignore_case) {
+                cursor += 1
+                continue
+            }
+            return false
+        }
+    }
+    if t < text.len() && regex_token_matches(pat, p, token_end, text.byte(t), ignore_case) {
+        return regex_match_here(pat, token_end, text, t + 1, ignore_case)
+    }
+    false
+}
+
+fn regex_search(pattern: str, text: str, ignore_case: bool) -> bool {
+    if pattern.len() > 0 && pattern.byte(0) == 94 {
+        return regex_match_here(pattern, 1, text, 0, ignore_case)
+    }
+    for start in 0..=text.len() {
+        if regex_match_here(pattern, 0, text, start, ignore_case) {
+            return true
+        }
+    }
+    false
+}
+
+fn jsonpath_parse_string_literal(path: str, at: u64) -> Option<(str, u64)> {
+    let pos = json_skip_ws(path, at)
+    if pos >= path.len() || path.byte(pos) != 34 {
+        return .None
+    }
+    let parsed = jsonb_parse_string_raw(path, pos + 1)?
+    let (value, after_value) = parsed
+    .Some((value, after_value))
+}
+
+fn jsonpath_match_keyword(path: str, at: u64, word: str) -> Option<u64> {
+    if at + word.len() > path.len() {
+        return .None
+    }
+    for i in 0..word.len() {
+        if jsonpath_ascii_fold(path.byte(at + i), true) != word.byte(i) {
+            return .None
+        }
+    }
+    .Some(at + word.len())
+}
+
+fn jsonpath_string_predicate_on_ranges(text: str, ranges: [(u64, u64)], path: str, at: u64) -> Option<(bool, u64)> {
+    let pos = json_skip_ws(path, at)
+    let starts_match = jsonpath_match_keyword(path, pos, "starts")
+    match starts_match {
+        .Some(after_starts) => {
+            let after_space = json_skip_ws(path, after_starts)
+            let after_with = jsonpath_match_keyword(path, after_space, "with")?
+            let parsed_literal = jsonpath_parse_string_literal(path, after_with)?
+            let (prefix, after_literal) = parsed_literal
+            let matched = for i in 0..ranges.len() {
+                let range = ranges[i]
+                let trimmed = json_trim_range(text, range.0, range.1)
+                if trimmed.1 <= trimmed.0 || text.byte(trimmed.0) != 34 {
+                    continue
+                }
+                let parsed_node = jsonb_parse_string_raw(text, trimmed.0 + 1)
+                let node = match parsed_node {
+                    .Some(value) => value,
+                    .None => continue,
+                }
+                if node.0.starts_with(prefix) {
+                    break true
+                }
+            } else {
+                false
+            }
+            return .Some((matched, after_literal))
+        },
+        .None => (),
+    }
+    let regex_match = jsonpath_match_keyword(path, pos, "like_regex")
+    match regex_match {
+        .Some(after_keyword) => {
+            let parsed_pattern = jsonpath_parse_string_literal(path, after_keyword)?
+            let (pattern, after_pattern) = parsed_pattern
+            let mut_next = after_pattern
+            let ignore_case = false
+            let after_space = json_skip_ws(path, after_pattern)
+            let flag_match = jsonpath_match_keyword(path, after_space, "flag")
+            match flag_match {
+                .Some(after_flag_word) => {
+                    let parsed_flags = jsonpath_parse_string_literal(path, after_flag_word)?
+                    let (flags, after_flags) = parsed_flags
+                    for i in 0..flags.len() {
+                        if flags.byte(i) == 105 {
+                            ignore_case = true
+                        }
+                    }
+                    mut_next = after_flags
+                },
+                .None => (),
+            }
+            let matched = for i in 0..ranges.len() {
+                let range = ranges[i]
+                let trimmed = json_trim_range(text, range.0, range.1)
+                if trimmed.1 <= trimmed.0 || text.byte(trimmed.0) != 34 {
+                    continue
+                }
+                let parsed_node = jsonb_parse_string_raw(text, trimmed.0 + 1)
+                let node = match parsed_node {
+                    .Some(value) => value,
+                    .None => continue,
+                }
+                if regex_search(pattern, node.0, ignore_case) {
+                    break true
+                }
+            } else {
+                false
+            }
+            return .Some((matched, mut_next))
+        },
+        .None => (),
+    }
+    .None
+}
+
 fn jsonpath_filter_relative(text: str, start_range: (u64, u64), path: str, at: u64) -> Option<(Vec<(u64, u64)>, u64)> {
     if at >= path.len() || path.byte(at) != 64 {
         return .None
@@ -4985,6 +5228,10 @@ fn jsonpath_filter_primary(text: str, range: (u64, u64), path: str, at: u64) -> 
     let relative = jsonpath_filter_relative(text, range, path, pos)?
     let (ranges, after_path) = relative
     let cursor = json_skip_ws(path, after_path)
+    match jsonpath_string_predicate_on_ranges(text, ranges, path, cursor) {
+        .Some(result) => return .Some(result),
+        .None => (),
+    }
     let op: u8 = 0
     let has_op = false
     let after_op: u64 = cursor
@@ -5346,6 +5593,13 @@ pub fn jsonpath_exists(text: str, path: str) -> bool {
     mut_pos = json_skip_ws(path, mut_pos)
     if mut_pos >= path.len() {
         return true
+    }
+    match jsonpath_string_predicate_on_ranges(text, current, path, mut_pos) {
+        .Some(result) => {
+            let (matched, _) = result
+            return matched
+        },
+        .None => (),
     }
     if path.byte(mut_pos) == 63 {
         mut_pos += 1
