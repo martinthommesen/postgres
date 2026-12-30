@@ -540,6 +540,30 @@ test "composite foreign keys support restrict, cascade, and set null" {
     assert(value_text(setnull.rows[0][1]) is .None)
 }
 
+test "composite foreign keys support ON UPDATE cascade, set null, and restrict" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE p (a int, b int, PRIMARY KEY (a, b))", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE c_restrict (id int PRIMARY KEY, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES p (a, b))", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE c_cascade (id int PRIMARY KEY, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES p (a, b) ON UPDATE CASCADE)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE c_setnull (id int PRIMARY KEY, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES p (a, b) ON UPDATE SET NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO p VALUES (1, 1)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO c_restrict VALUES (1, 1, 1)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO c_cascade VALUES (1, 1, 1)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO c_setnull VALUES (1, 1, 1)", empty_params())?
+    let restricted = try execute_statement(mut db, "UPDATE p SET a = 2 WHERE a = 1", empty_params())
+    assert(restricted is .Err(.Runtime { code: "23503", .. }))
+    let _ = execute_statement(mut db, "DELETE FROM c_restrict", empty_params())?
+    let _ = execute_statement(mut db, "UPDATE p SET a = 2 WHERE a = 1", empty_params())?
+    let cascade = require_rows(move execute_statement(mut db, "SELECT pa, pb FROM c_cascade", empty_params())?)
+    assert(value_text(cascade.rows[0][0]) == .Some("2"))
+    assert(value_text(cascade.rows[0][1]) == .Some("1"))
+    let setnull = require_rows(move execute_statement(mut db, "SELECT pa, pb FROM c_setnull", empty_params())?)
+    assert(value_text(setnull.rows[0][0]) is .None)
+    assert(value_text(setnull.rows[0][1]) is .None)
+    let parent = require_rows(move execute_statement(mut db, "SELECT a, b FROM p", empty_params())?)
+    assert(value_text(parent.rows[0][0]) == .Some("2"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

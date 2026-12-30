@@ -152,6 +152,24 @@ test "WAL and checkpoint snapshots preserve float8 values" {
     }
 }
 
+test "checkpoint snapshots preserve ON UPDATE CASCADE" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (id int PRIMARY KEY)", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id) ON UPDATE CASCADE)", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1)", no_params())?
+        let _ = pdb.execute("INSERT INTO c VALUES (1, 1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let _ = reopened.execute("UPDATE p SET id = 2 WHERE id = 1", no_params())?
+        let rows = storage_require_rows(reopened.execute("SELECT pid FROM c", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("2"))
+    }
+}
+
 test "checkpoint snapshots preserve composite foreign keys and cascade" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

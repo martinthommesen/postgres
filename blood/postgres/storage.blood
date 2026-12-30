@@ -502,6 +502,11 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 } else if reference.on_delete == 2 {
                     create.push(" ON DELETE SET NULL")
                 }
+                if reference.on_update == 1 {
+                    create.push(" ON UPDATE CASCADE")
+                } else if reference.on_update == 2 {
+                    create.push(" ON UPDATE SET NULL")
+                }
             }
         }
         for composite_index in 0..table.composite_uniques.len() {
@@ -545,6 +550,11 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(" ON DELETE CASCADE")
             } else if fk.on_delete == 2 {
                 create.push(" ON DELETE SET NULL")
+            }
+            if fk.on_update == 1 {
+                create.push(" ON UPDATE CASCADE")
+            } else if fk.on_update == 2 {
+                create.push(" ON UPDATE SET NULL")
             }
         }
         create.push(");")
