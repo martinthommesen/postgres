@@ -20,7 +20,7 @@ struct ConnectionArg {
     ssl_key: str
 }
 
-fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random } {
+fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random, std.sys.Poll } {
     let port = match std.sys.Env.var("BLOOD_PG_PORT") {
         .Some(text) => std.num.parse_u16(text) ?? DEFAULT_PORT,
         .None => DEFAULT_PORT,
@@ -117,7 +117,7 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
     0
 }
 
-fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } {
     serve_connection(move arg.shared, move arg.fd, arg.password, arg.auth_mode, arg.ssl_cert, arg.ssl_key) catch {
         std.sys.IoError { .. } => false,
         postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
@@ -125,7 +125,7 @@ fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.s
     }
 }
 
-fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     let transport = Transport.Plain(fd)
     defer transport_close(move transport)
     defer std.sync.Shared.release_mutex(move shared)
@@ -300,10 +300,53 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     continue
                 }
                 if lowered.starts_with("start_replication") {
-                    let frames = shared.with_mutex { mut db =>
-                        postgres.protocol.replication_start_frames(db, 1)?
+                    let start_payload = postgres.protocol.encode_copy_response(0, Vec.new<u16>())?
+                    let start_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_COPY_BOTH_RESPONSE, start_payload)
+                    transport_send(mut transport, start_frame)?
+                    let next_lsn: u64 = 1
+                    let stream_done = false
+                    while !stream_done {
+                        let batch = shared.with_mutex { mut db =>
+                            postgres.protocol.replication_wal_batch(db, next_lsn)?
+                        }
+                        if batch.frames.len() > 0 {
+                            send_frames(mut transport, batch.frames)?
+                        }
+                        next_lsn = batch.next_lsn
+                        let readable = transport_wait_readable(transport, 50_000_000) catch {
+                            std.sys.IoError { .. } => return false,
+                        }
+                        if readable {
+                            let tag = transport_read_tag(mut transport) catch {
+                                std.sys.IoError { .. } => return false,
+                            }
+                            let tag_byte = match tag {
+                                .Some(value) => value,
+                                .None => return true,
+                            }
+                            let length_bytes = transport_read_exact(mut transport, 4)?
+                            let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+                            if declared < 4 || declared > MAX_MESSAGE_LENGTH {
+                                fail postgres.protocol.ProtocolError.InvalidLength
+                            }
+                            let payload = transport_read_exact(mut transport, declared - 4)?
+                            let message = postgres.protocol.decode_frontend(postgres.protocol.Frame { tag: tag_byte, payload })?
+                            if message is .CopyDone {
+                                let frames = Vec.new<Vec<u8>>()
+                                frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_COMMAND_COMPLETE, postgres.protocol.encode_command_complete("COPY 0")?))
+                                frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?))
+                                send_frames(mut transport, frames)?
+                                stream_done = true
+                                continue
+                            }
+                            if message is .CopyData(_) {
+                                continue
+                            }
+                            if message is .Terminate {
+                                return true
+                            }
+                        }
                     }
-                    send_frames(mut transport, frames)?
                     continue
                 }
                 let error = postgres.protocol.error_response("42601", "unsupported replication command", 0)?

@@ -16,14 +16,18 @@ pub fn replication_identify_frames(database: str) -> Vec<Vec<u8>> fails { Protoc
     frames
 }
 
-pub fn replication_start_frames(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+pub struct ReplicationBatch {
+    pub frames: Vec<Vec<u8>>
+    pub next_lsn: u64
+}
+
+pub fn replication_wal_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
     let records = pdb.replication_records(from_lsn) catch {
         std.sys.IoError { .. } => fail .InvalidMessage,
         postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
     }
     let frames = Vec.new<Vec<u8>>()
-    let empty_formats = Vec.new<u16>()
-    frames.push(encode_frame(MSG_COPY_BOTH_RESPONSE, encode_copy_response(0, empty_formats)?))
+    let next_lsn = from_lsn
     for record in records {
         let payload = std.bytes.Bytes.with_capacity(32 + record.sql.len())
         payload.push_byte(119)
@@ -32,6 +36,18 @@ pub fn replication_start_frames(pdb: view postgres.sql.PersistentDb, from_lsn: u
         payload.push_u64_be(0)
         payload.push_bytes(postgres.sql.wal_record_bytes(record))
         frames.push(encode_frame(MSG_COPY_DATA, payload.into_vec()))
+        next_lsn = record.lsn + 1
+    }
+    ReplicationBatch { frames, next_lsn }
+}
+
+pub fn replication_start_frames(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let batch = replication_wal_batch(pdb, from_lsn)?
+    let frames = Vec.new<Vec<u8>>()
+    let empty_formats = Vec.new<u16>()
+    frames.push(encode_frame(MSG_COPY_BOTH_RESPONSE, encode_copy_response(0, empty_formats)?))
+    for frame in move batch.frames {
+        frames.push(frame)
     }
     frames
 }

@@ -165,6 +165,37 @@ pub fn transport_read_exact(mut transport: Transport, count: u64) -> Vec<u8> nee
     }
 }
 
+pub fn transport_wait_readable(transport: view Transport, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let borrowed = match transport {
+        .Plain(fd) => fd.borrow(),
+        .Tls(stream) => stream.borrow_fd(),
+        .Closed => return false,
+    }
+    let poller = std.sys.Poll.open()?
+    let token = std.sys.Token { raw: 1 }
+    let registered = try std.sys.Poll.register_fd(mut poller, borrowed, token, std.sys.Interest.of(.Readable))
+    match registered {
+        .Err(error) => {
+            let closed = try std.sys.Poll.close(mut poller)
+            if closed is .Err(_) {
+                fail error
+            }
+            fail error
+        },
+        .Ok(_) => (),
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+    let closed = try std.sys.Poll.close(mut poller)
+    if closed is .Err(error) {
+        fail error
+    }
+    match waited {
+        .Ok(count) => count > 0,
+        .Err(error) => fail error,
+    }
+}
+
 pub fn transport_upgrade_tls(mut transport: Transport, cert_path: str, key_path: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
