@@ -20,6 +20,7 @@ pub struct ColumnDef {
     pub name: str
     pub type_oid: u32
     pub type_size: i16
+    pub typmod: i32
     pub nullable: bool
     pub unique: bool
     pub primary_key: bool
@@ -89,6 +90,7 @@ pub struct ResultColumnInfo {
     pub name: str
     pub type_oid: u32
     pub type_size: i16
+    pub type_modifier: i32
 }
 
 pub struct ResultSet {
@@ -233,6 +235,7 @@ fn execute_constant_select(tokens: [Token], params: [Option<Value>]) -> Statemen
             name: column.name
             type_oid: value_type_oid(column.value)
             type_size: value_type_size(column.value)
+            type_modifier: -1
         })
         row.push(column.value)
     }
@@ -515,7 +518,16 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             at += 1
         }
         let type_oid = type_oid_for(type_name, tokens[at - 1].start)?
+        let typmod: i32 = -1
+        if (type_name == "numeric" || type_name == "decimal") && tokens[at].kind == .Symbol(40) {
+            let parsed_typmod = parse_numeric_typmod(tokens, at)?
+            typmod = parsed_typmod.0
+            at = parsed_typmod.1
+        }
         if tokens[at].kind == .Symbol(91) && tokens[at + 1].kind == .Symbol(93) {
+            if typmod != -1 {
+                fail .Unsupported { feature: "array element typmod", position: tokens[at].start }
+            }
             type_oid = match array_oid_for_element(type_oid) {
                 .Some(oid) => oid,
                 .None => fail .Unsupported { feature: "array type", position: tokens[at].start },
@@ -549,7 +561,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
                 at += 1
                 let (value, next) = eval_expression(tokens, at, Vec.new<Option<Value>>())?
                 at = next
-                default_value = .Some(coerce_value(value, type_oid)?)
+                default_value = .Some(apply_numeric_typmod(coerce_value(value, type_oid)?, typmod)?)
             } else if tokens[at].kind == .Ident("check") {
                 at += 1
                 if tokens[at].kind != .Symbol(40) {
@@ -570,7 +582,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
                 }
                 at += 1
                 check_op = .Some(op)
-                check_value = .Some(coerce_value(limit_value, type_oid)?)
+                check_value = .Some(apply_numeric_typmod(coerce_value(limit_value, type_oid)?, typmod)?)
             } else if tokens[at].kind == .Ident("references") {
                 at += 1
                 let (parent_table, after_parent) = read_name(tokens, at)?
@@ -605,6 +617,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             name: column_name
             type_oid
             type_size
+            typmod
             nullable
             unique
             primary_key
@@ -1020,7 +1033,8 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                         fail .Runtime { code: "42703", message }
                     },
                 }
-                let converted = coerce_value(clone_value(input[i]), db.tables[table_index].columns[target].type_oid)?
+                let target_column = db.tables[table_index].columns[target]
+                let converted = apply_numeric_typmod(coerce_value(clone_value(input[i]), target_column.type_oid)?, target_column.typmod)?
                 let _ = std.mem.replace(mut row[target], converted)
             }
         } else {
@@ -1028,7 +1042,8 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 fail .Runtime { code: "42601", message: "INSERT has wrong number of expressions" }
             }
             for i in 0..input.len() {
-                let converted = coerce_value(clone_value(input[i]), db.tables[table_index].columns[i].type_oid)?
+                let target_column = db.tables[table_index].columns[i]
+                let converted = apply_numeric_typmod(coerce_value(clone_value(input[i]), target_column.type_oid)?, target_column.typmod)?
                 let _ = std.mem.replace(mut row[i], converted)
             }
         }
@@ -1111,7 +1126,8 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 fail .Runtime { code: "42703", message }
             },
         }
-        let converted = coerce_value(clone_value(assignment_values[i]), db.tables[table_index].columns[column_index].type_oid)?
+        let target_column = db.tables[table_index].columns[column_index]
+        let converted = apply_numeric_typmod(coerce_value(clone_value(assignment_values[i]), target_column.type_oid)?, target_column.typmod)?
         target_columns.push(column_index)
         converted_values.push(converted)
     }
@@ -1395,6 +1411,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 name: column.name.clone()
                 type_oid: column.type_oid
                 type_size: column.type_size
+                type_modifier: column.typmod
             })
             projection.push(i)
         }
@@ -1413,6 +1430,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 name: aliases[i].clone()
                 type_oid: column.type_oid
                 type_size: column.type_size
+                type_modifier: column.typmod
             })
             projection.push(column_index)
         }
@@ -1726,7 +1744,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
             }
         }
         values.push(computed)
-        columns.push(ResultColumnInfo { name: spec.name.clone(), type_oid: spec.type_oid, type_size: spec.type_size })
+        columns.push(ResultColumnInfo { name: spec.name.clone(), type_oid: spec.type_oid, type_size: spec.type_size, type_modifier: -1 })
     }
     let result_rows = Vec.new<Vec<Value>>()
     if offset == 0 {
@@ -2214,6 +2232,7 @@ fn clone_column_def(column: view ColumnDef) -> ColumnDef {
         name: column.name.clone()
         type_oid: column.type_oid
         type_size: column.type_size
+        typmod: column.typmod
         nullable: column.nullable
         unique: column.unique
         primary_key: column.primary_key
@@ -2346,7 +2365,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     if star {
         for i in 0..combined_columns.len() {
             let column = combined_columns[i]
-            output_columns.push(ResultColumnInfo { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size })
+            output_columns.push(ResultColumnInfo { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
             projection.push(i)
         }
     } else {
@@ -2361,7 +2380,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 },
             }
             let column = combined_columns[combined_index]
-            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size })
+            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
             projection.push(combined_index)
         }
     }
@@ -2668,6 +2687,7 @@ struct GroupItem {
     pub column: u64
     pub type_oid: u32
     pub type_size: i16
+    pub typmod: i32
     pub agg_kind: u8
 }
 
@@ -2844,6 +2864,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             column: 0
             type_oid: 20
             type_size: 8
+            typmod: -1
             agg_kind
         })
         if tokens[at].kind == .Symbol(44) {
@@ -2902,6 +2923,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             column: 0
             type_oid: source.type_oid
             type_size: source.type_size
+            typmod: -1
             agg_kind: source.agg_kind
         }
         if item.kind == 0 {
@@ -2915,6 +2937,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             }
             item.type_oid = table.columns[item.column].type_oid
             item.type_size = table.columns[item.column].type_size
+            item.typmod = table.columns[item.column].typmod
         } else if item.agg_kind != 0 {
             let found_column = find_column(table.columns, source_names[i])
             item.column = match found_column {
@@ -3141,7 +3164,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     let columns = Vec.new<ResultColumnInfo>()
     for i in 0..items.len() {
         let item = items[i]
-        columns.push(ResultColumnInfo { name: item.name.clone(), type_oid: item.type_oid, type_size: item.type_size })
+        columns.push(ResultColumnInfo { name: item.name.clone(), type_oid: item.type_oid, type_size: item.type_size, type_modifier: item.typmod })
     }
     let result_rows = Vec.new<Vec<Value>>()
     for group in groups {
@@ -4629,6 +4652,42 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
             }
         },
     }
+}
+
+fn parse_numeric_typmod(tokens: [Token], at: u64) -> (i32, u64) fails { SqlError } {
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after numeric", position: tokens[at].start }
+    }
+    let precision = match tokens[at + 1].kind {
+        .Int(value) => value,
+        _ => fail .Syntax { message: "expected numeric precision", position: tokens[at + 1].start },
+    }
+    let after_precision = at + 2
+    let scale: i64 = 0
+    let next = after_precision
+    if tokens[after_precision].kind == .Symbol(44) {
+        scale = match tokens[after_precision + 1].kind {
+            .Int(value) => value,
+            _ => fail .Syntax { message: "expected numeric scale", position: tokens[after_precision + 1].start },
+        }
+        next = after_precision + 2
+    }
+    if tokens[next].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after numeric typmod", position: tokens[next].start }
+    }
+    if precision < 1 || precision > 1000 {
+        let message = "NUMERIC precision ${precision} must be between 1 and 1000"
+        fail .Runtime { code: "22023", message }
+    }
+    if scale < 0 || scale > 1000 {
+        let message = "NUMERIC scale ${scale} must be between 0 and 1000"
+        fail .Runtime { code: "22023", message }
+    }
+    if scale > precision {
+        let message = "NUMERIC scale ${scale} must be between 0 and precision ${precision}"
+        fail .Runtime { code: "22023", message }
+    }
+    (encode_numeric_typmod(precision, scale), next + 1)
 }
 
 fn parse_fk_action(tokens: [Token], at: u64) -> (u8, u8, u64) fails { SqlError } {

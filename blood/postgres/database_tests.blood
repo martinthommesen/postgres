@@ -531,6 +531,38 @@ test "json and jsonb extraction and key operators in where" {
     assert(value_text(contained_by.rows[0][0]) == .Some("2"))
 }
 
+test "numeric typmods enforce scale, rounding, overflow, metadata, and casts" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE amounts (id int PRIMARY KEY, n numeric(5,2), p numeric(4), d numeric(4,2) DEFAULT '1.239')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO amounts (id, n, p) VALUES (1, '12.3', '12.5'), (2, '12.345', '12.4'), (3, '-0.005', '-12.5'), (4, NULL, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, n, p, d FROM amounts ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[0][1]) == .Some("12.30"))
+    assert(value_text(rows.rows[0][2]) == .Some("13"))
+    assert(value_text(rows.rows[0][3]) == .Some("1.24"))
+    assert(value_text(rows.rows[1][1]) == .Some("12.35"))
+    assert(value_text(rows.rows[1][2]) == .Some("12"))
+    assert(value_text(rows.rows[2][1]) == .Some("-0.01"))
+    assert(value_text(rows.rows[2][2]) == .Some("-13"))
+    assert(value_text(rows.rows[3][1]) is .None)
+    assert(rows.columns[1].type_modifier == encode_numeric_typmod(5, 2))
+    assert(rows.columns[2].type_modifier == encode_numeric_typmod(4, 0))
+    assert(rows.columns[3].type_modifier == encode_numeric_typmod(4, 2))
+    let _ = execute_statement(mut db, "UPDATE amounts SET n = '12.999' WHERE id = 1", empty_params())?
+    let updated = require_rows(move execute_statement(mut db, "SELECT n FROM amounts WHERE id = 1", empty_params())?)
+    assert(value_text(updated.rows[0][0]) == .Some("13.00"))
+    let cast_value = eval_select("SELECT '12.345'::numeric(5,2), '12.5'::numeric(4), '-0.005'::numeric(5,2)")?
+    assert(value_text(cast_value[0].value) == .Some("12.35"))
+    assert(value_text(cast_value[1].value) == .Some("13"))
+    assert(value_text(cast_value[2].value) == .Some("-0.01"))
+    let overflow = try execute_statement(mut db, "INSERT INTO amounts (id, n) VALUES (5, '1234.5')", empty_params())
+    assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    let rounding_overflow = try execute_statement(mut db, "INSERT INTO amounts (id, n) VALUES (6, '999.995')", empty_params())
+    assert(rounding_overflow is .Err(.Runtime { code: "22003", .. }))
+    let cast_overflow = try eval_select("SELECT '1234.5'::numeric(5,2)")
+    assert(cast_overflow is .Err(.Runtime { code: "22003", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

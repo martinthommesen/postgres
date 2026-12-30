@@ -106,6 +106,21 @@ test "SELECT 1 produces row description, data row, command complete, ready" {
     assert(frame_at(frames, 3).tag == MSG_READY_FOR_QUERY)
 }
 
+test "row description carries numeric typmod metadata" {
+    let columns = [
+        postgres.sql.ResultColumnInfo {
+            name: "n"
+            type_oid: 1700
+            type_size: -1
+            type_modifier: postgres.sql.encode_numeric_typmod(5, 2)
+        },
+    ].to_vec()
+    let payload = build_result_description(columns)?
+    assert(std.bytes.load_u16_be(payload, 0) == 1)
+    assert(std.bytes.load_u32_be(payload, 10) == 1700)
+    assert(std.bytes.load_u32_be(payload, 16) == std.i32.to_u32(postgres.sql.encode_numeric_typmod(5, 2)))
+}
+
 test "aliases, nulls, and text rows encode correctly" {
     let frames = require_simple("SELECT 1 AS answer, NULL, 'ok'")
     let description = frame_at(frames, 0)

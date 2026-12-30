@@ -22,8 +22,8 @@ test "COPY parser recognizes STDIN and STDOUT forms" {
 test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
     let set = ResultSet {
         columns: [
-            ResultColumnInfo { name: "id", type_oid: 23, type_size: 4 },
-            ResultColumnInfo { name: "label", type_oid: 25, type_size: -1 },
+            ResultColumnInfo { name: "id", type_oid: 23, type_size: 4, type_modifier: -1 },
+            ResultColumnInfo { name: "label", type_oid: 25, type_size: -1, type_modifier: -1 },
         ].to_vec()
         rows: [
             [Value.Int(1), Value.Text("a\tb")].to_vec(),

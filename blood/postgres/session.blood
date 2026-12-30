@@ -211,7 +211,7 @@ pub fn build_result_description(columns: [postgres.sql.ResultColumnInfo]) -> Vec
             column_id: 0
             type_oid: column.type_oid
             type_size: column.type_size
-            type_modifier: -1
+            type_modifier: column.type_modifier
             format: 0
         })
     }

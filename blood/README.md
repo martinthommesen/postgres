@@ -14,8 +14,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `interval`, `bytea`, `json`, `jsonb`, and one-dimensional array values
   (including typed literals, `::` casts, scalar/array literal coercion,
   `ARRAY[...]` expressions, array literal parsing/quoting, element coercion,
-  arbitrary-precision decimal
-  comparison/arithmetic with exponent input, hex/escape input, microsecond
+  arbitrary-precision decimal comparison/arithmetic with exponent input and
+  `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
+  hex/escape input, microsecond
   precision, interval unit/time/ISO-8601 parsing and interval arithmetic, JSON
   validation, jsonb canonical key ordering and duplicate-key handling,
   JSON/JSONB extraction/key/containment operators (`->`, `->>`, `#>`, `#>>`,
@@ -68,8 +69,8 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, multidimensional arrays, numeric typmods, JSON/JSONB mutation
-operators, broader SQL features, TLS 1.2, PostgreSQL physical
+expressions, multidimensional arrays, JSON/JSONB mutation operators, broader
+SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

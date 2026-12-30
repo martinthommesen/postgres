@@ -327,6 +327,27 @@ test "WAL and checkpoint snapshots preserve array values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve numeric typmods" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE amounts (id int PRIMARY KEY, n numeric(5,2))", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (1, '12.345')", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (2, '-0.005')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, n FROM amounts ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("12.35"))
+        assert(value_text(rows.rows[1][1]) == .Some("-0.01"))
+        assert(rows.columns[1].type_modifier == encode_numeric_typmod(5, 2))
+        let overflow = try reopened.execute("INSERT INTO amounts VALUES (3, '1234.5')", no_params())
+        assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

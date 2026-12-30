@@ -1261,6 +1261,96 @@ fn numeric_divide_text(left: str, right: str) -> str fails { SqlError } {
     format_numeric_result(negative, quotient, out_scale)
 }
 
+pub fn encode_numeric_typmod(precision: i64, scale: i64) -> i32 {
+    std.i64.to_i32(((precision << 16) | scale) + 4)
+}
+
+pub fn numeric_typmod_precision(typmod: i32) -> i64 {
+    let raw = std.i32.to_i64(typmod - 4)
+    (raw >> 16) & 0xffff
+}
+
+pub fn numeric_typmod_scale(typmod: i32) -> i64 {
+    let raw = std.i32.to_i64(typmod - 4)
+    let encoded = raw & 0x7ff
+    if encoded >= 1024 {
+        encoded - 2048
+    } else {
+        encoded
+    }
+}
+
+pub fn apply_numeric_typmod(move value: Value, typmod: i32) -> Value fails { SqlError } {
+    if typmod == -1 || value is .Null {
+        return value
+    }
+    let precision = numeric_typmod_precision(typmod)
+    let scale = numeric_typmod_scale(typmod)
+    if precision <= 0 || scale < 0 {
+        return value
+    }
+    match value {
+        .Numeric(text) => {
+            let (negative, digits, input_scale) = numeric_parts(text)
+            let target_scale = scale.to_u64()
+            let rounded_raw = ""
+            if input_scale <= target_scale {
+                rounded_raw = append_numeric_zeros(digits, target_scale - input_scale)
+            } else {
+                let drop = input_scale - target_scale
+                if digits == "0" {
+                    rounded_raw = "0"
+                } else {
+                    let threshold = "5"
+                    for _ in 1..drop {
+                        threshold.push("0")
+                    }
+                    if digits.len() <= drop {
+                        let padded = ""
+                        for _ in 0..drop - digits.len() {
+                            padded.push("0")
+                        }
+                        padded.push(digits)
+                        if compare_unsigned_digits(padded, threshold) >= 0 {
+                            rounded_raw = "1"
+                        } else {
+                            rounded_raw = "0"
+                        }
+                    } else {
+                        let split = digits.len() - drop
+                        let quotient = ""
+                        quotient.push(digits[0..split])
+                        let remainder = digits[split..digits.len()]
+                        if compare_unsigned_digits(remainder, threshold) >= 0 {
+                            rounded_raw = add_unsigned_digits(quotient, "1")
+                        } else {
+                            rounded_raw = quotient
+                        }
+                    }
+                }
+            }
+            let first_nonzero: u64 = 0
+            while first_nonzero + 1 < rounded_raw.len() && rounded_raw.byte(first_nonzero) == 48 {
+                first_nonzero += 1
+            }
+            let rounded_digits = ""
+            rounded_digits.push(rounded_raw[first_nonzero..rounded_raw.len()])
+            let integer_digits: u64 = if rounded_digits == "0" {
+                0
+            } else if rounded_digits.len() > target_scale {
+                rounded_digits.len() - target_scale
+            } else {
+                0
+            }
+            if integer_digits.to_i64() > precision - scale {
+                fail .Runtime { code: "22003", message: "numeric field overflow" }
+            }
+            .Numeric(format_numeric_result(negative, rounded_digits, target_scale))
+        },
+        _ => value,
+    }
+}
+
 fn numeric_modulo_text(left: str, right: str) -> str fails { SqlError } {
     let (left_negative, left_digits, left_scale) = numeric_parts(left)
     let (_, right_digits, right_scale) = numeric_parts(right)
@@ -2775,14 +2865,28 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
             next_pos += 1
         }
         let type_oid = type_oid_for(type_name, tokens[type_token].start)?
+        let typmod: i32 = -1
+        if (type_name == "numeric" || type_name == "decimal") && tokens[next_pos].kind == .Symbol(40) {
+            let parsed_typmod = parse_numeric_typmod(tokens, next_pos)?
+            typmod = parsed_typmod.0
+            next_pos = parsed_typmod.1
+        }
         if tokens[next_pos].kind == .Symbol(91) && tokens[next_pos + 1].kind == .Symbol(93) {
+            if typmod != -1 {
+                fail .Unsupported { feature: "array element typmod", position: tokens[next_pos].start }
+            }
             type_oid = match array_oid_for_element(type_oid) {
                 .Some(oid) => oid,
                 .None => fail .Unsupported { feature: "array type", position: tokens[next_pos].start },
             }
             next_pos += 2
         }
-        current = coerce_value(current, type_oid)?
+        let coerced = coerce_value(current, type_oid)?
+        current = if typmod != -1 {
+            apply_numeric_typmod(coerced, typmod)?
+        } else {
+            coerced
+        }
         position = next_pos
     }
     (current, position)

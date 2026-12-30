@@ -621,6 +621,13 @@ fn dump_statements(db: view Database) -> Vec<str> {
             create.push(quote_ident(column.name))
             create.push(" ")
             create.push(type_name_for(column.type_oid))
+            if column.type_oid == 1700 && column.typmod != -1 {
+                create.push("(")
+                create.push(std.text.show(numeric_typmod_precision(column.typmod)))
+                create.push(",")
+                create.push(std.text.show(numeric_typmod_scale(column.typmod)))
+                create.push(")")
+            }
             if column.primary_key {
                 create.push(" PRIMARY KEY")
             } else {
