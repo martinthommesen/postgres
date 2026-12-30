@@ -65,6 +65,24 @@ fn er_assert_sync(frames: [Vec<u8>], status: u8) -> () {
     assert(frame.payload[0] == status)
 }
 
+test "simple query errors discard bound portals and abort outstanding implicit work" {
+    let db = postgres.sql.Database.new()
+    let session = ExtendedSession.new()
+    let _ = session.statement_responses(mut db, "CREATE TABLE t (id int PRIMARY KEY)", [])?
+    let _ = handle_extended(mut session, mut db, er_parse("s", "INSERT INTO t VALUES (1)", []))?
+    for bad_query in ["SELECT 'unterminated", "SELECT * FROM absent"] {
+        let _ = handle_extended(mut session, mut db, er_bind("pending", "s", []))?
+        let _ = handle_extended(mut session, mut db, er_bind("used", "s", []))?
+        let executed = handle_extended(mut session, mut db, er_execute("used"))?
+        assert(er_frame(executed, 0).tag == MSG_COMMAND_COMPLETE && session.implicit)
+        let frames = session.statement_responses(mut db, bad_query, [])?
+        assert(er_frame(frames, 0).tag == MSG_ERROR_RESPONSE && er_frame(frames, 1).payload[0] == TX_IDLE)
+        assert(session.portals.is_empty() && !session.implicit && !db.in_transaction)
+        er_assert_error(handle_extended(mut session, mut db, er_execute("pending"))?, "34000")
+        er_assert_sync(handle_extended(mut session, mut db, .Sync)?, TX_IDLE)
+    }
+}
+
 test "extended recovery ignores pipelined INSERT after duplicate error until Sync" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

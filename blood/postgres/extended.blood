@@ -101,13 +101,8 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
             frames
         },
     }
-    if session.skip_until_sync && db.in_transaction {
-        postgres.sql.abort_xid(mut db, db.current_xid)
-        if session.implicit {
-            db.in_transaction = false
-            db.current_xid = 0
-            session.implicit = false
-        }
+    if session.skip_until_sync {
+        session.abort_memory_pipeline(mut db)
     }
     responses
 }
@@ -127,7 +122,18 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
     frames
 }
 
+fn ExtendedSession.abort_memory_pipeline(mut session: ExtendedSession, mut db: postgres.sql.Database) {
+    session.portals.clear()
+    if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
+    if session.implicit {
+        db.in_transaction = false
+        db.current_xid = 0
+        session.implicit = false
+    }
+}
+
 pub fn ExtendedSession.abort_pipeline(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
+    session.portals.clear()
     pdb.fail_session(mut dbs)
     if session.implicit {
         dbs = postgres.sql.DbSession.new()

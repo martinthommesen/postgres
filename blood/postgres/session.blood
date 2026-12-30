@@ -141,9 +141,10 @@ pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Opt
 }
 
 pub fn ExtendedSession.statement_responses(mut session: ExtendedSession, mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let previous_xid = db.current_xid
     let batch = session.simple_query(sql) catch {
         error => {
-            if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
+            session.abort_memory_pipeline(mut db)
             let frames = Vec.new<Vec<u8>>()
             frames.push(encode_sql_error(error)?)
             push_ready(mut frames, tx_status(db))?
@@ -164,7 +165,9 @@ pub fn ExtendedSession.statement_responses(mut session: ExtendedSession, mut db:
         }
         if !step.internal { batch.accept(step.sql, move result)? }
     }
-    batch.finish(tx_status(db))?
+    let status = tx_status(db)
+    if status != TX_IN_TRANSACTION || db.current_xid != previous_xid { session.portals.clear() }
+    batch.finish(status)?
     move batch.frames
 }
 

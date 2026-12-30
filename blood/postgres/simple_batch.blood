@@ -96,6 +96,7 @@ pub fn SimpleBatch.run(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentD
 }
 
 pub fn SimpleBatch.run_in_session(mut batch: SimpleBatch, mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, params: [Option<postgres.sql.Value>]) -> Option<postgres.sql.CopySpec> needs { std.sys.Fs } fails { ProtocolError } {
+    let previous_tx = dbs.tx
     while batch.next(dbs.tx is .None) is .Some(step) {
         if !step.internal && !dbs.failed {
             let copy = postgres.sql.parse_copy(step.sql) catch {
@@ -111,7 +112,10 @@ pub fn SimpleBatch.run_in_session(mut batch: SimpleBatch, mut session: ExtendedS
                 } else {
                     let (ready, start) = copy_in_start_frames(mut pdb, mut dbs, spec)?
                     batch.accept_copy(mut pdb, mut dbs, move start)
-                    if ready { return .Some(spec) }
+                    if ready {
+                        if dbs.tx != previous_tx { session.portals.clear() }
+                        return .Some(spec)
+                    }
                 }
                 continue
             }
@@ -124,6 +128,7 @@ pub fn SimpleBatch.run_in_session(mut batch: SimpleBatch, mut session: ExtendedS
         }
         if !step.internal { batch.accept(step.sql, move result)? }
     }
+    if dbs.tx is .None || dbs.failed || dbs.tx != previous_tx { session.portals.clear() }
     batch.finish(session_tx_status(dbs))?
     .None
 }
