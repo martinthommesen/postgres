@@ -335,7 +335,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                                 lsn
                                 temporary: spec.temporary
                             }
-                            let _ = postgres.sql.replication_slot_add(mut db, move slot)
+                            let _ = postgres.sql.replication_slot_add(mut db, move slot)?
                             Option.Some(lsn)
                         }
                     }
@@ -370,7 +370,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                         },
                     }
                     let removed = shared.with_mutex { mut db =>
-                        postgres.sql.replication_slot_remove(mut db, slot_name)
+                        postgres.sql.replication_slot_remove(mut db, slot_name)?
                     }
                     if removed {
                         let frames = postgres.protocol.replication_drop_slot_frames()?
@@ -383,6 +383,27 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     continue
                 }
                 if lowered.starts_with("start_replication") {
+                    let parsed_start = postgres.protocol.parse_start_replication(sql)?
+                    let logical_stream = false
+                    let slot_name = ""
+                    match parsed_start {
+                        .Some(command) => {
+                            logical_stream = command.logical
+                            slot_name = command.slot
+                        },
+                        .None => (),
+                    }
+                    if logical_stream {
+                        let exists = shared.with_mutex { mut db =>
+                            postgres.sql.replication_slot_index(db, slot_name) is .Some(_)
+                        }
+                        if !exists {
+                            let message = "replication slot \"${slot_name}\" does not exist"
+                            let frames = postgres.protocol.replication_error_frames("42704", message)?
+                            send_frames(mut transport, frames)?
+                            continue
+                        }
+                    }
                     let start_payload = postgres.protocol.encode_copy_response(0, Vec.new<u16>())?
                     let start_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_COPY_BOTH_RESPONSE, start_payload)
                     transport_send(mut transport, start_frame)?
@@ -390,7 +411,11 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let stream_done = false
                     while !stream_done {
                         let batch = shared.with_mutex { mut db =>
-                            postgres.protocol.replication_wal_batch(db, next_lsn)?
+                            if logical_stream {
+                                postgres.protocol.replication_logical_batch(db, next_lsn)?
+                            } else {
+                                postgres.protocol.replication_wal_batch(db, next_lsn)?
+                            }
                         }
                         if batch.frames.len() > 0 {
                             send_frames(mut transport, batch.frames)?

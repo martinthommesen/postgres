@@ -57,12 +57,71 @@ test "replication slot protocol frames and slot management" {
         assert(format_lsn(0x100000005) == "1/00000005")
 
         let slot = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 7, temporary: false }
-        assert(postgres.sql.replication_slot_add(mut pdb, move slot))
+        assert(postgres.sql.replication_slot_add(mut pdb, move slot)?)
         assert(postgres.sql.replication_slot_index(pdb, "s1") is .Some(0))
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        match postgres.sql.replication_slot_index(reopened, "s1") {
+            .Some(index) => {
+                assert(reopened.slots[index].logical)
+                assert(reopened.slots[index].plugin == "pgoutput")
+                assert(reopened.slots[index].lsn == 7)
+                assert(!reopened.slots[index].temporary)
+            },
+            .None => assert(false),
+        }
         let duplicate = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 8, temporary: false }
-        assert(!postgres.sql.replication_slot_add(mut pdb, move duplicate))
-        assert(postgres.sql.replication_slot_remove(mut pdb, "s1"))
-        assert(!postgres.sql.replication_slot_remove(mut pdb, "s1"))
+        assert(!postgres.sql.replication_slot_add(mut pdb, move duplicate)?)
+        assert(postgres.sql.replication_slot_remove(mut pdb, "s1")?)
+        assert(!postgres.sql.replication_slot_remove(mut pdb, "s1")?)
+        let reopened_after = postgres.sql.PersistentDb.open(temp.path())?
+        assert(postgres.sql.replication_slot_index(reopened_after, "s1") is .None)
+    }
+}
+
+test "pgoutput logical decoding emits begin relation insert commit" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE pg_t (id int PRIMARY KEY, name text)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("INSERT INTO pg_t VALUES (1, 'a'), (2, 'b')", Vec.new<Option<postgres.sql.Value>>())?
+
+        let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0")?
+        match start {
+            .Some(command) => {
+                assert(command.slot == "s1")
+                assert(command.logical)
+            },
+            .None => assert(false),
+        }
+        let physical = parse_start_replication("START_REPLICATION 0/0")?
+        match physical {
+            .Some(command) => {
+                assert(!command.logical)
+                assert(command.slot == "")
+            },
+            .None => assert(false),
+        }
+
+        let batch = replication_logical_batch(pdb, 1)?
+        assert(batch.frames.len() == 5)
+        assert(batch.next_lsn == 3)
+        let begin_frame = repl_frame(batch.frames, 0)
+        assert(begin_frame.tag == MSG_COPY_DATA)
+        assert(begin_frame.payload[0] == 119)
+        assert(begin_frame.payload[25] == 66)
+        let relation_frame = repl_frame(batch.frames, 1)
+        assert(relation_frame.payload[25] == 82)
+        let insert_one = repl_frame(batch.frames, 2)
+        assert(insert_one.payload[25] == 73)
+        assert(insert_one.payload.len() > 40)
+        let insert_two = repl_frame(batch.frames, 3)
+        assert(insert_two.payload[25] == 73)
+        let commit_frame = repl_frame(batch.frames, 4)
+        assert(commit_frame.payload[25] == 67)
+        let empty = replication_logical_batch(pdb, 3)?
+        assert(empty.frames.len() == 0)
+        assert(empty.next_lsn == 3)
     }
 }
 

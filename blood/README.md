@@ -73,9 +73,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and aggregate `HAVING`,
   `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol,
   replication-mode startup with `IDENTIFY_SYSTEM`, `CREATE_REPLICATION_SLOT`/
-  `DROP_REPLICATION_SLOT` protocol commands with an in-memory slot registry,
-  and continuous `START_REPLICATION` live WAL streaming over
-  `CopyBothResponse`/XLogData,
+  `DROP_REPLICATION_SLOT` protocol commands with persisted logical/physical
+  slots, continuous `START_REPLICATION` live WAL streaming over
+  `CopyBothResponse`/XLogData, and basic `pgoutput` logical streaming for
+  INSERT WAL records (`Begin`/`Relation`/`Insert`/`Commit`),
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
@@ -109,10 +110,10 @@ across join/group/constant select paths, `INSERT ... DEFAULT VALUES`/
 explicit-JOIN and comma join trees, broader set-returning functions, full
 JSONPath filter/method language,
 additional built-in scalar/string/date functions and
-expression coverage, broader SQL features, TLS 1.2, persistent replication
-slots, pgoutput logical decoding, PostgreSQL physical WAL-format compatibility
-and logical decoding plugins, and broader performance benchmarking against the
-C server are still pending.
+expression coverage, broader SQL features, TLS 1.2, full pgoutput logical
+decoding (updates/deletes/DDL/streaming transactions), PostgreSQL physical
+WAL-format compatibility and logical decoding plugins, and broader performance
+benchmarking against the C server are still pending.
 
 ## Verify
 

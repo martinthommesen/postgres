@@ -2,6 +2,7 @@ namespace postgres.sql
 
 const WAL_MAGIC: [u8] = [80, 71, 66, 87, 65, 76, 48, 49]
 const CHECKPOINT_MAGIC: [u8] = [80, 71, 66, 83, 78, 65, 80, 49]
+const SLOTS_MAGIC: [u8] = [80, 71, 66, 83, 76, 79, 84, 49]
 const WAL_RECORD_HEADER: u64 = 20
 const WAL_MAX_RECORD: u64 = 64 * 1024 * 1024
 
@@ -45,23 +46,111 @@ pub fn replication_slot_index(db: view PersistentDb, name: str) -> Option<u64> {
     .None
 }
 
-pub fn replication_slot_add(mut db: PersistentDb, move slot: ReplicationSlot) -> bool {
+pub fn replication_slot_add(mut db: PersistentDb, move slot: ReplicationSlot) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if replication_slot_index(db, slot.name) is .Some(_) {
         return false
     }
     db.slots.push(slot)
+    let path = "${db.dir}/replication_slots.pgslots"
+    write_replication_slots(path, db.slots)?
     true
 }
 
-pub fn replication_slot_remove(mut db: PersistentDb, name: str) -> bool {
+pub fn replication_slot_remove(mut db: PersistentDb, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = replication_slot_index(db, name)
     match found {
         .Some(index) => {
             let removed = std.Vec.try_remove(mut db.slots, index)
-            removed is .Some(_)
+            if removed is .Some(_) {
+                let path = "${db.dir}/replication_slots.pgslots"
+                write_replication_slots(path, db.slots)?
+                return true
+            }
+            false
         },
         .None => false,
     }
+}
+
+fn write_replication_slots(path: str, slots: [ReplicationSlot]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let persistent_count: u64 = 0
+    for i in 0..slots.len() {
+        if !slots[i].temporary {
+            persistent_count += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(SLOTS_MAGIC)
+    out.push_u32_be(persistent_count.to_u32())
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if slot.temporary {
+            continue
+        }
+        out.push_u32_be(slot.name.len().to_u32())
+        out.push_str(slot.name)
+        out.push_byte(if slot.logical { 1 } else { 0 })
+        out.push_u32_be(slot.plugin.len().to_u32())
+        out.push_str(slot.plugin)
+        out.push_u64_be(slot.lsn)
+        out.push_byte(if slot.temporary { 1 } else { 0 })
+    }
+    std.sys.Fs.write_durable(path, out.view_of(), std.os.SyncMode.Stable)?
+}
+
+fn load_replication_slots(path: str) -> Vec<ReplicationSlot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slots = Vec.new<ReplicationSlot>()
+    if !std.sys.Fs.exists(path)? {
+        return slots
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 12 || !std.bytes.eq(bytes[0..8], SLOTS_MAGIC) {
+        return slots
+    }
+    let count = std.bytes.load_u32_be(bytes, 8).to_u64()
+    let at: u64 = 12
+    for _ in 0..count {
+        if at + 4 > bytes.len() {
+            break
+        }
+        let name_len = std.bytes.load_u32_be(bytes, at).to_u64()
+        at += 4
+        if at + name_len > bytes.len() {
+            break
+        }
+        let name = match postgres.protocol.own_utf8(bytes[at..at + name_len]) {
+            .Some(value) => value,
+            .None => break,
+        }
+        at += name_len
+        if at + 1 > bytes.len() {
+            break
+        }
+        let logical = bytes[at] != 0
+        at += 1
+        if at + 4 > bytes.len() {
+            break
+        }
+        let plugin_len = std.bytes.load_u32_be(bytes, at).to_u64()
+        at += 4
+        if at + plugin_len > bytes.len() {
+            break
+        }
+        let plugin = match postgres.protocol.own_utf8(bytes[at..at + plugin_len]) {
+            .Some(value) => value,
+            .None => break,
+        }
+        at += plugin_len
+        if at + 9 > bytes.len() {
+            break
+        }
+        let lsn = std.bytes.load_u64_be(bytes, at)
+        at += 8
+        let temporary = bytes[at] != 0
+        at += 1
+        slots.push(ReplicationSlot { name, logical, plugin, lsn, temporary })
+    }
+    slots
 }
 
 pub struct DbSession {
@@ -159,12 +248,13 @@ pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { 
     for record in move records {
         let _ = execute_statement(mut db, record.sql, record.params)?
     }
+    let slots = load_replication_slots("${dir}/replication_slots.pgslots")?
     PersistentDb {
         db
         wal: Wal { path, next_lsn }
         pending: Vec.new<PendingWrite>()
         dir: owned_dir
-        slots: Vec.new<ReplicationSlot>()
+        slots
     }
 }
 
