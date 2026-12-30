@@ -1,0 +1,109 @@
+namespace postgres.sql
+
+fn bigint_literal_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn require_bigint_tokens(sql: str) -> Vec<Token> {
+    lex(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<Token>()
+        }
+    }
+}
+
+fn require_bigint_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn bigint_command_tag(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "lexer folds only unary minimum bigint literals" {
+    let tokens = require_bigint_tokens("SELECT -9223372036854775808")
+    assert(tokens.len() == 3)
+    assert(tokens[1].kind == .Int(-9223372036854775808))
+    assert(tokens[1].start == 7)
+    assert(tokens[1].end == 27)
+
+    let ordinary = require_bigint_tokens("SELECT -42, 1 - 42")
+    assert(ordinary[1].kind == .Symbol(45))
+    assert(ordinary[2].kind == .Int(42))
+    assert(ordinary[4].kind == .Int(1))
+    assert(ordinary[5].kind == .Symbol(45))
+    assert(ordinary[6].kind == .Int(42))
+
+    let double_minus = require_bigint_tokens("SELECT - -9223372036854775808")
+    assert(double_minus[1].kind == .Symbol(45))
+    assert(double_minus[2].kind == .Int(-9223372036854775808))
+
+    let comment = require_bigint_tokens("SELECT --9223372036854775808")
+    assert(comment.len() == 2)
+    assert(comment[0].kind == .Ident("select"))
+
+    let decimal = require_bigint_tokens("SELECT -9223372036854775808.0")
+    assert(decimal[1].kind == .Symbol(45))
+    assert(decimal[2].kind == .Float(9223372036854775808.0))
+
+    assert((try lex("SELECT 9223372036854775808")) is .Err(.InvalidNumber { position: 7 }))
+    assert((try lex("SELECT -9223372036854775809")) is .Err(.InvalidNumber { position: 8 }))
+    assert((try lex("SELECT -92233720368547758080")) is .Err(.InvalidNumber { position: 8 }))
+    assert((try lex("SELECT 1 - 9223372036854775808")) is .Err(.InvalidNumber { position: 11 }))
+    assert(require_bigint_tokens("SELECT - 9223372036854775808")[1].kind == .Int(-9223372036854775808))
+}
+
+test "select accepts int64 minimum literal and preserves overflow boundaries" {
+    let values = eval_select("SELECT -9223372036854775808, -9223372036854775807, 9223372036854775807")?
+    assert(value_text(values[0].value) == .Some("-9223372036854775808"))
+    assert(value_type_oid(values[0].value) == 20)
+    assert(value_type_size(values[0].value) == 8)
+    assert(value_text(values[1].value) == .Some("-9223372036854775807"))
+    assert(value_text(values[2].value) == .Some("9223372036854775807"))
+
+    let parenthesized = eval_select("SELECT (-9223372036854775808), 0 + -9223372036854775808, -9223372036854775808 + 0")?
+    assert(value_text(parenthesized[0].value) == .Some("-9223372036854775808"))
+    assert(value_text(parenthesized[1].value) == .Some("-9223372036854775808"))
+    assert(value_text(parenthesized[2].value) == .Some("-9223372036854775808"))
+
+    assert((try eval_select("SELECT 9223372036854775808")) is .Err(.InvalidNumber { .. }))
+    assert((try eval_select("SELECT -9223372036854775809")) is .Err(.InvalidNumber { .. }))
+    assert((try eval_select("SELECT 1 - 9223372036854775808")) is .Err(.InvalidNumber { .. }))
+    assert((try eval_select("SELECT - -9223372036854775808")) is .Err(.NumericOverflow))
+    assert((try eval_select("SELECT -9223372036854775808 - 1")) is .Err(.NumericOverflow))
+    assert((try eval_select("SELECT 1 - -9223372036854775808")) is .Err(.NumericOverflow))
+    assert((try eval_select("SELECT -9223372036854775808 * -1")) is .Err(.NumericOverflow))
+}
+
+test "insert values accepts int64 minimum literal and enforces target range" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE bigints (id int PRIMARY KEY, n bigint)", bigint_literal_params())?
+    let inserted = execute_statement(mut db, "INSERT INTO bigints VALUES (1, -9223372036854775808), (2, 9223372036854775807), (3, -9223372036854775808 + 1)", bigint_literal_params())?
+    assert(bigint_command_tag(move inserted) == "INSERT 0 3")
+    let rows = require_bigint_rows(move execute_statement(mut db, "SELECT id, n FROM bigints ORDER BY id", bigint_literal_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("-9223372036854775808"))
+    assert(value_text(rows.rows[1][1]) == .Some("9223372036854775807"))
+    assert(value_text(rows.rows[2][1]) == .Some("-9223372036854775807"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ints (id int PRIMARY KEY, n int)", bigint_literal_params())?
+    let out_of_range = try execute_statement(mut db, "INSERT INTO ints VALUES (1, -9223372036854775808)", bigint_literal_params())
+    assert(out_of_range is .Err(.Runtime { code: "22003", .. }))
+    let larger = try execute_statement(mut db, "INSERT INTO bigints VALUES (4, -9223372036854775809)", bigint_literal_params())
+    assert(larger is .Err(.InvalidNumber { .. }))
+    let binary_subtraction = try execute_statement(mut db, "INSERT INTO bigints VALUES (5, 1 - 9223372036854775808)", bigint_literal_params())
+    assert(binary_subtraction is .Err(.InvalidNumber { .. }))
+}

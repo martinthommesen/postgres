@@ -89,6 +89,11 @@ pub fn lex(sql: str) -> Vec<Token> fails { SqlError } {
                     _ => fail .InvalidNumber { position: start }
                 }
                 tokens.push(Token { kind: .Float(value), start, end: at })
+            } else if text == "9223372036854775808" && tokens.len() > 0 && tokens[tokens.len() - 1].kind == .Symbol(45) && previous_token_allows_signed_literal(tokens[0..tokens.len() - 1]) {
+                // The magnitude of i64.MIN cannot be held as a positive i64.
+                let sign = tokens.len() - 1
+                tokens[sign].kind = .Int(-9223372036854775808)
+                tokens[sign].end = at
             } else {
                 let value = std.num.parse_i64(text) catch {
                     _ => fail .InvalidNumber { position: start }
@@ -315,6 +320,21 @@ fn eq_keyword(sql: str, start: u64, keyword: str) -> bool {
         }
     }
     true
+}
+
+fn previous_token_allows_signed_literal(tokens: [Token]) -> bool {
+    if tokens.len() == 0 {
+        return true
+    }
+    match tokens[tokens.len() - 1].kind {
+        .Symbol(byte) => byte != 41 && byte != 93 && byte != 46,
+        .Ident("select") | .Ident("where") | .Ident("and") | .Ident("or") | .Ident("not")
+        | .Ident("when") | .Ident("then") | .Ident("else") | .Ident("case") | .Ident("on")
+        | .Ident("having") | .Ident("by") | .Ident("limit") | .Ident("offset")
+        | .Ident("distinct") | .Ident("all") | .Ident("returning") | .Ident("between")
+        | .Ident("default") | .Ident("from") | .Ident("in") => true,
+        _ => false,
+    }
 }
 
 fn is_digit(b: u8) -> bool {
