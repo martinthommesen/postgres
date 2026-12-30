@@ -1,6 +1,7 @@
 namespace postgres.sql
 
 const WAL_MAGIC: [u8] = [80, 71, 66, 87, 65, 76, 48, 49]
+const CHECKPOINT_MAGIC: [u8] = [80, 71, 66, 83, 78, 65, 80, 49]
 const WAL_RECORD_HEADER: u64 = 20
 const WAL_MAX_RECORD: u64 = 64 * 1024 * 1024
 
@@ -23,13 +24,21 @@ pub struct PersistentDb {
     pub db: Database
     pub wal: Wal
     pub pending: Vec<PendingWrite>
+    pub dir: str
 }
 
 pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { std.sys.IoError, StorageError, SqlError } {
     std.sys.Fs.make_dir_all(dir)?
-    let path = "${dir}/wal.log"
-    let (next_lsn, records) = load_wal(path)?
+    let owned_dir = ""
+    owned_dir.push(dir)
+    let checkpoint_path = "${dir}/checkpoint.pgsnap"
+    let (base_lsn, checkpoint_statements) = load_checkpoint(checkpoint_path)?
     let db = Database.new()
+    for statement in move checkpoint_statements {
+        let _ = execute_statement(mut db, statement, Vec.new<Option<Value>>())?
+    }
+    let path = "${dir}/wal.log"
+    let (next_lsn, records) = load_wal(path, base_lsn + 1)?
     for record in move records {
         let _ = execute_statement(mut db, record.sql, record.params)?
     }
@@ -37,7 +46,17 @@ pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { 
         db
         wal: Wal { path, next_lsn }
         pending: Vec.new<PendingWrite>()
+        dir: owned_dir
     }
+}
+
+pub fn PersistentDb.checkpoint(mut db: PersistentDb) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let statements = dump_statements(db.db)
+    let base_lsn = db.wal.next_lsn - 1
+    let checkpoint_path = "${db.dir}/checkpoint.pgsnap"
+    write_checkpoint(checkpoint_path, base_lsn, statements)?
+    std.sys.Fs.write_durable(db.wal.path, WAL_MAGIC, std.os.SyncMode.Stable)?
+    base_lsn
 }
 
 pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
@@ -58,6 +77,15 @@ pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Valu
     }
     if keyword == "begin" {
         return execute_statement(mut db.db, sql, params)?
+    }
+    if keyword == "checkpoint" {
+        if db.db.in_transaction {
+            fail .Runtime { code: "25001", message: "CHECKPOINT cannot run inside a transaction block" }
+        }
+        let _ = db.checkpoint() catch {
+            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write checkpoint" },
+        }
+        return .Command("CHECKPOINT")
     }
     let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete"
     let in_transaction = db.db.in_transaction
@@ -103,10 +131,10 @@ fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { st
     lsn
 }
 
-fn load_wal(path: str) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     if !std.sys.Fs.exists(path)? {
         std.sys.Fs.write_durable(path, WAL_MAGIC, std.os.SyncMode.Stable)?
-        return (1, Vec.new<WalRecord>())
+        return (start_lsn, Vec.new<WalRecord>())
     }
     let bytes = std.sys.Fs.read(path)?
     if bytes.len() < 8 || !std.bytes.eq(bytes[0..8], WAL_MAGIC) {
@@ -115,16 +143,13 @@ fn load_wal(path: str) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std
     let records = Vec.new<WalRecord>()
     let at: u64 = 8
     let valid_end: u64 = 8
-    let expected_lsn: u64 = 1
+    let expected_lsn: u64 = start_lsn
     while at + WAL_RECORD_HEADER <= bytes.len() {
         let payload_len = std.bytes.load_u32_be(bytes, at).to_u64()
         let lsn = std.bytes.load_u64_be(bytes, at + 4)
         let checksum = std.bytes.load_u64_be(bytes, at + 12)
         let payload_start = at + WAL_RECORD_HEADER
         if payload_len > WAL_MAX_RECORD || payload_start + payload_len > bytes.len() {
-            break
-        }
-        if lsn != expected_lsn {
             break
         }
         let payload = bytes[payload_start..payload_start + payload_len]
@@ -134,6 +159,14 @@ fn load_wal(path: str) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std
         let record = match decode_record(payload) {
             .Some(value) => value,
             .None => break,
+        }
+        if lsn < start_lsn {
+            at = payload_start + payload_len
+            valid_end = at
+            continue
+        }
+        if lsn != expected_lsn {
+            break
         }
         records.push(record)
         at = payload_start + payload_len
@@ -264,6 +297,130 @@ fn fnv1a(seed: u64, bytes: [u8]) -> u64 {
         hash = std.u64.wrapping_mul(hash ^ bytes[i].to_u64(), 1099511628211)
     }
     hash
+}
+
+fn write_checkpoint(path: str, base_lsn: u64, statements: [str]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(CHECKPOINT_MAGIC)
+    out.push_u64_be(base_lsn)
+    out.push_u32_be(statements.len().to_u32())
+    for statement in statements {
+        out.push_u32_be(statement.len().to_u32())
+        out.push_str(statement)
+    }
+    std.sys.Fs.write_durable(path, out.view_of(), std.os.SyncMode.Stable)?
+}
+
+fn load_checkpoint(path: str) -> (u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    if !std.sys.Fs.exists(path)? {
+        return (0, Vec.new<str>())
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 20 || !std.bytes.eq(bytes[0..8], CHECKPOINT_MAGIC) {
+        fail .BadHeader
+    }
+    let base_lsn = std.bytes.load_u64_be(bytes, 8)
+    let count = std.bytes.load_u32_be(bytes, 16).to_u64()
+    let statements = Vec.with_capacity<str>(count)
+    let at: u64 = 20
+    for _ in 0..count {
+        if at + 4 > bytes.len() {
+            fail .BadHeader
+        }
+        let length = std.bytes.load_u32_be(bytes, at).to_u64()
+        at += 4
+        if at + length > bytes.len() {
+            fail .BadHeader
+        }
+        let statement = match postgres.protocol.own_utf8(bytes[at..at + length]) {
+            .Some(value) => value,
+            .None => fail .BadHeader,
+        }
+        statements.push(statement)
+        at += length
+    }
+    if at != bytes.len() {
+        fail .BadHeader
+    }
+    (base_lsn, statements)
+}
+
+fn dump_statements(db: view Database) -> Vec<str> {
+    let statements = Vec.new<str>()
+    let snapshot = make_snapshot(db, 0)
+    for table in db.tables {
+        let create = "CREATE TABLE "
+        create.push(quote_ident(table.name))
+        create.push(" (")
+        for i in 0..table.columns.len() {
+            if i > 0 {
+                create.push(", ")
+            }
+            let column = table.columns[i]
+            create.push(quote_ident(column.name))
+            create.push(" ")
+            create.push(type_name_for(column.type_oid))
+        }
+        create.push(");")
+        statements.push(create)
+        for row in table.rows {
+            if !row_visible(db, row, snapshot, 0) {
+                continue
+            }
+            let insert = "INSERT INTO "
+            insert.push(quote_ident(table.name))
+            insert.push(" VALUES (")
+            for i in 0..row.values.len() {
+                if i > 0 {
+                    insert.push(", ")
+                }
+                append_sql_literal(mut insert, row.values[i])
+            }
+            insert.push(");")
+            statements.push(insert)
+        }
+    }
+    statements
+}
+
+fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    let out = "\""
+    out.push(escaped)
+    out.push("\"")
+    out
+}
+
+fn append_sql_literal(mut out: str, value: view Value) {
+    match value {
+        .Null => out.push("NULL"),
+        .Bool(flag) => {
+            if flag {
+                out.push("true")
+            } else {
+                out.push("false")
+            }
+        },
+        .Int(number) => out.push(std.text.show(number)),
+        .Text(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+    }
+}
+
+fn type_name_for(type_oid: u32) -> str {
+    if type_oid == 16 {
+        "boolean"
+    } else if type_oid == 20 {
+        "bigint"
+    } else if type_oid == 23 {
+        "integer"
+    } else {
+        "text"
+    }
 }
 
 fn clone_params(params: [Option<Value>]) -> Vec<Option<Value>> {

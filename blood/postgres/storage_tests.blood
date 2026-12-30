@@ -110,6 +110,68 @@ test "WAL recovery truncates a torn trailing record and keeps prior commits" {
     }
 }
 
+test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, label text, flag bool)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'it''s quoted', true), (2, NULL, false)", no_params())?
+        assert(storage_require_command(pdb.execute("CHECKPOINT", no_params())?) == "CHECKPOINT")
+        let wal_path = "${dir}/wal.log"
+        assert(std.sys.Fs.read(wal_path)?.len() == 8)
+        assert(std.sys.Fs.exists("${dir}/checkpoint.pgsnap")?)
+
+        let _ = pdb.execute("INSERT INTO t VALUES (3, 'after checkpoint', true)", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, label, flag FROM t", no_params())?)
+        assert(result.rows.len() == 3)
+        assert(value_text(result.rows[0][1]) == .Some("it's quoted"))
+        assert(value_text(result.rows[1][1]) is .None)
+        assert(value_text(result.rows[2][1]) == .Some("after checkpoint"))
+    }
+}
+
+test "checkpoint recovery ignores WAL records already covered by base LSN" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let old_wal = std.sys.Fs.read(wal_path)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        std.sys.Fs.write_durable(wal_path, old_wal, std.os.SyncMode.Stable)?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+        let _ = reopened.execute("INSERT INTO t VALUES (2)", no_params())?
+
+        let reopened_again = PersistentDb.open(dir)?
+        let final_result = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(final_result.rows.len() == 2)
+        assert(value_text(final_result.rows[1][0]) == .Some("2"))
+    }
+}
+
+test "checkpoint is rejected inside a transaction block" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let rejected = try pdb.execute("CHECKPOINT", no_params())
+        assert(rejected is .Err(.Runtime { code: "25001", .. }))
+        let _ = pdb.execute("ROLLBACK", no_params())?
+    }
+}
+
 test "WAL rejects a file with a corrupt header" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
