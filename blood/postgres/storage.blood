@@ -1,0 +1,278 @@
+namespace postgres.sql
+
+const WAL_MAGIC: [u8] = [80, 71, 66, 87, 65, 76, 48, 49]
+const WAL_RECORD_HEADER: u64 = 20
+const WAL_MAX_RECORD: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    BadHeader
+}
+
+pub struct PendingWrite {
+    pub sql: str
+    pub params: Vec<Option<Value>>
+}
+
+pub struct Wal {
+    pub path: str
+    pub next_lsn: u64
+}
+
+pub struct PersistentDb {
+    pub db: Database
+    pub wal: Wal
+    pub pending: Vec<PendingWrite>
+}
+
+pub fn PersistentDb.open(dir: str) -> PersistentDb needs { std.sys.Fs } fails { std.sys.IoError, StorageError, SqlError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/wal.log"
+    let (next_lsn, records) = load_wal(path)?
+    let db = Database.new()
+    for record in move records {
+        let _ = execute_statement(mut db, record.sql, record.params)?
+    }
+    PersistentDb {
+        db
+        wal: Wal { path, next_lsn }
+        pending: Vec.new<PendingWrite>()
+    }
+}
+
+pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
+    let tokens = lex(sql)?
+    let keyword = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
+    if keyword == "commit" {
+        let result = execute_statement(mut db.db, sql, params)?
+        db.flush_pending()?
+        return result
+    }
+    if keyword == "rollback" {
+        let result = execute_statement(mut db.db, sql, params)?
+        db.pending = Vec.new<PendingWrite>()
+        return result
+    }
+    if keyword == "begin" {
+        return execute_statement(mut db.db, sql, params)?
+    }
+    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert"
+    let in_transaction = db.db.in_transaction
+    let result = execute_statement(mut db.db, sql, params)?
+    if mutating {
+        if in_transaction {
+            let owned_sql = ""
+            owned_sql.push(sql)
+            let owned_params = clone_params(params)
+            db.pending.push(PendingWrite { sql: owned_sql, params: owned_params })
+        } else {
+            db.wal.append(sql, params) catch {
+                std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+            }
+        }
+    }
+    result
+}
+
+fn PersistentDb.flush_pending(mut db: PersistentDb) -> () needs { std.sys.Fs } fails { SqlError } {
+    let entries = std.mem.take(mut db.pending)
+    for entry in move entries {
+        db.wal.append(entry.sql, entry.params) catch {
+            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+        }
+    }
+}
+
+fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lsn = wal.next_lsn
+    let payload = encode_record(sql, params)
+    let checksum = record_checksum(lsn, payload)
+    let bytes = std.bytes.Bytes.with_capacity(WAL_RECORD_HEADER + payload.len())
+    bytes.push_u32_be(payload.len().to_u32())
+    bytes.push_u64_be(lsn)
+    bytes.push_u64_be(checksum)
+    bytes.push_bytes(payload)
+    let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    wal.next_lsn += 1
+    lsn
+}
+
+fn load_wal(path: str) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.write_durable(path, WAL_MAGIC, std.os.SyncMode.Stable)?
+        return (1, Vec.new<WalRecord>())
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() < 8 || !std.bytes.eq(bytes[0..8], WAL_MAGIC) {
+        fail .BadHeader
+    }
+    let records = Vec.new<WalRecord>()
+    let at: u64 = 8
+    let valid_end: u64 = 8
+    let expected_lsn: u64 = 1
+    while at + WAL_RECORD_HEADER <= bytes.len() {
+        let payload_len = std.bytes.load_u32_be(bytes, at).to_u64()
+        let lsn = std.bytes.load_u64_be(bytes, at + 4)
+        let checksum = std.bytes.load_u64_be(bytes, at + 12)
+        let payload_start = at + WAL_RECORD_HEADER
+        if payload_len > WAL_MAX_RECORD || payload_start + payload_len > bytes.len() {
+            break
+        }
+        if lsn != expected_lsn {
+            break
+        }
+        let payload = bytes[payload_start..payload_start + payload_len]
+        if record_checksum(lsn, payload) != checksum {
+            break
+        }
+        let record = match decode_record(payload) {
+            .Some(value) => value,
+            .None => break,
+        }
+        records.push(record)
+        at = payload_start + payload_len
+        valid_end = at
+        expected_lsn += 1
+    }
+    if valid_end < bytes.len() {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, valid_end)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    (expected_lsn, records)
+}
+
+pub struct WalRecord {
+    pub sql: str
+    pub params: Vec<Option<Value>>
+}
+
+fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + sql.len())
+    out.push_u32_be(sql.len().to_u32())
+    out.push_str(sql)
+    out.push_u32_be(params.len().to_u32())
+    for param in params {
+        match param {
+            .None => out.push_byte(0),
+            .Some(value) => match value {
+                .Null => out.push_byte(0),
+                .Bool(flag) => {
+                    out.push_byte(1)
+                    if flag {
+                        out.push_byte(1)
+                    } else {
+                        out.push_byte(0)
+                    }
+                },
+                .Int(number) => {
+                    out.push_byte(2)
+                    out.push_u64_be(std.i64.cast_unsigned(number))
+                },
+                .Text(text) => {
+                    out.push_byte(3)
+                    out.push_u32_be(text.len().to_u32())
+                    out.push_str(text)
+                },
+            },
+        }
+    }
+    out.into_vec()
+}
+
+fn decode_record(payload: [u8]) -> Option<WalRecord> {
+    if payload.len() < 4 {
+        return .None
+    }
+    let sql_len = std.bytes.load_u32_be(payload, 0).to_u64()
+    let at: u64 = 4
+    if at + sql_len > payload.len() {
+        return .None
+    }
+    let sql = postgres.protocol.own_utf8(payload[at..at + sql_len])?
+    at += sql_len
+    if at + 4 > payload.len() {
+        return .None
+    }
+    let count = std.bytes.load_u32_be(payload, at).to_u64()
+    at += 4
+    if count > payload.len() {
+        return .None
+    }
+    let params = Vec.with_capacity<Option<Value>>(count)
+    for _ in 0..count {
+        if at >= payload.len() {
+            return .None
+        }
+        let tag = payload[at]
+        at += 1
+        if tag == 0 {
+            params.push(.None)
+        } else if tag == 1 {
+            if at >= payload.len() || payload[at] > 1 {
+                return .None
+            }
+            let flag = payload[at] == 1
+            at += 1
+            params.push(.Some(.Bool(flag)))
+        } else if tag == 2 {
+            if at + 8 > payload.len() {
+                return .None
+            }
+            let number = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
+            at += 8
+            params.push(.Some(.Int(number)))
+        } else if tag == 3 {
+            if at + 4 > payload.len() {
+                return .None
+            }
+            let length = std.bytes.load_u32_be(payload, at).to_u64()
+            at += 4
+            if at + length > payload.len() {
+                return .None
+            }
+            let text = postgres.protocol.own_utf8(payload[at..at + length])?
+            at += length
+            params.push(.Some(.Text(text)))
+        } else {
+            return .None
+        }
+    }
+    if at != payload.len() {
+        return .None
+    }
+    .Some(WalRecord { sql, params })
+}
+
+fn record_checksum(lsn: u64, payload: [u8]) -> u64 {
+    let lsn_bytes = std.bytes.Bytes.with_capacity(8)
+    lsn_bytes.push_u64_be(lsn)
+    let hash = fnv1a(14695981039346656037, lsn_bytes.view_of())
+    fnv1a(hash, payload)
+}
+
+fn fnv1a(seed: u64, bytes: [u8]) -> u64 {
+    let hash = seed
+    for i in 0..bytes.len() {
+        hash = std.u64.wrapping_mul(hash ^ bytes[i].to_u64(), 1099511628211)
+    }
+    hash
+}
+
+fn clone_params(params: [Option<Value>]) -> Vec<Option<Value>> {
+    let out = Vec.with_capacity<Option<Value>>(params.len())
+    for param in params {
+        match param {
+            .None => out.push(.None),
+            .Some(value) => out.push(.Some(clone_value(value))),
+        }
+    }
+    out
+}

@@ -1,0 +1,120 @@
+namespace postgres.sql
+
+fn no_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn storage_require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn storage_require_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn append_torn_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, [0, 0, 0, 50, 1, 2, 3])?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+fn opens_bad_header(dir: str) -> bool needs { std.sys.Fs } {
+    let opened = PersistentDb.open(dir) catch {
+        StorageError.BadHeader => return true,
+        std.sys.IoError { .. } => return false,
+        SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return false,
+    }
+    let _ = opened
+    false
+}
+
+test "WAL persists DDL and autocommit inserts across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        assert(storage_require_command(pdb.execute("CREATE TABLE users (id int, name text)", no_params())?) == "CREATE TABLE")
+        assert(storage_require_command(pdb.execute("INSERT INTO users VALUES (1, 'alice'), (2, 'bob')", no_params())?) == "INSERT 0 2")
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, name FROM users", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][1]) == .Some("alice"))
+        assert(value_text(result.rows[1][1]) == .Some("bob"))
+    }
+}
+
+test "WAL records only committed transactions and preserves parameters" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, label text, flag bool)", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'rolled back', true)", no_params())?
+        let _ = pdb.execute("ROLLBACK", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, 'committed', false)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(3)), Option.Some(Value.Text("dave")), Option.None]
+        let _ = pdb.execute("INSERT INTO t (id, label, flag) VALUES ($1, $2, $3)", params)?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, label, flag FROM t", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][0]) == .Some("2"))
+        assert(value_text(result.rows[0][1]) == .Some("committed"))
+        assert(value_text(result.rows[1][0]) == .Some("3"))
+        assert(value_text(result.rows[1][1]) == .Some("dave"))
+        assert(value_text(result.rows[1][2]) is .None)
+    }
+}
+
+test "WAL recovery truncates a torn trailing record and keeps prior commits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (7)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        append_torn_record(wal_path)?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("7"))
+
+        let reopened_again = PersistentDb.open(dir)?
+        let again = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(again.rows.len() == 1)
+        assert(value_text(again.rows[0][0]) == .Some("7"))
+    }
+}
+
+test "WAL rejects a file with a corrupt header" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let wal_path = "${dir}/wal.log"
+        std.sys.Fs.write_durable(wal_path, [1, 2, 3, 4, 5, 6, 7, 8], std.os.SyncMode.Stable)?
+        assert(opens_bad_header(dir))
+    }
+}
