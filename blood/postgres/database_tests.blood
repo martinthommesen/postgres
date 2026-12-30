@@ -2687,6 +2687,21 @@ test "DROP TABLE CASCADE removes dependent foreign keys" {
     let _ = execute_statement(mut db, "DROP INDEX dcc_pid_idx CASCADE", empty_params())?
 }
 
+test "TRUNCATE CASCADE truncates referencing tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE tcp (id int PRIMARY KEY)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE tcc (id int PRIMARY KEY, pid int REFERENCES tcp(id))", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tcp VALUES (1),(2)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tcc VALUES (10,1),(11,2)", empty_params())?
+    let blocked = try execute_statement(mut db, "TRUNCATE TABLE tcp", empty_params())
+    assert(blocked is .Err(.Runtime { code: "0A000", .. }))
+    let _ = execute_statement(mut db, "TRUNCATE TABLE tcp CASCADE", empty_params())?
+    let parent_count = require_rows(execute_statement(mut db, "SELECT count(*) FROM tcp", empty_params())?)
+    let child_count = require_rows(execute_statement(mut db, "SELECT count(*) FROM tcc", empty_params())?)
+    assert(value_text(parent_count.rows[0][0]) == .Some("0"))
+    assert(value_text(child_count.rows[0][0]) == .Some("0"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

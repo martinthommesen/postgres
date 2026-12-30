@@ -1468,10 +1468,58 @@ fn execute_truncate(mut db: Database, tokens: [Token], xid: u64, snapshot: Snaps
         }
         break
     }
+    let cascade = false
     while tokens[at].kind == .Ident("restart") || tokens[at].kind == .Ident("identity") || tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("continue") {
+        if tokens[at].kind == .Ident("cascade") {
+            cascade = true
+        }
         at += 1
     }
     finish_statement(tokens, at)?
+    let scan_index: u64 = 0
+    while scan_index < table_indices.len() {
+        let target_index = table_indices[scan_index]
+        let target_name = db.tables[target_index].name.clone()
+        for other_index in 0..db.tables.len() {
+            if other_index == target_index {
+                continue
+            }
+            let mut_references = for column_index in 0..db.tables[other_index].columns.len() {
+                if db.tables[other_index].columns[column_index].references is .Some(reference) && reference.table == target_name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !mut_references {
+                mut_references = for fk_index in 0..db.tables[other_index].foreign_keys.len() {
+                    if db.tables[other_index].foreign_keys[fk_index].ref_table == target_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !mut_references {
+                continue
+            }
+            if !cascade {
+                let message = "cannot truncate a table referenced in a foreign key constraint"
+                fail .Runtime { code: "0A000", message }
+            }
+            let already = for k in 0..table_indices.len() {
+                if table_indices[k] == other_index {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already {
+                table_indices.push(other_index)
+            }
+        }
+        scan_index += 1
+    }
     for i in 0..table_indices.len() {
         let table_index = table_indices[i]
         let row_count = db.tables[table_index].rows.len()

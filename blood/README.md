@@ -126,7 +126,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `publication_names` filtering of logical streams, requested LSN
   parsing/stream start positions, and pgoutput option parsing
   (`proto_version`, `binary`, `streaming`, `messages`),
-  `TRUNCATE TABLE` with multi-table and transactional rollback support,
+  `TRUNCATE TABLE` with multi-table, `CASCADE`, and transactional rollback support,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
