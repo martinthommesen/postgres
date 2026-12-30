@@ -2809,6 +2809,28 @@ test "date timestamp arithmetic and timestamp generate_series" {
     assert(value_text(reverse.rows[0][0]) == .Some("2024-01-01 03:00:00"))
 }
 
+test "DROP TABLE and DROP INDEX accept multiple names" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dm1 (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dm2 (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dm3 (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX dm1_v_idx ON dm1 (v)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX dm2_v_idx ON dm2 (v)", empty_params())?
+    let dropped = execute_statement(mut db, "DROP TABLE dm1, dm2", empty_params())?
+    match dropped {
+        .Command(tag) => assert(tag == "DROP TABLE"),
+        _ => assert(false),
+    }
+    let missing = try execute_statement(mut db, "SELECT * FROM dm1", empty_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "CREATE INDEX dm3_v_idx ON dm3 (v)", empty_params())?
+    let missing_drop = try execute_statement(mut db, "DROP INDEX dm3_v_idx, missing_idx", empty_params())
+    assert(missing_drop is .Err(.Runtime { code: "42704", .. }))
+    let still_there = require_rows(execute_statement(mut db, "SELECT * FROM dm3", empty_params())?)
+    assert(still_there.rows.len() == 0)
+    let _ = execute_statement(mut db, "DROP INDEX IF EXISTS dm3_v_idx, missing_idx", empty_params())?
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

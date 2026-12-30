@@ -2175,27 +2175,37 @@ fn execute_drop_index(mut db: Database, tokens: [Token]) -> StatementResult fail
     } else {
         false
     }
-    let (index_name, after_name) = read_name(tokens, at)?
-    at = after_name
+    let index_names = Vec.new<str>()
+    loop {
+        let (index_name, after_name) = read_name(tokens, at)?
+        index_names.push(index_name)
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
     if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
         at += 1
     }
     finish_statement(tokens, at)?
-    let found = find_index_global(db.tables, index_name)
-    if found is .Some(location) {
-        let (table_index, index_index) = location
-        if db.tables[table_index].indexes[index_index].implicit {
-            let message = "cannot drop index \"${index_name}\" because constraint requires it"
-            fail .Runtime { code: "2BP01", message }
+    for i in 0..index_names.len() {
+        let index_name = index_names[i]
+        let found = find_index_global(db.tables, index_name)
+        if found is .Some(location) {
+            let (table_index, index_index) = location
+            if db.tables[table_index].indexes[index_index].implicit {
+                let message = "cannot drop index \"${index_name}\" because constraint requires it"
+                fail .Runtime { code: "2BP01", message }
+            }
+            let _ = Vec.try_remove(mut db.tables[table_index].indexes, index_index)
+        } else if !if_exists {
+            let message = "index \"${index_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
         }
-        let _ = Vec.try_remove(mut db.tables[table_index].indexes, index_index)
-        return .Command("DROP INDEX")
     }
-    if if_exists {
-        return .Command("DROP INDEX")
-    }
-    let message = "index \"${index_name}\" does not exist"
-    fail .Runtime { code: "42704", message }
+    .Command("DROP INDEX")
 }
 
 fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
@@ -2210,8 +2220,17 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
     } else {
         false
     }
-    let (name, after_name) = read_name(tokens, at)?
-    at = after_name
+    let names = Vec.new<str>()
+    loop {
+        let (name, after_name) = read_name(tokens, at)?
+        names.push(name)
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
     let cascade = false
     if tokens[at].kind == .Ident("cascade") {
         cascade = true
@@ -2220,19 +2239,37 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
         at += 1
     }
     finish_statement(tokens, at)?
-    let existing = find_table(db.tables, name)
-    if existing is .Some(index) {
+    let table_indices = Vec.new<u64>()
+    for i in 0..names.len() {
+        let found = find_table(db.tables, names[i])
+        if found is .Some(index) {
+            table_indices.push(index)
+        } else if !if_exists {
+            let message = "table \"${names[i]}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        }
+    }
+    for i in 0..table_indices.len() {
+        let dropped_index = table_indices[i]
+        let dropped_name = db.tables[dropped_index].name.clone()
         for other_index in 0..db.tables.len() {
-            if other_index == index {
+            let other_is_dropped = for k in 0..table_indices.len() {
+                if table_indices[k] == other_index {
+                    break true
+                }
+            } else {
+                false
+            }
+            if other_is_dropped {
                 continue
             }
             let column_count = db.tables[other_index].columns.len()
             for column_index in 0..column_count {
-                if db.tables[other_index].columns[column_index].references is .Some(reference) && reference.table == name {
+                if db.tables[other_index].columns[column_index].references is .Some(reference) && reference.table == dropped_name {
                     if cascade {
                         db.tables[other_index].columns[column_index].references = .None
                     } else {
-                        let message = "cannot drop table \"${name}\" because other objects depend on it"
+                        let message = "cannot drop table \"${dropped_name}\" because other objects depend on it"
                         fail .Runtime { code: "2BP01", message }
                     }
                 }
@@ -2241,24 +2278,29 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
             let i = fk_count
             while i > 0 {
                 i -= 1
-                if db.tables[other_index].foreign_keys[i].ref_table == name {
+                if db.tables[other_index].foreign_keys[i].ref_table == dropped_name {
                     if cascade {
                         let _ = std.Vec.try_remove(mut db.tables[other_index].foreign_keys, i)
                     } else {
-                        let message = "cannot drop table \"${name}\" because other objects depend on it"
+                        let message = "cannot drop table \"${dropped_name}\" because other objects depend on it"
                         fail .Runtime { code: "2BP01", message }
                     }
                 }
             }
         }
-        let _ = Vec.try_remove(mut db.tables, index)
-        return .Command("DROP TABLE")
     }
-    if if_exists {
-        return .Command("DROP TABLE")
+    while table_indices.len() > 0 {
+        let highest_position: u64 = 0
+        for i in 1..table_indices.len() {
+            if table_indices[i] > table_indices[highest_position] {
+                highest_position = i
+            }
+        }
+        let table_index = table_indices[highest_position]
+        let _ = std.Vec.try_remove(mut table_indices, highest_position)
+        let _ = Vec.try_remove(mut db.tables, table_index)
     }
-    let message = "table \"${name}\" does not exist"
-    fail .Runtime { code: "42P01", message }
+    .Command("DROP TABLE")
 }
 
 struct ReturningSpec {
