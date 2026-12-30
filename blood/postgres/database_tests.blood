@@ -2425,6 +2425,25 @@ test "ORDER BY supports expressions and expression aliases" {
     assert(value_text(modulo.rows[3][0]) == .Some("3"))
 }
 
+test "hash join handles duplicate and null keys" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE hj_l (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE hj_r (id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_l VALUES (1,10),(2,20),(3,30),(4,NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_r VALUES (1,100),(1,101),(2,200),(NULL,300)", empty_params())?
+    let inner = require_rows(execute_statement(mut db, "SELECT hj_l.id, hj_r.w FROM hj_l JOIN hj_r ON hj_l.id = hj_r.id ORDER BY hj_l.id", empty_params())?)
+    assert(inner.rows.len() == 3)
+    assert(value_text(inner.rows[0][0]) == .Some("1"))
+    assert(value_text(inner.rows[0][1]) == .Some("100"))
+    assert(value_text(inner.rows[1][1]) == .Some("101"))
+    assert(value_text(inner.rows[2][0]) == .Some("2"))
+    let left_join = require_rows(execute_statement(mut db, "SELECT hj_l.id, hj_r.w FROM hj_l LEFT JOIN hj_r ON hj_l.id = hj_r.id ORDER BY hj_l.id", empty_params())?)
+    assert(left_join.rows.len() == 5)
+    assert(value_text(left_join.rows[3][0]) == .Some("3"))
+    assert(value_text(left_join.rows[3][1]) is .None)
+    assert(value_text(left_join.rows[4][0]) == .Some("4"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

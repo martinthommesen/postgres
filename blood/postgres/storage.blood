@@ -229,15 +229,7 @@ fn flush_session_pending(mut db: PersistentDb, mut session: DbSession) -> () nee
     if entries.len() == 0 {
         return
     }
-    let _ = db.wal.append("BEGIN", Vec.new<Option<Value>>()) catch {
-        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-    }
-    for entry in move entries {
-        let _ = db.wal.append(entry.sql, entry.params) catch {
-            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-        }
-    }
-    let _ = db.wal.append("COMMIT", Vec.new<Option<Value>>()) catch {
+    db.wal.append_transaction(entries) catch {
         std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
     }
 }
@@ -323,28 +315,42 @@ fn PersistentDb.flush_pending(mut db: PersistentDb) -> () needs { std.sys.Fs } f
     if entries.len() == 0 {
         return
     }
-    let _ = db.wal.append("BEGIN", Vec.new<Option<Value>>()) catch {
-        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-    }
-    for entry in move entries {
-        let _ = db.wal.append(entry.sql, entry.params) catch {
-            std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
-        }
-    }
-    let _ = db.wal.append("COMMIT", Vec.new<Option<Value>>()) catch {
+    db.wal.append_transaction(entries) catch {
         std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
     }
 }
 
-fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let lsn = wal.next_lsn
+fn push_wal_record(mut bytes: std.bytes.Bytes, lsn: u64, sql: str, params: [Option<Value>]) -> () {
     let payload = encode_record(sql, params)
     let checksum = record_checksum(lsn, payload)
-    let bytes = std.bytes.Bytes.with_capacity(WAL_RECORD_HEADER + payload.len())
     bytes.push_u32_be(payload.len().to_u32())
     bytes.push_u64_be(lsn)
     bytes.push_u64_be(checksum)
     bytes.push_bytes(payload)
+}
+
+fn Wal.append_transaction(mut wal: Wal, entries: [PendingWrite]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let lsn = wal.next_lsn
+    push_wal_record(mut bytes, lsn, "BEGIN", Vec.new<Option<Value>>())
+    lsn += 1
+    for i in 0..entries.len() {
+        push_wal_record(mut bytes, lsn, entries[i].sql, entries[i].params)
+        lsn += 1
+    }
+    push_wal_record(mut bytes, lsn, "COMMIT", Vec.new<Option<Value>>())
+    lsn += 1
+    let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    wal.next_lsn = lsn
+}
+
+fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lsn = wal.next_lsn
+    let bytes = std.bytes.Bytes.with_capacity(WAL_RECORD_HEADER + 64)
+    push_wal_record(mut bytes, lsn, sql, params)
     let fd = std.sys.Fs.open(wal.path, std.sys.OpenHow.Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes.view_of())?
