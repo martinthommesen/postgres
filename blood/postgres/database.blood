@@ -3977,6 +3977,104 @@ fn eval_lateral_source(template: view LateralTemplate, tokens: [Token], params: 
     (columns, rows)
 }
 
+struct LateralDerivedTemplate {
+    pub tokens: Vec<Token>
+    pub alias: str
+    pub column_aliases: Vec<str>
+}
+
+fn parse_lateral_derived_template(tokens: [Token], at: u64) -> (LateralDerivedTemplate, u64) fails { SqlError } {
+    if tokens[at].kind != .Symbol(40) || tokens[at + 1].kind != .Ident("select") {
+        fail .Syntax { message: "expected lateral derived table", position: tokens[at].start }
+    }
+    let close_index = find_matching_paren(tokens, at)?
+    let inner_tokens = copy_subquery_tokens(tokens, at, close_index)
+    let cursor = close_index + 1
+    let alias = ""
+    if tokens[cursor].kind == .Ident("as") {
+        cursor += 1
+        let (name, after_alias) = read_name(tokens, cursor)?
+        alias = name
+        cursor = after_alias
+    } else {
+        let candidate_alias = match tokens[cursor].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => "",
+        }
+        let is_keyword = candidate_alias == "where" || candidate_alias == "order" || candidate_alias == "limit" || candidate_alias == "offset" || candidate_alias == "group" || candidate_alias == "having" || candidate_alias == "join" || candidate_alias == "inner" || candidate_alias == "left" || candidate_alias == "right" || candidate_alias == "full" || candidate_alias == "cross" || candidate_alias == "on" || candidate_alias == "union"
+        if candidate_alias != "" && !is_keyword {
+            let (name, after_alias) = read_name(tokens, cursor)?
+            alias = name
+            cursor = after_alias
+        }
+    }
+    let column_aliases = Vec.new<str>()
+    if tokens[cursor].kind == .Symbol(40) {
+        cursor += 1
+        loop {
+            let (column_name, after_column) = read_name(tokens, cursor)?
+            column_aliases.push(column_name)
+            cursor = after_column
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in derived table alias", position: tokens[cursor].start }
+        }
+    }
+    (LateralDerivedTemplate { tokens: inner_tokens, alias, column_aliases }, cursor)
+}
+
+fn make_lateral_sample_row(columns: [ColumnDef]) -> Vec<Value> {
+    let row = Vec.with_capacity<Value>(columns.len())
+    for i in 0..columns.len() {
+        let type_oid = columns[i].type_oid
+        if type_oid == 23 || type_oid == 20 {
+            row.push(Value.Int(0))
+        } else if type_oid == 701 {
+            row.push(Value.Float(0.0))
+        } else if type_oid == 25 {
+            row.push(Value.Text(""))
+        } else {
+            row.push(Value.Null)
+        }
+    }
+    row
+}
+
+fn eval_lateral_derived_source(db: Database, template: view LateralDerivedTemplate, params: [Option<Value>], xid: u64, snapshot: Snapshot, source: view JoinSourceData, row: [Value]) -> (Vec<ColumnDef>, Vec<Vec<Value>>) fails { SqlError } {
+    let rewritten = rewrite_correlated_tokens(template.tokens, db, source.table, source.alias, source.columns, row)
+    let result = execute_subquery_tokens(db, rewritten, params, xid, snapshot)?
+    let columns = Vec.new<ColumnDef>()
+    let rows = Vec.new<Vec<Value>>()
+    match result {
+        .Rows(set) => {
+            for i in 0..set.columns.len() {
+                let info = set.columns[i]
+                columns.push(function_column(info.name, info.type_oid, info.type_size))
+            }
+            for i in 0..set.rows.len() {
+                rows.push(clone_row_values(set.rows[i]))
+            }
+        },
+        _ => (),
+    }
+    if template.column_aliases.len() > 0 {
+        if template.column_aliases.len() != columns.len() {
+            fail .Runtime { code: "42P10", message: "table alias column count mismatch" }
+        }
+        for i in 0..template.column_aliases.len() {
+            columns[i].name = template.column_aliases[i].clone()
+        }
+    }
+    (columns, rows)
+}
+
 struct MultiJoinSourceInfo {
     pub table: str
     pub alias: str
@@ -4428,11 +4526,14 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         }
         at += 1
     }
-    if tokens[at].kind == .Ident("lateral") {
+    let is_lateral = tokens[at].kind == .Ident("lateral")
+    if is_lateral {
         at += 1
     }
     let right_is_function = tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series") && tokens[at + 1].kind == .Symbol(40)
+    let right_is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
     let lateral_template: Option<LateralTemplate> = .None
+    let lateral_derived: Option<LateralDerivedTemplate> = .None
     let right_source: JoinSourceData = if right_is_function {
         let parsed_template = parse_lateral_function_template(tokens, at)?
         let template = parsed_template.0
@@ -4444,22 +4545,37 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 sample_row.push(clone_value(first_row[i]))
             }
         } else {
-            for _ in 0..left_source.columns.len() {
-                sample_row.push(Value.Null)
-            }
+            sample_row = make_lateral_sample_row(left_source.columns)
         }
         let function_name = template.function_name.clone()
         let function_alias = template.alias.clone()
         let sample = eval_lateral_source(template, tokens, params, left_source, sample_row)?
         lateral_template = .Some(template)
         JoinSourceData { table: function_name, alias: function_alias, columns: sample.0, rows: sample.1 }
+    } else if right_is_derived && is_lateral {
+        let parsed_template = parse_lateral_derived_template(tokens, at)?
+        let template = parsed_template.0
+        at = parsed_template.1
+        let sample_row = Vec.new<Value>()
+        if left_source.rows.len() > 0 {
+            let first_row = left_source.rows[0]
+            for i in 0..first_row.len() {
+                sample_row.push(clone_value(first_row[i]))
+            }
+        } else {
+            sample_row = make_lateral_sample_row(left_source.columns)
+        }
+        let derived_alias = template.alias.clone()
+        let sample = eval_lateral_derived_source(db, template, params, xid, snapshot, left_source, sample_row)?
+        lateral_derived = .Some(template)
+        JoinSourceData { table: derived_alias.clone(), alias: derived_alias, columns: sample.0, rows: sample.1 }
     } else {
         let parsed_right = parse_join_source(db, tokens, at, params, xid, snapshot)?
         at = parsed_right.1
         parsed_right.0
     }
-    if lateral_template is .Some(_) && (join_type == 2 || join_type == 3) {
-        fail .Unsupported { feature: "right/full join with lateral table function", position: tokens[at].start }
+    if (lateral_template is .Some(_) || lateral_derived is .Some(_)) && (join_type == 2 || join_type == 3) {
+        fail .Unsupported { feature: "right/full join with lateral source", position: tokens[at].start }
     }
     let left_info = JoinTableInfo { table: left_source.table.clone(), alias: left_source.alias.clone() }
     let right_info = JoinTableInfo { table: right_source.table.clone(), alias: right_source.alias.clone() }
@@ -4681,9 +4797,15 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     for left_index in 0..left_source.rows.len() {
         let left_row = left_source.rows[left_index]
         let left_matched = false
+        let lateral_result: Option<Vec<Vec<Value>>> = .None
         if lateral_template is .Some(template) {
             let evaluated = eval_lateral_source(template, tokens, params, left_source, left_row)?
-            let current_right_rows = evaluated.1
+            lateral_result = .Some(evaluated.1)
+        } else if lateral_derived is .Some(template) {
+            let evaluated = eval_lateral_derived_source(db, template, params, xid, snapshot, left_source, left_row)?
+            lateral_result = .Some(evaluated.1)
+        }
+        if lateral_result is .Some(current_right_rows) {
             for right_index in 0..current_right_rows.len() {
                 let right_row = current_right_rows[right_index]
                 let matched = if match_all {

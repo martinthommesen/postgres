@@ -1370,6 +1370,33 @@ test "aggregates and grouping over derived tables" {
     assert(value_text(scalar.rows[3][1]) == .Some("2"))
 }
 
+test "lateral derived tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE lt (id int PRIMARY KEY, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO lt VALUES (1, 2), (2, 3), (3, 0)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE lv (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO lv VALUES (1,10),(2,20),(3,30),(4,40),(5,50),(6,60)", empty_params())?
+    let cross = require_rows(execute_statement(mut db, "SELECT lt.id, s.v FROM lt CROSS JOIN LATERAL (SELECT v FROM lv WHERE id >= lt.id * 2 AND id <= lt.id * 2 + lt.n - 1) AS s ORDER BY s.v", empty_params())?)
+    assert(cross.rows.len() == 5)
+    assert(value_text(cross.rows[0][0]) == .Some("1"))
+    assert(value_text(cross.rows[0][1]) == .Some("20"))
+    assert(value_text(cross.rows[4][0]) == .Some("2"))
+    assert(value_text(cross.rows[4][1]) == .Some("60"))
+    let left = require_rows(execute_statement(mut db, "SELECT lt.id, s.v FROM lt LEFT JOIN LATERAL (SELECT v FROM lv WHERE id >= lt.id * 2 AND id <= lt.id * 2 + lt.n - 1) AS s ON true ORDER BY s.v", empty_params())?)
+    assert(left.rows.len() == 6)
+    assert(value_text(left.rows[5][0]) == .Some("3"))
+    assert(value_text(left.rows[5][1]) is .None)
+    let comma = require_rows(execute_statement(mut db, "SELECT lt.id, s.v FROM lt, LATERAL (SELECT v FROM lv WHERE id >= lt.id * 2 AND id <= lt.id * 2 + lt.n - 1) AS s ORDER BY s.v", empty_params())?)
+    assert(comma.rows.len() == 5)
+    assert(value_text(comma.rows[2][1]) == .Some("40"))
+    let aliased = require_rows(execute_statement(mut db, "SELECT lt.id, s.x FROM lt CROSS JOIN LATERAL (SELECT v AS x FROM lv WHERE id >= lt.id * 2 AND id <= lt.id * 2 + lt.n - 1) AS s ORDER BY s.x", empty_params())?)
+    assert(aliased.rows.len() == 5)
+    assert(value_text(aliased.rows[4][1]) == .Some("60"))
+    let filtered = require_rows(execute_statement(mut db, "SELECT lt.id, s.v FROM lt CROSS JOIN LATERAL (SELECT v FROM lv WHERE id >= lt.id * 2 AND id <= lt.id * 2 + lt.n - 1) AS s WHERE s.v >= 40 ORDER BY s.v", empty_params())?)
+    assert(filtered.rows.len() == 3)
+    assert(value_text(filtered.rows[0][1]) == .Some("40"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
