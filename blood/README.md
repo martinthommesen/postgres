@@ -78,6 +78,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `DELETE ... USING` other tables, `UPDATE`/`DELETE` with
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
   left-hand expressions, `IN`, `BETWEEN`/`BETWEEN SYMMETRIC`,
+  `= ANY (array)`/`<> ALL (array)` quantified predicates,
   `LIKE`/`ILIKE`, `IS DISTINCT FROM`, `IS TRUE`/`FALSE`/`UNKNOWN`,
   `ISNULL`/`NOTNULL`),
   `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`/

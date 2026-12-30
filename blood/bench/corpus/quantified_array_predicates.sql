@@ -1,0 +1,11 @@
+CREATE TABLE diff_qarr (id integer PRIMARY KEY, tags text[], nums integer[]);
+INSERT INTO diff_qarr VALUES (1, ARRAY['a','b'], ARRAY[1,2,3]), (2, ARRAY['b'], ARRAY[2,4]), (3, '{}', '{}'), (4, NULL, NULL), (5, ARRAY['a',NULL], ARRAY[1,NULL]);
+SELECT id FROM diff_qarr WHERE id = ANY (ARRAY[1,3,5]) ORDER BY id;
+SELECT id FROM diff_qarr WHERE id <> ALL (ARRAY[1,2]) ORDER BY id;
+SELECT id FROM diff_qarr WHERE 2 = ANY (nums) ORDER BY id;
+SELECT id FROM diff_qarr WHERE 'a' = ANY (tags) ORDER BY id;
+SELECT id FROM diff_qarr WHERE 9 > ALL (nums) ORDER BY id;
+SELECT id FROM diff_qarr WHERE 'z' = ALL (tags) ORDER BY id;
+SELECT id FROM diff_qarr WHERE NOT (id = ANY (ARRAY[1,3,5])) ORDER BY id;
+SELECT id FROM diff_qarr WHERE id = ANY ('{1,3}'::int[]) ORDER BY id;
+SELECT id FROM diff_qarr WHERE id <> ALL ('{}'::int[]) ORDER BY id;

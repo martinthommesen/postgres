@@ -2754,9 +2754,23 @@ fn where_has_boolean_features(tokens: [Token], start: u64, end: u64) -> bool {
 fn where_predicate_compatible(tokens: [Token], start: u64, end: u64, has_json_columns: bool) -> bool {
     for i in start..end {
         match tokens[i].kind {
-            .Symbol(91) | .Symbol(64) | .Symbol(35) | .Symbol(63) => return false,
+            .Symbol(91) => {
+                let array_constructor = i > 0 && tokens[i - 1].kind == .Ident("array")
+                let type_brackets = i >= 2 && (tokens[i - 2].kind == .Symbol(58) || (i >= 3 && tokens[i - 2].kind is .Ident(_) && tokens[i - 3].kind == .Symbol(58)))
+                if !array_constructor && !type_brackets {
+                    return false
+                }
+            },
+            .Symbol(64) | .Symbol(35) | .Symbol(63) => return false,
             .Symbol(45) => if has_json_columns || (i + 1 < end && (tokens[i + 1].kind == .Symbol(62) || tokens[i + 1].kind == .Symbol(45))) { return false },
-            .Ident(name) => if name == "exists" || name == "select" || name == "any" || name == "all" { return false },
+            .Ident(name) => {
+                if name == "exists" || name == "select" {
+                    return false
+                }
+                if (name == "any" || name == "all") && i + 2 < end && tokens[i + 1].kind == .Symbol(40) && tokens[i + 2].kind == .Ident("select") {
+                    return false
+                }
+            },
             _ => (),
         }
     }
@@ -3008,6 +3022,57 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
     }
     if comparison_symbol {
         let (op, after_op) = parse_comparison(tokens, cursor)?
+        let quantifier_name = match tokens[after_op].kind {
+            .Ident(word) => word.clone(),
+            _ => "",
+        }
+        if quantifier_name == "any" || quantifier_name == "all" {
+            if tokens[after_op + 1].kind != .Symbol(40) {
+                fail .Syntax { message: "expected ( after ANY/ALL", position: tokens[after_op + 1].start }
+            }
+            let close = find_matching_paren(tokens, after_op + 1)?
+            let (array_value, after_array) = eval_correlated_expr(tokens, after_op + 2, params, source, row)?
+            if after_array != close {
+                fail .Syntax { message: "expected ) after ANY/ALL array", position: tokens[after_array].start }
+            }
+            if array_value is .Null {
+                return (.None, close + 1)
+            }
+            let elements = match array_value {
+                .Array(values, _) => values,
+                .BoundedArray(values, _, _) => values,
+                _ => fail .Runtime { code: "42809", message: "op ANY/ALL requires an array" },
+            }
+            let saw_true = false
+            let saw_false = false
+            let saw_null = false
+            for i in 0..elements.len() {
+                let item = elements[i]
+                if left is .Null || item is .Null {
+                    saw_null = true
+                } else if compare_values(left, op, item) {
+                    saw_true = true
+                } else {
+                    saw_false = true
+                }
+            }
+            let result: Option<bool> = if quantifier_name == "all" {
+                if saw_false {
+                    .Some(false)
+                } else if saw_null {
+                    .None
+                } else {
+                    .Some(true)
+                }
+            } else if saw_true {
+                .Some(true)
+            } else if saw_null {
+                .None
+            } else {
+                .Some(false)
+            }
+            return (result, close + 1)
+        }
         let (right, after_right) = eval_correlated_expr(tokens, after_op, params, source, row)?
         if left is .Null || right is .Null {
             return (.None, after_right)
