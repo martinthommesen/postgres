@@ -9,6 +9,7 @@ pub enum Value {
     Date(i64)
     Timestamp(i64)
     Bytea(Vec<u8>)
+    Time(i64)
 }
 
 pub struct ResultColumn {
@@ -94,6 +95,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Date(_) => 1082,
         .Timestamp(_) => 1114,
         .Bytea(_) => 17,
+        .Time(_) => 1083,
     }
 }
 
@@ -113,6 +115,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Date(_) => 4,
         .Timestamp(_) => 8,
         .Bytea(_) => -1,
+        .Time(_) => 8,
     }
 }
 
@@ -126,7 +129,88 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Date(days) => .Some(format_date(days)),
         .Timestamp(micros) => .Some(format_timestamp(micros)),
         .Bytea(data) => .Some(format_bytea(data)),
+        .Time(micros) => .Some(format_time(micros)),
     }
+}
+
+pub fn format_time(micros: i64) -> str {
+    let total_seconds = micros / 1_000_000
+    let fraction = micros % 1_000_000
+    let hour = total_seconds / 3600
+    let minute = (total_seconds % 3600) / 60
+    let second = total_seconds % 60
+    let out = ""
+    append_padded_date_part(mut out, hour, 2)
+    out.push(":")
+    append_padded_date_part(mut out, minute, 2)
+    out.push(":")
+    append_padded_date_part(mut out, second, 2)
+    if fraction != 0 {
+        let digits = ""
+        append_padded_date_part(mut digits, fraction, 6)
+        let end = digits.len()
+        while end > 0 && digits.byte(end - 1) == 48 {
+            end -= 1
+        }
+        out.push(".")
+        out.push(digits[0..end])
+    }
+    out
+}
+
+pub fn parse_time_text(text: str) -> Option<i64> {
+    if text.len() < 5 || text.byte(2) != 58 {
+        return .None
+    }
+    let hour = match parse_date_digits(text, 0, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let minute = match parse_date_digits(text, 3, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if hour > 23 || minute > 59 {
+        return .None
+    }
+    let second: i64 = 0
+    let fraction: i64 = 0
+    if text.len() > 5 {
+        if text.len() < 8 || text.byte(5) != 58 {
+            return .None
+        }
+        second = match parse_date_digits(text, 6, 2) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if second > 59 {
+            return .None
+        }
+        if text.len() > 8 {
+            if text.byte(8) != 46 || text.len() == 9 {
+                return .None
+            }
+            let digits = text.len() - 9
+            let used = if digits > 6 { 6 } else { digits }
+            let parsed = match parse_date_digits(text, 9, used) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            fraction = parsed
+            if used < 6 {
+                for _ in 0..6 - used {
+                    fraction *= 10
+                }
+            }
+            for i in 9 + used..text.len() {
+                let byte = text.byte(i)
+                if byte < 48 || byte > 57 {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some((hour * 3600 + minute * 60 + second) * 1_000_000 + fraction)
 }
 
 pub fn format_bytea(data: view Vec<u8>) -> str {
@@ -523,6 +607,15 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     },
                 }
                 (.Bytea(data), at + 2)
+            } else if name == "time" && tokens[at + 1].kind is .String(literal) {
+                let micros = match parse_time_text(literal) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "invalid input syntax for type time: \"${literal}\""
+                        fail .Runtime { code: "22007", message }
+                    },
+                }
+                (.Time(micros), at + 2)
             } else if name == "null" {
                 (.Null, at + 1)
             } else if name == "true" {
@@ -564,6 +657,7 @@ pub fn clone_value(value: view Value) -> Value {
             }
             .Bytea(out)
         },
+        .Time(micros) => .Time(micros),
     }
 }
 

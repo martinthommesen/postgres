@@ -373,6 +373,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             return .Some(.Bytea(data))
         }
+        if oid == 1083 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for time" }
+            }
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Time(micros))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -427,6 +434,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Bytea(data))
+    }
+    if oid == 1083 {
+        let micros = match postgres.sql.parse_time_text(text) {
+            .Some(parsed_micros) => parsed_micros,
+            .None => {
+                let message = "invalid input syntax for type time: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Time(micros))
     }
     .Some(.Text(text))
 }

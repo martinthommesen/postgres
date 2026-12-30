@@ -209,6 +209,25 @@ test "WAL and checkpoint snapshots preserve bytea values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve time values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE times (id int PRIMARY KEY, t time)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Time(0))]
+        let _ = pdb.execute("INSERT INTO times VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO times VALUES (2, TIME '23:59:59.5')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, t FROM times ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("00:00:00"))
+        assert(value_text(rows.rows[1][1]) == .Some("23:59:59.5"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

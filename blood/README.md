@@ -10,7 +10,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   data row, error fields, ready-for-query, and completion payloads.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
 - `postgres.sql`: SQL lexer with byte positions and nested comments, integer,
-  `double precision`/`float8`, `date`, `timestamp`, and `bytea` values
+  `double precision`/`float8`, `date`, `time`, `timestamp`, and `bytea` values
   (including typed literals, hex/escape input, microsecond precision, ordering,
   indexes, COPY, extended-query parameters, and WAL/checkpoint persistence)
   with mixed numeric arithmetic, constant

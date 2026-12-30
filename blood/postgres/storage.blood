@@ -322,6 +322,10 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                         out.push_byte(data[i])
                     }
                 },
+                .Time(micros) => {
+                    out.push_byte(8)
+                    out.push_u64_be(std.i64.cast_unsigned(micros))
+                },
             },
         }
     }
@@ -415,6 +419,13 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let data = payload[at..at + length].to_vec()
             at += length
             params.push(.Some(.Bytea(data)))
+        } else if tag == 8 {
+            if at + 8 > payload.len() {
+                return .None
+            }
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
+            at += 8
+            params.push(.Some(.Time(micros)))
         } else {
             return .None
         }
@@ -679,6 +690,11 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(format_bytea(data))
             out.push("'")
         },
+        .Time(micros) => {
+            out.push("TIME '")
+            out.push(format_time(micros))
+            out.push("'")
+        },
     }
 }
 
@@ -713,6 +729,8 @@ fn type_name_for(type_oid: u32) -> str {
         "timestamp"
     } else if type_oid == 17 {
         "bytea"
+    } else if type_oid == 1083 {
+        "time"
     } else {
         "text"
     }

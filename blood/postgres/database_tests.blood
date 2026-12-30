@@ -166,6 +166,40 @@ test "bytea literals, hex and escape input, ordering, indexes, and validation" {
     assert(bad_escape is .Err(.Runtime { code: "22P02", .. }))
 }
 
+test "time literals, coercion, ordering, indexes, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE events (id int PRIMARY KEY, t time)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO events VALUES (1, '03:04:05'), (2, TIME '23:59:59.5'), (3, '00:00:00.123456'), (4, '12:30')", empty_params())?
+    let ordered = require_rows(move execute_statement(mut db, "SELECT id, t FROM events ORDER BY t", empty_params())?)
+    assert(ordered.rows.len() == 4)
+    assert(value_text(ordered.rows[0][0]) == .Some("3"))
+    assert(value_text(ordered.rows[0][1]) == .Some("00:00:00.123456"))
+    assert(value_text(ordered.rows[1][1]) == .Some("03:04:05"))
+    assert(value_text(ordered.rows[2][0]) == .Some("4"))
+    assert(value_text(ordered.rows[2][1]) == .Some("12:30:00"))
+    assert(value_text(ordered.rows[3][1]) == .Some("23:59:59.5"))
+    assert(ordered.columns[1].type_oid == 1083)
+    assert(ordered.columns[1].type_size == 8)
+    let filtered = require_rows(move execute_statement(mut db, "SELECT id FROM events WHERE t >= TIME '12:00:00' ORDER BY t", empty_params())?)
+    assert(filtered.rows.len() == 2)
+    assert(value_text(filtered.rows[0][0]) == .Some("4"))
+    assert(value_text(filtered.rows[1][0]) == .Some("2"))
+    let bounds = require_rows(move execute_statement(mut db, "SELECT min(t), max(t) FROM events", empty_params())?)
+    assert(value_text(bounds.rows[0][0]) == .Some("00:00:00.123456"))
+    assert(value_text(bounds.rows[0][1]) == .Some("23:59:59.5"))
+    let _ = execute_statement(mut db, "CREATE INDEX idx_events_t ON events (t)", empty_params())?
+    let indexed = require_rows(move execute_statement(mut db, "SELECT id FROM events WHERE t = TIME '23:59:59.5'", empty_params())?)
+    assert(indexed.rows.len() == 1)
+    assert(value_text(indexed.rows[0][0]) == .Some("2"))
+    let constant = eval_select("SELECT TIME '00:00:00'")?
+    assert(value_text(constant[0].value) == .Some("00:00:00"))
+    assert(value_type_oid(constant[0].value) == 1083)
+    let bad_hour = try execute_statement(mut db, "INSERT INTO events VALUES (5, '24:00:00')", empty_params())
+    assert(bad_hour is .Err(.Runtime { code: "22007", .. }))
+    let bad_minute = try eval_select("SELECT TIME '12:60:00'")
+    assert(bad_minute is .Err(.Runtime { code: "22007", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
