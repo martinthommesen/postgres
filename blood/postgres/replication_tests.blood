@@ -277,6 +277,32 @@ test "publication column lists and row filters affect pgoutput" {
     }
 }
 
+test "publication row filters handle update transitions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pft (id int PRIMARY KEY, name text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_ft FOR TABLE pft WHERE (id > 1)", params)?
+        let _ = pdb.execute("INSERT INTO pft VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO pft VALUES (2, 'b')", params)?
+        let _ = pdb.execute("UPDATE pft SET name = 'bb' WHERE id = 2", params)?
+        let _ = pdb.execute("UPDATE pft SET id = 3 WHERE id = 1", params)?
+        let _ = pdb.execute("UPDATE pft SET id = 1 WHERE id = 3", params)?
+        let _ = pdb.execute("DELETE FROM pft WHERE id = 2", params)?
+
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_ft"])?
+        assert(batch.frames.len() == 20)
+        assert(batch.next_lsn == 9)
+        assert(repl_frame(batch.frames, 2).payload[25] == 73)
+        assert(repl_frame(batch.frames, 6).payload[25] == 85)
+        assert(repl_frame(batch.frames, 10).payload[25] == 73)
+        assert(repl_frame(batch.frames, 14).payload[25] == 68)
+        assert(repl_frame(batch.frames, 18).payload[25] == 68)
+    }
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

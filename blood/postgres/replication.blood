@@ -240,6 +240,7 @@ struct DecodedOperation {
     pub kind: u8
     pub table_index: u64
     pub rows: Vec<Vec<postgres.sql.Value>>
+    pub old_rows: Vec<Vec<postgres.sql.Value>>
     pub tables: Vec<u64>
 }
 
@@ -474,7 +475,7 @@ fn decode_update_record(mut db: postgres.sql.Database, record: view postgres.sql
         }
         new_rows.push(new_row)
     }
-    .Some(DecodedOperation { kind: 2, table_index, rows: new_rows, tables: Vec.new<u64>() })
+    .Some(DecodedOperation { kind: 2, table_index, rows: new_rows, old_rows, tables: Vec.new<u64>() })
 }
 
 fn decode_delete_record(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
@@ -507,7 +508,7 @@ fn decode_delete_record(mut db: postgres.sql.Database, record: view postgres.sql
         .None
     }
     let old_rows = query_replication_rows(mut db, table_name, record, where_start)?
-    .Some(DecodedOperation { kind: 3, table_index, rows: old_rows, tables: Vec.new<u64>() })
+    .Some(DecodedOperation { kind: 3, table_index, rows: old_rows, old_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>() })
 }
 
 fn decode_truncate_record(db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
@@ -548,7 +549,7 @@ fn decode_truncate_record(db: postgres.sql.Database, record: view postgres.sql.W
     if tables.len() == 0 {
         return .None
     }
-    .Some(DecodedOperation { kind: 4, table_index: tables[0], rows: Vec.new<Vec<postgres.sql.Value>>(), tables })
+    .Some(DecodedOperation { kind: 4, table_index: tables[0], rows: Vec.new<Vec<postgres.sql.Value>>(), old_rows: Vec.new<Vec<postgres.sql.Value>>(), tables })
 }
 
 fn decode_operation(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
@@ -563,7 +564,7 @@ fn decode_operation(mut db: postgres.sql.Database, record: view postgres.sql.Wal
     if keyword == "insert" {
         let decoded = decode_insert_record(db, record)?
         return match decoded {
-            .Some(insert_event) => .Some(DecodedOperation { kind: 1, table_index: insert_event.table_index, rows: insert_event.rows, tables: Vec.new<u64>() }),
+            .Some(insert_event) => .Some(DecodedOperation { kind: 1, table_index: insert_event.table_index, rows: insert_event.rows, old_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>() }),
             .None => .None,
         }
     }
@@ -880,6 +881,18 @@ fn operation_has_published_tables(db: view postgres.sql.Database, publication_db
     if !publication_allows_table(publication_db, publications, table.name) {
         return false
     }
+    if operation.kind == 2 {
+        for i in 0..operation.rows.len() {
+            let new_row = operation.rows[i]
+            let old_row = if i < operation.old_rows.len() { operation.old_rows[i] } else { new_row }
+            let old_matches = row_matches_publications(publication_db, publications, table.name, table, old_row)
+            let new_matches = row_matches_publications(publication_db, publications, table.name, table, new_row)
+            if old_matches || new_matches {
+                return true
+            }
+        }
+        return false
+    }
     for i in 0..operation.rows.len() {
         if row_matches_publications(publication_db, publications, table.name, table, operation.rows[i]) {
             return true
@@ -920,9 +933,16 @@ fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOpe
             }
         } else if operation.kind == 2 {
             for i in 0..operation.rows.len() {
-                let row = operation.rows[i]
-                if row_matches_publications(publication_db, publications, table.name, table, row) {
-                    frames.push(logical_xlog_frame(lsn, pgoutput_update_payload(relation_id, row, column_indices)))
+                let new_row = operation.rows[i]
+                let old_row = if i < operation.old_rows.len() { operation.old_rows[i] } else { new_row }
+                let old_matches = row_matches_publications(publication_db, publications, table.name, table, old_row)
+                let new_matches = row_matches_publications(publication_db, publications, table.name, table, new_row)
+                if old_matches && new_matches {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_update_payload(relation_id, new_row, column_indices)))
+                } else if old_matches && !new_matches {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload(relation_id, table, old_row, column_indices)))
+                } else if !old_matches && new_matches {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload(relation_id, new_row, column_indices)))
                 }
             }
         } else if operation.kind == 3 {
