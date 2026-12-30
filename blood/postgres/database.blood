@@ -3411,11 +3411,41 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         extra_alias: source_extra_alias
         extra_columns: source_extra_columns
     }
+    let row_indices = Vec.new<u64>()
+    let indexed_update = false
+    if has_where && from_table_index is .None && tokens[where_start].kind is .Ident(where_column_name) && tokens[where_start + 1].kind == .Symbol(61) && where_end == where_start + 3 {
+        let rhs_token = tokens[where_start + 2]
+        let simple_rhs = rhs_token.kind is .Int(_) || rhs_token.kind is .Float(_) || rhs_token.kind is .String(_)
+        if simple_rhs {
+            let (rhs_value, after_rhs) = eval_expression(tokens, where_start + 2, params)?
+            if after_rhs == where_end {
+                let found_column = find_column(db.tables[table_index].columns, where_column_name)
+                if found_column is .Some(column_index) {
+                    let column = db.tables[table_index].columns[column_index]
+                    if value_type_oid(rhs_value) == column.type_oid && !(rhs_value is .Null) {
+                        let found_index = find_index_for_column(db.tables[table_index], column_index)
+                        if found_index is .Some(index_index) {
+                            let candidates = index_equal_rows(db.tables[table_index].indexes[index_index], rhs_value)
+                            for c in 0..candidates.len() {
+                                row_indices.push(candidates[c])
+                            }
+                            indexed_update = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !indexed_update {
+        for i in 0..db.tables[table_index].rows.len() {
+            row_indices.push(i)
+        }
+    }
     let old_indices = Vec.new<u64>()
     let old_rows = Vec.new<Vec<Value>>()
     let new_rows = Vec.new<Vec<Value>>()
-    let version_count = db.tables[table_index].rows.len()
-    for row_index in 0..version_count {
+    for candidate_index in 0..row_indices.len() {
+        let row_index = row_indices[candidate_index]
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
@@ -8206,6 +8236,8 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         extra_columns: predicate_extra_columns
     }
     let hash_join = !match_all && !match_none && lateral_template is .None && lateral_derived is .None && left_source.columns[left_column_index].type_oid == right_source.columns[right_column_index].type_oid
+    let int_hash_join = hash_join && (right_source.columns[right_column_index].type_oid == 23 || right_source.columns[right_column_index].type_oid == 20)
+    let right_hash_int = std.Map.new<i64, Vec<u64>>()
     let right_hash = std.Map.new<str, Vec<u64>>()
     if hash_join {
         for right_index in 0..right_source.rows.len() {
@@ -8213,19 +8245,35 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if key_value is .Null {
                 continue
             }
-            let key_text = match value_text(key_value) {
-                .Some(text) => text,
-                .None => continue,
-            }
-            let existing = std.Map.get_cloned_str(right_hash, key_text)
-            let new_list = Vec.new<u64>()
-            if existing is .Some(previous) {
-                for j in 0..previous.len() {
-                    new_list.push(previous[j])
+            if int_hash_join {
+                let key_int = match key_value {
+                    .Int(number) => number,
+                    _ => continue,
                 }
+                let existing = std.Map.get_cloned(right_hash_int, key_int)
+                let new_list = Vec.new<u64>()
+                if existing is .Some(previous) {
+                    for j in 0..previous.len() {
+                        new_list.push(previous[j])
+                    }
+                }
+                new_list.push(right_index)
+                std.Map.insert(mut right_hash_int, key_int, new_list)
+            } else {
+                let key_text = match value_text(key_value) {
+                    .Some(text) => text,
+                    .None => continue,
+                }
+                let existing = std.Map.get_cloned_str(right_hash, key_text)
+                let new_list = Vec.new<u64>()
+                if existing is .Some(previous) {
+                    for j in 0..previous.len() {
+                        new_list.push(previous[j])
+                    }
+                }
+                new_list.push(right_index)
+                std.Map.insert_str_view(mut right_hash, key_text, new_list)
             }
-            new_list.push(right_index)
-            std.Map.insert_str_view(mut right_hash, key_text, new_list)
         }
     }
     let result_rows = Vec.new<Vec<Value>>()
@@ -8287,14 +8335,27 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if hash_join {
                 let left_key = left_row[left_column_index]
                 if !(left_key is .Null) {
-                    let key_text = match value_text(left_key) {
-                        .Some(text) => text,
-                        .None => "",
-                    }
-                    let found = std.Map.get_cloned_str(right_hash, key_text)
-                    if found is .Some(indices) {
-                        for j in 0..indices.len() {
-                            candidate_indices.push(indices[j])
+                    if int_hash_join {
+                        let key_int = match left_key {
+                            .Int(number) => number,
+                            _ => 0,
+                        }
+                        let found = std.Map.get_cloned(right_hash_int, key_int)
+                        if found is .Some(indices) {
+                            for j in 0..indices.len() {
+                                candidate_indices.push(indices[j])
+                            }
+                        }
+                    } else {
+                        let key_text = match value_text(left_key) {
+                            .Some(text) => text,
+                            .None => "",
+                        }
+                        let found = std.Map.get_cloned_str(right_hash, key_text)
+                        if found is .Some(indices) {
+                            for j in 0..indices.len() {
+                                candidate_indices.push(indices[j])
+                            }
                         }
                     }
                 }
