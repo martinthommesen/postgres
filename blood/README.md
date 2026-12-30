@@ -51,7 +51,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
   `jsonb_insert`, `jsonb_build_object`, `jsonb_build_array`, `to_jsonb`,
   `jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query_first`,
-  `jsonb_path_query_array`), scalar functions (`length`, `char_length`, `octet_length`,
+  `jsonb_path_query_array`, set-returning `jsonb_path_query`), scalar functions (`length`, `char_length`, `octet_length`,
   `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,
   `left`, `right`, `replace`, `strpos`, `split_part`, `repeat`, `reverse`,
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,

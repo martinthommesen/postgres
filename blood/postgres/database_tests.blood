@@ -2594,6 +2594,14 @@ test "jsonb_path_query_first and jsonb_path_query_array" {
     assert(value_text(rows.rows[2][2]) is .None)
     let filtered = require_rows(execute_statement(mut db, "SELECT jsonb_path_query_array(doc, '$.items[*] ? (@.price > 10).price') FROM jq WHERE id = 1", empty_params())?)
     assert(value_text(filtered.rows[0][0]) == .Some("[15]"))
+    let expanded = require_rows(execute_statement(mut db, "SELECT id, jsonb_path_query(doc, '$.items[*].price') AS price FROM jq ORDER BY id", empty_params())?)
+    assert(expanded.rows.len() == 2)
+    assert(value_text(expanded.rows[0][0]) == .Some("1"))
+    assert(value_text(expanded.rows[0][1]) == .Some("5"))
+    assert(value_text(expanded.rows[1][1]) == .Some("15"))
+    let expanded_filtered = require_rows(execute_statement(mut db, "SELECT jsonb_path_query(doc, '$.items[*] ? (@.price > 10).price') FROM jq WHERE id = 1", empty_params())?)
+    assert(expanded_filtered.rows.len() == 1)
+    assert(value_text(expanded_filtered.rows[0][0]) == .Some("15"))
 }
 
 test "multi-source comma joins with qualified columns and filters" {

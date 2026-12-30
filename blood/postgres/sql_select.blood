@@ -3032,6 +3032,8 @@ pub fn scalar_function_code(name: str) -> u8 {
         93
     } else if name == "jsonb_path_query_array" {
         94
+    } else if name == "jsonb_path_query" {
+        95
     } else {
         0
     }
@@ -6133,6 +6135,31 @@ fn jsonpath_query_ranges(text: str, path: str) -> Option<Vec<(u64, u64)>> {
         break
     }
     .Some(current)
+}
+
+pub fn jsonb_path_query_column_values(value: view Value, path: str) -> Vec<Value> {
+    let document = match value {
+        .Jsonb(text) => text.clone(),
+        .Json(text) => text.clone(),
+        .Text(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => canonical,
+            .None => return Vec.new<Value>(),
+        },
+        _ => return Vec.new<Value>(),
+    }
+    let ranges = match jsonpath_query_ranges(document, path) {
+        .Some(values) => values,
+        .None => return Vec.new<Value>(),
+    }
+    let out = Vec.with_capacity<Value>(ranges.len())
+    for i in 0..ranges.len() {
+        let raw = jsonb_substring(document, ranges[i].0, ranges[i].1)
+        match parse_jsonb_text(raw) {
+            .Some(canonical) => out.push(Value.Jsonb(canonical)),
+            .None => (),
+        }
+    }
+    out
 }
 
 pub fn jsonpath_exists(text: str, path: str) -> bool {
