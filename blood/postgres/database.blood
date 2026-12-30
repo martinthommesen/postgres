@@ -1608,7 +1608,26 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     at = after_left
     let (left_alias, after_left_alias) = parse_optional_alias(tokens, at)?
     at = after_left_alias
-    if tokens[at].kind == .Ident("inner") {
+    let join_type: u8 = 0
+    if tokens[at].kind == .Ident("left") {
+        join_type = 1
+        at += 1
+        if tokens[at].kind == .Ident("outer") {
+            at += 1
+        }
+    } else if tokens[at].kind == .Ident("right") {
+        join_type = 2
+        at += 1
+        if tokens[at].kind == .Ident("outer") {
+            at += 1
+        }
+    } else if tokens[at].kind == .Ident("full") {
+        join_type = 3
+        at += 1
+        if tokens[at].kind == .Ident("outer") {
+            at += 1
+        }
+    } else if tokens[at].kind == .Ident("inner") {
         at += 1
     }
     if tokens[at].kind != .Ident("join") {
@@ -1774,11 +1793,14 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     finish_statement(tokens, at)?
 
     let result_rows = Vec.new<Vec<Value>>()
+    let right_matched = Vec.filled<bool>(right.rows.len(), false)
     for left_row in left.rows {
         if !row_visible(db, left_row, snapshot, xid) {
             continue
         }
-        for right_row in right.rows {
+        let left_matched = false
+        for right_index in 0..right.rows.len() {
+            let right_row = right.rows[right_index]
             if !row_visible(db, right_row, snapshot, xid) {
                 continue
             }
@@ -1787,6 +1809,8 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if left_key is .Null || right_key is .Null || !compare_values(left_key, 0, right_key) {
                 continue
             }
+            left_matched = true
+            right_matched[right_index] = true
             let combined = Vec.with_capacity<Value>(left_row.values.len() + right_row.values.len())
             for value in left_row.values {
                 combined.push(clone_value(value))
@@ -1809,6 +1833,58 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 output.push(clone_value(combined[column_index]))
             }
             result_rows.push(output)
+        }
+        if (join_type == 1 || join_type == 3) && !left_matched {
+            let combined = Vec.with_capacity<Value>(left_row.values.len() + right.columns.len())
+            for value in left_row.values {
+                combined.push(clone_value(value))
+            }
+            for _ in 0..right.columns.len() {
+                combined.push(.Null)
+            }
+            let keep = for condition in conditions {
+                if !compare_values(combined[condition.column], condition.op, condition.value) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if keep {
+                let output = Vec.with_capacity<Value>(projection.len())
+                for column_index in projection {
+                    output.push(clone_value(combined[column_index]))
+                }
+                result_rows.push(output)
+            }
+        }
+    }
+    if join_type == 2 || join_type == 3 {
+        for right_index in 0..right.rows.len() {
+            let right_row = right.rows[right_index]
+            if !row_visible(db, right_row, snapshot, xid) || right_matched[right_index] {
+                continue
+            }
+            let combined = Vec.with_capacity<Value>(left.columns.len() + right_row.values.len())
+            for _ in 0..left.columns.len() {
+                combined.push(.Null)
+            }
+            for value in right_row.values {
+                combined.push(clone_value(value))
+            }
+            let keep = for condition in conditions {
+                if !compare_values(combined[condition.column], condition.op, condition.value) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if keep {
+                let output = Vec.with_capacity<Value>(projection.len())
+                for column_index in projection {
+                    output.push(clone_value(combined[column_index]))
+                }
+                result_rows.push(output)
+            }
         }
     }
     if order_output is .Some(column_index) {

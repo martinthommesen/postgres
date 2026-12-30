@@ -391,6 +391,38 @@ test "inner joins resolve qualified columns with WHERE, ORDER BY, and LIMIT" {
     assert(ambiguous is .Err(.Runtime { code: "42703", .. }))
 }
 
+test "left, right, and full outer joins null-extend unmatched rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE departments (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE employees (id int PRIMARY KEY, dept_id int REFERENCES departments(id), name text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO departments VALUES (1, 'eng'), (2, 'sales'), (3, 'empty')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO employees VALUES (1, 1, 'alice'), (2, 2, 'carol'), (3, NULL, 'dave')", empty_params())?
+
+    let left = require_rows(move execute_statement(mut db, "SELECT d.name AS dept, e.name AS employee FROM departments AS d LEFT JOIN employees AS e ON d.id = e.dept_id ORDER BY employee", empty_params())?)
+    assert(left.rows.len() == 3)
+    assert(value_text(left.rows[0][0]) == .Some("eng"))
+    assert(value_text(left.rows[0][1]) == .Some("alice"))
+    assert(value_text(left.rows[1][1]) == .Some("carol"))
+    assert(value_text(left.rows[2][0]) == .Some("empty"))
+    assert(value_text(left.rows[2][1]) is .None)
+
+    let right = require_rows(move execute_statement(mut db, "SELECT d.name AS dept, e.name AS employee FROM departments AS d RIGHT JOIN employees AS e ON d.id = e.dept_id ORDER BY employee", empty_params())?)
+    assert(right.rows.len() == 3)
+    assert(value_text(right.rows[0][1]) == .Some("alice"))
+    assert(value_text(right.rows[1][1]) == .Some("carol"))
+    assert(value_text(right.rows[2][0]) is .None)
+    assert(value_text(right.rows[2][1]) == .Some("dave"))
+
+    let full = require_rows(move execute_statement(mut db, "SELECT d.name AS dept, e.name AS employee FROM departments AS d FULL OUTER JOIN employees AS e ON d.id = e.dept_id ORDER BY employee", empty_params())?)
+    assert(full.rows.len() == 4)
+    assert(value_text(full.rows[0][1]) == .Some("alice"))
+    assert(value_text(full.rows[1][1]) == .Some("carol"))
+    assert(value_text(full.rows[2][0]) is .None)
+    assert(value_text(full.rows[2][1]) == .Some("dave"))
+    assert(value_text(full.rows[3][0]) == .Some("empty"))
+    assert(value_text(full.rows[3][1]) is .None)
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?
