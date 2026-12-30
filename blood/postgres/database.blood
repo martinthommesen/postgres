@@ -2502,6 +2502,25 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
         break
     }
+    let has_from = false
+    let from_table_name = ""
+    let from_alias = ""
+    if tokens[at].kind == .Ident("from") {
+        has_from = true
+        at += 1
+        let (name, after_name) = read_name(tokens, at)?
+        from_table_name = name
+        at = after_name
+        if tokens[at].kind == .Ident("as") {
+            let (alias, after_alias) = read_name(tokens, at + 1)?
+            from_alias = alias
+            at = after_alias
+        } else if tokens[at].kind is .Ident(candidate) && candidate != "where" && candidate != "returning" {
+            let (alias, after_alias) = read_name(tokens, at)?
+            from_alias = alias
+            at = after_alias
+        }
+    }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -2509,6 +2528,17 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             let message = "relation \"${table_name}\" does not exist"
             fail .Runtime { code: "42P01", message }
         },
+    }
+    let from_table_index: Option<u64> = .None
+    if has_from {
+        let found_from = find_table(db.tables, from_table_name)
+        from_table_index = match found_from {
+            .Some(index) => .Some(index),
+            .None => {
+                let message = "relation \"${from_table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
     }
     let has_where = tokens[at].kind == .Ident("where")
     let where_start: u64 = 0
@@ -2538,14 +2568,24 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     for column in db.tables[table_index].columns {
         source_columns.push(clone_column_def(column))
     }
+    let source_extra_columns = Vec.new<ColumnDef>()
+    let source_extra_table = ""
+    let source_extra_alias = ""
+    if from_table_index is .Some(from_index) {
+        for column in db.tables[from_index].columns {
+            source_extra_columns.push(clone_column_def(column))
+        }
+        source_extra_table = from_table_name.clone()
+        source_extra_alias = if from_alias != "" { from_alias.clone() } else { from_table_name.clone() }
+    }
     let source = JoinSourceData {
         table: table_name.clone()
         alias: ""
         columns: source_columns
         rows: Vec.new<Vec<Value>>()
-        extra_table: ""
-        extra_alias: ""
-        extra_columns: empty_extra_columns()
+        extra_table: source_extra_table
+        extra_alias: source_extra_alias
+        extra_columns: source_extra_columns
     }
     let old_indices = Vec.new<u64>()
     let old_rows = Vec.new<Vec<Value>>()
@@ -2555,28 +2595,71 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = if has_where {
-            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, db.tables[table_index].rows[row_index].values)?
-            if after_predicate != where_end {
-                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
-            }
-            match result {
-                .Some(true) => true,
-                _ => false,
+        let target_values = db.tables[table_index].rows[row_index].values
+        let matched_combined: Option<Vec<Value>> = .None
+        if from_table_index is .Some(from_index) {
+            let other_count = db.tables[from_index].rows.len()
+            for other_index in 0..other_count {
+                let other_row = db.tables[from_index].rows[other_index]
+                if !row_visible(db, other_row, snapshot, xid) {
+                    continue
+                }
+                let combined = Vec.with_capacity<Value>(target_values.len() + other_row.values.len())
+                for value in target_values {
+                    combined.push(clone_value(value))
+                }
+                for value in other_row.values {
+                    combined.push(clone_value(value))
+                }
+                let matches = if has_where {
+                    let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, combined)?
+                    if after_predicate != where_end {
+                        fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                    }
+                    match result {
+                        .Some(true) => true,
+                        _ => false,
+                    }
+                } else {
+                    true
+                }
+                if matches {
+                    matched_combined = .Some(combined)
+                    break
+                }
             }
         } else {
-            true
+            let combined = clone_row_values(target_values)
+            let matches = if has_where {
+                let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, combined)?
+                if after_predicate != where_end {
+                    fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                }
+                match result {
+                    .Some(true) => true,
+                    _ => false,
+                }
+            } else {
+                true
+            }
+            if matches {
+                matched_combined = .Some(combined)
+            }
         }
-        if !matches {
+        if matched_combined is .None {
             continue
+        }
+        let combined_row = match matched_combined {
+            .Some(value) => value,
+            .None => Vec.new<Value>(),
         }
         if db.tables[table_index].rows[row_index].xmax != 0 && db.tables[table_index].rows[row_index].xmax != xid {
             fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
         }
-        let row = clone_row_values(db.tables[table_index].rows[row_index].values)
+        let row = clone_row_values(target_values)
         for i in 0..target_columns.len() {
             let column_index = target_columns[i]
-            let evaluated = eval_correlated_expr(tokens, assignment_starts[i], params, source, row)?
+            let evaluated = eval_correlated_expr(tokens, assignment_starts[i], params, source, combined_row)?
             if evaluated.1 != assignment_ends[i] {
                 fail .Unsupported { feature: "update assignment expression", position: tokens[evaluated.1].start }
             }
@@ -2627,6 +2710,25 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     at += 1
     let (table_name, next) = read_name(tokens, at)?
     at = next
+    let has_using = false
+    let using_table_name = ""
+    let using_alias = ""
+    if tokens[at].kind == .Ident("using") {
+        has_using = true
+        at += 1
+        let (name, after_name) = read_name(tokens, at)?
+        using_table_name = name
+        at = after_name
+        if tokens[at].kind == .Ident("as") {
+            let (alias, after_alias) = read_name(tokens, at + 1)?
+            using_alias = alias
+            at = after_alias
+        } else if tokens[at].kind is .Ident(candidate) && candidate != "where" && candidate != "returning" {
+            let (alias, after_alias) = read_name(tokens, at)?
+            using_alias = alias
+            at = after_alias
+        }
+    }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -2634,6 +2736,17 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             let message = "relation \"${table_name}\" does not exist"
             fail .Runtime { code: "42P01", message }
         },
+    }
+    let using_table_index: Option<u64> = .None
+    if has_using {
+        let found_using = find_table(db.tables, using_table_name)
+        using_table_index = match found_using {
+            .Some(index) => .Some(index),
+            .None => {
+                let message = "relation \"${using_table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
     }
     let has_where = tokens[at].kind == .Ident("where")
     let where_start: u64 = 0
@@ -2651,14 +2764,24 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     for column in db.tables[table_index].columns {
         source_columns.push(clone_column_def(column))
     }
+    let source_extra_columns = Vec.new<ColumnDef>()
+    let source_extra_table = ""
+    let source_extra_alias = ""
+    if using_table_index is .Some(using_index) {
+        for column in db.tables[using_index].columns {
+            source_extra_columns.push(clone_column_def(column))
+        }
+        source_extra_table = using_table_name.clone()
+        source_extra_alias = if using_alias != "" { using_alias.clone() } else { using_table_name.clone() }
+    }
     let source = JoinSourceData {
         table: table_name.clone()
         alias: ""
         columns: source_columns
         rows: Vec.new<Vec<Value>>()
-        extra_table: ""
-        extra_alias: ""
-        extra_columns: empty_extra_columns()
+        extra_table: source_extra_table
+        extra_alias: source_extra_alias
+        extra_columns: source_extra_columns
     }
     let targets = Vec.new<u64>()
     let version_count = db.tables[table_index].rows.len()
@@ -2666,17 +2789,49 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
             continue
         }
-        let matches = if has_where {
-            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, db.tables[table_index].rows[row_index].values)?
+        let target_values = db.tables[table_index].rows[row_index].values
+        let matches = false
+        if using_table_index is .Some(using_index) {
+            let other_count = db.tables[using_index].rows.len()
+            for other_index in 0..other_count {
+                let other_row = db.tables[using_index].rows[other_index]
+                if !row_visible(db, other_row, snapshot, xid) {
+                    continue
+                }
+                let combined = Vec.with_capacity<Value>(target_values.len() + other_row.values.len())
+                for value in target_values {
+                    combined.push(clone_value(value))
+                }
+                for value in other_row.values {
+                    combined.push(clone_value(value))
+                }
+                if has_where {
+                    let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, combined)?
+                    if after_predicate != where_end {
+                        fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+                    }
+                    matches = match result {
+                        .Some(true) => true,
+                        _ => false,
+                    }
+                } else {
+                    matches = true
+                }
+                if matches {
+                    break
+                }
+            }
+        } else if has_where {
+            let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, target_values)?
             if after_predicate != where_end {
                 fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
             }
-            match result {
+            matches = match result {
                 .Some(true) => true,
                 _ => false,
             }
         } else {
-            true
+            matches = true
         }
         if !matches {
             continue

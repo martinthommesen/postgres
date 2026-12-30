@@ -2159,6 +2159,43 @@ test "CASE expressions in projections predicates and updates" {
     assert(value_text(updated.rows[2][1]) == .Some("0"))
 }
 
+test "UPDATE FROM and DELETE USING join other tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE uf_target (id int PRIMARY KEY, val int, note text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE uf_source (id int, delta int, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO uf_target VALUES (1,10,'a'),(2,20,'b'),(3,30,'c')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO uf_source VALUES (1,5,'x'),(2,-5,'y'),(4,100,'z')", empty_params())?
+    let updated = execute_statement(mut db, "UPDATE uf_target SET val = uf_target.val + uf_source.delta, note = uf_source.label FROM uf_source WHERE uf_target.id = uf_source.id", empty_params())?
+    match updated {
+        .Command(tag) => assert(tag == "UPDATE 2"),
+        _ => assert(false),
+    }
+    let rows = require_rows(execute_statement(mut db, "SELECT id, val, note FROM uf_target ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("15"))
+    assert(value_text(rows.rows[0][2]) == .Some("x"))
+    assert(value_text(rows.rows[1][1]) == .Some("15"))
+    assert(value_text(rows.rows[1][2]) == .Some("y"))
+    assert(value_text(rows.rows[2][1]) == .Some("30"))
+    assert(value_text(rows.rows[2][2]) == .Some("c"))
+    let _ = execute_statement(mut db, "UPDATE uf_target SET note = s.label FROM uf_source AS s WHERE uf_target.id = s.id AND s.delta > 0", empty_params())?
+    let after_alias = require_rows(execute_statement(mut db, "SELECT id, note FROM uf_target ORDER BY id", empty_params())?)
+    assert(value_text(after_alias.rows[0][1]) == .Some("x"))
+    assert(value_text(after_alias.rows[1][1]) == .Some("y"))
+    let _ = execute_statement(mut db, "CREATE TABLE du_target (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE du_source (id int, keep boolean)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO du_target VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO du_source VALUES (1,false),(3,true)", empty_params())?
+    let deleted = execute_statement(mut db, "DELETE FROM du_target USING du_source s WHERE du_target.id = s.id AND s.keep = false", empty_params())?
+    match deleted {
+        .Command(tag) => assert(tag == "DELETE 1"),
+        _ => assert(false),
+    }
+    let remaining = require_rows(execute_statement(mut db, "SELECT id FROM du_target ORDER BY id", empty_params())?)
+    assert(remaining.rows.len() == 2)
+    assert(value_text(remaining.rows[0][0]) == .Some("2"))
+    assert(value_text(remaining.rows[1][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
