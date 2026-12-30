@@ -6930,9 +6930,6 @@ fn distinct_rows_by_column(column: u64, rows: [Vec<Value>]) -> Vec<Vec<Value>> {
     let out = Vec.new<Vec<Value>>()
     for row in rows {
         let value = row[column]
-        if value is .Null {
-            continue
-        }
         let duplicate = for j in 0..seen.len() {
             if compare_order(value, seen[j], false) == 0 {
                 break true

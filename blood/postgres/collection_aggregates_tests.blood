@@ -1,0 +1,185 @@
+namespace postgres.sql
+
+fn collection_test_rows(values: Vec<Value>) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    for value in values {
+        let row = Vec.new<Value>()
+        row.push(clone_value(value))
+        rows.push(row)
+    }
+    rows
+}
+
+test "collection aggregate result OIDs cover scalar arrays and JSON aggregates" {
+    assert(is_collection_aggregate("array_agg"))
+    assert(is_collection_aggregate("json_agg"))
+    assert(is_collection_aggregate("jsonb_agg"))
+    assert(!is_collection_aggregate("sum"))
+    assert(collection_aggregate_oid("array_agg", 16)? == 1000)
+    assert(collection_aggregate_oid("array_agg", 17)? == 1001)
+    assert(collection_aggregate_oid("array_agg", 20)? == 1016)
+    assert(collection_aggregate_oid("array_agg", 23)? == 1007)
+    assert(collection_aggregate_oid("array_agg", 25)? == 1009)
+    assert(collection_aggregate_oid("array_agg", 114)? == 199)
+    assert(collection_aggregate_oid("array_agg", 701)? == 1022)
+    assert(collection_aggregate_oid("array_agg", 1082)? == 1182)
+    assert(collection_aggregate_oid("array_agg", 1083)? == 1183)
+    assert(collection_aggregate_oid("array_agg", 1114)? == 1115)
+    assert(collection_aggregate_oid("array_agg", 1186)? == 1187)
+    assert(collection_aggregate_oid("array_agg", 1700)? == 1231)
+    assert(collection_aggregate_oid("array_agg", 3802)? == 3807)
+    assert(collection_aggregate_oid("json_agg", 23)? == 114)
+    assert(collection_aggregate_oid("json_agg", 1007)? == 114)
+    assert(collection_aggregate_oid("jsonb_agg", 25)? == 3802)
+    assert(collection_aggregate_oid("jsonb_agg", 0)? == 3802)
+}
+
+test "collection aggregate OID rejects arrays for array_agg and unknown names" {
+    let nested = try collection_aggregate_oid("array_agg", 1007)
+    assert(nested is .Err(.Runtime { code: "42883", .. }))
+    let json_array = try collection_aggregate_oid("array_agg", 199)
+    assert(json_array is .Err(.Runtime { code: "42883", .. }))
+    let unsupported = try collection_aggregate_oid("array_agg", 4072)
+    assert(unsupported is .Err(.Runtime { code: "42883", .. }))
+    let unknown = try collection_aggregate_oid("collection_sum", 23)
+    assert(unknown is .Err(.Runtime { code: "42883", .. }))
+    let empty_rows = Vec.new<Vec<Value>>()
+    let bad_name = try compute_collection_aggregate("collection_sum", 23, 0, empty_rows)
+    assert(bad_name is .Err(.Runtime { code: "42883", .. }))
+    let bad_type = try compute_collection_aggregate("array_agg", 1007, 0, empty_rows)
+    assert(bad_type is .Err(.Runtime { code: "42883", .. }))
+}
+
+test "array_agg preserves NULL elements and returns NULL for empty input" {
+    let rows = collection_test_rows([Value.Int(1), Value.Null, Value.Int(3)].to_vec())
+    let result = compute_collection_aggregate("array_agg", 23, 0, rows)?
+    match result {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 23)
+            assert(elements.len() == 3)
+            assert(elements[0] is .Int(1))
+            assert(elements[1] is .Null)
+            assert(elements[2] is .Int(3))
+            assert(format_array(elements) == "{1,NULL,3}")
+        },
+        _ => assert(false),
+    }
+    let all_null = collection_test_rows([Value.Null, Value.Null].to_vec())
+    let null_array = compute_collection_aggregate("array_agg", 25, 0, all_null)?
+    match null_array {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 25)
+            assert(elements.len() == 2)
+            assert(elements[0] is .Null && elements[1] is .Null)
+            assert(format_array(elements) == "{NULL,NULL}")
+        },
+        _ => assert(false),
+    }
+    let empty = Vec.new<Vec<Value>>()
+    assert(compute_collection_aggregate("array_agg", 23, 0, empty)? is .Null)
+    assert(compute_collection_aggregate("array_agg", 25, 0, empty)? is .Null)
+}
+
+test "array_agg formats booleans, numbers, floats, and escaped text" {
+    let bools = collection_test_rows([Value.Bool(true), Value.Null, Value.Bool(false)].to_vec())
+    let bool_result = compute_collection_aggregate("array_agg", 16, 0, bools)?
+    match bool_result {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 16)
+            assert(format_array(elements) == "{t,NULL,f}")
+        },
+        _ => assert(false),
+    }
+    let nums = collection_test_rows([Value.Int(1), Value.Float(1.5), Value.Float(0.0), Value.Numeric("2.50"), Value.Null].to_vec())
+    let num_result = compute_collection_aggregate("array_agg", 701, 0, nums)?
+    match num_result {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 701)
+            assert(format_array(elements) == "{1,1.5,0,2.50,NULL}")
+        },
+        _ => assert(false),
+    }
+    let texts = collection_test_rows([
+        Value.Text("a,b"),
+        Value.Text(""),
+        Value.Text("NULL"),
+        Value.Text("x\"y\\z"),
+        Value.Null,
+    ].to_vec())
+    let text_result = compute_collection_aggregate("array_agg", 25, 0, texts)?
+    match text_result {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 25)
+            assert(format_array(elements) == "{\"a,b\",\"\",\"NULL\",\"x\\\"y\\\\z\",NULL}")
+        },
+        _ => assert(false),
+    }
+}
+
+test "json_agg and jsonb_agg preserve NULLs and return NULL for empty input" {
+    let rows = collection_test_rows([Value.Int(1), Value.Null, Value.Int(2)].to_vec())
+    assert(compute_collection_aggregate("json_agg", 23, 0, rows)? is .Json("[1, null, 2]"))
+    assert(compute_collection_aggregate("jsonb_agg", 23, 0, rows)? is .Jsonb("[1, null, 2]"))
+    let all_null = collection_test_rows([Value.Null, Value.Null].to_vec())
+    assert(compute_collection_aggregate("json_agg", 25, 0, all_null)? is .Json("[null, null]"))
+    assert(compute_collection_aggregate("jsonb_agg", 25, 0, all_null)? is .Jsonb("[null, null]"))
+    let empty = Vec.new<Vec<Value>>()
+    assert(compute_collection_aggregate("json_agg", 23, 0, empty)? is .Null)
+    assert(compute_collection_aggregate("jsonb_agg", 23, 0, empty)? is .Null)
+}
+
+test "json aggregates encode booleans, numbers, floats, and escaped text" {
+    let bools = collection_test_rows([Value.Bool(true), Value.Null, Value.Bool(false)].to_vec())
+    assert(compute_collection_aggregate("json_agg", 16, 0, bools)? is .Json("[true, null, false]"))
+    assert(compute_collection_aggregate("jsonb_agg", 16, 0, bools)? is .Jsonb("[true, null, false]"))
+    let nums = collection_test_rows([Value.Int(1), Value.Float(1.5), Value.Float(0.0), Value.Numeric("2.50"), Value.Null].to_vec())
+    assert(compute_collection_aggregate("json_agg", 701, 0, nums)? is .Json("[1, 1.5, 0, 2.50, null]"))
+    assert(compute_collection_aggregate("jsonb_agg", 701, 0, nums)? is .Jsonb("[1, 1.5, 0, 2.50, null]"))
+    let texts = collection_test_rows([Value.Text("a\"b\\c\n"), Value.Null].to_vec())
+    let json = compute_collection_aggregate("json_agg", 25, 0, texts)?
+    match json {
+        .Json(text) => {
+            assert(text == "[\"a\\\"b\\\\c\\n\", null]")
+            assert(validate_json_text(text))
+        },
+        _ => assert(false),
+    }
+    let jsonb = compute_collection_aggregate("jsonb_agg", 25, 0, texts)?
+    match jsonb {
+        .Jsonb(text) => {
+            assert(text == "[\"a\\\"b\\\\c\\n\", null]")
+            assert(parse_jsonb_text(text) == .Some(text.clone()))
+        },
+        _ => assert(false),
+    }
+}
+
+test "json aggregates preserve json text while jsonb_agg canonicalizes" {
+    let json_rows = collection_test_rows([Value.Json("{\"b\":2, \"a\":1}"), Value.Null].to_vec())
+    assert(compute_collection_aggregate("json_agg", 114, 0, json_rows)? is .Json("[{\"b\":2, \"a\":1}, null]"))
+    assert(compute_collection_aggregate("jsonb_agg", 114, 0, json_rows)? is .Jsonb("[{\"a\": 1, \"b\": 2}, null]"))
+    let jsonb_rows = collection_test_rows([Value.Jsonb("{\"a\": 1, \"b\": [2, 3]}"), Value.Jsonb("[1, 2]")].to_vec())
+    assert(compute_collection_aggregate("json_agg", 3802, 0, jsonb_rows)? is .Json("[{\"a\": 1, \"b\": [2, 3]}, [1, 2]]"))
+    assert(compute_collection_aggregate("jsonb_agg", 3802, 0, jsonb_rows)? is .Jsonb("[{\"a\": 1, \"b\": [2, 3]}, [1, 2]]"))
+}
+
+test "collection aggregates read the requested column and support direct row arrays" {
+    let rows = Vec.new<Vec<Value>>()
+    rows.push([Value.Int(7), Value.Text("x"), Value.Int(1)].to_vec())
+    rows.push([Value.Int(8), Value.Null, Value.Int(2)].to_vec())
+    let text_result = compute_collection_aggregate("array_agg", 25, 1, rows)?
+    match text_result {
+        .Array(elements, element_oid) => {
+            assert(element_oid == 25)
+            assert(format_array(elements) == "{x,NULL}")
+        },
+        _ => assert(false),
+    }
+    assert(compute_collection_aggregate("json_agg", 25, 1, rows)? is .Json("[\"x\", null]"))
+    assert(compute_collection_aggregate("jsonb_agg", 25, 1, rows)? is .Jsonb("[\"x\", null]"))
+    let last = compute_collection_aggregate("array_agg", 23, 2, rows)?
+    match last {
+        .Array(elements, _) => assert(format_array(elements) == "{1,2}"),
+        _ => assert(false),
+    }
+}

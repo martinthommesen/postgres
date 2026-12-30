@@ -346,6 +346,8 @@ pub fn array_oid_for_element(element_oid: u32) -> Option<u32> {
         .Some(1009)
     } else if element_oid == 114 {
         .Some(199)
+    } else if element_oid == 701 {
+        .Some(1022)
     } else if element_oid == 1082 {
         .Some(1182)
     } else if element_oid == 1083 {
@@ -376,6 +378,8 @@ pub fn element_oid_for_array(array_oid: u32) -> Option<u32> {
         .Some(25)
     } else if array_oid == 199 {
         .Some(114)
+    } else if array_oid == 1022 {
+        .Some(701)
     } else if array_oid == 1182 {
         .Some(1082)
     } else if array_oid == 1183 {
