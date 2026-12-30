@@ -382,9 +382,15 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
 }
 
 fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let total: u64 = 0
     for frame in frames {
-        transport_send(mut transport, frame)?
+        total += frame.len()
     }
+    let output = std.bytes.Bytes.with_capacity(total)
+    for frame in frames {
+        output.push_bytes(frame)
+    }
+    transport_send(mut transport, output.view_of())?
 }
 
 fn read_startup_packet(mut transport: Transport) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {

@@ -185,6 +185,9 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
         let _ = vacuum(mut db)
         return .Command("VACUUM")
     }
+    if keyword == "select" && !has_top_level_from(tokens) {
+        return execute_constant_select(sql, params)?
+    }
     let own_transaction = db.current_xid == 0
     let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
     let snapshot = make_snapshot(db, xid)
@@ -202,6 +205,23 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
     result
 }
 
+fn execute_constant_select(sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let columns = eval_select_with_params(sql, params)?
+    let info = Vec.with_capacity<ResultColumnInfo>(columns.len())
+    let row = Vec.with_capacity<Value>(columns.len())
+    for column in move columns {
+        info.push(ResultColumnInfo {
+            name: column.name
+            type_oid: value_type_oid(column.value)
+            type_size: value_type_size(column.value)
+        })
+        row.push(column.value)
+    }
+    let rows = Vec.new<Vec<Value>>()
+    rows.push(row)
+    .Rows(ResultSet { columns: info, rows })
+}
+
 fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let keyword = match tokens[0].kind {
         .Ident(name) => name.clone(),
@@ -211,20 +231,7 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         if has_top_level_from(tokens) {
             return execute_select_table(db, tokens, params, xid, snapshot)?
         }
-        let columns = eval_select_with_params(sql, params)?
-        let info = Vec.with_capacity<ResultColumnInfo>(columns.len())
-        let row = Vec.with_capacity<Value>(columns.len())
-        for column in move columns {
-            info.push(ResultColumnInfo {
-                name: column.name
-                type_oid: value_type_oid(column.value)
-                type_size: value_type_size(column.value)
-            })
-            row.push(column.value)
-        }
-        let rows = Vec.new<Vec<Value>>()
-        rows.push(row)
-        return .Rows(ResultSet { columns: info, rows })
+        return execute_constant_select(sql, params)?
     }
     if keyword == "create" {
         if tokens[1].kind == .Ident("table") {
