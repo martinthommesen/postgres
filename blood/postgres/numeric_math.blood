@@ -4,6 +4,10 @@ namespace postgres.sql
 // PostgreSQL's numeric scale argument: positive keeps fractional digits,
 // zero rounds to an integer, and negative rounds left of the decimal point.
 fn numeric_scale_round_text(text: str, requested: i64, round_half: bool) -> str {
+    // PostgreSQL leaves NaN and infinities unchanged for round and trunc.
+    if numeric_is_special(text) {
+        return text.clone()
+    }
     // PostgreSQL limits the result scale to NUMERIC_DSCALE_MAX.
     if requested < -131073 { return "0" }
     let digits = if requested > 16383 { 16383 } else { requested }
@@ -83,6 +87,9 @@ fn numeric_has_fraction(mag: str, scale: u64) -> bool {
 }
 
 fn numeric_ceil_text(text: str) -> str {
+    if numeric_is_special(text) {
+        return text.clone()
+    }
     let (negative, mag, scale) = numeric_parts(text)
     let int_digits = numeric_integer_digits(mag, scale)
     let fractional = numeric_has_fraction(mag, scale)
@@ -99,6 +106,9 @@ fn numeric_ceil_text(text: str) -> str {
 }
 
 fn numeric_floor_text(text: str) -> str {
+    if numeric_is_special(text) {
+        return text.clone()
+    }
     let (negative, mag, scale) = numeric_parts(text)
     let int_digits = numeric_integer_digits(mag, scale)
     let fractional = numeric_has_fraction(mag, scale)
@@ -115,6 +125,16 @@ fn numeric_floor_text(text: str) -> str {
 }
 
 fn numeric_sign_text(text: str) -> str {
+    let special_kind = numeric_special_kind(text)
+    if special_kind == 1 {
+        return "NaN"
+    }
+    if special_kind == 2 {
+        return "1"
+    }
+    if special_kind == 3 {
+        return "-1"
+    }
     let (negative, mag, _) = numeric_parts(text)
     if mag == "0" {
         return "0"

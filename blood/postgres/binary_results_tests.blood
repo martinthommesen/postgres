@@ -82,10 +82,10 @@ test "binary result numeric matches PostgreSQL base-10000 layout" {
         0, 0, 0, 0, 192, 0, 0, 0,
     ]))
     assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("Infinity"), 1700)?, [
-        0, 0, 0, 0, 208, 0, 0, 0,
+        0, 0, 0, 0, 208, 0, 0, 32,
     ]))
     assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("-Infinity"), 1700)?, [
-        0, 0, 0, 0, 240, 0, 0, 0,
+        0, 0, 0, 0, 240, 0, 0, 32,
     ]))
 }
 

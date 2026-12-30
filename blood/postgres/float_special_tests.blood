@@ -1,0 +1,155 @@
+namespace postgres.sql
+
+fn fs_empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn fs_require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn fs_float_bits(value: view Value) -> u64 {
+    match value {
+        .Float(number) => std.f64.to_bits(number),
+        _ => {
+            assert(false)
+            0
+        },
+    }
+}
+
+test "float8 special values parse and format like PostgreSQL" {
+    let values = eval_select("SELECT 'NaN'::double precision, 'Infinity'::double precision, '-Infinity'::double precision, '-0'::double precision, '0'::double precision, 'nan'::float8, '-inf'::float8, '+INFINITY'::float8")?
+    assert(value_text(values[0].value) == .Some("NaN"))
+    assert(value_text(values[1].value) == .Some("Infinity"))
+    assert(value_text(values[2].value) == .Some("-Infinity"))
+    assert(value_text(values[3].value) == .Some("-0"))
+    assert(value_text(values[4].value) == .Some("0"))
+    assert(value_text(values[5].value) == .Some("NaN"))
+    assert(value_text(values[6].value) == .Some("-Infinity"))
+    assert(value_text(values[7].value) == .Some("Infinity"))
+    assert(fs_float_bits(values[0].value) == 0x7ff8_0000_0000_0000)
+    assert(fs_float_bits(values[1].value) == 0x7ff0_0000_0000_0000)
+    assert(fs_float_bits(values[2].value) == 0xfff0_0000_0000_0000)
+    assert(fs_float_bits(values[3].value) == 0x8000_0000_0000_0000)
+    let casts = eval_select("SELECT 'NaN'::double precision::text, 'Infinity'::double precision::text, '-Infinity'::double precision::text, '-0'::double precision::text")?
+    assert(value_text(casts[0].value) == .Some("NaN"))
+    assert(value_text(casts[1].value) == .Some("Infinity"))
+    assert(value_text(casts[2].value) == .Some("-Infinity"))
+    assert(value_text(casts[3].value) == .Some("-0"))
+}
+
+test "float8 text input rejects invalid and out of range values" {
+    let invalid = try parse_float8_value("not-a-number")
+    assert(invalid is .Err(.Runtime { code: "22P02", .. }))
+    let empty = try parse_float8_value("   ")
+    assert(empty is .Err(.Runtime { code: "22P02", .. }))
+    let overflow = try parse_float8_value("1e309")
+    assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    let underflow = try parse_float8_value("1e-400")
+    assert(underflow is .Err(.Runtime { code: "22003", .. }))
+    let copied = copy_convert_value(.Some(" -Infinity "), 701)?
+    assert(fs_float_bits(copied) == 0xfff0_0000_0000_0000)
+    let copied_zero = copy_convert_value(.Some("-0"), 701)?
+    assert(fs_float_bits(copied_zero) == 0x8000_0000_0000_0000)
+}
+
+test "float8 comparisons order NaN after infinity and treat signed zero equal" {
+    let nan = Value.Float(std.f64.NAN)
+    let negative_nan = Value.Float(std.f64.from_bits(0xfff8_0000_0000_0000))
+    let inf = Value.Float(std.f64.INFINITY)
+    let neg_inf = Value.Float(std.f64.NEG_INFINITY)
+    let zero = Value.Float(0.0)
+    let neg_zero = Value.Float(-0.0)
+    assert(compare_values(nan, 0, nan))
+    assert(compare_values(nan, 0, negative_nan))
+    assert(!compare_values(nan, 1, nan))
+    assert(compare_values(nan, 4, inf))
+    assert(compare_values(inf, 4, neg_inf))
+    assert(compare_values(neg_inf, 2, zero))
+    assert(compare_values(zero, 0, neg_zero))
+    assert(!compare_values(neg_zero, 2, zero))
+    assert(compare_values(zero, 3, neg_zero))
+    assert(compare_values(nan, 4, Value.Int(42)))
+    assert(compare_values(Value.Int(42), 2, inf))
+    assert(compare_values(nan, 4, Value.Numeric("Infinity")))
+    assert(compare_values(Value.Numeric("Infinity"), 2, nan))
+    assert(compare_values(nan, 0, Value.Numeric("NaN")))
+    assert(compare_values(Value.Numeric("NaN"), 4, inf))
+    assert(compare_values(neg_inf, 2, Value.Numeric("0.5")))
+    assert(compare_values(Value.Numeric("-Infinity"), 2, neg_inf) == false)
+}
+
+test "float8 table ordering, aggregates and grouping handle special values" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE fs_values (id integer PRIMARY KEY, v double precision)", fs_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO fs_values VALUES (1, 'NaN'), (2, 'Infinity'), (3, '-Infinity'), (4, '0'), (5, '-0'), (6, '2.5'), (7, NULL)", fs_empty_params())?
+    let ordered = fs_require_rows(execute_statement(mut db, "SELECT id FROM fs_values ORDER BY v, id", fs_empty_params())?)
+    let expected: [i64; 7] = [3, 4, 5, 6, 2, 1, 7]
+    for i in 0..expected.len() {
+        assert(value_text(ordered.rows[i][0]) == .Some(std.text.show(expected[i])))
+    }
+    let descending = fs_require_rows(execute_statement(mut db, "SELECT id FROM fs_values ORDER BY v DESC, id", fs_empty_params())?)
+    let expected_desc: [i64; 7] = [7, 1, 2, 6, 4, 5, 3]
+    for i in 0..expected_desc.len() {
+        assert(value_text(descending.rows[i][0]) == .Some(std.text.show(expected_desc[i])))
+    }
+    let nan_rows = fs_require_rows(execute_statement(mut db, "SELECT id FROM fs_values WHERE v = 'NaN'::double precision ORDER BY id", fs_empty_params())?)
+    assert(nan_rows.rows.len() == 1)
+    assert(value_text(nan_rows.rows[0][0]) == .Some("1"))
+    let agg = fs_require_rows(execute_statement(mut db, "SELECT min(v), max(v), count(v) FROM fs_values", fs_empty_params())?)
+    assert(value_text(agg.rows[0][0]) == .Some("-Infinity"))
+    assert(value_text(agg.rows[0][1]) == .Some("NaN"))
+    assert(value_text(agg.rows[0][2]) == .Some("6"))
+}
+
+test "checkpoint and reopen preserve float8 infinities, NaN and signed zero" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE fs_ckpt (id int PRIMARY KEY, v double precision)", fs_empty_params())?
+        let _ = pdb.execute("INSERT INTO fs_ckpt VALUES (1, 'NaN'::double precision), (2, 'Infinity'::double precision), (3, '-Infinity'::double precision), (4, '-0'::double precision)", fs_empty_params())?
+        let special_params: [Option<Value>] = [
+            Option.Some(Value.Int(5)),
+            Option.Some(Value.Float(std.f64.NAN)),
+            Option.Some(Value.Int(6)),
+            Option.Some(Value.Float(std.f64.INFINITY)),
+            Option.Some(Value.Int(7)),
+            Option.Some(Value.Float(std.f64.NEG_INFINITY)),
+            Option.Some(Value.Int(8)),
+            Option.Some(Value.Float(-0.0)),
+        ]
+        let _ = pdb.execute("INSERT INTO fs_ckpt VALUES ($1, $2), ($3, $4), ($5, $6), ($7, $8)", special_params)?
+        let _ = pdb.checkpoint()?
+        let _ = pdb.execute("INSERT INTO fs_ckpt VALUES (9, 'Infinity'::double precision), (10, '-0'::double precision)", fs_empty_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = fs_require_rows(reopened.execute("SELECT id, v FROM fs_ckpt ORDER BY id", fs_empty_params())?)
+        assert(rows.rows.len() == 10)
+        let expected: [str; 10] = ["NaN", "Infinity", "-Infinity", "-0", "NaN", "Infinity", "-Infinity", "-0", "Infinity", "-0"]
+        for i in 0..expected.len() {
+            let expected_text = expected[i].clone()
+            assert(value_text(rows.rows[i][1]) == .Some(expected_text))
+        }
+        assert(fs_float_bits(rows.rows[0][1]) == 0x7ff8_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[1][1]) == 0x7ff0_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[2][1]) == 0xfff0_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[3][1]) == 0x8000_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[4][1]) == 0x7ff8_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[5][1]) == 0x7ff0_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[6][1]) == 0xfff0_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[7][1]) == 0x8000_0000_0000_0000)
+        assert(fs_float_bits(rows.rows[9][1]) == 0x8000_0000_0000_0000)
+        let nan_rows = fs_require_rows(reopened.execute("SELECT id FROM fs_ckpt WHERE v = 'NaN'::double precision ORDER BY id", fs_empty_params())?)
+        assert(nan_rows.rows.len() == 2)
+        assert(value_text(nan_rows.rows[0][0]) == .Some("1"))
+        assert(value_text(nan_rows.rows[1][0]) == .Some("5"))
+    }
+}

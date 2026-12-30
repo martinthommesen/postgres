@@ -166,7 +166,9 @@ fn encode_binary_numeric_special(sign: u16) -> Vec<u8> {
     out.push_u16_be(0)
     out.push_u16_be(0)
     out.push_u16_be(sign)
-    out.push_u16_be(0)
+    // numeric_send reads the short-header scale bits, including the
+    // infinity flag, even for a value with no stored digits.
+    out.push_u16_be(if sign == 0xc000 { 0 } else { 32 })
     out.into_vec()
 }
 

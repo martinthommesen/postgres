@@ -1101,7 +1101,9 @@ fn append_sql_literal(mut out: str, value: view Value) {
             }
         },
         .Int(number) => out.push(std.text.show(number)),
-        .Float(number) => out.push(format_float(number)),
+        // A bare -0 replays as integer zero. Parse every float through the
+        // float8 input routine so signed zero and infinities survive a restart.
+        .Float(number) => out.push("'${format_float(number)}'::double precision"),
         .Text(text) => {
             let escaped = text.replace("'", "''")
             out.push("'")

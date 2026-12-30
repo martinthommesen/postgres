@@ -596,17 +596,24 @@ fn decode_binary_numeric(bytes: [u8]) -> Option<str> {
     if bytes.len() < 8 {
         return .None
     }
-    let ndigits_raw = std.bytes.load_i16_be(bytes, 0)
+    let ndigits = std.bytes.load_u16_be(bytes, 0).to_u64()
     let weight = std.bytes.load_i16_be(bytes, 2).to_i64()
     let sign = std.bytes.load_u16_be(bytes, 4)
-    let dscale_raw = std.bytes.load_i16_be(bytes, 6)
-    if ndigits_raw < 0 || dscale_raw < 0 || weight > 1024 {
+    let dscale = std.bytes.load_u16_be(bytes, 6).to_u64()
+    if dscale > 16383 || bytes.len() != 8 + ndigits * 2 {
         return .None
     }
-    let ndigits = ndigits_raw.to_u64()
-    let dscale = dscale_raw.to_u64()
-    if bytes.len() != 8 + ndigits * 2 {
-        return .None
+    for i in 0..ndigits {
+        if std.bytes.load_u16_be(bytes, 8 + 2 * i) >= 10000 { return .None }
+    }
+    if sign == 0xc000 {
+        return .Some("NaN")
+    }
+    if sign == 0xd000 {
+        return .Some("Infinity")
+    }
+    if sign == 0xf000 {
+        return .Some("-Infinity")
     }
     if sign != 0 && sign != 0x4000 {
         return .None
@@ -711,6 +718,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             let number = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
             return .Some(.Int(number))
+        }
+        if oid == 701 {
+            if bytes.len() < 8 {
+                fail .Runtime { code: "08P01", message: "insufficient data left in message" }
+            }
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for float8" }
+            }
+            let bits = std.bytes.load_u64_be(bytes, 0)
+            return .Some(.Float(std.f64.from_bits(bits)))
         }
         if oid == 16 {
             if bytes.len() != 1 || (bytes[0] != 0 && bytes[0] != 1) {
@@ -856,6 +873,9 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" }
         }
         return .Some(.Int(number))
+    }
+    if oid == 701 {
+        return .Some(.Float(postgres.sql.parse_float8_value(text)?))
     }
     if oid == 16 {
         let flag = match postgres.sql.parse_boolean_text(text) {
