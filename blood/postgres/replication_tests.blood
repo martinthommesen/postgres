@@ -326,6 +326,29 @@ test "publication complex row filters" {
     }
 }
 
+test "replication LSN parsing and identify position" {
+    match parse_lsn_text("0/017258E8") {
+        .Some(value) => assert(format_lsn(value) == "0/017258E8"),
+        .None => assert(false),
+    }
+    match parse_lsn_text("1/00000005") {
+        .Some(value) => assert(value == 4_294_967_301),
+        .None => assert(false),
+    }
+    let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/00000003")?
+    match start {
+        .Some(command) => {
+            assert(command.slot == "s1")
+            assert(command.logical)
+            assert(command.from_lsn == 3)
+        },
+        .None => assert(false),
+    }
+    let frames = replication_identify_frames_at("postgres", "0/00000005")?
+    assert(frames.len() == 4)
+    assert(repl_frame(frames, 1).tag == MSG_DATA_ROW)
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

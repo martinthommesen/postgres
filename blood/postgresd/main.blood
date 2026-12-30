@@ -303,7 +303,10 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             if replication_mode {
                 let lowered = std.text.ascii_lower_str(sql.trim())
                 if lowered.starts_with("identify_system") {
-                    let frames = postgres.protocol.replication_identify_frames("postgres")?
+                    let current_lsn = shared.with_mutex { mut db =>
+                        db.wal.next_lsn
+                    }
+                    let frames = postgres.protocol.replication_identify_frames_at("postgres", postgres.protocol.format_lsn(current_lsn))?
                     send_frames(mut transport, frames)?
                     continue
                 }
@@ -386,11 +389,13 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let parsed_start = postgres.protocol.parse_start_replication(sql)?
                     let logical_stream = false
                     let slot_name = ""
+                    let start_lsn: u64 = 0
                     let start_publications = Vec.new<str>()
                     match parsed_start {
                         .Some(command) => {
                             logical_stream = command.logical
                             slot_name = command.slot
+                            start_lsn = command.from_lsn
                             for i in 0..command.publications.len() {
                                 start_publications.push(command.publications[i].clone())
                             }
@@ -411,7 +416,7 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let start_payload = postgres.protocol.encode_copy_response(0, Vec.new<u16>())?
                     let start_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_COPY_BOTH_RESPONSE, start_payload)
                     transport_send(mut transport, start_frame)?
-                    let next_lsn: u64 = 1
+                    let next_lsn: u64 = if start_lsn == 0 { 1 } else { start_lsn }
                     let stream_done = false
                     while !stream_done {
                         let batch = shared.with_mutex { mut db =>

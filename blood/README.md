@@ -90,8 +90,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `Update`/`Delete`/`Truncate`/`Commit`) with explicit transaction grouping
   across WAL `BEGIN`/`COMMIT` markers, `CREATE`/`DROP PUBLICATION` with column
   lists and row filters with `AND`/`OR`/`NOT` and parentheses, publication
-  filter transition handling for UPDATE (update/delete/insert), and
-  `publication_names` filtering of logical streams,
+  filter transition handling for UPDATE (update/delete/insert),
+  `publication_names` filtering of logical streams, and requested LSN
+  parsing/stream start positions,
   `TRUNCATE TABLE` with multi-table and transactional rollback support,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
