@@ -394,6 +394,50 @@ fn decode_binary_numeric(bytes: [u8]) -> Option<str> {
     postgres.sql.canonicalize_numeric_text(raw)
 }
 
+fn decode_binary_array_level(bytes: [u8], position: u64, dims: [i64], depth: u64, element_oid: u32) -> Option<(postgres.sql.Value, u64)> fails { postgres.sql.SqlError } {
+    let count = dims[depth].to_u64()
+    if depth + 1 == dims.len() {
+        let elements = Vec.with_capacity<postgres.sql.Value>(count)
+        let cursor = position
+        for _ in 0..count {
+            if cursor + 4 > bytes.len() {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let element_length = std.bytes.load_i32_be(bytes, cursor).to_i64()
+            cursor += 4
+            if element_length == -1 {
+                elements.push(postgres.sql.Value.Null)
+                continue
+            }
+            if element_length < 0 || cursor + element_length.to_u64() > bytes.len() {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let size = element_length.to_u64()
+            let data = bytes[cursor..cursor + size].to_vec()
+            cursor += size
+            let element_option: Option<Vec<u8>> = .Some(data)
+            let decoded = decode_param(element_oid, 1, element_option)?
+            match decoded {
+                .Some(element) => elements.push(element),
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for array" },
+            }
+        }
+        return .Some((postgres.sql.Value.Array(elements, element_oid), cursor))
+    }
+    let children = Vec.with_capacity<postgres.sql.Value>(count)
+    let cursor = position
+    for _ in 0..count {
+        let decoded = decode_binary_array_level(bytes, cursor, dims, depth + 1, element_oid)?
+        let (child, after) = match decoded {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        children.push(child)
+        cursor = after
+    }
+    .Some((postgres.sql.Value.Array(children, element_oid), cursor))
+}
+
 fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
     let bytes = match value {
         .Some(data) => data,
@@ -500,46 +544,32 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
                 }
                 return .Some(.Array(Vec.new<postgres.sql.Value>(), element_oid))
             }
-            if ndim != 1 {
-                fail .Runtime { code: "0A000", message: "multidimensional arrays are not supported" }
-            }
-            if bytes.len() < 20 {
+            if ndim < 0 || ndim > 6 {
                 fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
             }
-            let length = std.bytes.load_i32_be(bytes, 12)
-            if length < 0 {
+            let dim_count = ndim.to_u64()
+            if bytes.len() < 12 + dim_count * 8 {
                 fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
             }
-            let count = length.to_u64()
-            let elements = Vec.with_capacity<postgres.sql.Value>(count)
-            let position: u64 = 20
-            for _ in 0..count {
-                if position + 4 > bytes.len() {
+            let dims = Vec.with_capacity<i64>(dim_count)
+            let offset: u64 = 12
+            for _ in 0..dim_count {
+                let length = std.bytes.load_i32_be(bytes, offset).to_i64()
+                if length < 0 {
                     fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
                 }
-                let element_length = std.bytes.load_i32_be(bytes, position).to_i64()
-                position += 4
-                if element_length == -1 {
-                    elements.push(postgres.sql.Value.Null)
-                    continue
-                }
-                if element_length < 0 || position + element_length.to_u64() > bytes.len() {
-                    fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
-                }
-                let size = element_length.to_u64()
-                let data = bytes[position..position + size].to_vec()
-                position += size
-                let element_option: Option<Vec<u8>> = .Some(data)
-                let decoded = decode_param(element_oid, 1, element_option)?
-                match decoded {
-                    .Some(element) => elements.push(element),
-                    .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for array" },
-                }
+                dims.push(length)
+                offset += 8
+            }
+            let decoded = decode_binary_array_level(bytes, offset, dims, 0, element_oid)?
+            let (array_value, position) = match decoded {
+                .Some(item) => item,
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for array" },
             }
             if position != bytes.len() {
                 fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
             }
-            return .Some(.Array(elements, element_oid))
+            return .Some(array_value)
         }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?

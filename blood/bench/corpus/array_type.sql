@@ -14,3 +14,16 @@ SELECT id FROM diff_arrays WHERE nums = '{1,2,3}';
 CREATE TABLE diff_copy_arrays (nums integer[], words text[]);
 INSERT INTO diff_copy_arrays VALUES ('{1,2}', '{a,"b c"}'), (NULL, NULL), ('{}', '{}');
 COPY diff_copy_arrays TO STDOUT;
+CREATE TABLE diff_matrices (id integer PRIMARY KEY, m integer[][], t text[][]);
+INSERT INTO diff_matrices VALUES
+  (1, '{{1,2},{3,4}}', '{{a,b},{c,d}}'),
+  (2, ARRAY[[5,6],[7,8]], ARRAY[['x','y'],['z','w']]),
+  (3, '{}', '{}');
+SELECT id, m, t FROM diff_matrices ORDER BY id;
+SELECT ARRAY[[1,2],[3,4]];
+SELECT '{{1,2},{3,4}}'::int[];
+SELECT id FROM diff_matrices WHERE m = '{{1,2},{3,4}}' ORDER BY id;
+SELECT id FROM diff_matrices WHERE m > '{{1,2},{3,3}}'::int[] ORDER BY m;
+CREATE TABLE diff_copy_matrix (m integer[][]);
+INSERT INTO diff_copy_matrix VALUES ('{{1,2},{3,4}}'), (NULL), ('{}');
+COPY diff_copy_matrix TO STDOUT;

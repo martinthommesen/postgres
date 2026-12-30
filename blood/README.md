@@ -11,9 +11,10 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
 - `postgres.sql`: SQL lexer with byte positions and nested comments, integer,
   `double precision`/`float8`, `numeric`/`decimal`, `date`, `time`, `timestamp`,
-  `interval`, `bytea`, `json`, `jsonb`, and one-dimensional array values
+  `interval`, `bytea`, `json`, `jsonb`, and multidimensional array values
   (including typed literals, `::` casts, scalar/array literal coercion,
-  `ARRAY[...]` expressions, array literal parsing/quoting, element coercion,
+  `ARRAY[...]`/`ARRAY[[...]]` expressions, nested array literal
+  parsing/quoting, rectangular-shape validation, element coercion,
   arbitrary-precision decimal comparison/arithmetic with exponent input and
   `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
   hex/escape input, microsecond
@@ -69,8 +70,8 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, multidimensional arrays, JSONB mutation functions and remaining
-operators, broader SQL features, TLS 1.2, PostgreSQL physical
+expressions, array subscripting/lower-bound syntax, JSONB mutation functions
+and remaining operators, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

@@ -247,7 +247,9 @@ pub fn format_array(elements: [Value]) -> str {
             out.push(",")
         }
         let element = elements[i]
-        if element is .Null {
+        if element is .Array(inner, _) {
+            out.push(format_array(inner))
+        } else if element is .Null {
             out.push("NULL")
         } else {
             let text = match value_text(element) {
@@ -277,103 +279,217 @@ pub fn format_array(elements: [Value]) -> str {
     out
 }
 
-pub fn parse_array_text(text: str, element_oid: u32) -> Option<Vec<Value>> {
-    let start: u64 = 0
-    while start < text.len() && interval_whitespace(text.byte(start)) {
-        start += 1
+fn array_shape_equal(left: [u64], right: [u64]) -> bool {
+    if left.len() != right.len() {
+        return false
     }
-    let end: u64 = text.len()
-    while end > start && interval_whitespace(text.byte(end - 1)) {
-        end -= 1
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
     }
-    if end < start + 2 || text.byte(start) != 123 || text.byte(end - 1) != 125 {
+    true
+}
+
+fn array_shape(elements: [Value]) -> Option<Vec<u64>> {
+    let shape = Vec.new<u64>()
+    shape.push(elements.len())
+    if elements.len() == 0 {
+        return .Some(shape)
+    }
+    if elements[0] is .Array(_, _) {
+        let first_inner = match elements[0] {
+            .Array(inner, _) => inner,
+            _ => return .None,
+        }
+        let inner_shape = match array_shape(first_inner) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        for i in 1..elements.len() {
+            let inner = match elements[i] {
+                .Array(inner, _) => inner,
+                _ => return .None,
+            }
+            let current_shape = match array_shape(inner) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            if !array_shape_equal(inner_shape, current_shape) {
+                return .None
+            }
+        }
+        for i in 0..inner_shape.len() {
+            shape.push(inner_shape[i])
+        }
+    } else {
+        for i in 1..elements.len() {
+            if elements[i] is .Array(_, _) {
+                return .None
+            }
+        }
+    }
+    .Some(shape)
+}
+
+fn array_is_valid_shape(elements: [Value]) -> bool {
+    array_shape(elements) is .Some(_)
+}
+
+fn array_nested_end(text: str, start: u64, limit: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let in_quotes = false
+    let i = start
+    while i < limit {
+        let byte = text.byte(i)
+        if in_quotes {
+            if byte == 92 {
+                if i + 1 >= limit {
+                    return .None
+                }
+                i += 2
+                continue
+            }
+            if byte == 34 {
+                in_quotes = false
+            }
+            i += 1
+            continue
+        }
+        if byte == 34 {
+            in_quotes = true
+            i += 1
+            continue
+        }
+        if byte == 123 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if byte == 125 {
+            depth -= 1
+            i += 1
+            if depth == 0 {
+                return .Some(i)
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+fn parse_array_literal_range(text: str, start: u64, end: u64, element_oid: u32) -> Option<Vec<Value>> {
+    let trimmed = json_trim_range(text, start, end)
+    let s = trimmed.0
+    let e = trimmed.1
+    if e < s + 2 || text.byte(s) != 123 || text.byte(e - 1) != 125 {
         return .None
     }
     let elements = Vec.new<Value>()
-    let i = start + 1
-    if i == end - 1 {
+    if s + 1 == e - 1 {
         return .Some(elements)
     }
-    let cursor = i
+    let cursor = s + 1
     loop {
-        while cursor < end - 1 && interval_whitespace(text.byte(cursor)) {
+        while cursor < e - 1 && interval_whitespace(text.byte(cursor)) {
             cursor += 1
         }
-        if cursor >= end - 1 {
+        if cursor >= e - 1 {
             return .None
         }
-        let quoted = text.byte(cursor) == 34
-        let raw = ""
-        if quoted {
-            cursor += 1
-            let chunk = cursor
-            let closed = false
-            while cursor < end - 1 {
-                let byte = text.byte(cursor)
-                if byte == 92 {
-                    if cursor + 1 >= end - 1 {
-                        return .None
-                    }
-                    raw.push(text[chunk..cursor])
-                    let escaped = text.byte(cursor + 1)
-                    if escaped < 128 {
-                        raw.push_byte(escaped)
-                        cursor += 2
-                    } else {
-                        let width = utf8_char_width(escaped)
-                        if cursor + 1 + width > end - 1 {
+        if text.byte(cursor) == 123 {
+            let nested_end = match array_nested_end(text, cursor, e - 1) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let nested = match parse_array_literal_range(text, cursor, nested_end, element_oid) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            elements.push(Value.Array(nested, element_oid))
+            cursor = nested_end
+        } else {
+            let quoted = text.byte(cursor) == 34
+            let raw = ""
+            if quoted {
+                cursor += 1
+                let chunk = cursor
+                let closed = false
+                while cursor < e - 1 {
+                    let byte = text.byte(cursor)
+                    if byte == 92 {
+                        if cursor + 1 >= e - 1 {
                             return .None
                         }
-                        raw.push(text[cursor + 1..cursor + 1 + width])
-                        cursor += 1 + width
+                        raw.push(text[chunk..cursor])
+                        let escaped = text.byte(cursor + 1)
+                        if escaped < 128 {
+                            raw.push_byte(escaped)
+                            cursor += 2
+                        } else {
+                            let width = utf8_char_width(escaped)
+                            if cursor + 1 + width > e - 1 {
+                                return .None
+                            }
+                            raw.push(text[cursor + 1..cursor + 1 + width])
+                            cursor += 1 + width
+                        }
+                        chunk = cursor
+                    } else if byte == 34 {
+                        raw.push(text[chunk..cursor])
+                        cursor += 1
+                        closed = true
+                        break
+                    } else {
+                        cursor += 1
                     }
-                    chunk = cursor
-                } else if byte == 34 {
-                    raw.push(text[chunk..cursor])
-                    cursor += 1
-                    closed = true
-                    break
-                } else {
+                }
+                if !closed {
+                    return .None
+                }
+            } else {
+                let element_start = cursor
+                while cursor < e - 1 && text.byte(cursor) != 44 {
                     cursor += 1
                 }
+                let mut_end = cursor
+                while mut_end > element_start && interval_whitespace(text.byte(mut_end - 1)) {
+                    mut_end -= 1
+                }
+                if mut_end == element_start {
+                    return .None
+                }
+                raw.push(text[element_start..mut_end])
             }
-            if !closed {
-                return .None
+            if !quoted && array_equals_null_ci(raw) {
+                elements.push(Value.Null)
+            } else {
+                let converted = copy_convert_value(.Some(raw), element_oid) catch {
+                    SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return .None,
+                }
+                elements.push(converted)
             }
-        } else {
-            let element_start = cursor
-            while cursor < end - 1 && text.byte(cursor) != 44 {
-                cursor += 1
-            }
-            let mut_end = cursor
-            while mut_end > element_start && interval_whitespace(text.byte(mut_end - 1)) {
-                mut_end -= 1
-            }
-            if mut_end == element_start {
-                return .None
-            }
-            raw.push(text[element_start..mut_end])
         }
-        if !quoted && array_equals_null_ci(raw) {
-            elements.push(Value.Null)
-        } else {
-            let converted = copy_convert_value(.Some(raw), element_oid) catch {
-                SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return .None,
-            }
-            elements.push(converted)
-        }
-        while cursor < end - 1 && interval_whitespace(text.byte(cursor)) {
+        while cursor < e - 1 && interval_whitespace(text.byte(cursor)) {
             cursor += 1
         }
-        if cursor < end - 1 && text.byte(cursor) == 44 {
+        if cursor < e - 1 && text.byte(cursor) == 44 {
             cursor += 1
             continue
         }
-        if cursor == end - 1 {
+        if cursor == e - 1 {
+            if !array_is_valid_shape(elements) {
+                return .None
+            }
             return .Some(elements)
         }
         return .None
     }
+}
+
+pub fn parse_array_text(text: str, element_oid: u32) -> Option<Vec<Value>> {
+    parse_array_literal_range(text, 0, text.len(), element_oid)
 }
 
 priv fn append_interval_component(mut out: str, started: bool, any_negative: bool, value: i64, singular: str, plural: str) -> (bool, bool) {
@@ -3302,6 +3418,63 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
     (current, position)
 }
 
+fn parse_array_brackets(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    let elements = Vec.new<Value>()
+    let cursor = at + 1
+    if tokens[cursor].kind == .Symbol(93) {
+        return (.Array(Vec.new<Value>(), 25), cursor + 1)
+    }
+    let element_oid: u32 = 0
+    let saw_array = false
+    let saw_scalar = false
+    loop {
+        let parsed = if tokens[cursor].kind == .Symbol(91) {
+            parse_array_brackets(tokens, cursor, params)?
+        } else {
+            parse_expr(tokens, cursor, params)?
+        }
+        let (value, next) = parsed
+        if value is .Array(inner, inner_oid) {
+            if saw_scalar {
+                fail .Runtime { code: "22P02", message: "multidimensional arrays must have array expressions with matching dimensions" }
+            }
+            if element_oid == 0 {
+                element_oid = inner_oid
+            } else if element_oid != inner_oid {
+                fail .Runtime { code: "22P02", message: "multidimensional arrays must have array expressions with matching dimensions" }
+            }
+            saw_array = true
+        } else if !(value is .Null) {
+            if saw_array {
+                fail .Runtime { code: "22P02", message: "multidimensional arrays must have array expressions with matching dimensions" }
+            }
+            let oid = value_type_oid(value)
+            if element_oid == 0 {
+                element_oid = oid
+            } else if element_oid != oid {
+                fail .Runtime { code: "22P02", message: "multidimensional arrays must have array expressions with matching dimensions" }
+            }
+            saw_scalar = true
+        }
+        elements.push(value)
+        cursor = next
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        if tokens[cursor].kind == .Symbol(93) {
+            cursor += 1
+            break
+        }
+        fail .Syntax { message: "expected comma or ] in ARRAY", position: tokens[cursor].start }
+    }
+    if !array_is_valid_shape(elements) {
+        fail .Runtime { code: "22P02", message: "multidimensional arrays must have array expressions with matching dimensions" }
+    }
+    let final_oid = if element_oid == 0 { 25 } else { element_oid }
+    (.Array(elements, final_oid), cursor)
+}
+
 fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
         .Int(n) => (.Int(n), at + 1),
@@ -3319,35 +3492,7 @@ fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Val
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
             if name == "array" && tokens[at + 1].kind == .Symbol(91) {
-                let elements = Vec.new<Value>()
-                let cursor = at + 2
-                let element_oid: u32 = 0
-                if tokens[cursor].kind == .Symbol(93) {
-                    return (.Array(Vec.new<Value>(), 25), cursor + 1)
-                }
-                loop {
-                    let parsed = parse_expr(tokens, cursor, params)?
-                    let (value, next) = parsed
-                    if !(value is .Null) && element_oid == 0 {
-                        if value is .Array(_, _) {
-                            fail .Unsupported { feature: "nested arrays", position: tokens[cursor].start }
-                        }
-                        element_oid = value_type_oid(value)
-                    }
-                    elements.push(value)
-                    cursor = next
-                    if tokens[cursor].kind == .Symbol(44) {
-                        cursor += 1
-                        continue
-                    }
-                    if tokens[cursor].kind == .Symbol(93) {
-                        cursor += 1
-                        break
-                    }
-                    fail .Syntax { message: "expected comma or ] in ARRAY", position: tokens[cursor].start }
-                }
-                let final_oid = if element_oid == 0 { 25 } else { element_oid }
-                (.Array(elements, final_oid), cursor)
+                return parse_array_brackets(tokens, at + 1, params)?
             } else if name == "date" && tokens[at + 1].kind is .String(literal) {
                 let days = match parse_date_text(literal) {
                     .Some(value) => value,

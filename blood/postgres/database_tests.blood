@@ -595,6 +595,40 @@ test "jsonb mutation operators concat, delete, and path delete" {
     assert(multi_delete.rows.len() == 1)
 }
 
+test "multidimensional arrays support literals, constructors, comparisons, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE matrices (id int PRIMARY KEY, m int[][], t text[][])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO matrices VALUES (1, '{{1,2},{3,4}}', '{{a,b},{c,d}}'), (2, ARRAY[[5,6],[7,8]], ARRAY[['x','y'],['z','w']]), (3, '{}', '{}')", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, m, t FROM matrices ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("{{1,2},{3,4}}"))
+    assert(value_text(rows.rows[0][2]) == .Some("{{a,b},{c,d}}"))
+    assert(value_text(rows.rows[1][1]) == .Some("{{5,6},{7,8}}"))
+    assert(value_text(rows.rows[1][2]) == .Some("{{x,y},{z,w}}"))
+    assert(value_text(rows.rows[2][1]) == .Some("{}"))
+    assert(rows.columns[1].type_oid == 1007)
+    assert(rows.columns[2].type_oid == 1009)
+    let equal = require_rows(move execute_statement(mut db, "SELECT id FROM matrices WHERE m = '{{1,2},{3,4}}' ORDER BY id", empty_params())?)
+    assert(equal.rows.len() == 1)
+    assert(value_text(equal.rows[0][0]) == .Some("1"))
+    let constructor_equal = require_rows(move execute_statement(mut db, "SELECT id FROM matrices WHERE m = ARRAY[[5,6],[7,8]] ORDER BY id", empty_params())?)
+    assert(constructor_equal.rows.len() == 1)
+    assert(value_text(constructor_equal.rows[0][0]) == .Some("2"))
+    let greater = require_rows(move execute_statement(mut db, "SELECT id FROM matrices WHERE m > '{{1,2},{3,3}}' ORDER BY m", empty_params())?)
+    assert(greater.rows.len() == 2)
+    assert(value_text(greater.rows[0][0]) == .Some("1"))
+    assert(value_text(greater.rows[1][0]) == .Some("2"))
+    let cast_value = eval_select("SELECT '{{1,2},{3,4}}'::int[]")?
+    assert(value_text(cast_value[0].value) == .Some("{{1,2},{3,4}}"))
+    assert(value_type_oid(cast_value[0].value) == 1007)
+    let constructor = eval_select("SELECT ARRAY[[1,2],[3,4]]")?
+    assert(value_text(constructor[0].value) == .Some("{{1,2},{3,4}}"))
+    let ragged = try execute_statement(mut db, "INSERT INTO matrices VALUES (4, '{{1,2},{3}}', '{}')", empty_params())
+    assert(ragged is .Err(.Runtime { code: "22P02", .. }))
+    let ragged_constructor = try eval_select("SELECT ARRAY[[1,2],[3]]")
+    assert(ragged_constructor is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
