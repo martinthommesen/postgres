@@ -1552,6 +1552,37 @@ test "CREATE TABLE AS SELECT creates and populates tables" {
     assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
 }
 
+test "TRUNCATE TABLE removes rows transactionally and supports multiple tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE tt (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE tu (id int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tt VALUES (1,'a'),(2,'b')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tu VALUES (9)", empty_params())?
+    let truncated = execute_statement(mut db, "TRUNCATE TABLE tt", empty_params())?
+    match truncated {
+        .Command(tag) => assert(tag == "TRUNCATE TABLE"),
+        _ => assert(false),
+    }
+    let empty = require_rows(execute_statement(mut db, "SELECT * FROM tt", empty_params())?)
+    assert(empty.rows.len() == 0)
+    let _ = execute_statement(mut db, "INSERT INTO tt VALUES (1,'c')", empty_params())?
+    let after = require_rows(execute_statement(mut db, "SELECT * FROM tt", empty_params())?)
+    assert(after.rows.len() == 1)
+    assert(value_text(after.rows[0][1]) == .Some("c"))
+    let _ = execute_statement(mut db, "TRUNCATE tt, tu", empty_params())?
+    let empty_tt = require_rows(execute_statement(mut db, "SELECT * FROM tt", empty_params())?)
+    let empty_tu = require_rows(execute_statement(mut db, "SELECT * FROM tu", empty_params())?)
+    assert(empty_tt.rows.len() == 0)
+    assert(empty_tu.rows.len() == 0)
+    let _ = execute_statement(mut db, "INSERT INTO tt VALUES (3,'d')", empty_params())?
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "TRUNCATE TABLE tt", empty_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", empty_params())?
+    let rolled_back = require_rows(execute_statement(mut db, "SELECT * FROM tt", empty_params())?)
+    assert(rolled_back.rows.len() == 1)
+    assert(value_text(rolled_back.rows[0][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

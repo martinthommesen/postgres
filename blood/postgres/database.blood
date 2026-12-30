@@ -294,6 +294,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
     if keyword == "delete" {
         return execute_delete(mut db, tokens, params, xid, snapshot)?
     }
+    if keyword == "truncate" {
+        return execute_truncate(mut db, tokens, xid, snapshot)?
+    }
     fail .Unsupported { feature: keyword.clone(), position: tokens[0].start }
 }
 
@@ -393,6 +396,47 @@ fn row_visible(db: view Database, row: view RowVersion, snapshot: view Snapshot,
         return false
     }
     !xid_visible(db, row.xmax, snapshot, own_xid)
+}
+
+fn execute_truncate(mut db: Database, tokens: [Token], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("table") {
+        at += 1
+    }
+    let table_indices = Vec.new<u64>()
+    loop {
+        let (table_name, after_name) = read_name(tokens, at)?
+        at = after_name
+        let found = find_table(db.tables, table_name)
+        let table_index = match found {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        table_indices.push(table_index)
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    while tokens[at].kind == .Ident("restart") || tokens[at].kind == .Ident("identity") || tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("continue") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for i in 0..table_indices.len() {
+        let table_index = table_indices[i]
+        let row_count = db.tables[table_index].rows.len()
+        for row_index in 0..row_count {
+            let row = db.tables[table_index].rows[row_index]
+            if row.xmax == 0 && row_visible(db, row, snapshot, xid) {
+                db.tables[table_index].rows[row_index].xmax = xid
+            }
+        }
+    }
+    .Command("TRUNCATE TABLE")
 }
 
 fn execute_create_table(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {

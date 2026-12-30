@@ -1,0 +1,16 @@
+CREATE TABLE diff_tr1 (id integer PRIMARY KEY, v text);
+CREATE TABLE diff_tr2 (id integer);
+INSERT INTO diff_tr1 VALUES (1,'a'),(2,'b');
+INSERT INTO diff_tr2 VALUES (9);
+TRUNCATE TABLE diff_tr1;
+SELECT * FROM diff_tr1 ORDER BY id;
+INSERT INTO diff_tr1 VALUES (1,'c');
+SELECT * FROM diff_tr1 ORDER BY id;
+TRUNCATE diff_tr1, diff_tr2;
+SELECT * FROM diff_tr1;
+SELECT * FROM diff_tr2;
+BEGIN;
+INSERT INTO diff_tr1 VALUES (3,'d');
+TRUNCATE TABLE diff_tr1;
+ROLLBACK;
+SELECT * FROM diff_tr1 ORDER BY id;

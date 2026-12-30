@@ -183,7 +183,7 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
             session.tx = .None
             return .Command("ROLLBACK")
         }
-        let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete"
+        let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate"
         let result = execute_in_transaction(mut db.db, tx, sql, params)?
         if mutating {
             queue_session_write(mut session, sql, params)
@@ -207,7 +207,7 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
         }
         return .Command("CHECKPOINT")
     }
-    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete"
+    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate"
     let result = execute_statement(mut db.db, sql, params)?
     if mutating {
         db.wal.append(sql, params) catch {
@@ -291,7 +291,7 @@ pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Valu
         }
         return .Command("CHECKPOINT")
     }
-    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete"
+    let mutating = keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate"
     let in_transaction = db.db.in_transaction
     let result = execute_statement(mut db.db, sql, params)?
     if mutating {

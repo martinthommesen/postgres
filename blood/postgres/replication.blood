@@ -205,6 +205,7 @@ struct DecodedOperation {
     pub kind: u8
     pub table_index: u64
     pub rows: Vec<Vec<postgres.sql.Value>>
+    pub tables: Vec<u64>
 }
 
 fn replication_find_table(db: postgres.sql.Database, name: str) -> Option<u64> {
@@ -438,7 +439,7 @@ fn decode_update_record(mut db: postgres.sql.Database, record: view postgres.sql
         }
         new_rows.push(new_row)
     }
-    .Some(DecodedOperation { kind: 2, table_index, rows: new_rows })
+    .Some(DecodedOperation { kind: 2, table_index, rows: new_rows, tables: Vec.new<u64>() })
 }
 
 fn decode_delete_record(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
@@ -471,7 +472,48 @@ fn decode_delete_record(mut db: postgres.sql.Database, record: view postgres.sql
         .None
     }
     let old_rows = query_replication_rows(mut db, table_name, record, where_start)?
-    .Some(DecodedOperation { kind: 3, table_index, rows: old_rows })
+    .Some(DecodedOperation { kind: 3, table_index, rows: old_rows, tables: Vec.new<u64>() })
+}
+
+fn decode_truncate_record(db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(raw) => std.text.ascii_lower_str(raw),
+        _ => return .None,
+    }
+    if keyword != "truncate" {
+        return .None
+    }
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("table") {
+        at += 1
+    }
+    let tables = Vec.new<u64>()
+    loop {
+        let table_name = match replication_token_name(tokens[at]) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let found = replication_find_table(db, table_name)
+        let table_index = match found {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        tables.push(table_index)
+        at += 1
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tables.len() == 0 {
+        return .None
+    }
+    .Some(DecodedOperation { kind: 4, table_index: tables[0], rows: Vec.new<Vec<postgres.sql.Value>>(), tables })
 }
 
 fn decode_operation(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
@@ -486,7 +528,7 @@ fn decode_operation(mut db: postgres.sql.Database, record: view postgres.sql.Wal
     if keyword == "insert" {
         let decoded = decode_insert_record(db, record)?
         return match decoded {
-            .Some(insert_event) => .Some(DecodedOperation { kind: 1, table_index: insert_event.table_index, rows: insert_event.rows }),
+            .Some(insert_event) => .Some(DecodedOperation { kind: 1, table_index: insert_event.table_index, rows: insert_event.rows, tables: Vec.new<u64>() }),
             .None => .None,
         }
     }
@@ -495,6 +537,9 @@ fn decode_operation(mut db: postgres.sql.Database, record: view postgres.sql.Wal
     }
     if keyword == "delete" {
         return decode_delete_record(mut db, record)?
+    }
+    if keyword == "truncate" {
+        return decode_truncate_record(db, record)?
     }
     .None
 }
@@ -594,6 +639,17 @@ fn pgoutput_delete_payload(relation_id: u32, table: postgres.sql.Table, old_row:
     out.into_vec()
 }
 
+fn pgoutput_truncate_payload(relation_ids: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(84)
+    out.push_u32_be(relation_ids.len().to_u32())
+    out.push_byte(0)
+    for i in 0..relation_ids.len() {
+        out.push_u32_be(relation_ids[i])
+    }
+    out.into_vec()
+}
+
 fn logical_xlog_frame(lsn: u64, data: Vec<u8>) -> Vec<u8> {
     let payload = std.bytes.Bytes.with_capacity(32 + data.len())
     payload.push_byte(119)
@@ -623,22 +679,34 @@ pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: 
             postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Option.None,
         }
         if decoded is .Some(operation) {
-            let table_index = operation.table_index
-            let relation_id = (table_index + 1).to_u32()
-            let table = replay_db.tables[table_index]
             frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload(record.lsn)))
-            frames.push(logical_xlog_frame(record.lsn, pgoutput_relation_payload(relation_id, table)))
-            if operation.kind == 1 {
-                for i in 0..operation.rows.len() {
-                    frames.push(logical_xlog_frame(record.lsn, pgoutput_insert_payload(relation_id, operation.rows[i])))
+            if operation.kind == 4 {
+                let relation_ids = Vec.new<u32>()
+                for i in 0..operation.tables.len() {
+                    let table_index = operation.tables[i]
+                    let relation_id = (table_index + 1).to_u32()
+                    relation_ids.push(relation_id)
+                    let table = replay_db.tables[table_index]
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_relation_payload(relation_id, table)))
                 }
-            } else if operation.kind == 2 {
-                for i in 0..operation.rows.len() {
-                    frames.push(logical_xlog_frame(record.lsn, pgoutput_update_payload(relation_id, operation.rows[i])))
-                }
-            } else if operation.kind == 3 {
-                for i in 0..operation.rows.len() {
-                    frames.push(logical_xlog_frame(record.lsn, pgoutput_delete_payload(relation_id, table, operation.rows[i])))
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_truncate_payload(relation_ids)))
+            } else {
+                let table_index = operation.table_index
+                let relation_id = (table_index + 1).to_u32()
+                let table = replay_db.tables[table_index]
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_relation_payload(relation_id, table)))
+                if operation.kind == 1 {
+                    for i in 0..operation.rows.len() {
+                        frames.push(logical_xlog_frame(record.lsn, pgoutput_insert_payload(relation_id, operation.rows[i])))
+                    }
+                } else if operation.kind == 2 {
+                    for i in 0..operation.rows.len() {
+                        frames.push(logical_xlog_frame(record.lsn, pgoutput_update_payload(relation_id, operation.rows[i])))
+                    }
+                } else if operation.kind == 3 {
+                    for i in 0..operation.rows.len() {
+                        frames.push(logical_xlog_frame(record.lsn, pgoutput_delete_payload(relation_id, table, operation.rows[i])))
+                    }
                 }
             }
             frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
