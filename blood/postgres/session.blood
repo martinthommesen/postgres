@@ -214,8 +214,17 @@ fn append_result_frames(mut frames: Vec<Vec<u8>>, move result: postgres.sql.Stat
 }
 
 pub fn build_result_description(columns: [postgres.sql.ResultColumnInfo]) -> Vec<u8> fails { ProtocolError } {
+    describe_result_formats(columns, [])?
+}
+
+fn is_binary_format(formats: [u16], index: u64) -> bool {
+    formats.len() > 0 && formats[if formats.len() == 1 { 0 } else { index }] == 1
+}
+
+fn describe_result_formats(columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<u8> fails { ProtocolError } {
     let output = Vec.with_capacity<Column>(columns.len())
     for column in columns {
+        let format: i16 = if is_binary_format(formats, output.len()) { 1 } else { 0 }
         output.push(Column {
             name: column.name.clone()
             table_oid: 0
@@ -223,7 +232,7 @@ pub fn build_result_description(columns: [postgres.sql.ResultColumnInfo]) -> Vec
             type_oid: column.type_oid
             type_size: column.type_size
             type_modifier: column.type_modifier
-            format: 0
+            format
         })
     }
     encode_row_description(output)?

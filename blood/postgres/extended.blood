@@ -10,6 +10,7 @@ pub struct Portal {
     pub name: str
     pub query: str
     pub params: Vec<Option<postgres.sql.Value>>
+    pub result_formats: Vec<u16>
     pub result: Option<postgres.sql.StatementResult>
     pub sent: u64
 }
@@ -206,19 +207,49 @@ pub fn ExtendedSession.execute_persistent(mut session: ExtendedSession, mut pdb:
         }
         session.portals[index].result = .Some(result)
     }
-    emit_portal_result(mut session.portals[index], command.max_rows)?
+    session.emit_portal_result(index, command.max_rows)?
 }
 
-fn emit_portal_result(mut portal: Portal, max_rows: u32) -> Vec<Vec<u8>> fails { ProtocolError } {
+fn portal_row(row: [postgres.sql.Value], columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<u8> fails { postgres.sql.SqlError } {
+    if row.len() != columns.len() || row.len() > 65535 {
+        fail .Runtime { code: "08P01", message: "invalid result column count" }
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u16_be(row.len().to_u16())
+    for i in 0..row.len() {
+        if row[i] is .Null {
+            out.push_u32_be(0xffffffff)
+        } else if is_binary_format(formats, i) {
+            let bytes = binary_result_value(row[i], columns[i].type_oid)?
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        } else if postgres.sql.value_text(row[i]) is .Some(text) {
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        } else {
+            out.push_u32_be(0xffffffff)
+        }
+    }
+    out.into_vec()
+}
+
+fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, max_rows: u32) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
+    let portal = session.portals[index]
     match portal.result {
         .None => frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response())),
         .Some(.Command(tag)) => frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(tag)?)),
         .Some(.Rows(set)) => {
+            if portal.result_formats.len() > 1 && portal.result_formats.len() != set.columns.len() {
+                return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?
+            }
             let available = set.rows.len() - portal.sent
             let count = if max_rows > 0 && max_rows.to_u64() < available { max_rows.to_u64() } else { available }
             for i in portal.sent..portal.sent + count {
-                frames.push(encode_frame(MSG_DATA_ROW, build_result_row(set.rows[i])?))
+                let payload = portal_row(set.rows[i], set.columns, portal.result_formats) catch {
+                    error => return extended_sql_error_frame(mut session, error)?,
+                }
+                frames.push(encode_frame(MSG_DATA_ROW, payload))
             }
             // At the fetch limit PostgreSQL doesn't probe for another row.
             if max_rows > 0 && count == max_rows.to_u64() {
@@ -226,7 +257,7 @@ fn emit_portal_result(mut portal: Portal, max_rows: u32) -> Vec<Vec<u8>> fails {
             } else {
                 frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("SELECT ${count}")?))
             }
-            portal.sent += count
+            session.portals[index].sent += count
         },
     }
     frames
@@ -262,6 +293,11 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
         },
     }
     let query = session.statements[found].query.clone()
+    for code in command.result_formats {
+        if code > 1 {
+            fail .Runtime { code: "22023", message: "unsupported format code: ${code}" }
+        }
+    }
     let types = session.statements[found].param_types.clone()
     let bound = Vec.with_capacity<Option<postgres.sql.Value>>(command.params.len())
     for i in 0..command.params.len() {
@@ -286,6 +322,7 @@ pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindComm
         name: command.portal
         query
         params: bound
+        result_formats: command.result_formats
         result: .None
         sent: 0
     })
@@ -345,8 +382,7 @@ fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgr
     }
     let portal = session.portals[index]
     if portal.result is .Some(.Rows(set)) {
-        frames.push(encode_frame(MSG_ROW_DESCRIPTION, build_result_description(set.columns)?))
-        return frames
+        return session.describe_portal_columns(set.columns, portal.result_formats)?
     }
     if is_empty_query(portal.query) || !is_select_statement(portal.query) {
         frames.push(encode_frame(MSG_NO_DATA, encode_no_data()))
@@ -363,8 +399,15 @@ fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgr
             return frames
         },
     }
-    let description = build_result_description(set.columns)?
-    frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+    session.describe_portal_columns(set.columns, portal.result_formats)?
+}
+
+fn ExtendedSession.describe_portal_columns(mut session: ExtendedSession, columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    if formats.len() > 1 && formats.len() != columns.len() {
+        return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?
+    }
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, describe_result_formats(columns, formats)?))
     frames
 }
 
@@ -390,7 +433,7 @@ pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sq
         }
         session.portals[index].result = .Some(result)
     }
-    emit_portal_result(mut session.portals[index], command.max_rows)?
+    session.emit_portal_result(index, command.max_rows)?
 }
 
 fn is_select_statement(sql: str) -> bool {

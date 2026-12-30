@@ -1,0 +1,217 @@
+namespace postgres.protocol
+
+fn binary_roundtrip_text(value: view postgres.sql.Value, oid: u32) -> str fails { postgres.sql.SqlError, ProtocolError } {
+    let encoded = binary_result_value(value, oid)?
+    let session = ExtendedSession.new()
+    let _ = session.parse(ParseCommand {
+        statement: "rt"
+        query: "SELECT $1"
+        param_types: [oid].to_vec()
+    })?
+    let _ = session.bind(BindCommand {
+        portal: "rt"
+        statement: "rt"
+        param_formats: [1u16].to_vec()
+        params: [Option.Some(encoded)].to_vec()
+        result_formats: Vec.new()
+    })?
+    let db = postgres.sql.Database.new()
+    let frames = session.execute(mut db, ExecuteCommand { portal: "rt", max_rows: 0 })?
+    let row = decode_frame(frames[0])?
+    assert(row.tag == MSG_DATA_ROW)
+    let payload = row.payload
+    let length = std.bytes.load_u32_be(payload, 2).to_u64()
+    std.bytes.to_str(payload[6..6 + length]) catch {
+        _ => fail ProtocolError.InvalidMessage
+    }
+}
+
+test "binary result scalars match C PostgreSQL wire payloads" {
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Int(42), 23)?, [0, 0, 0, 42]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Int(-1), 23)?, [255, 255, 255, 255]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Int(9223372036854775807), 20)?, [127, 255, 255, 255, 255, 255, 255, 255]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Int(-9223372036854775808), 20)?, [128, 0, 0, 0, 0, 0, 0, 0]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Bool(true), 16)?, [1]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Bool(false), 16)?, [0]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Text("héllo"), 25)?, [104, 195, 169, 108, 108, 111]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Bytea([0u8, 1, 255].to_vec()), 17)?, [0, 1, 255]))
+    let empty_bytea = Vec.new<u8>()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Bytea(empty_bytea), 17)?, []))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Float(1.5), 701)?, [63, 248, 0, 0, 0, 0, 0, 0]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Float(-2.25), 701)?, [192, 2, 0, 0, 0, 0, 0, 0]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Date(19797), 1082)?, [0, 0, 34, 136]))
+    let time_micros: i64 = 45_296_789_000
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Time(time_micros), 1083)?, [0, 0, 0, 10, 139, 230, 38, 8]))
+    let timestamp_micros: i64 = 19797 * 86_400_000_000 + time_micros
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Timestamp(timestamp_micros), 1114)?, [0, 2, 182, 177, 1, 17, 38, 8]))
+    let interval_micros: i64 = 14_706_789_000
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Interval(14, 3, interval_micros), 1186)?, [
+        0, 0, 0, 3, 108, 151, 202, 136, 0, 0, 0, 3, 0, 0, 0, 14,
+    ]))
+    let json_expected = std.bytes.Bytes.with_capacity(24)
+    json_expected.push_str("{\"b\":1, \"a\": [2]}")
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Json("{\"b\":1, \"a\": [2]}"), 114)?, json_expected.into_vec()))
+    let jsonb_expected = std.bytes.Bytes.with_capacity(32)
+    jsonb_expected.push_byte(1)
+    jsonb_expected.push_str("{\"a\": [2], \"b\": 1}")
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Jsonb("{\"b\":1, \"a\": [2]}"), 3802)?, jsonb_expected.into_vec()))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Text("plain"), 0)?, [112, 108, 97, 105, 110]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Text("unknown"), 705)?, [117, 110, 107, 110, 111, 119, 110]))
+}
+
+test "binary result numeric matches PostgreSQL base-10000 layout" {
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("1234.5678"), 1700)?, [
+        0, 2, 0, 0, 0, 0, 0, 4, 4, 210, 22, 46,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("-0.0010"), 1700)?, [
+        0, 1, 255, 255, 64, 0, 0, 4, 0, 10,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("0.00"), 1700)?, [
+        0, 0, 0, 0, 0, 0, 0, 2,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("12345.67"), 1700)?, [
+        0, 3, 0, 1, 0, 0, 0, 2, 0, 1, 9, 41, 26, 44,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("10000"), 1700)?, [
+        0, 1, 0, 1, 0, 0, 0, 0, 0, 1,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("0.00001"), 1700)?, [
+        0, 1, 255, 254, 0, 0, 0, 5, 3, 232,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("NaN"), 1700)?, [
+        0, 0, 0, 0, 192, 0, 0, 0,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("Infinity"), 1700)?, [
+        0, 0, 0, 0, 208, 0, 0, 0,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Numeric("-Infinity"), 1700)?, [
+        0, 0, 0, 0, 240, 0, 0, 0,
+    ]))
+}
+
+test "binary result arrays encode dimensions, bounds, and null flags" {
+    let nums = [postgres.sql.Value.Int(1), postgres.sql.Value.Null, postgres.sql.Value.Int(-3)].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Array(nums, 23), 1007)?, [
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 23,
+        0, 0, 0, 3,
+        0, 0, 0, 1,
+        0, 0, 0, 4, 0, 0, 0, 1,
+        255, 255, 255, 255,
+        0, 0, 0, 4, 255, 255, 255, 253,
+    ]))
+    let empty = Vec.new<postgres.sql.Value>()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Array(empty, 23), 1007)?, [
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 23,
+    ]))
+    let row1 = [postgres.sql.Value.Int(1), postgres.sql.Value.Int(2)].to_vec()
+    let row2 = [postgres.sql.Value.Int(3), postgres.sql.Value.Int(4)].to_vec()
+    let nested = [postgres.sql.Value.Array(row1, 23), postgres.sql.Value.Array(row2, 23)].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Array(nested, 23), 1007)?, [
+        0, 0, 0, 2,
+        0, 0, 0, 0,
+        0, 0, 0, 23,
+        0, 0, 0, 2, 0, 0, 0, 1,
+        0, 0, 0, 2, 0, 0, 0, 1,
+        0, 0, 0, 4, 0, 0, 0, 1,
+        0, 0, 0, 4, 0, 0, 0, 2,
+        0, 0, 0, 4, 0, 0, 0, 3,
+        0, 0, 0, 4, 0, 0, 0, 4,
+    ]))
+    let bounded = [postgres.sql.Value.Int(10), postgres.sql.Value.Int(20)].to_vec()
+    let lowers = [0i64].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.BoundedArray(bounded, 23, lowers), 1007)?, [
+        0, 0, 0, 1,
+        0, 0, 0, 0,
+        0, 0, 0, 23,
+        0, 0, 0, 2, 0, 0, 0, 0,
+        0, 0, 0, 4, 0, 0, 0, 10,
+        0, 0, 0, 4, 0, 0, 0, 20,
+    ]))
+    let matrix_row1 = [postgres.sql.Value.Int(10), postgres.sql.Value.Int(20)].to_vec()
+    let matrix_row2 = [postgres.sql.Value.Int(30), postgres.sql.Value.Int(40)].to_vec()
+    let matrix = [postgres.sql.Value.Array(matrix_row1, 23), postgres.sql.Value.Array(matrix_row2, 23)].to_vec()
+    let matrix_lowers = [2i64, 3i64].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.BoundedArray(matrix, 23, matrix_lowers), 1007)?, [
+        0, 0, 0, 2,
+        0, 0, 0, 0,
+        0, 0, 0, 23,
+        0, 0, 0, 2, 0, 0, 0, 2,
+        0, 0, 0, 2, 0, 0, 0, 3,
+        0, 0, 0, 4, 0, 0, 0, 10,
+        0, 0, 0, 4, 0, 0, 0, 20,
+        0, 0, 0, 4, 0, 0, 0, 30,
+        0, 0, 0, 4, 0, 0, 0, 40,
+    ]))
+    let words = [postgres.sql.Value.Text("a"), postgres.sql.Value.Null].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Array(words, 25), 1009)?, [
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 25,
+        0, 0, 0, 2, 0, 0, 0, 1,
+        0, 0, 0, 1, 97,
+        255, 255, 255, 255,
+    ]))
+    let empty_lowers = [5i64].to_vec()
+    let empty_bounded = Vec.new<postgres.sql.Value>()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.BoundedArray(empty_bounded, 23, empty_lowers), 1007)?, [
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 23,
+    ]))
+}
+
+test "binary result values round trip through binary parameter decoding" {
+    assert(binary_roundtrip_text(postgres.sql.Value.Bool(true), 16)? == "t")
+    assert(binary_roundtrip_text(postgres.sql.Value.Int(-42), 23)? == "-42")
+    assert(binary_roundtrip_text(postgres.sql.Value.Int(9223372036854775807), 20)? == "9223372036854775807")
+    assert(binary_roundtrip_text(postgres.sql.Value.Text("héllo"), 25)? == "héllo")
+    assert(binary_roundtrip_text(postgres.sql.Value.Bytea([0u8, 1, 255].to_vec()), 17)? == "\\x0001ff")
+    assert(binary_roundtrip_text(postgres.sql.Value.Date(19797), 1082)? == "2024-03-15")
+    assert(binary_roundtrip_text(postgres.sql.Value.Time(45_296_789_000), 1083)? == "12:34:56.789")
+    let timestamp_micros: i64 = 19797 * 86_400_000_000 + 45_296_789_000
+    assert(binary_roundtrip_text(postgres.sql.Value.Timestamp(timestamp_micros), 1114)? == "2024-03-15 12:34:56.789")
+    assert(binary_roundtrip_text(postgres.sql.Value.Interval(14, 3, 14_706_789_000), 1186)? == "1 year 2 mons 3 days 04:05:06.789")
+    assert(binary_roundtrip_text(postgres.sql.Value.Json("{\"b\":1, \"a\": [2]}"), 114)? == "{\"b\":1, \"a\": [2]}")
+    assert(binary_roundtrip_text(postgres.sql.Value.Jsonb("{\"b\":1, \"a\": [2]}"), 3802)? == "{\"a\": [2], \"b\": 1}")
+    assert(binary_roundtrip_text(postgres.sql.Value.Numeric("1234.5678"), 1700)? == "1234.5678")
+    assert(binary_roundtrip_text(postgres.sql.Value.Numeric("-0.0010"), 1700)? == "-0.0010")
+    assert(binary_roundtrip_text(postgres.sql.Value.Numeric("0.00"), 1700)? == "0.00")
+    assert(binary_roundtrip_text(postgres.sql.Value.Numeric("10000"), 1700)? == "10000")
+    assert(binary_roundtrip_text(postgres.sql.Value.Numeric("0.00001"), 1700)? == "0.00001")
+    let nums = [postgres.sql.Value.Int(1), postgres.sql.Value.Null, postgres.sql.Value.Int(-3)].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Array(nums, 23), 1007)? == "{1,NULL,-3}")
+    let bounded = [postgres.sql.Value.Int(10), postgres.sql.Value.Int(20)].to_vec()
+    let lowers = [0i64].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.BoundedArray(bounded, 23, lowers), 1007)? == "[0:1]={10,20}")
+    let row1 = [postgres.sql.Value.Int(1), postgres.sql.Value.Int(2)].to_vec()
+    let row2 = [postgres.sql.Value.Int(3), postgres.sql.Value.Int(4)].to_vec()
+    let nested = [postgres.sql.Value.Array(row1, 23), postgres.sql.Value.Array(row2, 23)].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Array(nested, 23), 1007)? == "{{1,2},{3,4}}")
+    let empty = Vec.new<postgres.sql.Value>()
+    assert(binary_roundtrip_text(postgres.sql.Value.Array(empty, 23), 1007)? == "{}")
+    let words = [postgres.sql.Value.Text("a"), postgres.sql.Value.Null].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Array(words, 25), 1009)? == "{a,NULL}")
+}
+
+test "binary result encoders reject unsupported or mismatched values cleanly" {
+    assert((try binary_result_value(postgres.sql.Value.Int(1), 99999)) is .Err(.Runtime { code: "22P03", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Text("x"), 23)) is .Err(.Runtime { code: "42804", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Int(2147483648), 23)) is .Err(.Runtime { code: "22003", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Numeric("not-a-number"), 1700)) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Json("{bad"), 114)) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Jsonb("{bad"), 3802)) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Date(-999999999999), 1082)) is .Err(.Runtime { code: "22008", .. }))
+    assert((try binary_result_value(postgres.sql.Value.Int(1), 1007)) is .Err(.Runtime { code: "42804", .. }))
+    let mismatched = [postgres.sql.Value.Int(1)].to_vec()
+    assert((try binary_result_value(postgres.sql.Value.Array(mismatched, 25), 1007)) is .Err(.Runtime { code: "42804", .. }))
+    let inner = [postgres.sql.Value.Int(2)].to_vec()
+    let ragged = [postgres.sql.Value.Int(1), postgres.sql.Value.Array(inner, 23)].to_vec()
+    assert((try binary_result_value(postgres.sql.Value.Array(ragged, 23), 1007)) is .Err(.Runtime { code: "22P03", .. }))
+    let single = [postgres.sql.Value.Int(1)].to_vec()
+    let wrong_lowers = [1i64, 2i64].to_vec()
+    assert((try binary_result_value(postgres.sql.Value.BoundedArray(single, 23, wrong_lowers), 1007)) is .Err(.Runtime { code: "22P03", .. }))
+}
