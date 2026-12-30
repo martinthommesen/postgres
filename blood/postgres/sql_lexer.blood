@@ -256,7 +256,9 @@ fn intern_keyword(sql: str, start: u64, end: u64) -> Option<str> {
         if eq_keyword(sql, start, "then") { return .Some("then") }
         if eq_keyword(sql, start, "else") { return .Some("else") }
         if eq_keyword(sql, start, "copy") { return .Some("copy") }
+        if eq_keyword(sql, start, "like") { return .Some("like") }
     } else if length == 5 {
+        if eq_keyword(sql, start, "ilike") { return .Some("ilike") }
         if eq_keyword(sql, start, "where") { return .Some("where") }
         if eq_keyword(sql, start, "order") { return .Some("order") }
         if eq_keyword(sql, start, "group") { return .Some("group") }

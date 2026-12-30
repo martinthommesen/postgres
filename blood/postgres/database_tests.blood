@@ -58,6 +58,37 @@ test "select projects columns, aliases, and filters with where" {
     assert(value_text(result.rows[1][1]) == .Some("3"))
 }
 
+test "where supports like, ilike, and negated patterns" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'alpha'), (2, 'ALPINE'), (3, 'a_b'), (4, 'axb'), (5, 'a%b'), (6, 'beta'), (7, NULL)", empty_params())?
+    let like = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label LIKE 'a%' ORDER BY id", empty_params())?)
+    assert(like.rows.len() == 4)
+    assert(value_text(like.rows[0][0]) == .Some("1"))
+    assert(value_text(like.rows[1][0]) == .Some("3"))
+    assert(value_text(like.rows[2][0]) == .Some("4"))
+    assert(value_text(like.rows[3][0]) == .Some("5"))
+    let underscore = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label LIKE 'a_b' ORDER BY id", empty_params())?)
+    assert(underscore.rows.len() == 3)
+    assert(value_text(underscore.rows[0][0]) == .Some("3"))
+    assert(value_text(underscore.rows[1][0]) == .Some("4"))
+    assert(value_text(underscore.rows[2][0]) == .Some("5"))
+    let ilike = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label ILIKE 'al%' ORDER BY id", empty_params())?)
+    assert(ilike.rows.len() == 2)
+    assert(value_text(ilike.rows[0][0]) == .Some("1"))
+    assert(value_text(ilike.rows[1][0]) == .Some("2"))
+    let not_like = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label NOT LIKE 'a%' ORDER BY id", empty_params())?)
+    assert(not_like.rows.len() == 2)
+    assert(value_text(not_like.rows[0][0]) == .Some("2"))
+    assert(value_text(not_like.rows[1][0]) == .Some("6"))
+    let not_ilike = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE label NOT ILIKE 'AL%' ORDER BY id", empty_params())?)
+    assert(not_ilike.rows.len() == 4)
+    assert(value_text(not_ilike.rows[0][0]) == .Some("3"))
+    assert(value_text(not_ilike.rows[1][0]) == .Some("4"))
+    assert(value_text(not_ilike.rows[2][0]) == .Some("5"))
+    assert(value_text(not_ilike.rows[3][0]) == .Some("6"))
+}
+
 test "insert with column list fills missing columns with null and binds params" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b text, c bool)", empty_params())?
