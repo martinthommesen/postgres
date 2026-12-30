@@ -2352,7 +2352,7 @@ fn json_trim_range(text: str, start: u64, end: u64) -> (u64, u64) {
 
 pub fn json_extract_condition_value(left: view Value, json_op: u8, key: view Value, args: [Value]) -> Value {
     if json_op >= 8 {
-        return jsonb_function_value(left, json_op, args)
+        return scalar_function_value(left, json_op, args)
     }
     let text = match left {
         .Json(value) => value,
@@ -2620,7 +2620,7 @@ pub fn jsonb_contains_text(left: str, right: str) -> bool {
     jsonb_contains_range(left, 0, left.len(), right, 0, right.len())
 }
 
-pub fn jsonb_function_code(name: str) -> u8 {
+pub fn scalar_function_code(name: str) -> u8 {
     if name == "jsonb_typeof" {
         8
     } else if name == "jsonb_array_length" {
@@ -2633,6 +2633,18 @@ pub fn jsonb_function_code(name: str) -> u8 {
         12
     } else if name == "jsonb_insert" {
         13
+    } else if name == "array_dims" {
+        20
+    } else if name == "array_lower" {
+        21
+    } else if name == "array_upper" {
+        22
+    } else if name == "array_length" {
+        23
+    } else if name == "array_ndims" {
+        24
+    } else if name == "cardinality" {
+        25
     } else {
         0
     }
@@ -2994,7 +3006,90 @@ fn jsonb_insert_steps(text: str, start: u64, end: u64, steps: [str], step_index:
     jsonb_substring(text, trimmed.0, trimmed.1)
 }
 
-pub fn jsonb_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+fn array_cardinality(value: view Value) -> i64 {
+    match value {
+        .Array(elements, _) => {
+            let total: i64 = 0
+            for i in 0..elements.len() {
+                total += array_cardinality(elements[i])
+            }
+            total
+        },
+        .BoundedArray(elements, _, _) => {
+            let total: i64 = 0
+            for i in 0..elements.len() {
+                total += array_cardinality(elements[i])
+            }
+            total
+        },
+        .Null => 0,
+        _ => 1,
+    }
+}
+
+pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code >= 20 {
+        if left is .Null {
+            return Value.Null
+        }
+        let elements_len: u64 = match left {
+            .Array(elements, _) => elements.len(),
+            .BoundedArray(elements, _, _) => elements.len(),
+            _ => return Value.Null,
+        }
+        if function_code == 25 {
+            return Value.Int(array_cardinality(left))
+        }
+        if elements_len == 0 {
+            return Value.Null
+        }
+        if function_code == 20 {
+            let dims = array_dims(left)
+            let lowers = array_lowers_of(left)
+            let out = ""
+            for i in 0..dims.len() {
+                let lower = if i < lowers.len() { lowers[i] } else { 1 }
+                let upper = lower + dims[i].to_i64() - 1
+                out.push("[")
+                out.push(std.text.show(lower))
+                out.push(":")
+                out.push(std.text.show(upper))
+                out.push("]")
+            }
+            return Value.Text(out)
+        }
+        if function_code == 24 {
+            let dims = array_dims(left)
+            return Value.Int(dims.len().to_i64())
+        }
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let dimension = match args[0] {
+            .Int(value) => value,
+            _ => return Value.Null,
+        }
+        if dimension < 1 {
+            return Value.Null
+        }
+        let index = (dimension - 1).to_u64()
+        let dims = array_dims(left)
+        if index >= dims.len() {
+            return Value.Null
+        }
+        if function_code == 23 {
+            return Value.Int(dims[index].to_i64())
+        }
+        let lowers = array_lowers_of(left)
+        let lower = if index < lowers.len() { lowers[index] } else { 1 }
+        if function_code == 21 {
+            return Value.Int(lower)
+        }
+        if function_code == 22 {
+            return Value.Int(lower + dims[index].to_i64() - 1)
+        }
+        return Value.Null
+    }
     let text = match left {
         .Json(value) => value,
         .Jsonb(value) => value,
