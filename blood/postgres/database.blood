@@ -2225,7 +2225,7 @@ fn find_select_where_end(tokens: [Token], start: u64) -> u64 {
 fn where_has_boolean_features(tokens: [Token], start: u64, end: u64) -> bool {
     for i in start..end {
         match tokens[i].kind {
-            .Ident(name) => if name == "or" || name == "not" || name == "true" || name == "false" { return true },
+            .Ident(name) => if name == "or" || name == "not" || name == "true" || name == "false" || name == "case" { return true },
             .Symbol(40) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(46) => return true,
             _ => (),
         }
@@ -5877,6 +5877,56 @@ fn correlated_arithmetic(left: Value, op: u8, right: Value) -> Value fails { Sql
     arithmetic(left, op, right)?
 }
 
+fn skip_case_arm(tokens: [Token], start: u64) -> u64 {
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth == 0 {
+                        break
+                    }
+                    case_depth -= 1
+                } else if case_depth == 0 && (name == "when" || name == "else") {
+                    break
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn skip_case_to_then(tokens: [Token], start: u64) -> u64 {
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth == 0 {
+                        break
+                    }
+                    case_depth -= 1
+                } else if case_depth == 0 && name == "then" {
+                    break
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
 fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
         .Int(number) => (.Int(number), at + 1),
@@ -5919,6 +5969,63 @@ fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>
                 (.Bool(true), at + 1)
             } else if name == "false" {
                 (.Bool(false), at + 1)
+            } else if name == "case" {
+                let cursor = at + 1
+                let simple = tokens[cursor].kind != .Ident("when")
+                let operand: Value = Value.Null
+                if simple {
+                    let (value, after_operand) = eval_correlated_expr(tokens, cursor, params, source, row)?
+                    operand = value
+                    cursor = after_operand
+                }
+                let result: Value = Value.Null
+                let matched = false
+                while tokens[cursor].kind == .Ident("when") {
+                    cursor += 1
+                    let condition_matches = false
+                    if matched {
+                        cursor = skip_case_to_then(tokens, cursor)
+                    } else if simple {
+                        let (candidate, after_when_value) = eval_correlated_expr(tokens, cursor, params, source, row)?
+                        if !(operand is .Null) && !(candidate is .Null) && compare_values(operand, 0, candidate) {
+                            condition_matches = true
+                        }
+                        cursor = after_when_value
+                    } else {
+                        let (predicate_result, after_predicate) = eval_row_predicate_or(tokens, cursor, params, source, row)?
+                        condition_matches = match predicate_result {
+                            .Some(true) => true,
+                            _ => false,
+                        }
+                        cursor = after_predicate
+                    }
+                    if tokens[cursor].kind != .Ident("then") {
+                        fail .Syntax { message: "expected THEN in CASE", position: tokens[cursor].start }
+                    }
+                    cursor += 1
+                    if condition_matches && !matched {
+                        let (value, after_result) = eval_correlated_expr(tokens, cursor, params, source, row)?
+                        result = value
+                        matched = true
+                        cursor = after_result
+                    } else {
+                        cursor = skip_case_arm(tokens, cursor)
+                    }
+                }
+                if tokens[cursor].kind == .Ident("else") {
+                    cursor += 1
+                    if !matched {
+                        let (value, after_else) = eval_correlated_expr(tokens, cursor, params, source, row)?
+                        result = value
+                        cursor = after_else
+                    } else {
+                        cursor = skip_case_arm(tokens, cursor)
+                    }
+                }
+                if tokens[cursor].kind != .Ident("end") {
+                    fail .Syntax { message: "expected END in CASE", position: tokens[cursor].start }
+                }
+                (result, cursor + 1)
             } else if tokens[at + 1].kind is .String(literal) && (name == "date" || name == "timestamp" || name == "bytea" || name == "time" || name == "json" || name == "jsonb" || name == "interval" || name == "numeric" || name == "decimal") {
                 let literal_text = match tokens[at + 1].kind {
                     .String(value) => value,

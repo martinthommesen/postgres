@@ -2130,6 +2130,35 @@ test "multi-key ORDER BY NULLS placement and aliases" {
     assert(value_text(alias_multi.rows[4][0]) == .Some("1"))
 }
 
+test "CASE expressions in projections predicates and updates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE caset (id int PRIMARY KEY, n int, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO caset VALUES (1,10,'Alpha'),(2,20,NULL),(3,NULL,'gamma')", empty_params())?
+    let searched = require_rows(execute_statement(mut db, "SELECT id, CASE WHEN n IS NULL THEN -1 WHEN n >= 20 THEN 2 ELSE 1 END AS bucket FROM caset ORDER BY id", empty_params())?)
+    assert(value_text(searched.rows[0][1]) == .Some("1"))
+    assert(value_text(searched.rows[1][1]) == .Some("2"))
+    assert(value_text(searched.rows[2][1]) == .Some("-1"))
+    let simple = require_rows(execute_statement(mut db, "SELECT id, CASE n WHEN 10 THEN 'ten' WHEN 20 THEN 'twenty' ELSE 'other' END AS word FROM caset ORDER BY id", empty_params())?)
+    assert(value_text(simple.rows[0][1]) == .Some("ten"))
+    assert(value_text(simple.rows[1][1]) == .Some("twenty"))
+    assert(value_text(simple.rows[2][1]) == .Some("other"))
+    let predicate = require_rows(execute_statement(mut db, "SELECT id FROM caset WHERE CASE WHEN n IS NULL THEN 0 ELSE n END >= 20 ORDER BY id", empty_params())?)
+    assert(predicate.rows.len() == 1)
+    assert(value_text(predicate.rows[0][0]) == .Some("2"))
+    let nested = require_rows(execute_statement(mut db, "SELECT id, CASE WHEN label IS NULL THEN upper('missing') ELSE lower(label) END AS l FROM caset ORDER BY id", empty_params())?)
+    assert(value_text(nested.rows[0][1]) == .Some("alpha"))
+    assert(value_text(nested.rows[1][1]) == .Some("MISSING"))
+    assert(value_text(nested.rows[2][1]) == .Some("gamma"))
+    let lazy = require_rows(execute_statement(mut db, "SELECT id, CASE WHEN true THEN 1 ELSE CASE WHEN false THEN 2 ELSE 3 END END AS c FROM caset ORDER BY id", empty_params())?)
+    assert(value_text(lazy.rows[0][1]) == .Some("1"))
+    assert(value_text(lazy.rows[2][1]) == .Some("1"))
+    let _ = execute_statement(mut db, "UPDATE caset SET n = CASE WHEN n IS NULL THEN 0 ELSE n + 1 END", empty_params())?
+    let updated = require_rows(execute_statement(mut db, "SELECT id, n FROM caset ORDER BY id", empty_params())?)
+    assert(value_text(updated.rows[0][1]) == .Some("11"))
+    assert(value_text(updated.rows[1][1]) == .Some("21"))
+    assert(value_text(updated.rows[2][1]) == .Some("0"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
