@@ -1468,6 +1468,57 @@ test "set operation precedence and trailing clauses" {
     assert(value_text(nested.rows[1][0]) == .Some("1"))
 }
 
+test "INSERT INTO SELECT supports columns defaults filters and set operations" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE src (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO src VALUES (1,'a'),(2,'b'),(3,'c')", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dst (id int PRIMARY KEY, v text, flag int DEFAULT 7)", empty_params())?
+    let inserted = execute_statement(mut db, "INSERT INTO dst (id, v) SELECT id, v FROM src ORDER BY id", empty_params())?
+    match inserted {
+        .Command(tag) => assert(tag == "INSERT 0 3"),
+        _ => assert(false),
+    }
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM dst ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("a"))
+    assert(value_text(rows.rows[0][2]) == .Some("7"))
+    assert(value_text(rows.rows[2][1]) == .Some("c"))
+    let _ = execute_statement(mut db, "CREATE TABLE src3 (id int PRIMARY KEY, v text, flag int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO src3 VALUES (2,'bb',9)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dst2 (id int PRIMARY KEY, v text, flag int DEFAULT 7)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst2 SELECT id, v, flag FROM src3 WHERE id = 2", empty_params())?
+    let filtered = require_rows(execute_statement(mut db, "SELECT * FROM dst2", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][1]) == .Some("bb"))
+    assert(value_text(filtered.rows[0][2]) == .Some("9"))
+    let _ = execute_statement(mut db, "CREATE TABLE dst3 (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst3 SELECT 10, 'x'", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst3 SELECT id, v FROM src WHERE id > 1 ORDER BY id", empty_params())?
+    let combined = require_rows(execute_statement(mut db, "SELECT * FROM dst3 ORDER BY id", empty_params())?)
+    assert(combined.rows.len() == 3)
+    assert(value_text(combined.rows[0][0]) == .Some("2"))
+    assert(value_text(combined.rows[2][0]) == .Some("10"))
+    let _ = execute_statement(mut db, "CREATE TABLE dst4 (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst4 (id, v) SELECT id, v FROM src ORDER BY id DESC LIMIT 2", empty_params())?
+    let limited = require_rows(execute_statement(mut db, "SELECT * FROM dst4 ORDER BY id", empty_params())?)
+    assert(limited.rows.len() == 2)
+    assert(value_text(limited.rows[0][0]) == .Some("2"))
+    assert(value_text(limited.rows[1][0]) == .Some("3"))
+    let _ = execute_statement(mut db, "CREATE TABLE dst5 (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst5 (id, v) SELECT id, v FROM (SELECT id, v FROM src WHERE id <> 2) AS u ORDER BY id", empty_params())?
+    let derived = require_rows(execute_statement(mut db, "SELECT * FROM dst5 ORDER BY id", empty_params())?)
+    assert(derived.rows.len() == 2)
+    assert(value_text(derived.rows[0][1]) == .Some("a"))
+    assert(value_text(derived.rows[1][1]) == .Some("c"))
+    let _ = execute_statement(mut db, "CREATE TABLE dst6 (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dst6 SELECT id, v FROM src WHERE id = 1 UNION ALL SELECT id, v FROM src WHERE id = 3", empty_params())?
+    let union_rows = require_rows(execute_statement(mut db, "SELECT * FROM dst6 ORDER BY id", empty_params())?)
+    assert(union_rows.rows.len() == 2)
+    assert(value_text(union_rows.rows[0][0]) == .Some("1"))
+    assert(value_text(union_rows.rows[1][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

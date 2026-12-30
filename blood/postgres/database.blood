@@ -988,37 +988,53 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
         }
     }
-    if tokens[at].kind != .Ident("values") {
-        fail .Syntax { message: "expected VALUES", position: tokens[at].start }
-    }
-    at += 1
     let input_rows = Vec.new<Vec<Value>>()
-    loop {
-        if tokens[at].kind != .Symbol(40) {
-            fail .Syntax { message: "expected opening parenthesis", position: tokens[at].start }
+    if tokens[at].kind == .Ident("select") {
+        let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
+        for i in at..tokens.len() {
+            select_tokens.push(clone_token(tokens[i]))
         }
+        let result = execute_subquery_tokens(db, select_tokens, params, xid, snapshot)?
+        match result {
+            .Rows(set) => {
+                for i in 0..set.rows.len() {
+                    input_rows.push(clone_row_values(set.rows[i]))
+                }
+            },
+            _ => fail .Unsupported { feature: "INSERT SELECT result", position: tokens[at].start },
+        }
+        at = tokens.len() - 1
+    } else if tokens[at].kind == .Ident("values") {
         at += 1
-        let values = Vec.new<Value>()
         loop {
-            let (value, next) = eval_expression(tokens, at, params)?
-            values.push(value)
-            at = next
+            if tokens[at].kind != .Symbol(40) {
+                fail .Syntax { message: "expected opening parenthesis", position: tokens[at].start }
+            }
+            at += 1
+            let values = Vec.new<Value>()
+            loop {
+                let (value, next) = eval_expression(tokens, at, params)?
+                values.push(value)
+                at = next
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+            }
+            input_rows.push(values)
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
             }
-            if tokens[at].kind == .Symbol(41) {
-                at += 1
-                break
-            }
-            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+            break
         }
-        input_rows.push(values)
-        if tokens[at].kind == .Symbol(44) {
-            at += 1
-            continue
-        }
-        break
+    } else {
+        fail .Syntax { message: "expected VALUES or SELECT", position: tokens[at].start }
     }
     finish_statement(tokens, at)?
     let found = find_table(db.tables, table_name)
