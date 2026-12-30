@@ -19,7 +19,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   with text and basic binary parameters.
 - `postgres.sql` MVCC: row versions with `xmin`/`xmax`, transaction status,
   per-statement snapshots, read-committed visibility, aborted-version hiding,
-  and write-write conflict detection (`40001`).
+  write-write conflict detection (`40001`), and `VACUUM` dead-version
+  reclamation.
 - `postgres.sql` storage: append-only checksummed WAL with stable fsyncs,
   startup replay, torn/corrupt tail truncation, committed-only transaction
   logging, parameter serialization, and `CHECKPOINT` snapshots with a base LSN
@@ -32,9 +33,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
-and vacuum/garbage collection, indexes, constraints, joins/aggregates, most SQL
-and types, authentication, TLS, COPY, replication, and performance benchmarking
-against the C server are still pending.
+and indexes, constraints, joins/aggregates, most SQL and types, authentication,
+TLS, COPY, replication, and performance benchmarking against the C server are
+still pending.
 
 ## Verify
 

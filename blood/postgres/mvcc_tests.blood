@@ -98,6 +98,51 @@ test "MVCC rejects concurrent write-write updates with serialization failure" {
     assert(value_text(after.rows[0][0]) == .Some("original"))
 }
 
+test "vacuum removes committed dead versions and keeps live rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'v1')", mvcc_no_params())?
+    let _ = execute_statement(mut db, "UPDATE t SET label = 'v2' WHERE id = 1", mvcc_no_params())?
+    let _ = execute_statement(mut db, "UPDATE t SET label = 'v3' WHERE id = 1", mvcc_no_params())?
+    assert(db.tables[0].rows.len() == 3)
+    let removed = vacuum(mut db)
+    assert(removed == 2)
+    assert(db.tables[0].rows.len() == 1)
+    let live = mvcc_rows(execute_statement(mut db, "SELECT label FROM t", mvcc_no_params())?)
+    assert(live.rows.len() == 1)
+    assert(value_text(live.rows[0][0]) == .Some("v3"))
+
+    let _ = execute_statement(mut db, "DELETE FROM t WHERE id = 1", mvcc_no_params())?
+    assert(mvcc_command(execute_statement(mut db, "VACUUM", mvcc_no_params())?) == "VACUUM")
+    assert(db.tables[0].rows.len() == 0)
+    let empty = mvcc_rows(execute_statement(mut db, "SELECT * FROM t", mvcc_no_params())?)
+    assert(empty.rows.len() == 0)
+}
+
+test "vacuum preserves versions touched by an active transaction" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'original')", mvcc_no_params())?
+    let tx = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx, "UPDATE t SET label = 'pending' WHERE id = 1", mvcc_no_params())?
+    assert(db.tables[0].rows.len() == 2)
+    assert(vacuum(mut db) == 0)
+    assert(db.tables[0].rows.len() == 2)
+    abort_transaction(mut db, tx)?
+    assert(vacuum(mut db) == 1)
+    assert(db.tables[0].rows.len() == 1)
+    let live = mvcc_rows(execute_statement(mut db, "SELECT label FROM t", mvcc_no_params())?)
+    assert(value_text(live.rows[0][0]) == .Some("original"))
+}
+
+test "VACUUM is rejected inside a transaction block" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let rejected = try execute_statement(mut db, "VACUUM", mvcc_no_params())
+    assert(rejected is .Err(.Runtime { code: "25001", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+}
+
 test "MVCC delete hides the row from concurrent readers until commit" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (id int)", mvcc_no_params())?

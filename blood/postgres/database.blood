@@ -94,6 +94,9 @@ pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, param
     if keyword == "begin" || keyword == "commit" || keyword == "rollback" {
         fail .Runtime { code: "25001", message: "transaction control is not allowed inside an explicit transaction handle" }
     }
+    if keyword == "vacuum" {
+        fail .Runtime { code: "25001", message: "VACUUM cannot run inside a transaction block" }
+    }
     let snapshot = make_snapshot(db, tx.xid)
     execute_with_xid(mut db, tokens, sql, params, tx.xid, snapshot)?
 }
@@ -131,6 +134,13 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
             db.in_transaction = false
         }
         return .Command("ROLLBACK")
+    }
+    if keyword == "vacuum" {
+        if db.in_transaction {
+            fail .Runtime { code: "25001", message: "VACUUM cannot run inside a transaction block" }
+        }
+        let _ = vacuum(mut db)
+        return .Command("VACUUM")
     }
     let own_transaction = db.current_xid == 0
     let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
@@ -189,6 +199,41 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         return execute_delete(mut db, tokens, params, xid, snapshot)?
     }
     fail .Unsupported { feature: keyword.clone(), position: tokens[0].start }
+}
+
+pub fn vacuum(mut db: Database) -> u64 {
+    let removed: u64 = 0
+    for table_index in 0..db.tables.len() {
+        let rows = std.mem.take(mut db.tables[table_index].rows)
+        let kept = Vec.new<RowVersion>()
+        for row in move rows {
+            let version = row
+            if status_of(db, version.xmin) == TX_ABORTED {
+                removed += 1
+                continue
+            }
+            if version.xmax != 0 {
+                let delete_status = status_of(db, version.xmax)
+                if delete_status == TX_ABORTED {
+                    version.xmax = 0
+                } else if delete_status == TX_COMMITTED {
+                    removed += 1
+                    continue
+                }
+            }
+            kept.push(version)
+        }
+        db.tables[table_index].rows = kept
+    }
+    removed
+}
+
+fn status_of(db: view Database, xid: u64) -> u8 {
+    if xid > 0 && xid < db.tx_status.len() {
+        db.tx_status[xid]
+    } else {
+        TX_ABORTED
+    }
 }
 
 fn allocate_xid(mut db: Database) -> u64 {
