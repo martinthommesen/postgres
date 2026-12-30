@@ -58,6 +58,51 @@ test "select projects columns, aliases, and filters with where" {
     assert(value_text(result.rows[1][1]) == .Some("3"))
 }
 
+test "where supports in, between, and is distinct from predicates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL), (4, 30), (5, 20)", empty_params())?
+    let in_rows = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id IN (2, 4, 99) ORDER BY id", empty_params())?)
+    assert(in_rows.rows.len() == 2)
+    assert(value_text(in_rows.rows[0][0]) == .Some("2"))
+    assert(value_text(in_rows.rows[1][0]) == .Some("4"))
+    let not_in = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id NOT IN (2, 4) ORDER BY id", empty_params())?)
+    assert(not_in.rows.len() == 3)
+    assert(value_text(not_in.rows[0][0]) == .Some("1"))
+    assert(value_text(not_in.rows[1][0]) == .Some("3"))
+    assert(value_text(not_in.rows[2][0]) == .Some("5"))
+    let in_null = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id IN (2, NULL) ORDER BY id", empty_params())?)
+    assert(in_null.rows.len() == 1)
+    assert(value_text(in_null.rows[0][0]) == .Some("2"))
+    let not_in_null = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id NOT IN (2, NULL) ORDER BY id", empty_params())?)
+    assert(not_in_null.rows.len() == 0)
+    let between = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id BETWEEN 2 AND 4 ORDER BY id", empty_params())?)
+    assert(between.rows.len() == 3)
+    assert(value_text(between.rows[0][0]) == .Some("2"))
+    assert(value_text(between.rows[2][0]) == .Some("4"))
+    let not_between = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id NOT BETWEEN 2 AND 4 ORDER BY id", empty_params())?)
+    assert(not_between.rows.len() == 2)
+    assert(value_text(not_between.rows[0][0]) == .Some("1"))
+    assert(value_text(not_between.rows[1][0]) == .Some("5"))
+    let distinct = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE v IS DISTINCT FROM 20 ORDER BY id", empty_params())?)
+    assert(distinct.rows.len() == 3)
+    assert(value_text(distinct.rows[0][0]) == .Some("1"))
+    assert(value_text(distinct.rows[1][0]) == .Some("3"))
+    assert(value_text(distinct.rows[2][0]) == .Some("4"))
+    let not_distinct_null = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE v IS NOT DISTINCT FROM NULL", empty_params())?)
+    assert(not_distinct_null.rows.len() == 1)
+    assert(value_text(not_distinct_null.rows[0][0]) == .Some("3"))
+    let distinct_null = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE v IS DISTINCT FROM NULL ORDER BY id", empty_params())?)
+    assert(distinct_null.rows.len() == 4)
+    let combined = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id BETWEEN 2 AND 4 AND id IN (2, 4) ORDER BY id", empty_params())?)
+    assert(combined.rows.len() == 2)
+    let params: [Option<Value>] = [Option.Some(Value.Int(3)), Option.Some(Value.Int(5))]
+    let parameterized = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE id IN ($1, $2) ORDER BY id", params)?)
+    assert(parameterized.rows.len() == 2)
+    assert(value_text(parameterized.rows[0][0]) == .Some("3"))
+    assert(value_text(parameterized.rows[1][0]) == .Some("5"))
+}
+
 test "constant select cache eligibility allows one trailing semicolon" {
     assert(is_constant_select_sql("SELECT 1"))
     assert(is_constant_select_sql("SELECT 1;"))

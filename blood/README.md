@@ -16,6 +16,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
   `IS NOT NULL`, `LIKE`/`ILIKE` with `NOT` and `%`/`_`/backslash escapes,
+  `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `IS [NOT] DISTINCT FROM`,
   column `NOT NULL`,
   `UNIQUE`, `PRIMARY KEY` (including composite table-level keys), `DEFAULT`,
   `CHECK`, column `REFERENCES` and table-level composite `FOREIGN KEY`
