@@ -1,0 +1,307 @@
+namespace postgres.sql
+
+pub enum PreparedSql {
+    Prepare { name: str, query: str, param_types: Vec<u32> }
+    Execute { name: str, args: Vec<Token> }
+    Deallocate { name: Option<str> }
+}
+
+fn prepared_is_end(tokens: [Token], at: u64) -> bool {
+    at >= tokens.len() || tokens[at].kind == .End
+}
+
+fn prepared_token_start(tokens: [Token], at: u64) -> u64 {
+    if at < tokens.len() {
+        tokens[at].start
+    } else if tokens.len() > 0 {
+        tokens[tokens.len() - 1].start
+    } else {
+        0
+    }
+}
+
+fn prepared_parse_type_list(tokens: [Token], open: u64) -> (Vec<u32>, u64) fails { SqlError } {
+    let types = Vec.new<u32>()
+    let cursor = open + 1
+    if prepared_is_end(tokens, cursor) || tokens[cursor].kind == .Symbol(41) {
+        fail .Syntax { message: "expected type name", position: prepared_token_start(tokens, cursor) }
+    }
+    loop {
+        let parsed = parse_type_reference(tokens, cursor)?
+        if parsed.0 == 0 {
+            fail .Syntax { message: "expected type name", position: prepared_token_start(tokens, cursor) }
+        }
+        types.push(parsed.0)
+        cursor = parsed.1
+        if prepared_is_end(tokens, cursor) {
+            fail .Syntax { message: "expected closing parenthesis after PREPARE type list", position: prepared_token_start(tokens, cursor) }
+        }
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            if prepared_is_end(tokens, cursor) || tokens[cursor].kind == .Symbol(41) {
+                fail .Syntax { message: "expected type name after comma", position: prepared_token_start(tokens, cursor) }
+            }
+            continue
+        }
+        if tokens[cursor].kind == .Symbol(41) {
+            cursor += 1
+            break
+        }
+        fail .Syntax { message: "expected comma or closing parenthesis in PREPARE type list", position: tokens[cursor].start }
+    }
+    (types, cursor)
+}
+
+fn prepared_is_preparable(tokens: [Token], at: u64) -> bool {
+    let cursor = at
+    while cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
+        cursor += 1
+    }
+    if cursor >= tokens.len() {
+        return false
+    }
+    match tokens[cursor].kind {
+        .Ident(name) => name == "select" || name == "insert" || name == "update" || name == "delete" || name == "merge" || name == "with" || name == "values" || name == "table",
+        _ => false,
+    }
+}
+
+fn prepared_parse_prepare(sql: str, tokens: [Token]) -> PreparedSql fails { SqlError } {
+    let parsed_name = read_name(tokens, 1)?
+    let name = parsed_name.0
+    let explicit_types = Vec.new<u32>()
+    let cursor = parsed_name.1
+    if cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
+        let parsed_types = prepared_parse_type_list(tokens, cursor)?
+        explicit_types = parsed_types.0
+        cursor = parsed_types.1
+    }
+    if cursor >= tokens.len() || tokens[cursor].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in PREPARE", position: prepared_token_start(tokens, cursor) }
+    }
+    let query_start = cursor + 1
+    if prepared_is_end(tokens, query_start) || tokens[query_start].kind == .Symbol(59) {
+        fail .Syntax { message: "PREPARE requires a statement", position: prepared_token_start(tokens, query_start) }
+    }
+    if !prepared_is_preparable(tokens, query_start) {
+        fail .Syntax { message: "PREPARE requires a SELECT, INSERT, UPDATE, DELETE, or MERGE statement", position: tokens[query_start].start }
+    }
+    let query_end = tokens.len() - 1
+    let cursor = query_start
+    let last_end = tokens[query_start].start
+    while cursor < query_end {
+        if tokens[cursor].kind == .Symbol(59) {
+            break
+        }
+        last_end = tokens[cursor].end
+        cursor += 1
+    }
+    let query = sql[tokens[query_start].start..last_end].trim()
+    if query.is_empty() {
+        fail .Syntax { message: "PREPARE requires a statement", position: tokens[query_start].start }
+    }
+    finish_statement(tokens, cursor)?
+    PreparedSql.Prepare { name, query, param_types: explicit_types }
+}
+
+fn prepared_parse_execute(tokens: [Token]) -> PreparedSql fails { SqlError } {
+    let parsed_name = read_name(tokens, 1)?
+    let name = parsed_name.0
+    let args = Vec.new<Token>()
+    let cursor = parsed_name.1
+    if cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
+        let open = cursor
+        let close = find_matching_paren(tokens, open)?
+        if close == open + 1 {
+            fail .Syntax { message: "expected expression in EXECUTE argument list", position: tokens[close].start }
+        }
+        let depth_paren: u64 = 0
+        let depth_bracket: u64 = 0
+        let segment_has_token = false
+        for i in open + 1..close {
+            match tokens[i].kind {
+                .Symbol(40) => {
+                    depth_paren += 1
+                    segment_has_token = true
+                },
+                .Symbol(41) => {
+                    if depth_paren == 0 {
+                        fail .Syntax { message: "unexpected closing parenthesis", position: tokens[i].start }
+                    }
+                    depth_paren -= 1
+                    segment_has_token = true
+                },
+                .Symbol(91) => {
+                    depth_bracket += 1
+                    segment_has_token = true
+                },
+                .Symbol(93) => {
+                    if depth_bracket == 0 {
+                        fail .Syntax { message: "unexpected closing bracket", position: tokens[i].start }
+                    }
+                    depth_bracket -= 1
+                    segment_has_token = true
+                },
+                .Symbol(44) => {
+                    if depth_paren == 0 && depth_bracket == 0 {
+                        if !segment_has_token {
+                            fail .Syntax { message: "expected expression in EXECUTE argument list", position: tokens[i].start }
+                        }
+                        segment_has_token = false
+                    } else {
+                        segment_has_token = true
+                    }
+                },
+                .End => fail .Syntax { message: "unterminated EXECUTE argument list", position: tokens[i].start },
+                _ => segment_has_token = true,
+            }
+            args.push(clone_token(tokens[i]))
+        }
+        if depth_paren != 0 || depth_bracket != 0 {
+            fail .Syntax { message: "unbalanced EXECUTE argument list", position: tokens[close].start }
+        }
+        if !segment_has_token {
+            fail .Syntax { message: "expected expression in EXECUTE argument list", position: tokens[close].start }
+        }
+        cursor = close + 1
+    }
+    finish_statement(tokens, cursor)?
+    PreparedSql.Execute { name, args }
+}
+
+fn prepared_parse_deallocate(tokens: [Token]) -> PreparedSql fails { SqlError } {
+    let cursor: u64 = 1
+    if cursor < tokens.len() && tokens[cursor].kind == .Ident("prepare") {
+        cursor += 1
+    }
+    if prepared_is_end(tokens, cursor) {
+        fail .Syntax { message: "DEALLOCATE requires a statement name", position: prepared_token_start(tokens, cursor) }
+    }
+    let target: Option<str> = .None
+    if tokens[cursor].kind == .Ident("all") {
+        cursor += 1
+    } else {
+        let parsed = read_name(tokens, cursor)?
+        target = .Some(parsed.0)
+        cursor = parsed.1
+    }
+    finish_statement(tokens, cursor)?
+    PreparedSql.Deallocate { name: target }
+}
+
+pub fn parse_prepared_sql(sql: str) -> Option<PreparedSql> fails { SqlError } {
+    if sql.is_empty() {
+        return .None
+    }
+    let first = sql.byte(0)
+    let maybe_prepared = first == 112 || first == 80 || first == 101 || first == 69 || first == 100 || first == 68
+    let leading_trivia = first == 32 || first == 9 || first == 10 || first == 13 || first == 12 || first == 11 || first == 47 || first == 45
+    if !maybe_prepared && !leading_trivia {
+        return .None
+    }
+    let tokens = lex(sql)?
+    if tokens.len() == 0 {
+        return .None
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => return .None,
+    }
+    if keyword == "prepare" {
+        return .Some(prepared_parse_prepare(sql, tokens)?)
+    }
+    if keyword == "execute" {
+        return .Some(prepared_parse_execute(tokens)?)
+    }
+    if keyword == "deallocate" {
+        return .Some(prepared_parse_deallocate(tokens)?)
+    }
+    .None
+}
+
+fn prepared_count_args(tokens: [Token]) -> u64 {
+    let count: u64 = 0
+    let depth: u64 = 0
+    let has_token = false
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .End => break,
+            .Symbol(40) | .Symbol(91) => {
+                depth += 1
+                has_token = true
+            },
+            .Symbol(41) | .Symbol(93) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+                has_token = true
+            },
+            .Symbol(44) => {
+                if depth == 0 {
+                    if has_token {
+                        count += 1
+                    }
+                    has_token = false
+                } else {
+                    has_token = true
+                }
+            },
+            _ => has_token = true,
+        }
+    }
+    if has_token {
+        count += 1
+    }
+    count
+}
+
+pub fn evaluate_execute_args(args: [Token], types: [u32], params: [Option<Value>]) -> Vec<Option<Value>> fails { SqlError } {
+    let working = Vec.with_capacity<Token>(args.len() + 1)
+    let end_position: u64 = if args.len() > 0 { args[args.len() - 1].end } else { 0 }
+    for i in 0..args.len() {
+        if args[i].kind == .End {
+            break
+        }
+        working.push(clone_token(args[i]))
+    }
+    working.push(Token { kind: .End, start: end_position, end: end_position })
+    let expected = types.len()
+    let supplied = prepared_count_args(working)
+    if supplied != expected {
+        fail .Runtime { code: "42601", message: "wrong number of parameters for prepared statement" }
+    }
+    let values = Vec.with_capacity<Value>(supplied)
+    let cursor: u64 = 0
+    while working[cursor].kind != .End {
+        let parsed = eval_expression(working, cursor, params)?
+        values.push(parsed.0)
+        cursor = parsed.1
+        if working[cursor].kind == .End {
+            break
+        }
+        if working[cursor].kind == .Symbol(44) {
+            cursor += 1
+            if working[cursor].kind == .End {
+                fail .Syntax { message: "expected expression after comma", position: working[cursor].start }
+            }
+            continue
+        }
+        fail .Syntax { message: "unexpected token in EXECUTE argument", position: working[cursor].start }
+    }
+    if values.len() != expected {
+        fail .Runtime { code: "42601", message: "wrong number of parameters for prepared statement" }
+    }
+    let out = Vec.with_capacity<Option<Value>>(expected)
+    let index: u64 = 0
+    for raw in move values {
+        let coerced = coerce_value(raw, types[index])?
+        let slot: Option<Value> = if coerced is .Null {
+            .None
+        } else {
+            .Some(coerced)
+        }
+        out.push(slot)
+        index += 1
+    }
+    out
+}

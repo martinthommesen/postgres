@@ -265,7 +265,8 @@ pub fn ExtendedSession.execute_persistent(mut session: ExtendedSession, mut pdb:
         return extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?
     }
     if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
-        let result = match try pdb.execute_session(mut dbs, session.portals[index].query, session.portals[index].params) {
+        let params = std.mem.replace(mut session.portals[index].params, Vec.new<Option<postgres.sql.Value>>())
+        let result = match try run_persistent_query(mut session.statements, mut pdb, mut dbs, mut session.portals[index].query, params) {
             .Ok(value) => value,
             .Err(error) => return extended_sql_error_frame(mut session, error)?,
         }
@@ -339,12 +340,12 @@ fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, 
     frames
 }
 
-fn ExtendedSession.new_statement(mut session: ExtendedSession, move command: ParseCommand) -> PreparedStatement fails { postgres.sql.SqlError } {
-    if find_statement(session.statements, command.statement) is .Some(found) {
+fn new_statement(mut prepared: Vec<PreparedStatement>, move command: ParseCommand) -> PreparedStatement fails { postgres.sql.SqlError } {
+    if find_statement(prepared, command.statement) is .Some(found) {
         if command.statement != "" {
             fail .Runtime { code: "42P05", message: "prepared statement \"${command.statement}\" already exists" }
         }
-        let _ = Vec.try_remove(mut session.statements, found)
+        let _ = Vec.try_remove(mut prepared, found)
     }
     let statements = postgres.sql.split_statements(command.query)?
     if statements.len() > 1 {
@@ -360,16 +361,14 @@ fn ExtendedSession.new_statement(mut session: ExtendedSession, move command: Par
 }
 
 fn ExtendedSession.prepare(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
-    let statement = session.new_statement(command)?
-    statement.param_types = postgres.sql.infer_parameter_types(db, xid, statement.query, statement.param_types)?
-    statement.columns = .Some(postgres.sql.describe_query(db, xid, statement.query, statement.param_types)?)
+    let statement = analyze_statement(mut session.statements, db, xid, command)?
     session.save_statement(move statement)
 }
 
 // The low-level embedded API accepts an already typed Parse without a database.
 // Both wire dispatchers analyze the statement against the session catalog.
 pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
-    let statement = session.new_statement(command)?
+    let statement = new_statement(mut session.statements, command)?
     session.save_statement(move statement)
 }
 
@@ -384,35 +383,13 @@ fn ExtendedSession.save_statement(mut session: ExtendedSession, move statement: 
 // was parsed against. Clients rely on the original result types at Bind.
 fn ExtendedSession.bind_in_catalog(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
     if find_statement(session.statements, command.statement) is .Some(index) {
-        let statement = session.statements[index]
-        if statement.columns is .Some(original) {
-            let current = postgres.sql.describe_query(db, xid, statement.query, statement.param_types)?
-            let changed = original.len() != current.len()
-            if !changed {
-                for i in 0..current.len() {
-                    if current[i].type_oid != original[i].type_oid || current[i].type_modifier != original[i].type_modifier {
-                        changed = true
-                        break
-                    }
-                }
-            }
-            if changed {
-                fail .Runtime { code: "0A000", message: "cached plan must not change result type" }
-            }
-        }
+        validate_statement(session.statements, db, xid, session.statements[index])?
     }
     session.bind(command)?
 }
 
 pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
-    let statement_index = find_statement(session.statements, command.statement)
-    let found = match statement_index {
-        .Some(index) => index,
-        .None => {
-            let message = "prepared statement \"${command.statement}\" does not exist"
-            fail .Runtime { code: "26000", message }
-        },
-    }
+    let found = require_statement(session.statements, command.statement)?
     let query = session.statements[found].query.clone()
     let types = session.statements[found].param_types.clone()
     if command.param_formats.len() > 1 && command.param_formats.len() != command.params.len() {
@@ -536,7 +513,8 @@ pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sq
         return extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?
     }
     if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
-        let result = match try postgres.sql.execute_statement(mut db, session.portals[index].query, session.portals[index].params) {
+        let params = std.mem.replace(mut session.portals[index].params, Vec.new<Option<postgres.sql.Value>>())
+        let result = match try run_memory_query(mut session.statements, mut db, mut session.portals[index].query, params) {
             .Ok(value) => value,
             .Err(error) => return extended_sql_error_frame(mut session, error)?,
         }

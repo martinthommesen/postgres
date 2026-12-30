@@ -91,9 +91,14 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
         let source = empty_group_source()
         source.columns = describe_table(tables, name)?
         source.table = name
+        let body = after
         if tokens[after].kind == .Ident("as") {
-            let (alias, _) = read_name(tokens, after + 1)?
+            let (alias, next) = read_name(tokens, after + 1)?
             source.alias = alias
+            body = next
+        }
+        if tokens[0].kind == .Ident("update") {
+            let _ = parse_update_assignments(tokens, body, source.table, source.columns)?
         }
         let returning = group_type_skip_to_keyword(tokens, after, "returning")
         if returning < tokens.len() && tokens[returning].kind == .Ident("returning") {

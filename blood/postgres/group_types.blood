@@ -531,14 +531,18 @@ fn group_type_cast(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
 }
 
 fn group_type_cast_details(tokens: [Token], at: u64) -> (u32, u64, i32) fails { SqlError } {
-    let type_token = at + 2
+    let (oid, next, modifier) = parse_type_reference(tokens, at + 2)?
+    (oid, if oid == 0 { at } else { next }, modifier)
+}
+
+fn parse_type_reference(tokens: [Token], type_token: u64) -> (u32, u64, i32) fails { SqlError } {
     if type_token >= tokens.len() {
-        return (0, at, -1)
+        return (0, type_token, -1)
     }
     let raw_name = match tokens[type_token].kind {
         .Ident(name) => name.clone(),
         .QuotedIdent(name) => name.clone(),
-        _ => return (0, at, -1),
+        _ => return (0, type_token, -1),
     }
     let type_name = raw_name
     let cursor = type_token + 1

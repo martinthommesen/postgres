@@ -1,0 +1,61 @@
+namespace postgres.protocol
+
+test "SQL EXECUTE logs the stored query and evaluated parameters, never the session command" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let dbs = postgres.sql.DbSession.new()
+        let session = ExtendedSession.new()
+        let _ = pdb.execute("CREATE TABLE p (id integer PRIMARY KEY, note text)", [])?
+        let initial = pdb.wal.next_lsn
+        let query = "INSERT INTO p VALUES ($1, $2) RETURNING id"
+        let prepare = session.simple_query("PREPARE write_row AS ${query}")?
+        let _ = prepare.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(session.statements.len() == 1 && pdb.wal.next_lsn == initial)
+        let batch = session.simple_query("BEGIN; EXECUTE write_row(1 + 2, 'a;b'); EXECUTE write_row(4, NULL)")?
+        let _ = batch.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(er_frame(batch.frames, 7).payload[0] == TX_IN_TRANSACTION)
+        assert(dbs.pending.len() == 2 && dbs.pending[0].sql == query)
+        assert(dbs.pending[0].params[0] is .Some(.Int(3)))
+        assert(dbs.pending[1].params[1] is .None)
+        let finish = session.simple_query("DEALLOCATE write_row; COMMIT")?
+        let _ = finish.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(pdb.wal.next_lsn == initial + 4 && session.statements.is_empty())
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let result = reopened.execute("SELECT * FROM p ORDER BY id", [])?
+        if result is .Rows(set) {
+            assert(set.rows.len() == 2 && set.rows[0][0] is .Int(3) && set.rows[0][1] is .Text("a;b"))
+            assert(set.rows[1][0] is .Int(4) && set.rows[1][1] is .Null)
+        } else { assert(false) }
+    }
+}
+
+test "failed EXECUTE aborts the implicit batch but preserves the named statement" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TABLE p (n int PRIMARY KEY)", [])?
+    let frames = session.statement_responses(mut db, "PREPARE put AS INSERT INTO p VALUES ($1); EXECUTE put(1); EXECUTE put(1); DEALLOCATE ALL", [])?
+    assert(er_error_code(er_frame(frames, 2)) == "23505")
+    assert(er_frame(frames, 3).payload[0] == TX_IDLE)
+    assert(session.statements.len() == 1)
+    let retry = session.statement_responses(mut db, "EXECUTE put(1)", [])?
+    assert(std.bytes.eq(er_frame(retry, 0).payload, encode_command_complete("INSERT 0 1")?))
+    let _ = session.statement_responses(mut db, "BEGIN", [])?
+    let missing = session.statement_responses(mut db, "EXECUTE absent", [])?
+    assert(er_error_code(er_frame(missing, 0)) == "26000" && er_frame(missing, 1).payload[0] == TX_FAILED)
+    let blocked = session.statement_responses(mut db, "DEALLOCATE ALL", [])?
+    assert(er_error_code(er_frame(blocked, 0)) == "25P02" && session.statements.len() == 1)
+    let _ = session.statement_responses(mut db, "ROLLBACK", [])?
+}
+
+test "prepared UPDATE rechecks assignment targets before RETURNING metadata" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = session.statement_responses(mut db, "CREATE TABLE p (id int, label text); PREPARE change AS UPDATE p SET label = 'changed' RETURNING *", [])?
+    let duplicate = session.statement_responses(mut db, "PREPARE bad AS UPDATE p SET id = 1, id = 2", [])?
+    assert(er_error_code(er_frame(duplicate, 0)) == "42601")
+    let _ = session.statement_responses(mut db, "ALTER TABLE p DROP COLUMN label", [])?
+    let missing = session.statement_responses(mut db, "EXECUTE change", [])?
+    assert(er_error_code(er_frame(missing, 0)) == "42703")
+}

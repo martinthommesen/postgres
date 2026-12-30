@@ -136,7 +136,12 @@ pub fn simple_query_responses(sql: str) -> Vec<Vec<u8>> fails { ProtocolError } 
 }
 
 pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
-    let batch = SimpleBatch.new(sql) catch {
+    let session = ExtendedSession.new()
+    session.statement_responses(mut db, sql, params)?
+}
+
+pub fn ExtendedSession.statement_responses(mut session: ExtendedSession, mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let batch = session.simple_query(sql) catch {
         error => {
             if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
             let frames = Vec.new<Vec<u8>>()
@@ -146,10 +151,10 @@ pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Opt
         }
     }
     while batch.next(!db.in_transaction) is .Some(step) {
-        let result = postgres.sql.execute_statement(mut db, step.sql, params) catch {
+        let result = run_memory_query(mut session.statements, mut db, mut step.sql, params) catch {
             error => {
+                if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
                 if batch.implicit {
-                    postgres.sql.abort_xid(mut db, db.current_xid)
                     db.in_transaction = false
                     db.current_xid = 0
                 }

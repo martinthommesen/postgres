@@ -3991,17 +3991,20 @@ fn eval_join_keep(tokens: [Token], use_row_predicate: bool, where_start: u64, wh
     }
 }
 
-fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    let at: u64 = 1
-    let (table_name, next) = read_name(tokens, at)?
-    at = next
+@derive(Copy)
+struct UpdateAssignment {
+    column: u64
+    start: u64
+    end: u64
+}
+
+fn parse_update_assignments(tokens: [Token], start: u64, table_name: str, columns: [ColumnDef]) -> (Vec<UpdateAssignment>, u64) fails { SqlError } {
+    let at = start
     if tokens[at].kind != .Ident("set") {
         fail .Syntax { message: "expected SET", position: tokens[at].start }
     }
     at += 1
-    let assignment_columns = Vec.new<str>()
-    let assignment_starts = Vec.new<u64>()
-    let assignment_ends = Vec.new<u64>()
+    let assignments = Vec.new<UpdateAssignment>()
     loop {
         let (column_name, next) = read_name(tokens, at)?
         at = next
@@ -4013,9 +4016,16 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if rhs_end == at {
             fail .Syntax { message: "expected expression in SET", position: tokens[at].start }
         }
-        assignment_columns.push(column_name)
-        assignment_starts.push(at)
-        assignment_ends.push(rhs_end)
+        let column = match find_column(columns, column_name) {
+            .Some(index) => index,
+            .None => fail .Runtime { code: "42703", message: "column \"${column_name}\" of relation \"${table_name}\" does not exist" },
+        }
+        for previous in assignments {
+            if previous.column == column {
+                fail .Syntax { message: "multiple assignments to same column \"${column_name}\"", position: tokens[at].start }
+            }
+        }
+        assignments.push(UpdateAssignment { column, start: at, end: rhs_end })
         at = rhs_end
         if tokens[at].kind == .Symbol(44) {
             at += 1
@@ -4023,6 +4033,16 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
         break
     }
+    (assignments, at)
+}
+
+fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let (table_name, next) = read_name(tokens, 1)?
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(index) => index,
+        .None => fail .Runtime { code: "42P01", message: "relation \"${table_name}\" does not exist" },
+    }
+    let (assignments, at) = parse_update_assignments(tokens, next, table_name, db.tables[table_index].columns)?
     let has_from = false
     let from_table_name = ""
     let from_alias = ""
@@ -4041,14 +4061,6 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             from_alias = alias
             at = after_alias
         }
-    }
-    let found = find_table(db.tables, table_name)
-    let table_index = match found {
-        .Some(index) => index,
-        .None => {
-            let message = "relation \"${table_name}\" does not exist"
-            fail .Runtime { code: "42P01", message }
-        },
     }
     let from_table_index: Option<u64> = .None
     if has_from {
@@ -4073,18 +4085,6 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     let returning = parsed_returning.0
     at = parsed_returning.1
     finish_statement(tokens, at)?
-    let target_columns = Vec.new<u64>()
-    for i in 0..assignment_columns.len() {
-        let found_column = find_column(db.tables[table_index].columns, assignment_columns[i])
-        let column_index = match found_column {
-            .Some(index) => index,
-            .None => {
-                let message = "column \"${assignment_columns[i]}\" of relation \"${table_name}\" does not exist"
-                fail .Runtime { code: "42703", message }
-            },
-        }
-        target_columns.push(column_index)
-    }
     let source_columns = Vec.new<ColumnDef>()
     for column in db.tables[table_index].columns {
         source_columns.push(clone_column_def(column))
@@ -4208,10 +4208,10 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
         }
         let row = clone_row_values(target_values)
-        for i in 0..target_columns.len() {
-            let column_index = target_columns[i]
-            let evaluated = eval_correlated_expr(tokens, assignment_starts[i], params, source, combined_row)?
-            if evaluated.1 != assignment_ends[i] {
+        for assignment in assignments {
+            let column_index = assignment.column
+            let evaluated = eval_correlated_expr(tokens, assignment.start, params, source, combined_row)?
+            if evaluated.1 != assignment.end {
                 fail .Unsupported { feature: "update assignment expression", position: tokens[evaluated.1].start }
             }
             let target_column = db.tables[table_index].columns[column_index]

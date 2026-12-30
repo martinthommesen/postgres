@@ -494,7 +494,7 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             }
             loop {
                 let copy_spec = shared.with_mutex { mut db =>
-                    batch.run(mut db, mut dbs, Vec.new<Option<postgres.sql.Value>>())?
+                    batch.run_in_session(mut extended, mut db, mut dbs, Vec.new<Option<postgres.sql.Value>>())?
                 }
                 send_frames(mut transport, batch.frames)?
                 let spec = match move copy_spec {
