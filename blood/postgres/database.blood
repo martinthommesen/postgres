@@ -373,17 +373,34 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>]) ->
         }
     }
     let updated: u64 = 0
+    let kept = Vec.new<Vec<Value>>()
+    let appended = Vec.new<Vec<Value>>()
     for row_index in 0..db.tables[table_index].rows.len() {
         let matches = !has_where || values_equal(db.tables[table_index].rows[row_index][where_column], where_value)
         if matches {
+            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
+            for value in db.tables[table_index].rows[row_index] {
+                row.push(clone_value(value))
+            }
             for i in 0..target_columns.len() {
                 let column_index = target_columns[i]
                 let replacement = clone_value(converted_values[i])
-                let _ = std.mem.replace(mut db.tables[table_index].rows[row_index][column_index], replacement)
+                let _ = std.mem.replace(mut row[column_index], replacement)
             }
+            appended.push(row)
             updated += 1
+        } else {
+            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
+            for value in db.tables[table_index].rows[row_index] {
+                row.push(clone_value(value))
+            }
+            kept.push(row)
         }
     }
+    for row in move appended {
+        kept.push(row)
+    }
+    db.tables[table_index].rows = kept
     .Command("UPDATE ${updated}")
 }
 
