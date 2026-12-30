@@ -63,7 +63,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `format`, `concat_ws`, `quote_ident`, `quote_literal`, `quote_nullable`,
   `translate`,
   `extract`/`date_part` for date/time/timestamp/interval fields,
-  `date_trunc` for timestamps, `regexp_like`) on arbitrary expressions, mixed
+  `date_trunc` for timestamps, date/timestamp/interval arithmetic,
+  timestamp `generate_series`, `regexp_like`) on arbitrary expressions, mixed
   int/float/numeric comparisons,
   projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary

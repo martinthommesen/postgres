@@ -4936,6 +4936,61 @@ fn build_table_function_result(function_name: str, args: [Value]) -> (Vec<Column
             row.push(clone_value(values[i]))
             rows.push(row)
         }
+    } else if function_name == "generate_series" && args.len() == 3 && (args[0] is .Timestamp(_) || args[0] is .Date(_)) {
+        let day_micros: i64 = 86_400_000_000
+        let start = match args[0] {
+            .Timestamp(micros) => micros,
+            .Date(days) => days * day_micros,
+            .Null => {
+                columns.push(function_column("generate_series", 1114, 8))
+                return (columns, rows)
+            },
+            _ => fail .Runtime { code: "42804", message: "generate_series arguments must be timestamps" },
+        }
+        let stop = match args[1] {
+            .Timestamp(micros) => micros,
+            .Date(days) => days * day_micros,
+            .Null => {
+                columns.push(function_column("generate_series", 1114, 8))
+                return (columns, rows)
+            },
+            _ => fail .Runtime { code: "42804", message: "generate_series arguments must be timestamps" },
+        }
+        let step_months: i64 = 0
+        let step_days: i64 = 0
+        let step_micros: i64 = 0
+        match args[2] {
+            .Interval(months, days, micros) => {
+                step_months = months
+                step_days = days
+                step_micros = micros
+            },
+            .Null => {
+                columns.push(function_column("generate_series", 1114, 8))
+                return (columns, rows)
+            },
+            _ => fail .Runtime { code: "42804", message: "generate_series step must be an interval" },
+        }
+        if step_months == 0 && step_days == 0 && step_micros == 0 {
+            fail .Runtime { code: "22023", message: "step size cannot equal zero" }
+        }
+        let positive = if step_months != 0 {
+            step_months > 0
+        } else if step_days != 0 {
+            step_days > 0
+        } else {
+            step_micros > 0
+        }
+        columns.push(function_column("generate_series", 1114, 8))
+        let current = start
+        let emitted: u64 = 0
+        while ((positive && current <= stop) || (!positive && current >= stop)) && emitted < 1_000_000 {
+            let row = Vec.with_capacity<Value>(1)
+            row.push(Value.Timestamp(current))
+            rows.push(row)
+            current = add_interval_to_timestamp(current, step_months, step_days, step_micros)
+            emitted += 1
+        }
     } else if function_name == "generate_series" {
         if args.len() < 2 || args.len() > 3 {
             fail .Runtime { code: "42883", message: "function generate_series does not exist" }

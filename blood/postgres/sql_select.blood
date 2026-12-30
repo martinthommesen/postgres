@@ -7645,6 +7645,27 @@ fn days_from_date(year: i64, month: i64, day: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+pub fn add_interval_to_timestamp(micros: i64, months: i64, days: i64, extra_micros: i64) -> i64 {
+    let day_micros: i64 = 86_400_000_000
+    let q = micros / day_micros
+    let r = micros % day_micros
+    let base_days = if r != 0 && micros < 0 { q - 1 } else { q }
+    let rem = micros - base_days * day_micros
+    let total_days = base_days + days
+    let adjusted_days = if months != 0 {
+        let (year, month, day) = date_year_month_day(total_days)
+        let total_months = year * 12 + (month - 1) + months
+        let new_year = if total_months >= 0 { total_months / 12 } else { (total_months - 11) / 12 }
+        let new_month = total_months - new_year * 12 + 1
+        let max_day = date_days_in_month(new_year, new_month)
+        let clamped = if day > max_day { max_day } else { day }
+        days_from_date(new_year, new_month, clamped)
+    } else {
+        total_days
+    }
+    adjusted_days * day_micros + rem + extra_micros
+}
+
 pub fn date_trunc_value(field: str, value: view Value) -> Value {
     let lowered = std.text.ascii_lower_str(field)
     let day_micros: i64 = 86_400_000_000
@@ -8253,6 +8274,57 @@ pub fn arithmetic(left: Value, op: u8, right: Value) -> Value fails { SqlError }
             return .Int(result)
         }
         fail .Syntax { message: "unknown operator", position: 0 }
+    }
+    if left is .Timestamp(_) || right is .Timestamp(_) || left is .Date(_) || right is .Date(_) {
+        let day_micros: i64 = 86_400_000_000
+        match (left, right) {
+            (.Timestamp(micros), .Interval(months, days, extra)) => {
+                if op == 43 {
+                    return Value.Timestamp(add_interval_to_timestamp(micros, months, days, extra))
+                }
+                if op == 45 {
+                    return Value.Timestamp(add_interval_to_timestamp(micros, -months, -days, -extra))
+                }
+            },
+            (.Interval(months, days, extra), .Timestamp(micros)) => {
+                if op == 43 {
+                    return Value.Timestamp(add_interval_to_timestamp(micros, months, days, extra))
+                }
+            },
+            (.Date(date_days), .Interval(months, days, extra)) => {
+                if op == 43 {
+                    return Value.Timestamp(add_interval_to_timestamp(date_days * day_micros, months, days, extra))
+                }
+                if op == 45 {
+                    return Value.Timestamp(add_interval_to_timestamp(date_days * day_micros, -months, -days, -extra))
+                }
+            },
+            (.Interval(months, days, extra), .Date(date_days)) => {
+                if op == 43 {
+                    return Value.Timestamp(add_interval_to_timestamp(date_days * day_micros, months, days, extra))
+                }
+            },
+            (.Date(date_days), .Int(delta)) => {
+                if op == 43 {
+                    return Value.Date(date_days + delta)
+                }
+                if op == 45 {
+                    return Value.Date(date_days - delta)
+                }
+            },
+            (.Int(delta), .Date(date_days)) => {
+                if op == 43 {
+                    return Value.Date(date_days + delta)
+                }
+            },
+            (.Date(left_days), .Date(right_days)) => {
+                if op == 45 {
+                    return Value.Int(left_days - right_days)
+                }
+            },
+            _ => (),
+        }
+        fail .Unsupported { feature: "date/timestamp arithmetic", position: 0 }
     }
     if left is .Interval(_, _, _) || right is .Interval(_, _, _) {
         let result = match (left, right) {
