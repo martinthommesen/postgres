@@ -43,8 +43,15 @@ fn invalidate_catalogs(mut db: Database) {
 }
 
 fn validate_catalog_commit(db: view Database, xid: u64) -> () fails { SqlError } {
-    if catalog_position(db, xid) is .Some(index) && db.pending_catalogs[index].stale {
-        fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent write" }
+    if catalog_position(db, xid) is .Some(index) {
+        if db.pending_catalogs[index].stale {
+            fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent write" }
+        }
+        for other in xid + 1..db.next_xid {
+            if db.tx_status[other] == TX_ACTIVE && catalog_position(db, other) is .None {
+                fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent transaction" }
+            }
+        }
     }
 }
 

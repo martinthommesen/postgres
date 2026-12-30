@@ -1263,15 +1263,7 @@ fn keyword_from_sql(sql: str) -> str fails { SqlError } {
     }
     let tokens = lex(sql)?
     if tokens[0].kind == .Ident("with") {
-        let depth: u64 = 0
-        for i in 1..tokens.len() {
-            match tokens[i].kind {
-                .Symbol(40) => depth += 1,
-                .Symbol(41) => if depth > 0 { depth -= 1 },
-                .Ident(name) => if depth == 0 && (name == "select" || writes_database(name)) { return name.clone() },
-                _ => {},
-            }
-        }
+        return with_command(tokens)?
     }
     match tokens[0].kind {
         .Ident(name) => name.clone(),

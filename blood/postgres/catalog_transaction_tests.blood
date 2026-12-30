@@ -484,6 +484,35 @@ test "a stale schema commit cannot erase a concurrent committed write" {
     }
 }
 
+test "failed embedded schema commit returns directly to idle" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (n int)", ct_params())?
+    let _ = execute_statement(mut db, "BEGIN", ct_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE t ADD COLUMN extra int", ct_params())?
+    let writer = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, writer, "INSERT INTO t VALUES (5)", ct_params())?
+    commit_transaction(mut db, writer)?
+    assert((try execute_statement(mut db, "COMMIT", ct_params())) is .Err(.Runtime { code: "40001", .. }))
+    assert(!db.in_transaction && db.current_xid == 0 && db.pending_catalogs.len() == 0)
+    let rows = ct_rows(execute_statement(mut db, "SELECT * FROM t", ct_params())?)
+    assert(rows.columns.len() == 1 && rows.rows[0][0] is .Int(5))
+}
+
+test "a reader starting after ALTER keeps its schema while active" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (n int)", ct_params())?
+    let ddl = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, ddl, "ALTER TABLE t ADD COLUMN extra int", ct_params())?
+    let reader = begin_transaction(mut db)
+    let first = ct_rows(execute_in_transaction(mut db, reader, "SELECT * FROM t", ct_params())?)
+    assert(first.columns.len() == 1)
+    assert((try commit_transaction(mut db, ddl)) is .Err(.Runtime { code: "40001", .. }))
+    assert(db.pending_catalogs.len() == 0)
+    let second = ct_rows(execute_in_transaction(mut db, reader, "SELECT * FROM t", ct_params())?)
+    assert(second.columns.len() == 1)
+    commit_transaction(mut db, reader)?
+}
+
 test "WAL failure discards pending schema changes before publication" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

@@ -164,7 +164,12 @@ pub fn commit_transaction(mut db: Database, tx: Transaction) -> () fails { SqlEr
     if tx.xid == 0 || tx.xid >= db.next_xid || db.tx_status[tx.xid] != TX_ACTIVE {
         fail .Runtime { code: "25000", message: "transaction is not active" }
     }
-    validate_catalog_commit(db, tx.xid)?
+    validate_catalog_commit(db, tx.xid) catch {
+        error => {
+            abort_xid(mut db, tx.xid)
+            fail error
+        },
+    }
     commit_xid(mut db, tx.xid)
 }
 
@@ -276,6 +281,37 @@ fn substitute_cte_references(tokens: [Token], ctes: [CteDefinition]) -> Vec<Toke
     out
 }
 
+// WAL classification and execution must agree on the end of each CTE, even
+// when an identifier in the WITH list looks like a statement keyword.
+fn cte_body(tokens: [Token], at: u64) -> (u64, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in WITH clause", position: tokens[at].start }
+    }
+    if tokens[at + 1].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after AS", position: tokens[at + 1].start }
+    }
+    (at + 1, find_matching_paren(tokens, at + 1)?)
+}
+
+fn with_command(tokens: [Token]) -> str fails { SqlError } {
+    let cursor: u64 = if tokens[1].kind == .Ident("recursive") { 2 } else { 1 }
+    loop {
+        let (_, after_name) = read_name(tokens, cursor)?
+        cursor = after_name
+        if tokens[cursor].kind == .Symbol(40) {
+            cursor = find_matching_paren(tokens, cursor)? + 1
+        }
+        let (_, close) = cte_body(tokens, cursor)?
+        cursor = close + 1
+        if tokens[cursor].kind != .Symbol(44) { break }
+        cursor += 1
+    }
+    match tokens[cursor].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "expected statement after WITH", position: tokens[cursor].start },
+    }
+}
+
 fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } {
     if tokens.len() == 0 || tokens[0].kind != .Ident("with") {
         return .None
@@ -303,15 +339,8 @@ fn expand_with_tokens(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } 
                 fail .Syntax { message: "expected comma or ) in WITH column list", position: tokens[cursor].start }
             }
         }
-        if tokens[cursor].kind != .Ident("as") {
-            fail .Syntax { message: "expected AS in WITH clause", position: tokens[cursor].start }
-        }
-        cursor += 1
-        if tokens[cursor].kind != .Symbol(40) {
-            fail .Syntax { message: "expected ( after AS", position: tokens[cursor].start }
-        }
-        let close_index = find_matching_paren(tokens, cursor)?
-        let inner = copy_subquery_tokens(tokens, cursor, close_index)
+        let (open_index, close_index) = cte_body(tokens, cursor)?
+        let inner = copy_subquery_tokens(tokens, open_index, close_index)
         let expanded_inner = substitute_cte_references(inner, ctes)
         ctes.push(CteDefinition { name: std.text.ascii_lower_str(name), tokens: expanded_inner, columns })
         cursor = close_index + 1
@@ -409,15 +438,8 @@ fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [O
             fail .Syntax { message: "expected comma or ) in recursive CTE column list", position: tokens[cursor].start }
         }
     }
-    if tokens[cursor].kind != .Ident("as") {
-        fail .Syntax { message: "expected AS in recursive WITH clause", position: tokens[cursor].start }
-    }
-    cursor += 1
-    if tokens[cursor].kind != .Symbol(40) {
-        fail .Syntax { message: "expected ( after AS", position: tokens[cursor].start }
-    }
-    let close_index = find_matching_paren(tokens, cursor)?
-    let inner = copy_subquery_tokens(tokens, cursor, close_index)
+    let (open_index, close_index) = cte_body(tokens, cursor)?
+    let inner = copy_subquery_tokens(tokens, open_index, close_index)
     let union_index: Option<u64> = .None
     let depth: u64 = 0
     for i in 0..inner.len() {
@@ -456,6 +478,7 @@ fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [O
         fail .Runtime { code: "42P10", message: "recursive CTE column count mismatch" }
     }
     let temp_name = "__cte_rec_${db.next_xid}_${tokens.len()}"
+    while find_table(db.tables, temp_name) is .Some(_) { temp_name.push("_") }
     let temp_columns = Vec.with_capacity<ColumnDef>(base_set.columns.len())
     for i in 0..base_set.columns.len() {
         let info = base_set.columns[i]
@@ -471,6 +494,7 @@ fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [O
         foreign_keys: Vec.new<TableForeignKey>()
     })
     let temp_index = db.tables.len() - 1
+    defer remove_cte_table(mut db, temp_name)
     let accumulated = Vec.new<Vec<Value>>()
     for row in base_set.rows {
         let copied = clone_row_values(row)
@@ -542,20 +566,13 @@ fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [O
         fail .Unsupported { feature: "multiple recursive CTEs", position: tokens[close_index].start }
     }
     let replaced_main = replace_cte_table_references(main_tokens, cte_name, temp_name)
-    let result = execute_with_xid(mut db, replaced_main, sql, params, xid, snapshot) catch {
-        error => {
-            let cleanup = find_table(db.tables, temp_name)
-            if cleanup is .Some(index) {
-                let _ = std.Vec.try_remove(mut db.tables, index)
-            }
-            fail error
-        },
-    }
-    let cleanup = find_table(db.tables, temp_name)
-    if cleanup is .Some(index) {
+    execute_with_xid(mut db, replaced_main, sql, params, xid, snapshot)?
+}
+
+fn remove_cte_table(mut db: Database, temp_name: str) {
+    if find_table(db.tables, temp_name) is .Some(index) {
         let _ = std.Vec.try_remove(mut db.tables, index)
     }
-    result
 }
 
 pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
@@ -646,10 +663,10 @@ fn execute_statement_inner(mut db: Database, sql: str, params: [Option<Value>]) 
     }
     if keyword == "commit" {
         if db.in_transaction {
-            validate_catalog_commit(db, db.current_xid)?
-            commit_xid(mut db, db.current_xid)
+            let tx = Transaction { xid: db.current_xid }
             db.current_xid = 0
             db.in_transaction = false
+            commit_transaction(mut db, tx)?
         }
         return .Command("COMMIT")
     }

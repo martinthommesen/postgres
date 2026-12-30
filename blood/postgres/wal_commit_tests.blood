@@ -40,14 +40,27 @@ test "WAL logs the outer command of WITH writes and skips read-only CTEs" {
         let _ = pdb.execute("CREATE TABLE cte_log (id int PRIMARY KEY)", empty_params())?
         let before = pdb.wal.next_lsn
         let _ = pdb.execute("WITH x AS (SELECT 0 AS id) SELECT * FROM x", empty_params())?
+        let _ = pdb.execute("WITH update AS (SELECT 0 AS id) SELECT * FROM update", empty_params())?
         assert(pdb.wal.next_lsn == before)
         let _ = pdb.execute_session(mut session, "BEGIN", empty_params())?
         let _ = pdb.execute_session(mut session, "/* log */ WITH x AS (SELECT 1 AS id) INSERT INTO cte_log SELECT id FROM x", empty_params())?
         assert(session.pending.len() == 1)
+        let _ = pdb.execute_session(mut session, "WITH select AS (SELECT 3 AS id) INSERT INTO cte_log SELECT id FROM select", empty_params())?
+        assert(session.pending.len() == 2)
         let _ = pdb.execute_session(mut session, "COMMIT", empty_params())?
         let _ = pdb.execute("WITH x AS (SELECT 2 AS id) INSERT INTO cte_log SELECT id FROM x", empty_params())?
+        let _ = pdb.execute("WITH x(id) AS (SELECT 4), select AS (SELECT id FROM x) INSERT INTO cte_log SELECT id FROM select", empty_params())?
         let reopened = PersistentDb.open(temp.path())?
         let rows = require_rows(reopened.execute("SELECT id FROM cte_log ORDER BY id", empty_params())?)
-        assert(rows.rows.len() == 2 && rows.rows[0][0] is .Int(1) && rows.rows[1][0] is .Int(2))
+        assert(rows.rows.len() == 4 && rows.rows[0][0] is .Int(1) && rows.rows[1][0] is .Int(2))
+        assert(rows.rows[2][0] is .Int(3) && rows.rows[3][0] is .Int(4))
     }
+}
+
+test "failed recursive evaluation releases the working table" {
+    let db = Database.new()
+    let recursive = "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT 1 / (n - 1) FROM nums) SELECT n FROM nums"
+    let failed = try execute_statement(mut db, recursive, empty_params())
+    assert(failed is .Err(.DivisionByZero))
+    assert(db.tables.len() == 0)
 }

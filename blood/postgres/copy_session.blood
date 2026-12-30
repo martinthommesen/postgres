@@ -1,6 +1,9 @@
 namespace postgres.protocol
 
 pub fn copy_in_start_frames(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
+    if dbs.failed {
+        return (false, copy_error_frames(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs)?)
+    }
     let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
         error => return (false, copy_failure(mut pdb, mut dbs, error)?),
     }
@@ -35,6 +38,9 @@ pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.
 }
 
 pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    if dbs.failed {
+        return copy_error_frames(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs)?
+    }
     let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
         error => return copy_failure(mut pdb, mut dbs, error)?,
     }
