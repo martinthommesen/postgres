@@ -3016,6 +3016,12 @@ pub fn scalar_function_code(name: str) -> u8 {
         85
     } else if name == "date_trunc" {
         86
+    } else if name == "jsonb_build_object" {
+        87
+    } else if name == "jsonb_build_array" {
+        88
+    } else if name == "to_jsonb" {
+        89
     } else {
         0
     }
@@ -3296,6 +3302,18 @@ fn substring_string_value(text: str, start: i64, count: Option<i64>) -> Value {
 }
 
 fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 87 {
+        return jsonb_build_object_value(left, args)
+    }
+    if function_code == 88 {
+        return jsonb_build_array_value(left, args)
+    }
+    if function_code == 89 {
+        if left is .Null {
+            return Value.Null
+        }
+        return jsonb_to_jsonb_value(left)
+    }
     if function_code == 85 {
         if args.len() < 1 {
             return Value.Null
@@ -4045,6 +4063,109 @@ fn jsonb_text_arg(value: view Value) -> Option<str> {
         .Json(text) => .Some(text.clone()),
         .Text(text) => parse_jsonb_text(text),
         _ => .None,
+    }
+}
+
+fn jsonb_serialize_value(value: view Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Int(number) => std.text.show(number),
+        .Float(number) => format_float(number),
+        .Numeric(text) => text.clone(),
+        .Text(text) => {
+            let out = ""
+            format_jsonb_string(mut out, text)
+            out
+        },
+        .Json(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => canonical,
+            .None => "null",
+        },
+        .Jsonb(text) => text.clone(),
+        .Array(elements, _) => {
+            let out = "["
+            for i in 0..elements.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(jsonb_serialize_value(elements[i]))
+            }
+            out.push("]")
+            out
+        },
+        .BoundedArray(elements, _, _) => {
+            let out = "["
+            for i in 0..elements.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                out.push(jsonb_serialize_value(elements[i]))
+            }
+            out.push("]")
+            out
+        },
+        _ => {
+            let out = ""
+            match value_text(value) {
+                .Some(text) => format_jsonb_string(mut out, text),
+                .None => out.push("null"),
+            }
+            out
+        },
+    }
+}
+
+fn jsonb_build_array_value(first: view Value, args: [Value]) -> Value {
+    let raw = "["
+    raw.push(jsonb_serialize_value(first))
+    for i in 0..args.len() {
+        raw.push(", ")
+        raw.push(jsonb_serialize_value(args[i]))
+    }
+    raw.push("]")
+    match parse_jsonb_text(raw) {
+        .Some(canonical) => Value.Jsonb(canonical),
+        .None => Value.Null,
+    }
+}
+
+fn jsonb_build_object_value(first_key: view Value, args: [Value]) -> Value {
+    if args.len() % 2 == 0 {
+        return Value.Null
+    }
+    let raw = "{"
+    let first_text = match value_text(first_key) {
+        .Some(text) => text,
+        .None => return Value.Null,
+    }
+    format_jsonb_string(mut raw, first_text)
+    raw.push(": ")
+    raw.push(jsonb_serialize_value(args[0]))
+    let i: u64 = 1
+    while i < args.len() {
+        raw.push(", ")
+        let key_text = match value_text(args[i]) {
+            .Some(text) => text,
+            .None => return Value.Null,
+        }
+        format_jsonb_string(mut raw, key_text)
+        raw.push(": ")
+        raw.push(jsonb_serialize_value(args[i + 1]))
+        i += 2
+    }
+    raw.push("}")
+    match parse_jsonb_text(raw) {
+        .Some(canonical) => Value.Jsonb(canonical),
+        .None => Value.Null,
+    }
+}
+
+fn jsonb_to_jsonb_value(value: view Value) -> Value {
+    let raw = jsonb_serialize_value(value)
+    match parse_jsonb_text(raw) {
+        .Some(canonical) => Value.Jsonb(canonical),
+        .None => Value.Null,
     }
 }
 

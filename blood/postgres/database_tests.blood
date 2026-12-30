@@ -2444,6 +2444,26 @@ test "hash join handles duplicate and null keys" {
     assert(value_text(left_join.rows[4][0]) == .Some("4"))
 }
 
+test "JSONB constructors build objects arrays and scalar conversions" {
+    let values = eval_select("SELECT jsonb_build_object('a', 1, 'b', 'x'), jsonb_build_array(1, 'two', true, NULL), to_jsonb(42), jsonb_build_object('nested', jsonb_build_array(1, 2), 'ok', true), jsonb_build_object('a', 1, 'a', 2)")?
+    assert(value_text(values[0].value) == .Some("{\"a\": 1, \"b\": \"x\"}"))
+    assert(value_text(values[1].value) == .Some("[1, \"two\", true, null]"))
+    assert(value_text(values[2].value) == .Some("42"))
+    assert(value_text(values[3].value) == .Some("{\"ok\": true, \"nested\": [1, 2]}"))
+    assert(value_text(values[4].value) == .Some("{\"a\": 2}"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE jb (id int PRIMARY KEY, label text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jb VALUES (1,'alpha',10),(2,NULL,20)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, jsonb_build_object('n', n, 'id', id, 'label', label) AS doc, to_jsonb(label) AS lbl FROM jb ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("{\"n\": 10, \"id\": 1, \"label\": \"alpha\"}"))
+    assert(value_text(rows.rows[0][2]) == .Some("\"alpha\""))
+    assert(value_text(rows.rows[1][1]) == .Some("{\"n\": 20, \"id\": 2, \"label\": null}"))
+    assert(value_text(rows.rows[1][2]) is .None)
+    let filtered = require_rows(execute_statement(mut db, "SELECT id FROM jb WHERE jsonb_build_object('n', n) = '{\"n\": 10}'::jsonb ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
