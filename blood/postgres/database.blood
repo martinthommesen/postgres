@@ -204,8 +204,9 @@ fn cte_followed_by_alias(tokens: [Token], at: u64) -> bool {
             if name == "as" {
                 return true
             }
-            name != "where" && name != "join" && name != "inner" && name != "left" && name != "right" && name != "full" && name != "cross" && name != "on" && name != "order" && name != "limit" && name != "offset" && name != "group" && name != "having" && name != "union" && name != "set" && name != "returning" && name != "values"
+            name != "where" && name != "join" && name != "inner" && name != "left" && name != "right" && name != "full" && name != "cross" && name != "on" && name != "order" && name != "limit" && name != "offset" && name != "group" && name != "having" && name != "union" && name != "except" && name != "intersect" && name != "set" && name != "returning" && name != "values"
         },
+        .QuotedIdent(_) => true,
         _ => false,
     }
 }
@@ -251,6 +252,16 @@ fn substitute_cte_references(tokens: [Token], ctes: [CteDefinition]) -> Vec<Toke
                 if found is .Some(index) {
                     let definition = ctes[index].tokens
                     let definition_columns = ctes[index].columns
+                    let aliased = cte_followed_by_alias(tokens, i + 1)
+                    // Apply the definition's column list before the caller's
+                    // table alias (which can itself rename a prefix of it).
+                    let wrap = aliased && !definition_columns.is_empty()
+                    if wrap {
+                        out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                        out.push(Token { kind: .Ident("select"), start: token.start, end: token.start })
+                        out.push(Token { kind: .Symbol(42), start: token.start, end: token.start })
+                        out.push(Token { kind: .Ident("from"), start: token.start, end: token.start })
+                    }
                     out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
                     for j in 0..definition.len() {
                         if definition[j].kind != .End {
@@ -258,7 +269,7 @@ fn substitute_cte_references(tokens: [Token], ctes: [CteDefinition]) -> Vec<Toke
                         }
                     }
                     out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
-                    if !cte_followed_by_alias(tokens, i + 1) || definition_columns.len() > 0 {
+                    if !aliased || wrap {
                         out.push(Token { kind: .Ident("as"), start: token.end, end: token.end })
                         out.push(Token { kind: .Ident(lowered), start: token.end, end: token.end })
                         if definition_columns.len() > 0 {
@@ -272,6 +283,7 @@ fn substitute_cte_references(tokens: [Token], ctes: [CteDefinition]) -> Vec<Toke
                             out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
                         }
                     }
+                    if wrap { out.push(Token { kind: .Symbol(41), start: token.end, end: token.end }) }
                     continue
                 }
             }
@@ -831,8 +843,8 @@ fn execute_create_view(mut db: Database, tokens: [Token], sql: str) -> Statement
         fail .Syntax { message: "expected AS in CREATE VIEW", position: tokens[at].start }
     }
     at += 1
-    if tokens[at].kind != .Ident("select") {
-        fail .Unsupported { feature: "non-SELECT view definition", position: tokens[at].start }
+    if !starts_row_query(tokens[at]) {
+        fail .Unsupported { feature: "view query", position: tokens[at].start }
     }
     let body = Vec.new<Token>()
     let body_end: u64 = 0
@@ -913,31 +925,13 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         .Ident(name) => name.clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
-    if keyword == "select" && db.views.len() > 0 && tokens_reference_any_view(tokens, db) {
+    if starts_row_query(tokens[0]) && db.views.len() > 0 && tokens_reference_any_view(tokens, db) {
         let definitions = view_definitions(db, "")
         let expanded = substitute_cte_references(tokens, definitions)
         return execute_with_xid(mut db, expanded, sql, params, xid, snapshot)?
     }
-    if keyword == "select" {
-        if find_top_level_set_operator(tokens) is .Some(_) {
-            return execute_set_operation(db, tokens, params, xid, snapshot)?
-        }
-        if has_top_level_multi_comma_join(tokens) {
-            return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
-        }
-        if has_top_level_join(tokens) {
-            return execute_join_query(db, tokens, params, xid, snapshot)?
-        }
-        if is_aggregate_query(tokens) {
-            return execute_group_query(db, tokens, params, xid, snapshot)?
-        }
-        if has_top_level_table_function(tokens) || has_top_level_derived_from(tokens) {
-            return execute_select_table_function(db, tokens, params, xid, snapshot)?
-        }
-        if has_top_level_from(tokens) {
-            return execute_select_table(db, tokens, params, xid, snapshot)?
-        }
-        return execute_constant_select(tokens, params)?
+    if starts_row_query(tokens[0]) {
+        return execute_subquery_tokens(db, tokens, params, xid, snapshot)?
     }
     if keyword == "create" {
         if tokens[1].kind == .Ident("table") {
@@ -2244,8 +2238,8 @@ fn execute_create_table(mut db: Database, tokens: [Token], params: [Option<Value
                     fail .Runtime { code: "42P07", message }
                 }
                 at += 1
-                if tokens[at].kind != .Ident("select") {
-                    fail .Syntax { message: "expected SELECT after AS", position: tokens[at].start }
+                if !starts_row_query(tokens[at]) {
+                    fail .Syntax { message: "expected query after AS", position: tokens[at].start }
                 }
                 let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
                 for i in at..tokens.len() {
@@ -2304,8 +2298,8 @@ fn execute_create_table(mut db: Database, tokens: [Token], params: [Option<Value
             fail .Runtime { code: "42P07", message }
         }
         at += 1
-        if tokens[at].kind != .Ident("select") {
-            fail .Syntax { message: "expected SELECT after AS", position: tokens[at].start }
+        if !starts_row_query(tokens[at]) {
+            fail .Syntax { message: "expected query after AS", position: tokens[at].start }
         }
         let select_tokens = Vec.with_capacity<Token>(tokens.len() - at)
         for i in at..tokens.len() {
@@ -3632,10 +3626,10 @@ fn where_predicate_compatible(tokens: [Token], start: u64, end: u64, has_json_co
             .Symbol(64) | .Symbol(35) | .Symbol(63) => return false,
             .Symbol(45) => if has_json_columns || (i + 1 < end && (tokens[i + 1].kind == .Symbol(62) || tokens[i + 1].kind == .Symbol(45))) { return false },
             .Ident(name) => {
-                if name == "exists" || name == "select" {
+                if name == "exists" || name == "select" || name == "values" {
                     return false
                 }
-                if (name == "any" || name == "all") && i + 2 < end && tokens[i + 1].kind == .Symbol(40) && tokens[i + 2].kind == .Ident("select") {
+                if (name == "any" || name == "all") && i + 2 < end && tokens[i + 1].kind == .Symbol(40) && starts_row_query(tokens[i + 2]) {
                     return false
                 }
             },
@@ -4546,7 +4540,7 @@ fn has_top_level_derived_from(tokens: [Token]) -> bool {
             },
             .Ident(name) => {
                 if depth == 0 && name == "from" && i + 2 < tokens.len() {
-                    if tokens[i + 1].kind == .Symbol(40) && tokens[i + 2].kind == .Ident("select") {
+                    if tokens[i + 1].kind == .Symbol(40) && starts_row_query(tokens[i + 2]) {
                         return true
                     }
                 }
@@ -4690,33 +4684,10 @@ fn subquery_inner_column_names(tokens: [Token], db: view Database) -> Vec<str> {
     names
 }
 
-fn subquery_has_derived_from(tokens: [Token]) -> bool {
-    let depth: u64 = 0
-    for i in 0..tokens.len() {
-        match tokens[i].kind {
-            .Symbol(40) => depth += 1,
-            .Symbol(41) => {
-                if depth > 0 {
-                    depth -= 1
-                }
-            },
-            .Ident(name) => {
-                if depth == 0 && name == "from" && i + 2 < tokens.len() {
-                    if tokens[i + 1].kind == .Symbol(40) && tokens[i + 2].kind == .Ident("select") {
-                        return true
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    false
-}
-
 fn rewrite_correlated_tokens(inner: [Token], db: view Database, outer_table: str, outer_alias: str, outer_columns: [ColumnDef], outer_row: [Value]) -> Vec<Token> {
     let out = Vec.new<Token>()
     let inner_names = subquery_inner_column_names(inner, db)
-    let allow_unqualified = !subquery_has_derived_from(inner)
+    let allow_unqualified = !has_top_level_derived_from(inner)
     let i: u64 = 0
     while i < inner.len() {
         let token = inner[i]
@@ -5152,8 +5123,14 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
 }
 
 fn execute_subquery_tokens(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if !starts_row_query(tokens[0]) {
+        fail .Syntax { message: "expected SELECT or VALUES", position: tokens[0].start }
+    }
     if find_top_level_set_operator(tokens) is .Some(_) {
         return execute_set_operation(db, tokens, params, xid, snapshot)?
+    }
+    if tokens[0].kind == .Ident("values") {
+        return execute_values(tokens, params)?
     }
     if has_top_level_multi_comma_join(tokens) {
         return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
@@ -5262,7 +5239,7 @@ fn condition_has_subquery(tokens: [Token], at: u64) -> bool {
     while cursor < tokens.len() {
         match tokens[cursor].kind {
             .Symbol(40) => {
-                if depth == 0 && cursor + 1 < tokens.len() && tokens[cursor + 1].kind == .Ident("select") {
+                if depth == 0 && cursor + 1 < tokens.len() && starts_row_query(tokens[cursor + 1]) {
                     return true
                 }
                 depth += 1
@@ -5575,7 +5552,7 @@ fn parse_table_function_source(tokens: [Token], at: u64, params: [Option<Value>]
 fn select_item_starts_expression(tokens: [Token], at: u64) -> bool {
     match tokens[at].kind {
         .Symbol(45) | .Int(_) | .Float(_) | .String(_) => true,
-        .Symbol(40) => tokens[at + 1].kind != .Ident("select"),
+        .Symbol(40) => !starts_row_query(tokens[at + 1]),
         _ => false,
     }
 }
@@ -5668,7 +5645,7 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
     let rows = Vec.new<Vec<Value>>()
     let source_table = ""
     let source_alias = ""
-    if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
+    if tokens[at].kind == .Symbol(40) && starts_row_query(tokens[at + 1]) {
         let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
         let source = parsed_source.0
         at = parsed_source.1
@@ -5895,7 +5872,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let item_start = at
             let start_is_expression = match tokens[at].kind {
                 .Symbol(45) | .Int(_) | .Float(_) | .String(_) => true,
-                .Symbol(40) => tokens[at + 1].kind != .Ident("select"),
+                .Symbol(40) => !starts_row_query(tokens[at + 1]),
                 .Ident(name) => {
                     if name == "unnest" {
                         false
@@ -5941,7 +5918,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let subscripts = Vec.new<ArraySubscript>()
             let function_args = Vec.new<Value>()
             let subquery_tokens: Option<Vec<Token>> = .None
-            if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
+            if tokens[at].kind == .Symbol(40) && starts_row_query(tokens[at + 1]) {
                 function_code = 36
                 function_name = "?column?"
                 let close_index = find_matching_paren(tokens, at)?
@@ -6106,7 +6083,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 let negated_in = tokens[after_column].kind == .Ident("not") && tokens[after_column + 1].kind == .Ident("in")
                 if tokens[after_column].kind == .Ident("in") || negated_in {
                     let cursor = if negated_in { after_column + 2 } else { after_column + 1 }
-                    if tokens[cursor].kind != .Symbol(40) || tokens[cursor + 1].kind != .Ident("select") {
+                    if tokens[cursor].kind != .Symbol(40) || !starts_row_query(tokens[cursor + 1]) {
                         fail .Syntax { message: "expected subquery after IN", position: tokens[cursor].start }
                     }
                     let close_index = find_matching_paren(tokens, cursor)?
@@ -6122,7 +6099,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                             _ => "",
                         }
                         let cursor = after_op + 1
-                        if tokens[cursor].kind != .Symbol(40) || tokens[cursor + 1].kind != .Ident("select") {
+                        if tokens[cursor].kind != .Symbol(40) || !starts_row_query(tokens[cursor + 1]) {
                             fail .Syntax { message: "expected subquery after ANY/ALL", position: tokens[cursor].start }
                         }
                         let close_index = find_matching_paren(tokens, cursor)?
@@ -6130,7 +6107,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                         quantified_filters.push(QuantifiedSubqueryFilter { column: column_index, op, all: quantifier_word == "all", tokens: inner_tokens })
                         at = close_index + 1
                     } else {
-                        if tokens[after_op].kind != .Symbol(40) || tokens[after_op + 1].kind != .Ident("select") {
+                        if tokens[after_op].kind != .Symbol(40) || !starts_row_query(tokens[after_op + 1]) {
                             fail .Syntax { message: "expected scalar subquery after comparison", position: tokens[after_op].start }
                         }
                         let close_index = find_matching_paren(tokens, after_op)?
@@ -6859,7 +6836,7 @@ fn is_aggregate_query(tokens: [Token]) -> bool {
                 }
             },
             .Ident(name) => {
-                if depth > 0 && name == "select" && subquery == 0 {
+                if depth > 0 && (name == "select" || name == "values") && subquery == 0 {
                     subquery = depth
                 }
                 if depth == 0 && name == "from" {
@@ -8035,75 +8012,15 @@ fn empty_extra_columns() -> Vec<ColumnDef> {
 }
 
 fn parse_derived_table_source(db: view Database, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
-    if tokens[at].kind != .Symbol(40) || tokens[at + 1].kind != .Ident("select") {
-        fail .Syntax { message: "expected derived table", position: tokens[at].start }
-    }
-    let close_index = find_matching_paren(tokens, at)?
-    let inner_tokens = copy_subquery_tokens(tokens, at, close_index)
-    let columns = Vec.new<ColumnDef>()
-    let rows = Vec.new<Vec<Value>>()
-    let result = execute_subquery_tokens(db, inner_tokens, params, xid, snapshot)?
-    match result {
-        .Rows(set) => {
-            for i in 0..set.columns.len() {
-                let info = set.columns[i]
-                columns.push(function_column(info.name, info.type_oid, info.type_size))
-            }
-            for i in 0..set.rows.len() {
-                rows.push(clone_row_values(set.rows[i]))
-            }
-        },
-        _ => (),
-    }
-    let cursor = close_index + 1
-    let alias = ""
-    if tokens[cursor].kind == .Ident("as") {
-        cursor += 1
-        let (name, after_alias) = read_name(tokens, cursor)?
-        alias = name
-        cursor = after_alias
-    } else {
-        let candidate_alias = match tokens[cursor].kind {
-            .Ident(name) => name.clone(),
-            .QuotedIdent(name) => name.clone(),
-            _ => "",
-        }
-        let is_keyword = candidate_alias == "where" || candidate_alias == "order" || candidate_alias == "limit" || candidate_alias == "offset" || candidate_alias == "group" || candidate_alias == "having" || candidate_alias == "join" || candidate_alias == "inner" || candidate_alias == "left" || candidate_alias == "right" || candidate_alias == "full" || candidate_alias == "cross" || candidate_alias == "on" || candidate_alias == "union"
-        if candidate_alias != "" && !is_keyword {
-            let (name, after_alias) = read_name(tokens, cursor)?
-            alias = name
-            cursor = after_alias
-        }
-    }
-    if tokens[cursor].kind == .Symbol(40) {
-        cursor += 1
-        let alias_columns = Vec.new<str>()
-        loop {
-            let (column_name, after_column) = read_name(tokens, cursor)?
-            alias_columns.push(column_name)
-            cursor = after_column
-            if tokens[cursor].kind == .Symbol(44) {
-                cursor += 1
-                continue
-            }
-            if tokens[cursor].kind == .Symbol(41) {
-                cursor += 1
-                break
-            }
-            fail .Syntax { message: "expected comma or ) in derived table alias", position: tokens[cursor].start }
-        }
-        if alias_columns.len() != columns.len() {
-            fail .Runtime { code: "42P10", message: "table alias column count mismatch" }
-        }
-        for i in 0..alias_columns.len() {
-            columns[i].name = alias_columns[i].clone()
-        }
-    }
+    let (template, cursor) = parse_lateral_derived_template(tokens, at)?
+    let result = execute_subquery_tokens(db, template.tokens, params, xid, snapshot)?
+    let (columns, rows) = derived_query_rows(move result, template.column_aliases)?
+    let alias = template.alias
     (JoinSourceData { table: alias.clone(), alias, columns, rows, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }, cursor)
 }
 
 fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
-    if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
+    if tokens[at].kind == .Symbol(40) && starts_row_query(tokens[at + 1]) {
         return parse_derived_table_source(db, tokens, at, params, xid, snapshot)?
     }
     if tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text" || candidate == "jsonb_each" || candidate == "jsonb_each_text") && tokens[at + 1].kind == .Symbol(40) {
@@ -8784,31 +8701,12 @@ struct LateralDerivedTemplate {
 }
 
 fn parse_lateral_derived_template(tokens: [Token], at: u64) -> (LateralDerivedTemplate, u64) fails { SqlError } {
-    if tokens[at].kind != .Symbol(40) || tokens[at + 1].kind != .Ident("select") {
+    if tokens[at].kind != .Symbol(40) || !starts_row_query(tokens[at + 1]) {
         fail .Syntax { message: "expected lateral derived table", position: tokens[at].start }
     }
     let close_index = find_matching_paren(tokens, at)?
     let inner_tokens = copy_subquery_tokens(tokens, at, close_index)
-    let cursor = close_index + 1
-    let alias = ""
-    if tokens[cursor].kind == .Ident("as") {
-        cursor += 1
-        let (name, after_alias) = read_name(tokens, cursor)?
-        alias = name
-        cursor = after_alias
-    } else {
-        let candidate_alias = match tokens[cursor].kind {
-            .Ident(name) => name.clone(),
-            .QuotedIdent(name) => name.clone(),
-            _ => "",
-        }
-        let is_keyword = candidate_alias == "where" || candidate_alias == "order" || candidate_alias == "limit" || candidate_alias == "offset" || candidate_alias == "group" || candidate_alias == "having" || candidate_alias == "join" || candidate_alias == "inner" || candidate_alias == "left" || candidate_alias == "right" || candidate_alias == "full" || candidate_alias == "cross" || candidate_alias == "on" || candidate_alias == "union"
-        if candidate_alias != "" && !is_keyword {
-            let (name, after_alias) = read_name(tokens, cursor)?
-            alias = name
-            cursor = after_alias
-        }
-    }
+    let (alias, cursor) = parse_optional_alias(tokens, close_index + 1)?
     let column_aliases = Vec.new<str>()
     if tokens[cursor].kind == .Symbol(40) {
         cursor += 1
@@ -8884,29 +8782,14 @@ fn make_lateral_sample_row(columns: [ColumnDef]) -> Vec<Value> {
 fn eval_lateral_derived_source(db: Database, template: view LateralDerivedTemplate, params: [Option<Value>], xid: u64, snapshot: Snapshot, source: view JoinSourceData, row: [Value]) -> (Vec<ColumnDef>, Vec<Vec<Value>>) fails { SqlError } {
     let rewritten = rewrite_correlated_tokens(template.tokens, db, source.table, source.alias, source.columns, row)
     let result = execute_subquery_tokens(db, rewritten, params, xid, snapshot)?
-    let columns = Vec.new<ColumnDef>()
-    let rows = Vec.new<Vec<Value>>()
-    match result {
-        .Rows(set) => {
-            for i in 0..set.columns.len() {
-                let info = set.columns[i]
-                columns.push(function_column(info.name, info.type_oid, info.type_size))
-            }
-            for i in 0..set.rows.len() {
-                rows.push(clone_row_values(set.rows[i]))
-            }
-        },
-        _ => (),
+    derived_query_rows(move result, template.column_aliases)?
+}
+
+fn derived_query_rows(move result: StatementResult, aliases: [str]) -> (Vec<ColumnDef>, Vec<Vec<Value>>) fails { SqlError } {
+    match move result {
+        .Rows(set) => (described_columns(set.columns, aliases)?, set.rows),
+        .Command(_) => fail .Runtime { code: "42601", message: "expected query in FROM" },
     }
-    if template.column_aliases.len() > 0 {
-        if template.column_aliases.len() != columns.len() {
-            fail .Runtime { code: "42P10", message: "table alias column count mismatch" }
-        }
-        for i in 0..template.column_aliases.len() {
-            columns[i].name = template.column_aliases[i].clone()
-        }
-    }
-    (columns, rows)
 }
 
 struct MultiJoinSourceInfo {
@@ -9372,7 +9255,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         at += 1
     }
     let right_is_function = tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text" || candidate == "jsonb_each" || candidate == "jsonb_each_text") && tokens[at + 1].kind == .Symbol(40)
-    let right_is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
+    let right_is_derived = tokens[at].kind == .Symbol(40) && starts_row_query(tokens[at + 1])
     let lateral_template: Option<LateralTemplate> = .None
     let lateral_derived: Option<LateralDerivedTemplate> = .None
     let right_source: JoinSourceData = if right_is_function {

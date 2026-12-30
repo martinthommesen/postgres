@@ -43,7 +43,7 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
             return describe_tokens(main, tables, views, depth + 1)?
         }
     }
-    if tokens[0].kind == .Ident("select") {
+    if starts_row_query(tokens[0]) {
         if find_top_level_set_operator(tokens) is .Some(op) {
             let left = Vec.new<Token>()
             for i in 0..op.index { left.push(clone_token(tokens[i])) }
@@ -55,6 +55,10 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
                 fail .Syntax { message: "each query must have the same number of columns", position: tokens[op.index].start }
             }
             return resolve_set_operation_columns(columns, other, left, right_tokens, op.kind)?
+        }
+        if tokens[0].kind == .Ident("values") {
+            let (rows, _) = parse_values_rows(tokens)?
+            return values_columns(tokens, rows, [])?
         }
         let (items, at) = parse_group_items(tokens)?
         let source = empty_group_source()

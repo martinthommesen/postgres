@@ -888,6 +888,33 @@ fn pt_scan_limit_offset(tokens: [Token], tables: [Table], sources: [PtSource], m
     }
 }
 
+fn pt_scan_values(tokens: [Token], tables: [Table], mut state: PtInferState) -> () fails { SqlError } {
+    let (rows, _) = parse_values_rows(tokens)?
+    let columns = rows[0].len()
+    let sources = Vec.new<PtSource>()
+    for column in 0..columns {
+        let types = Vec.with_capacity<u32>(rows.len())
+        for row in 0..rows.len() {
+            let range = rows[row][column]
+            let raw = if set_expression_unknown(tokens, range.0, range.1)? {
+                0u32
+            } else {
+                pt_infer_expr(tokens, range.0, range.1, tables, sources, mut state, 0, true)?
+            }
+            types.push(raw)
+        }
+        let target = values_common_type(types)?
+        for row in 0..rows.len() {
+            let range = rows[row][column]
+            if types[row] == 0 || types[row] == 705 || pt_range_contains_param(tokens, range.0, range.1) {
+                let _ = pt_infer_expr(tokens, range.0, range.1, tables, sources, mut state, target, true)?
+            }
+        }
+    }
+    pt_scan_order_by(tokens, tables, sources, mut state)?
+    pt_scan_limit_offset(tokens, tables, sources, mut state)?
+}
+
 fn pt_clone_range(tokens: [Token], start: u64, end: u64) -> Vec<Token> {
     let stop = if end > start && tokens[end - 1].kind == .End { end - 1 } else { end }
     let result = Vec.with_capacity<Token>(stop - start + 1)
@@ -968,6 +995,10 @@ fn pt_scan_select(tokens: [Token], tables: [Table], mut state: PtInferState, exp
         let right = pt_clone_range(tokens, op.right_start, tokens.len())
         pt_scan_select(left, tables, mut state, expected)?
         pt_scan_select(right, tables, mut state, expected)?
+        return
+    }
+    if tokens[0].kind == .Ident("values") {
+        pt_scan_values(tokens, tables, mut state)?
         return
     }
     let from_index = pt_find_from_index(tokens)
@@ -1375,7 +1406,7 @@ fn pt_scan_statement(tokens: [Token], tables: [Table], mut state: PtInferState) 
         .Ident(name) => name.clone(),
         _ => return,
     }
-    if keyword == "select" {
+    if starts_row_query(tokens[0]) {
         pt_scan_select(tokens, tables, mut state, [])?
     } else if keyword == "insert" {
         pt_scan_insert(tokens, tables, mut state)?

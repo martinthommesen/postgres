@@ -148,6 +148,66 @@ test "parameter inference skips derived tables table functions and views without
     assert(infer_parameter_types(db, 0, "SELECT * FROM pt_item_names WHERE 1 = $1", [])? == [23u32])
 }
 
+test "parameter inference resolves standalone values columns across rows" {
+    let db = Database.new()
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2), (1, 'foo')", [])? == [23u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1, 'foo'), ($1, $2)", [])? == [23u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2)", [])? == [25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2), ($2, $1)", [])? == [25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), ($2), ($3)", [])? == [25u32, 25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (1)", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ('x'), ($1)", [])? == [25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (NULL)", [])? == [25u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (true)", [])? == [16u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (2147483648)", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (1::bigint)", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1, $1), ($2, 'x')", [])? == [25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2), (3, 4), ($2, $1)", [])? == [23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2), (1, 'foo')", [20u32, 0u32])? == [20u32, 25u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1), (2)", [])?.is_empty())
+}
+
+test "parameter inference resolves standalone values casts and arithmetic" {
+    let db = Database.new()
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1)", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 * 2), (3)", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1), (2::bigint)", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1::bigint), (2)", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1), ($2 * 2), (3)", [])? == [23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1.5)", [])? == [701u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + $2::bigint)", [])? == [20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1::int, $2), ($3, $4::bigint)", [])? == [23u32, 20u32, 23u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1::int), ($2), (3)", [])? == [23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1::int), ($1::bigint)", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1::numeric(10, 2))", [])? == [1700u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1::int[])", [])? == [1007u32])
+}
+
+test "parameter inference resolves standalone values limit offset and ordering" {
+    let db = Database.new()
+    assert(infer_parameter_types(db, 0, "VALUES (1) LIMIT $1", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1) OFFSET $1", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1, 2) LIMIT $1 OFFSET $2", [])? == [20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1, $2), (1, 'foo') LIMIT $3 OFFSET $4", [])? == [23u32, 25u32, 20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1) ORDER BY 1 LIMIT $2 OFFSET $3", [])? == [25u32, 20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1) LIMIT $1 + 1", [])? == [23u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1) LIMIT $1::bigint", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1 + 1) LIMIT $2", [])? == [23u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1) ORDER BY $1 LIMIT $2", [])? == [25u32, 20u32])
+    assert(infer_parameter_types(db, 0, "VALUES ($1), (1) LIMIT $1", [])? == [23u32])
+}
+
+test "parameter inference rejects incompatible standalone values columns and syntax" {
+    let db = Database.new()
+    assert((try infer_parameter_types(db, 0, "VALUES ($1::int), (true)", [])) is .Err(.Runtime { code: "42804", .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES ($1::int), ('x'::text)", [])) is .Err(.Runtime { code: "42804", .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES ($1::int), ($1::text)", [])) is .Err(.Runtime { code: "42804", .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES ($1,), (1)", [])) is .Err(.Syntax { .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES ($1), (1, 2)", [])) is .Err(.Syntax { .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES (DEFAULT, $1)", [])) is .Err(.Syntax { .. }))
+    assert((try infer_parameter_types(db, 0, "VALUES ($1", [])) is .Err(.Syntax { .. }))
+}
+
 test "parameter inference reads a pending catalog owned by xid" {
     let db = Database.new()
     let _ = execute_statement(mut db, "BEGIN", pt_test_params())?
