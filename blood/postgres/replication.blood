@@ -660,6 +660,38 @@ fn logical_xlog_frame(lsn: u64, data: Vec<u8>) -> Vec<u8> {
     encode_frame(MSG_COPY_DATA, payload.into_vec())
 }
 
+fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOperation, lsn: u64, db: postgres.sql.Database) {
+    if operation.kind == 4 {
+        let relation_ids = Vec.new<u32>()
+        for i in 0..operation.tables.len() {
+            let table_index = operation.tables[i]
+            let relation_id = (table_index + 1).to_u32()
+            relation_ids.push(relation_id)
+            let table = db.tables[table_index]
+            frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table)))
+        }
+        frames.push(logical_xlog_frame(lsn, pgoutput_truncate_payload(relation_ids)))
+    } else {
+        let table_index = operation.table_index
+        let relation_id = (table_index + 1).to_u32()
+        let table = db.tables[table_index]
+        frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload(relation_id, table)))
+        if operation.kind == 1 {
+            for i in 0..operation.rows.len() {
+                frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload(relation_id, operation.rows[i])))
+            }
+        } else if operation.kind == 2 {
+            for i in 0..operation.rows.len() {
+                frames.push(logical_xlog_frame(lsn, pgoutput_update_payload(relation_id, operation.rows[i])))
+            }
+        } else if operation.kind == 3 {
+            for i in 0..operation.rows.len() {
+                frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload(relation_id, table, operation.rows[i])))
+            }
+        }
+    }
+}
+
 pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
     let records = pdb.replication_records(1) catch {
         std.sys.IoError { .. } => fail .InvalidMessage,
@@ -668,8 +700,43 @@ pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: 
     let frames = Vec.new<Vec<u8>>()
     let next_lsn = from_lsn
     let replay_db = postgres.sql.Database.new()
+    let in_explicit_tx = false
+    let tx_begin_lsn: u64 = 0
+    let tx_has_changes = false
     for record in records {
-        if record.lsn < from_lsn {
+        let keyword = std.text.ascii_lower_str(record.sql.trim())
+        let before_target = record.lsn < from_lsn
+        if keyword == "begin" {
+            let _ = postgres.sql.execute_statement(mut replay_db, record.sql, record.params) catch {
+                postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => fail .InvalidMessage,
+            }
+            if !before_target {
+                in_explicit_tx = true
+                tx_begin_lsn = record.lsn
+                tx_has_changes = false
+            }
+            if !before_target {
+                next_lsn = record.lsn + 1
+            }
+            continue
+        }
+        if keyword == "commit" {
+            let _ = postgres.sql.execute_statement(mut replay_db, record.sql, record.params) catch {
+                postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => fail .InvalidMessage,
+            }
+            if !before_target && in_explicit_tx {
+                if tx_has_changes {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
+                }
+                in_explicit_tx = false
+                tx_has_changes = false
+            }
+            if !before_target {
+                next_lsn = record.lsn + 1
+            }
+            continue
+        }
+        if before_target {
             let _ = postgres.sql.execute_statement(mut replay_db, record.sql, record.params) catch {
                 postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => fail .InvalidMessage,
             }
@@ -679,37 +746,17 @@ pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: 
             postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Option.None,
         }
         if decoded is .Some(operation) {
-            frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload(record.lsn)))
-            if operation.kind == 4 {
-                let relation_ids = Vec.new<u32>()
-                for i in 0..operation.tables.len() {
-                    let table_index = operation.tables[i]
-                    let relation_id = (table_index + 1).to_u32()
-                    relation_ids.push(relation_id)
-                    let table = replay_db.tables[table_index]
-                    frames.push(logical_xlog_frame(record.lsn, pgoutput_relation_payload(relation_id, table)))
+            if in_explicit_tx {
+                if !tx_has_changes {
+                    frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_begin_payload(tx_begin_lsn)))
+                    tx_has_changes = true
                 }
-                frames.push(logical_xlog_frame(record.lsn, pgoutput_truncate_payload(relation_ids)))
+                append_logical_operation(mut frames, operation, record.lsn, replay_db)
             } else {
-                let table_index = operation.table_index
-                let relation_id = (table_index + 1).to_u32()
-                let table = replay_db.tables[table_index]
-                frames.push(logical_xlog_frame(record.lsn, pgoutput_relation_payload(relation_id, table)))
-                if operation.kind == 1 {
-                    for i in 0..operation.rows.len() {
-                        frames.push(logical_xlog_frame(record.lsn, pgoutput_insert_payload(relation_id, operation.rows[i])))
-                    }
-                } else if operation.kind == 2 {
-                    for i in 0..operation.rows.len() {
-                        frames.push(logical_xlog_frame(record.lsn, pgoutput_update_payload(relation_id, operation.rows[i])))
-                    }
-                } else if operation.kind == 3 {
-                    for i in 0..operation.rows.len() {
-                        frames.push(logical_xlog_frame(record.lsn, pgoutput_delete_payload(relation_id, table, operation.rows[i])))
-                    }
-                }
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload(record.lsn)))
+                append_logical_operation(mut frames, operation, record.lsn, replay_db)
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
             }
-            frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
         }
         let _ = postgres.sql.execute_statement(mut replay_db, record.sql, record.params) catch {
             postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => fail .InvalidMessage,

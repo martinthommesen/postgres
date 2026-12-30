@@ -156,6 +156,36 @@ test "pgoutput logical decoding emits begin relation insert commit" {
     }
 }
 
+test "pgoutput groups explicit WAL transactions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE tx_t (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("BEGIN", params)?
+        let _ = pdb.execute("INSERT INTO tx_t VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO tx_t VALUES (2, 'b')", params)?
+        let _ = pdb.execute("COMMIT", params)?
+
+        let batch = replication_logical_batch(pdb, 1)?
+        assert(batch.frames.len() == 6)
+        assert(batch.next_lsn == 6)
+        let begin_frame = repl_frame(batch.frames, 0)
+        assert(begin_frame.payload[25] == 66)
+        let first_relation = repl_frame(batch.frames, 1)
+        assert(first_relation.payload[25] == 82)
+        let first_insert = repl_frame(batch.frames, 2)
+        assert(first_insert.payload[25] == 73)
+        let second_relation = repl_frame(batch.frames, 3)
+        assert(second_relation.payload[25] == 82)
+        let second_insert = repl_frame(batch.frames, 4)
+        assert(second_insert.payload[25] == 73)
+        let commit_frame = repl_frame(batch.frames, 5)
+        assert(commit_frame.payload[25] == 67)
+    }
+}
+
 test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

@@ -77,7 +77,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   slots, continuous `START_REPLICATION` live WAL streaming over
   `CopyBothResponse`/XLogData, and basic `pgoutput` logical streaming for
   INSERT/UPDATE/DELETE/TRUNCATE WAL records (`Begin`/`Relation`/`Insert`/
-  `Update`/`Delete`/`Truncate`/`Commit`),
+  `Update`/`Delete`/`Truncate`/`Commit`) with explicit transaction grouping
+  across WAL `BEGIN`/`COMMIT` markers,
   `TRUNCATE TABLE` with multi-table and transactional rollback support,
   `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
@@ -113,9 +114,9 @@ explicit-JOIN and comma join trees, broader set-returning functions, full
 JSONPath filter/method language,
 additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, full pgoutput logical
-decoding (DDL/streaming transactions/publications), PostgreSQL physical
-WAL-format compatibility and logical decoding plugins, and broader performance
-benchmarking against the C server are still pending.
+decoding (DDL/publications/streaming-in-progress transactions), PostgreSQL
+physical WAL-format compatibility and logical decoding plugins, and broader
+performance benchmarking against the C server are still pending.
 
 ## Verify
 

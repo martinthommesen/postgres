@@ -226,10 +226,19 @@ fn queue_session_write(mut session: DbSession, sql: str, params: [Option<Value>]
 
 fn flush_session_pending(mut db: PersistentDb, mut session: DbSession) -> () needs { std.sys.Fs } fails { SqlError } {
     let entries = std.mem.take(mut session.pending)
+    if entries.len() == 0 {
+        return
+    }
+    let _ = db.wal.append("BEGIN", Vec.new<Option<Value>>()) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+    }
     for entry in move entries {
-        db.wal.append(entry.sql, entry.params) catch {
+        let _ = db.wal.append(entry.sql, entry.params) catch {
             std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
         }
+    }
+    let _ = db.wal.append("COMMIT", Vec.new<Option<Value>>()) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
     }
 }
 
@@ -311,10 +320,19 @@ pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Valu
 
 fn PersistentDb.flush_pending(mut db: PersistentDb) -> () needs { std.sys.Fs } fails { SqlError } {
     let entries = std.mem.take(mut db.pending)
+    if entries.len() == 0 {
+        return
+    }
+    let _ = db.wal.append("BEGIN", Vec.new<Option<Value>>()) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+    }
     for entry in move entries {
-        db.wal.append(entry.sql, entry.params) catch {
+        let _ = db.wal.append(entry.sql, entry.params) catch {
             std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
         }
+    }
+    let _ = db.wal.append("COMMIT", Vec.new<Option<Value>>()) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
     }
 }
 
