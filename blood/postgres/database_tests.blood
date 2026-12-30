@@ -1854,6 +1854,36 @@ test "ALTER TABLE ALTER COLUMN defaults nullability and rename" {
     assert(duplicate is .Err(.Runtime { code: "42701", .. }))
 }
 
+test "ALTER TABLE DROP COLUMN and RENAME TO" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ad (id int PRIMARY KEY, v text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ad VALUES (1,'a',10),(2,'b',20)", empty_params())?
+    let dropped = execute_statement(mut db, "ALTER TABLE ad DROP COLUMN n", empty_params())?
+    match dropped {
+        .Command(tag) => assert(tag == "ALTER TABLE"),
+        _ => assert(false),
+    }
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM ad ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(rows.rows[0].len() == 2)
+    assert(value_text(rows.rows[0][1]) == .Some("a"))
+    let _ = execute_statement(mut db, "INSERT INTO ad VALUES (3,'c')", empty_params())?
+    let after_insert = require_rows(execute_statement(mut db, "SELECT * FROM ad ORDER BY id", empty_params())?)
+    assert(after_insert.rows.len() == 3)
+    let if_exists = execute_statement(mut db, "ALTER TABLE ad DROP COLUMN IF EXISTS missing", empty_params())?
+    match if_exists {
+        .Command(tag) => assert(tag == "ALTER TABLE"),
+        _ => assert(false),
+    }
+    let missing = try execute_statement(mut db, "ALTER TABLE ad DROP COLUMN missing", empty_params())
+    assert(missing is .Err(.Runtime { code: "42703", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE ad RENAME TO ad2", empty_params())?
+    let renamed = require_rows(execute_statement(mut db, "SELECT * FROM ad2 ORDER BY id", empty_params())?)
+    assert(renamed.rows.len() == 3)
+    let old_name = try execute_statement(mut db, "SELECT * FROM ad", empty_params())
+    assert(old_name is .Err(.Runtime { code: "42P01", .. }))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

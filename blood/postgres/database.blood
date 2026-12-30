@@ -613,6 +613,44 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
     }
     if action == "rename" {
         at += 1
+        if tokens[at].kind == .Ident("to") {
+            at += 1
+            let (new_table_name, after_new) = read_name(tokens, at)?
+            finish_statement(tokens, after_new)?
+            let found_table = find_table(db.tables, table_name)
+            let table_index = match found_table {
+                .Some(index) => index,
+                .None => {
+                    let message = "relation \"${table_name}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+            if find_table(db.tables, new_table_name) is .Some(_) {
+                let message = "relation \"${new_table_name}\" already exists"
+                fail .Runtime { code: "42P07", message }
+            }
+            db.tables[table_index].name = new_table_name.clone()
+            for t in 0..db.tables.len() {
+                for c in 0..db.tables[t].columns.len() {
+                    if db.tables[t].columns[c].references is .Some(reference) {
+                        if reference.table == table_name {
+                            db.tables[t].columns[c].references = .Some(ForeignKeyRef {
+                                table: new_table_name.clone()
+                                column: reference.column.clone()
+                                on_delete: reference.on_delete
+                                on_update: reference.on_update
+                            })
+                        }
+                    }
+                }
+                for f in 0..db.tables[t].foreign_keys.len() {
+                    if db.tables[t].foreign_keys[f].ref_table == table_name {
+                        db.tables[t].foreign_keys[f].ref_table = new_table_name.clone()
+                    }
+                }
+            }
+            return .Command("ALTER TABLE")
+        }
         if tokens[at].kind == .Ident("column") {
             at += 1
         }
@@ -658,6 +696,133 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
                     }
                 }
             }
+        }
+        return .Command("ALTER TABLE")
+    }
+    if action == "drop" {
+        at += 1
+        if tokens[at].kind == .Ident("column") {
+            at += 1
+        }
+        let if_exists = false
+        if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+            if_exists = true
+            at += 2
+        }
+        let (column_name, after_column) = read_name(tokens, at)?
+        at = after_column
+        if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+            at += 1
+        }
+        finish_statement(tokens, at)?
+        let found_table = find_table(db.tables, table_name)
+        let table_index = match found_table {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let found_column = find_column(db.tables[table_index].columns, column_name)
+        let column_index = match found_column {
+            .Some(index) => index,
+            .None => {
+                if if_exists {
+                    return .Command("ALTER TABLE")
+                }
+                let message = "column \"${column_name}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        for t in 0..db.tables.len() {
+            for c in 0..db.tables[t].columns.len() {
+                if db.tables[t].columns[c].references is .Some(reference) {
+                    if reference.table == table_name && reference.column == column_name {
+                        let message = "cannot drop column \"${column_name}\" of table \"${table_name}\" because other objects depend on it"
+                        fail .Runtime { code: "2BP01", message }
+                    }
+                }
+            }
+        }
+        let index_count = db.tables[table_index].indexes.len()
+        let i = index_count
+        while i > 0 {
+            i -= 1
+            let index_column = db.tables[table_index].indexes[i].column
+            if index_column == column_index {
+                let _ = std.Vec.try_remove(mut db.tables[table_index].indexes, i)
+            } else if index_column > column_index {
+                db.tables[table_index].indexes[i].column = index_column - 1
+            }
+        }
+        let composite_count = db.tables[table_index].composite_uniques.len()
+        let i = composite_count
+        while i > 0 {
+            i -= 1
+            let columns = db.tables[table_index].composite_uniques[i].columns
+            let contains = for k in 0..columns.len() {
+                if columns[k] == column_index {
+                    break true
+                }
+            } else {
+                false
+            }
+            if contains {
+                let _ = std.Vec.try_remove(mut db.tables[table_index].composite_uniques, i)
+            } else {
+                for k in 0..db.tables[table_index].composite_uniques[i].columns.len() {
+                    let value = db.tables[table_index].composite_uniques[i].columns[k]
+                    if value > column_index {
+                        db.tables[table_index].composite_uniques[i].columns[k] = value - 1
+                    }
+                }
+            }
+        }
+        let fk_count = db.tables[table_index].foreign_keys.len()
+        let i = fk_count
+        while i > 0 {
+            i -= 1
+            let ref_table = db.tables[table_index].foreign_keys[i].ref_table.clone()
+            let contains = for k in 0..db.tables[table_index].foreign_keys[i].columns.len() {
+                if db.tables[table_index].foreign_keys[i].columns[k] == column_index {
+                    break true
+                }
+            } else {
+                false
+            }
+            let ref_contains = if ref_table == table_name {
+                for k in 0..db.tables[table_index].foreign_keys[i].ref_columns.len() {
+                    if db.tables[table_index].foreign_keys[i].ref_columns[k] == column_index {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if contains || ref_contains {
+                let _ = std.Vec.try_remove(mut db.tables[table_index].foreign_keys, i)
+            } else {
+                for k in 0..db.tables[table_index].foreign_keys[i].columns.len() {
+                    let value = db.tables[table_index].foreign_keys[i].columns[k]
+                    if value > column_index {
+                        db.tables[table_index].foreign_keys[i].columns[k] = value - 1
+                    }
+                }
+                if ref_table == table_name {
+                    for k in 0..db.tables[table_index].foreign_keys[i].ref_columns.len() {
+                        let value = db.tables[table_index].foreign_keys[i].ref_columns[k]
+                        if value > column_index {
+                            db.tables[table_index].foreign_keys[i].ref_columns[k] = value - 1
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std.Vec.try_remove(mut db.tables[table_index].columns, column_index)
+        for row_index in 0..db.tables[table_index].rows.len() {
+            let _ = std.Vec.try_remove(mut db.tables[table_index].rows[row_index].values, column_index)
         }
         return .Command("ALTER TABLE")
     }
