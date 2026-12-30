@@ -21,7 +21,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `CREATE [UNIQUE] INDEX`,
   `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`MIN`/
   `MAX` aggregates, single-column `GROUP BY` and aggregate `HAVING`,
-  `BEGIN`, `COMMIT`, and `ROLLBACK`.
+  `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol, `BEGIN`,
+  `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
   with text and basic binary parameters.
@@ -46,7 +47,7 @@ but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
 expressions, self joins and joins combined with grouping, multi-column grouping
 and wider HAVING expressions, remaining types (numeric/decimal, date/time,
-JSON, arrays, bytea) and SQL features, SCRAM/MD5/TLS authentication, COPY,
+JSON, arrays, bytea) and SQL features, SCRAM/MD5/TLS authentication,
 replication, and broader performance benchmarking against the C server are
 still pending.
 

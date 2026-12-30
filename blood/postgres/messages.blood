@@ -11,6 +11,9 @@ pub const MSG_COMMAND_COMPLETE: u8 = 67
 pub const MSG_COPY_DATA: u8 = 100
 pub const MSG_COPY_DONE: u8 = 99
 pub const MSG_COPY_FAIL: u8 = 102
+pub const MSG_COPY_IN_RESPONSE: u8 = 71
+pub const MSG_COPY_OUT_RESPONSE: u8 = 72
+pub const MSG_COPY_BOTH_RESPONSE: u8 = 87
 pub const MSG_DATA_ROW: u8 = 68
 pub const MSG_DESCRIBE: u8 = 68
 pub const MSG_EMPTY_QUERY_RESPONSE: u8 = 73
@@ -123,6 +126,19 @@ pub fn encode_negotiate_protocol_version(protocol: u32, unrecognized: [str]) -> 
         }
         out.push_str(option)
         out.push_byte(0)
+    }
+    out.into_vec()
+}
+
+pub fn encode_copy_response(overall_format: u8, column_formats: [u16]) -> Vec<u8> fails { ProtocolError } {
+    if column_formats.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(3 + column_formats.len() * 2)
+    out.push_byte(overall_format)
+    out.push_u16_be(column_formats.len().to_u16())
+    for format in column_formats {
+        out.push_u16_be(format)
     }
     out.into_vec()
 }

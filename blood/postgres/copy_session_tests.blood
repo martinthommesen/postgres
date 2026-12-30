@@ -1,0 +1,65 @@
+namespace postgres.protocol
+
+fn copy_decode(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, name text)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'alice'), (2, NULL)", Vec.new<Option<postgres.sql.Value>>())?
+        let dbs = postgres.sql.DbSession.new()
+
+        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t", columns: Vec.new<str>() }
+        let out_frames = copy_out_responses(mut pdb, mut dbs, out_spec)?
+        assert(out_frames.len() == 6)
+        assert(copy_decode(out_frames, 0).tag == MSG_COPY_OUT_RESPONSE)
+        assert(copy_decode(out_frames, 1).tag == MSG_COPY_DATA)
+        assert(std.bytes.eq(copy_decode(out_frames, 1).payload, [49, 9, 97, 108, 105, 99, 101, 10]))
+        assert(std.bytes.eq(copy_decode(out_frames, 2).payload, [50, 9, 92, 78, 10]))
+        assert(copy_decode(out_frames, 3).tag == MSG_COPY_DONE)
+        assert(copy_decode(out_frames, 4).tag == MSG_COMMAND_COMPLETE)
+        assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
+
+        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>() }
+        let start = copy_in_start_frame(pdb, in_spec)?
+        assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
+        let data: [u8] = [51, 9, 99, 97, 114, 111, 108, 10, 52, 9, 92, 78, 10]
+        let in_frames = copy_in_responses(mut pdb, mut dbs, in_spec, data)?
+        assert(in_frames.len() == 2)
+        let complete = copy_decode(in_frames, 0)
+        assert(complete.tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(complete.payload, [67, 79, 80, 89, 32, 50, 0]))
+        assert(copy_decode(in_frames, 1).tag == MSG_READY_FOR_QUERY)
+
+        let selected = postgres.sql.execute_statement(mut pdb.db, "SELECT id, name FROM t ORDER BY id", Vec.new<Option<postgres.sql.Value>>())?
+        let rows = match selected {
+            .Rows(value) => value,
+            _ => {
+                assert(false)
+                postgres.sql.ResultSet { columns: Vec.new(), rows: Vec.new() }
+            },
+        }
+        assert(rows.rows.len() == 4)
+        assert(postgres.sql.value_text(rows.rows[3][1]) is .None)
+
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let count = postgres.sql.execute_statement(mut reopened.db, "SELECT count(*) FROM t", Vec.new<Option<postgres.sql.Value>>())?
+        let count_rows = match count {
+            .Rows(value) => value,
+            _ => {
+                assert(false)
+                postgres.sql.ResultSet { columns: Vec.new(), rows: Vec.new() }
+            },
+        }
+        assert(postgres.sql.value_text(count_rows.rows[0][0]) == .Some("4"))
+    }
+}

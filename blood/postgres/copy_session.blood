@@ -1,0 +1,119 @@
+namespace postgres.protocol
+
+pub fn copy_in_start_frame(pdb: view postgres.sql.PersistentDb, spec: view postgres.sql.CopySpec) -> Vec<u8> fails { ProtocolError, postgres.sql.SqlError } {
+    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec)?
+    let formats = Vec.filled<u16>(resolved.len(), 0)
+    let payload = encode_copy_response(0, formats)?
+    encode_frame(MSG_COPY_IN_RESPONSE, payload)
+}
+
+pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let select_sql = postgres.sql.copy_select_sql(spec)
+    let result = pdb.execute_session(mut dbs, select_sql, Vec.new<Option<postgres.sql.Value>>()) catch {
+        error => return copy_error_frames(error, dbs)?,
+    }
+    let set = match result {
+        .Rows(value) => value,
+        .Command(_) => return copy_error_frames(postgres.sql.SqlError.Runtime { code: "0A000", message: "COPY query did not return rows" }, dbs)?,
+    }
+    let lines = postgres.sql.copy_format_rows(set)
+    let formats = Vec.filled<u16>(set.columns.len(), 0)
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_COPY_OUT_RESPONSE, encode_copy_response(0, formats)?))
+    for line in lines {
+        frames.push(encode_frame(MSG_COPY_DATA, std.bytes.of_str(line)))
+    }
+    frames.push(encode_frame(MSG_COPY_DONE, Vec.new<u8>()))
+    let count = lines.len()
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("COPY ${count}")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
+    frames
+}
+
+pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
+        error => return copy_error_frames(error, dbs)?,
+    }
+    let rows = postgres.sql.copy_parse_rows(data, resolved.len()) catch {
+        error => return copy_error_frames(error, dbs)?,
+    }
+    let insert_sql = build_copy_insert(spec, resolved)
+    let own_transaction = dbs.tx is .None
+    if own_transaction {
+        let _ = pdb.execute_session(mut dbs, "BEGIN", Vec.new<Option<postgres.sql.Value>>()) catch {
+            error => return copy_error_frames(error, dbs)?,
+        }
+    }
+    let count: u64 = 0
+    for row in move rows {
+        let params = Vec.with_capacity<Option<postgres.sql.Value>>(resolved.len())
+        let column_index: u64 = 0
+        for field in move row {
+            let type_oid = resolved[column_index].1
+            let value = postgres.sql.copy_convert_value(field, type_oid) catch {
+                error => {
+                    if own_transaction {
+                        let _ = rollback_copy(mut pdb, mut dbs)
+                    }
+                    return copy_error_frames(error, dbs)?
+                },
+            }
+            params.push(.Some(value))
+            column_index += 1
+        }
+        let _ = pdb.execute_session(mut dbs, insert_sql, params) catch {
+            error => {
+                if own_transaction {
+                    let _ = rollback_copy(mut pdb, mut dbs)
+                }
+                return copy_error_frames(error, dbs)?
+            },
+        }
+        count += 1
+    }
+    if own_transaction {
+        let _ = pdb.execute_session(mut dbs, "COMMIT", Vec.new<Option<postgres.sql.Value>>()) catch {
+            error => return copy_error_frames(error, dbs)?,
+        }
+    }
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("COPY ${count}")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
+    frames
+}
+
+fn build_copy_insert(spec: view postgres.sql.CopySpec, resolved: [(str, u32)]) -> str {
+    let sql = "INSERT INTO "
+    sql.push(postgres.sql.quote_ident(spec.table))
+    sql.push(" (")
+    for i in 0..resolved.len() {
+        if i > 0 {
+            sql.push(", ")
+        }
+        sql.push(postgres.sql.quote_ident(resolved[i].0))
+    }
+    sql.push(") VALUES (")
+    for i in 0..resolved.len() {
+        if i > 0 {
+            sql.push(", ")
+        }
+        sql.push("$")
+        sql.push(std.text.show(i + 1))
+    }
+    sql.push(")")
+    sql
+}
+
+fn rollback_copy(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) -> bool needs { std.sys.Fs } {
+    let result = pdb.execute_session(mut dbs, "ROLLBACK", Vec.new<Option<postgres.sql.Value>>()) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    result is .Command(_)
+}
+
+fn copy_error_frames(error: view postgres.sql.SqlError, dbs: view postgres.sql.DbSession) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_sql_error(error)?)
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
+    frames
+}

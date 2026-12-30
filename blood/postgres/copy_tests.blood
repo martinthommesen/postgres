@@ -1,0 +1,46 @@
+namespace postgres.sql
+
+fn copy_no_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+test "COPY parser recognizes STDIN and STDOUT forms" {
+    let out_spec = parse_copy("COPY t (a, b) TO STDOUT")?
+    assert(out_spec is .Some(CopySpec { direction: 0, table: "t", .. }))
+    let out_value = match out_spec {
+        .Some(spec) => spec,
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>() },
+    }
+    assert(out_value.columns.len() == 2)
+    assert(out_value.columns[1] == "b")
+    let in_spec = parse_copy("COPY t FROM STDIN;")?
+    assert(in_spec is .Some(CopySpec { direction: 1, table: "t", .. }))
+    let not_copy = parse_copy("SELECT 1")?
+    assert(not_copy is .None)
+}
+
+test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
+    let set = ResultSet {
+        columns: [
+            ResultColumnInfo { name: "id", type_oid: 23, type_size: 4 },
+            ResultColumnInfo { name: "label", type_oid: 25, type_size: -1 },
+        ].to_vec()
+        rows: [
+            [Value.Int(1), Value.Text("a\tb")].to_vec(),
+            [Value.Null, Value.Bool(true)].to_vec(),
+        ].to_vec()
+    }
+    let lines = copy_format_rows(set)
+    assert(lines.len() == 2)
+    assert(lines[0] == "1\ta\\tb\n")
+    assert(lines[1] == "\\N\tt\n")
+
+    let rows = copy_parse_rows([49, 9, 97, 108, 105, 99, 101, 9, 120, 10, 50, 9, 92, 78, 9, 102, 10], 3)?
+    assert(rows.len() == 2)
+    assert(rows[0][1] == .Some("alice"))
+    assert(rows[0][2] == .Some("x"))
+    assert(rows[1][1] is .None)
+    assert(rows[1][2] == .Some("f"))
+    assert(copy_convert_value(.Some("42"), 23)? is .Int(42))
+    assert(copy_convert_value(.None, 25)? is .Null)
+}

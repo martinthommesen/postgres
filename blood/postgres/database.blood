@@ -1438,6 +1438,253 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     .Rows(ResultSet { columns, rows: result_rows })
 }
 
+pub struct CopySpec {
+    pub direction: u8
+    pub table: str
+    pub columns: Vec<str>
+}
+
+pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() == 0 || tokens[0].kind != .Ident("copy") {
+        return .None
+    }
+    let at: u64 = 1
+    let (table, after_table) = read_name(tokens, at)?
+    at = after_table
+    let columns = Vec.new<str>()
+    if tokens[at].kind == .Symbol(40) {
+        at += 1
+        loop {
+            let (column, after_column) = read_name(tokens, at)?
+            columns.push(column)
+            at = after_column
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+        }
+    }
+    let direction: u8 = 0
+    if tokens[at].kind == .Ident("to") {
+        direction = 0
+        at += 1
+        if tokens[at].kind != .Ident("stdout") {
+            fail .Unsupported { feature: "COPY TO file", position: tokens[at].start }
+        }
+        at += 1
+    } else if tokens[at].kind == .Ident("from") {
+        direction = 1
+        at += 1
+        if tokens[at].kind != .Ident("stdin") {
+            fail .Unsupported { feature: "COPY FROM file", position: tokens[at].start }
+        }
+        at += 1
+    } else {
+        fail .Syntax { message: "expected TO or FROM", position: tokens[at].start }
+    }
+    finish_statement(tokens, at)?
+    .Some(CopySpec { direction, table, columns })
+}
+
+pub fn copy_resolve_columns(db: view Database, spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
+    let found = find_table(db.tables, spec.table)
+    let table_index = match found {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${spec.table}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table = db.tables[table_index]
+    let resolved = Vec.new<(str, u32)>()
+    if spec.columns.len() == 0 {
+        for column in table.columns {
+            resolved.push((column.name.clone(), column.type_oid))
+        }
+    } else {
+        for i in 0..spec.columns.len() {
+            let found_column = find_column(table.columns, spec.columns[i])
+            let column_index = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${spec.columns[i]}\" of relation \"${spec.table}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let column = table.columns[column_index]
+            resolved.push((column.name.clone(), column.type_oid))
+        }
+    }
+    resolved
+}
+
+pub fn copy_select_sql(spec: view CopySpec) -> str {
+    let sql = "SELECT "
+    if spec.columns.len() == 0 {
+        sql.push("*")
+    } else {
+        for i in 0..spec.columns.len() {
+            if i > 0 {
+                sql.push(", ")
+            }
+            sql.push(quote_ident(spec.columns[i]))
+        }
+    }
+    sql.push(" FROM ")
+    sql.push(quote_ident(spec.table))
+    sql
+}
+
+pub fn copy_format_rows(set: view ResultSet) -> Vec<str> {
+    let lines = Vec.new<str>()
+    for row in set.rows {
+        let line = ""
+        for i in 0..row.len() {
+            if i > 0 {
+                line.push("\t")
+            }
+            let cell = row[i]
+            if cell is .Null {
+                line.push("\\N")
+            } else {
+                let text = match value_text(cell) {
+                    .Some(value) => value,
+                    .None => ""
+                }
+                line.push(copy_escape_text(text))
+            }
+        }
+        line.push("\n")
+        lines.push(line)
+    }
+    lines
+}
+
+fn copy_escape_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 92 {
+            out.push_bytes([92, 92])
+        } else if byte == 9 {
+            out.push_bytes([92, 116])
+        } else if byte == 10 {
+            out.push_bytes([92, 110])
+        } else if byte == 13 {
+            out.push_bytes([92, 114])
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => text.clone(),
+    }
+}
+
+pub fn copy_parse_rows(data: [u8], expected_columns: u64) -> Vec<Vec<Option<str>>> fails { SqlError } {
+    let rows = Vec.new<Vec<Option<str>>>()
+    let at: u64 = 0
+    while at < data.len() {
+        let line_end = std.bytes.find_byte(data, at, data.len(), 10)
+        let line = data[at..line_end]
+        if line_end == data.len() {
+            at = data.len()
+        } else {
+            at = line_end + 1
+        }
+        let fields = Vec.new<Option<str>>()
+        let field_start: u64 = 0
+        loop {
+            let tab = std.bytes.find_byte(line, field_start, line.len(), 9)
+            let field = line[field_start..tab]
+            fields.push(copy_unescape_field(field)?)
+            if tab == line.len() {
+                break
+            }
+            field_start = tab + 1
+        }
+        if fields.len() != expected_columns {
+            fail .Runtime { code: "22P04", message: "wrong number of fields in COPY data" }
+        }
+        rows.push(fields)
+    }
+    rows
+}
+
+fn copy_unescape_field(field: [u8]) -> Option<str> fails { SqlError } {
+    if field.len() == 2 && field[0] == 92 && field[1] == 78 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(field.len())
+    let i: u64 = 0
+    while i < field.len() {
+        let byte = field[i]
+        if byte == 92 && i + 1 < field.len() {
+            let next = field[i + 1]
+            if next == 116 {
+                out.push_byte(9)
+            } else if next == 110 {
+                out.push_byte(10)
+            } else if next == 114 {
+                out.push_byte(13)
+            } else if next == 92 {
+                out.push_byte(92)
+            } else if next == 98 {
+                out.push_byte(8)
+            } else if next == 102 {
+                out.push_byte(12)
+            } else if next == 118 {
+                out.push_byte(11)
+            } else {
+                out.push_byte(next)
+            }
+            i += 2
+        } else {
+            out.push_byte(byte)
+            i += 1
+        }
+    }
+    match postgres.protocol.own_utf8(out.view_of()) {
+        .Some(text) => .Some(text),
+        .None => fail .Runtime { code: "22P04", message: "invalid byte sequence in COPY data" },
+    }
+}
+
+pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails { SqlError } {
+    let text = match field {
+        .None => return .Null,
+        .Some(value) => value,
+    }
+    if type_oid == 23 || type_oid == 20 {
+        let number = std.num.parse_i64(text) catch {
+            _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" }
+        }
+        return coerce_value(.Int(number), type_oid)?
+    }
+    if type_oid == 701 {
+        let number = std.num.parse_f64(text) catch {
+            _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision" }
+        }
+        return .Float(number)
+    }
+    if type_oid == 16 {
+        if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
+            return .Bool(true)
+        }
+        if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
+            return .Bool(false)
+        }
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+    }
+    .Text(text)
+}
+
 fn has_top_level_join(tokens: [Token]) -> bool {
     let depth: u64 = 0
     for i in 0..tokens.len() {

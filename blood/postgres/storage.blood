@@ -525,7 +525,7 @@ fn dump_statements(db: view Database) -> Vec<str> {
     statements
 }
 
-fn quote_ident(name: str) -> str {
+pub fn quote_ident(name: str) -> str {
     let escaped = name.replace("\"", "\"\"")
     let out = "\""
     out.push(escaped)
