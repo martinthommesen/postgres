@@ -5672,7 +5672,22 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         }
         filtered = kept
     }
-    if order_keys.len() > 0 {
+    if order_keys.len() == 1 {
+        let key = order_keys[0]
+        let order_values = Vec.with_capacity<Value>(filtered.len())
+        for row_index in 0..filtered.len() {
+            if key.expr_is {
+                let evaluated = eval_correlated_expr(tokens, key.expr_start, params, projection_source, filtered[row_index])?
+                if evaluated.1 != key.expr_end {
+                    fail .Unsupported { feature: "ORDER BY expression", position: tokens[evaluated.1].start }
+                }
+                order_values.push(evaluated.0)
+            } else {
+                order_values.push(clone_value(filtered[row_index][key.column]))
+            }
+        }
+        sort_single_key_rows(mut filtered, mut order_values, key)
+    } else if order_keys.len() > 1 {
         let order_values = Vec.with_capacity<Vec<Value>>(filtered.len())
         for row_index in 0..filtered.len() {
             let key_values = Vec.with_capacity<Value>(order_keys.len())
@@ -8237,29 +8252,35 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let hash_join = !match_all && !match_none && lateral_template is .None && lateral_derived is .None && left_source.columns[left_column_index].type_oid == right_source.columns[right_column_index].type_oid
     let int_hash_join = hash_join && (right_source.columns[right_column_index].type_oid == 23 || right_source.columns[right_column_index].type_oid == 20)
-    let right_hash_int = std.Map.new<i64, Vec<u64>>()
+    let right_hash_int = std.Map.new<i64, u64>()
+    let right_next_same = Vec.new<i64>()
     let right_hash = std.Map.new<str, Vec<u64>>()
     if hash_join {
         for right_index in 0..right_source.rows.len() {
             let key_value = right_source.rows[right_index][right_column_index]
-            if key_value is .Null {
-                continue
-            }
             if int_hash_join {
+                if key_value is .Null {
+                    right_next_same.push(-1)
+                    continue
+                }
                 let key_int = match key_value {
                     .Int(number) => number,
-                    _ => continue,
+                    _ => {
+                        right_next_same.push(-1)
+                        continue
+                    },
                 }
                 let existing = std.Map.get_cloned(right_hash_int, key_int)
-                let new_list = Vec.new<u64>()
                 if existing is .Some(previous) {
-                    for j in 0..previous.len() {
-                        new_list.push(previous[j])
-                    }
+                    right_next_same.push(previous.to_i64())
+                } else {
+                    right_next_same.push(-1)
                 }
-                new_list.push(right_index)
-                std.Map.insert(mut right_hash_int, key_int, new_list)
+                std.Map.insert(mut right_hash_int, key_int, right_index)
             } else {
+                if key_value is .Null {
+                    continue
+                }
                 let key_text = match value_text(key_value) {
                     .Some(text) => text,
                     .None => continue,
@@ -8341,9 +8362,17 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                             _ => 0,
                         }
                         let found = std.Map.get_cloned(right_hash_int, key_int)
-                        if found is .Some(indices) {
-                            for j in 0..indices.len() {
-                                candidate_indices.push(indices[j])
+                        if found is .Some(head_index) {
+                            let current = head_index.to_i64()
+                            while current >= 0 {
+                                let current_index = current.to_u64()
+                                candidate_indices.push(current_index)
+                                current = right_next_same[current_index]
+                            }
+                            let count = candidate_indices.len()
+                            let half = count / 2
+                            for j in 0..half {
+                                std.Vec.swap(mut candidate_indices, j, count - 1 - j)
                             }
                         }
                     } else {
@@ -9999,6 +10028,50 @@ fn compare_order_key_values(left_keys: [Value], right_keys: [Value], keys: [Orde
         }
     }
     0
+}
+
+fn sort_single_key_rows(mut rows: Vec<Vec<Value>>, mut keys: Vec<Value>, key: OrderKey) -> () {
+    if rows.len() <= 1 {
+        return
+    }
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((0, rows.len()))
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let range = stack[top]
+        let _ = std.Vec.try_remove(mut stack, top)
+        let lo = range.0
+        let hi = range.1
+        if hi <= lo + 1 {
+            continue
+        }
+        let mid = lo + (hi - lo) / 2
+        let pivot = clone_value(keys[mid])
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let ordering = compare_order_nulls(keys[i], pivot, key.desc, key.nulls_first)
+            if ordering < 0 {
+                std.Vec.swap(mut rows, lt, i)
+                std.Vec.swap(mut keys, lt, i)
+                lt += 1
+                i += 1
+            } else if ordering > 0 {
+                gt -= 1
+                std.Vec.swap(mut rows, i, gt)
+                std.Vec.swap(mut keys, i, gt)
+            } else {
+                i += 1
+            }
+        }
+        if lt > lo + 1 {
+            stack.push((lo, lt))
+        }
+        if hi > gt + 1 {
+            stack.push((gt, hi))
+        }
+    }
 }
 
 fn sort_order_rows(mut rows: Vec<Vec<Value>>, mut keys: Vec<Vec<Value>>, order_keys: [OrderKey]) -> () {
