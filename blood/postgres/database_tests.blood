@@ -2502,6 +2502,28 @@ test "ANY and ALL quantified array predicates" {
     assert(empty_all.rows.len() == 5)
 }
 
+test "top-N ordering with DISTINCT and unnest projections" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE topt (a int, b int, c int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO topt VALUES (1,1,1),(1,1,1),(1,2,2)", empty_params())?
+    let distinct_rows = require_rows(execute_statement(mut db, "SELECT DISTINCT a, b, c FROM topt ORDER BY a, b LIMIT 2", empty_params())?)
+    assert(distinct_rows.rows.len() == 2)
+    assert(value_text(distinct_rows.rows[0][1]) == .Some("1"))
+    assert(value_text(distinct_rows.rows[1][1]) == .Some("2"))
+    let _ = execute_statement(mut db, "CREATE TABLE topu (a int, arr int[])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO topu VALUES (1,'{}'),(2,'{7}')", empty_params())?
+    let unnest_rows = require_rows(execute_statement(mut db, "SELECT a, unnest(arr) FROM topu ORDER BY a, a LIMIT 1", empty_params())?)
+    assert(unnest_rows.rows.len() == 1)
+    assert(value_text(unnest_rows.rows[0][0]) == .Some("2"))
+    assert(value_text(unnest_rows.rows[0][1]) == .Some("7"))
+    let _ = execute_statement(mut db, "CREATE TABLE anysub (id int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO anysub VALUES (1),(2)", empty_params())?
+    let any_empty = require_rows(execute_statement(mut db, "SELECT id FROM anysub WHERE id = ANY (SELECT id FROM anysub WHERE id = 99) ORDER BY id", empty_params())?)
+    assert(any_empty.rows.len() == 0)
+    let all_empty = require_rows(execute_statement(mut db, "SELECT id FROM anysub WHERE id = ALL (SELECT id FROM anysub WHERE id = 99) ORDER BY id", empty_params())?)
+    assert(all_empty.rows.len() == 2)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

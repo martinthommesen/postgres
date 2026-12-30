@@ -9,3 +9,5 @@ SELECT id FROM diff_qarr WHERE 'z' = ALL (tags) ORDER BY id;
 SELECT id FROM diff_qarr WHERE NOT (id = ANY (ARRAY[1,3,5])) ORDER BY id;
 SELECT id FROM diff_qarr WHERE id = ANY ('{1,3}'::int[]) ORDER BY id;
 SELECT id FROM diff_qarr WHERE id <> ALL ('{}'::int[]) ORDER BY id;
+SELECT id FROM diff_qarr WHERE id = ANY (SELECT id FROM diff_qarr WHERE id = 999) ORDER BY id;
+SELECT id FROM diff_qarr WHERE id = ALL (SELECT id FROM diff_qarr WHERE id = 999) ORDER BY id;

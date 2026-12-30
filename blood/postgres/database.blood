@@ -2756,7 +2756,25 @@ fn where_predicate_compatible(tokens: [Token], start: u64, end: u64, has_json_co
         match tokens[i].kind {
             .Symbol(91) => {
                 let array_constructor = i > 0 && tokens[i - 1].kind == .Ident("array")
-                let type_brackets = i >= 2 && (tokens[i - 2].kind == .Symbol(58) || (i >= 3 && tokens[i - 2].kind is .Ident(_) && tokens[i - 3].kind == .Symbol(58)))
+                let type_brackets = if i >= 2 {
+                    let found = false
+                    let j = i - 1
+                    let steps: u64 = 0
+                    while steps < 10 {
+                        if tokens[j].kind == .Symbol(58) {
+                            found = true
+                            break
+                        }
+                        if j <= start {
+                            break
+                        }
+                        j -= 1
+                        steps += 1
+                    }
+                    found
+                } else {
+                    false
+                }
                 if !array_constructor && !type_brackets {
                     return false
                 }
@@ -5699,7 +5717,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                             let values = evaluate_subquery_values(db, filter.tokens, params, xid, snapshot, table.name, "", table.columns, row)?
                             let left = row[filter.column]
                             let ok = if values.len() == 0 {
-                                true
+                                filter.all
                             } else if left is .Null {
                                 false
                             } else {
@@ -5769,12 +5787,23 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 }
             }
         }
-        let top_keep: Option<u64> = match limit {
-            .Some(maximum) => {
-                let keep = offset + maximum
-                if keep < filtered.len() { .Some(keep) } else { .None }
-            },
-            .None => .None,
+        let projection_has_unnest = for f in projection_functions {
+            if f == 34 || f == 35 {
+                break true
+            }
+        } else {
+            false
+        }
+        let top_keep: Option<u64> = if distinct || projection_has_unnest {
+            .None
+        } else {
+            match limit {
+                .Some(maximum) => {
+                    let keep = offset + maximum
+                    if keep < filtered.len() { .Some(keep) } else { .None }
+                },
+                .None => .None,
+            }
         }
         match top_keep {
             .Some(keep) => {
