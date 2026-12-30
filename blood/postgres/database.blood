@@ -6499,6 +6499,8 @@ pub struct CopySpec {
     pub columns: Vec<str>
     pub format: u8
     pub header: bool
+    pub delimiter: u8
+    pub null_text: str
 }
 
 pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
@@ -6568,6 +6570,10 @@ pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
     }
     let format: u8 = 0
     let header = false
+    let delimiter: u8 = 9
+    let null_text = "\\N"
+    let delimiter_explicit = false
+    let null_explicit = false
     loop {
         if tokens[at].kind == .Ident("with") {
             at += 1
@@ -6612,7 +6618,31 @@ pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
                         } else if value == "true" || value == "on" || value == "1" {
                             at += 1
                         }
-                    } else if option_name == "delimiter" || option_name == "null" || option_name == "quote" || option_name == "escape" {
+                    } else if option_name == "delimiter" {
+                        if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
+                            let value = match tokens[at].kind {
+                                .String(text) => text.clone(),
+                                .Ident(text) => text.clone(),
+                                _ => "",
+                            }
+                            if value.len() > 0 {
+                                delimiter = value.byte(0)
+                                delimiter_explicit = true
+                            }
+                            at += 1
+                        }
+                    } else if option_name == "null" {
+                        if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
+                            let value = match tokens[at].kind {
+                                .String(text) => text.clone(),
+                                .Ident(text) => text.clone(),
+                                _ => "",
+                            }
+                            null_text = value
+                            null_explicit = true
+                            at += 1
+                        }
+                    } else if option_name == "quote" || option_name == "escape" {
                         if tokens[at].kind is .String(_) || tokens[at].kind is .Ident(_) {
                             at += 1
                         }
@@ -6652,8 +6682,14 @@ pub fn parse_copy(sql: str) -> Option<CopySpec> fails { SqlError } {
             break
         }
     }
+    if !delimiter_explicit {
+        delimiter = if format == 1 { 44 } else { 9 }
+    }
+    if !null_explicit {
+        null_text = if format == 1 { "" } else { "\\N" }
+    }
     finish_statement(tokens, at)?
-    .Some(CopySpec { direction, table, columns, format, header })
+    .Some(CopySpec { direction, table, columns, format, header, delimiter, null_text })
 }
 
 pub fn copy_resolve_columns(db: view Database, spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
@@ -6705,12 +6741,12 @@ pub fn copy_select_sql(spec: view CopySpec) -> str {
     sql
 }
 
-fn copy_csv_escape(text: str, quote_empty: bool) -> str {
+fn copy_csv_escape(text: str, quote_empty: bool, delimiter: u8) -> str {
     let needs_quote = (quote_empty && text.len() == 0)
     if !needs_quote {
         for i in 0..text.len() {
             let byte = text.byte(i)
-            if byte == 44 || byte == 34 || byte == 10 || byte == 13 {
+            if byte == delimiter || byte == 34 || byte == 10 || byte == 13 {
                 needs_quote = true
                 break
             }
@@ -6735,14 +6771,15 @@ fn copy_csv_escape(text: str, quote_empty: bool) -> str {
 
 pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
     let lines = Vec.new<str>()
+    let delimiter_text = std.text.from_scalar(spec.delimiter.to_u32())
     if spec.format == 1 {
         if spec.header && set.columns.len() > 0 {
             let line = ""
             for i in 0..set.columns.len() {
                 if i > 0 {
-                    line.push(",")
+                    line.push(delimiter_text)
                 }
-                line.push(copy_csv_escape(set.columns[i].name, false))
+                line.push(copy_csv_escape(set.columns[i].name, false, spec.delimiter))
             }
             line.push("\n")
             lines.push(line)
@@ -6751,7 +6788,7 @@ pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
             let line = ""
             for i in 0..row.len() {
                 if i > 0 {
-                    line.push(",")
+                    line.push(delimiter_text)
                 }
                 let cell = row[i]
                 if !(cell is .Null) {
@@ -6759,7 +6796,9 @@ pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
                         .Some(value) => value,
                         .None => "",
                     }
-                    line.push(copy_csv_escape(text, true))
+                    line.push(copy_csv_escape(text, spec.null_text.len() == 0, spec.delimiter))
+                } else if spec.null_text.len() > 0 {
+                    line.push(copy_csv_escape(spec.null_text, false, spec.delimiter))
                 }
             }
             line.push("\n")
@@ -6771,17 +6810,17 @@ pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
         let line = ""
         for i in 0..row.len() {
             if i > 0 {
-                line.push("\t")
+                line.push(delimiter_text)
             }
             let cell = row[i]
             if cell is .Null {
-                line.push("\\N")
+                line.push(spec.null_text)
             } else {
                 let text = match value_text(cell) {
                     .Some(value) => value,
                     .None => ""
                 }
-                line.push(copy_escape_text(text))
+                line.push(copy_escape_text(text, spec.delimiter))
             }
         }
         line.push("\n")
@@ -6790,18 +6829,21 @@ pub fn copy_format_rows(set: view ResultSet, spec: view CopySpec) -> Vec<str> {
     lines
 }
 
-fn copy_escape_text(text: str) -> str {
+fn copy_escape_text(text: str, delimiter: u8) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     for i in 0..text.len() {
         let byte = text.byte(i)
         if byte == 92 {
             out.push_bytes([92, 92])
-        } else if byte == 9 {
+        } else if byte == 9 && delimiter == 9 {
             out.push_bytes([92, 116])
         } else if byte == 10 {
             out.push_bytes([92, 110])
         } else if byte == 13 {
             out.push_bytes([92, 114])
+        } else if byte == delimiter {
+            out.push_byte(92)
+            out.push_byte(byte)
         } else {
             out.push_byte(byte)
         }
@@ -6811,8 +6853,8 @@ fn copy_escape_text(text: str) -> str {
     }
 }
 
-fn copy_finish_csv_field(field: [u8], was_quoted: bool) -> Option<str> fails { SqlError } {
-    if !was_quoted && field.len() == 0 {
+fn copy_finish_csv_field(field: [u8], was_quoted: bool, null_text: str) -> Option<str> fails { SqlError } {
+    if !was_quoted && copy_field_equals_text(field, null_text) {
         return .None
     }
     match postgres.protocol.own_utf8(field) {
@@ -6821,7 +6863,7 @@ fn copy_finish_csv_field(field: [u8], was_quoted: bool) -> Option<str> fails { S
     }
 }
 
-fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool) -> Vec<Vec<Option<str>>> fails { SqlError } {
+fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool, delimiter: u8, null_text: str) -> Vec<Vec<Option<str>>> fails { SqlError } {
     let rows = Vec.new<Vec<Option<str>>>()
     let at: u64 = 0
     let first_record = true
@@ -6850,17 +6892,17 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool) -> Vec<V
                 in_quotes = true
                 was_quoted = true
                 at += 1
-            } else if byte == 44 {
-                fields.push(copy_finish_csv_field(field.view_of(), was_quoted)?)
+            } else if byte == delimiter {
+                fields.push(copy_finish_csv_field(field.view_of(), was_quoted, null_text)?)
                 field.clear()
                 was_quoted = false
                 at += 1
             } else if byte == 10 {
-                fields.push(copy_finish_csv_field(field.view_of(), was_quoted)?)
+                fields.push(copy_finish_csv_field(field.view_of(), was_quoted, null_text)?)
                 at += 1
                 record_done = true
             } else if byte == 13 {
-                fields.push(copy_finish_csv_field(field.view_of(), was_quoted)?)
+                fields.push(copy_finish_csv_field(field.view_of(), was_quoted, null_text)?)
                 at += 1
                 if at < data.len() && data[at] == 10 {
                     at += 1
@@ -6873,7 +6915,7 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool) -> Vec<V
         }
         if !record_done {
             if field.len() > 0 || was_quoted || fields.len() > 0 {
-                fields.push(copy_finish_csv_field(field.view_of(), was_quoted)?)
+                fields.push(copy_finish_csv_field(field.view_of(), was_quoted, null_text)?)
             }
         }
         if header && first_record {
@@ -6888,9 +6930,21 @@ fn copy_parse_csv_rows(data: [u8], expected_columns: u64, header: bool) -> Vec<V
     rows
 }
 
+fn copy_field_equals_text(field: [u8], text: str) -> bool {
+    if field.len() != text.len() {
+        return false
+    }
+    for i in 0..field.len() {
+        if field[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -> Vec<Vec<Option<str>>> fails { SqlError } {
     if spec.format == 1 {
-        return copy_parse_csv_rows(data, expected_columns, spec.header)?
+        return copy_parse_csv_rows(data, expected_columns, spec.header, spec.delimiter, spec.null_text)?
     }
     let rows = Vec.new<Vec<Option<str>>>()
     let at: u64 = 0
@@ -6905,9 +6959,9 @@ pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -
         let fields = Vec.new<Option<str>>()
         let field_start: u64 = 0
         loop {
-            let tab = std.bytes.find_byte(line, field_start, line.len(), 9)
+            let tab = std.bytes.find_byte(line, field_start, line.len(), spec.delimiter)
             let field = line[field_start..tab]
-            fields.push(copy_unescape_field(field)?)
+            fields.push(copy_unescape_field(field, spec.null_text)?)
             if tab == line.len() {
                 break
             }
@@ -6921,8 +6975,8 @@ pub fn copy_parse_rows(data: [u8], expected_columns: u64, spec: view CopySpec) -
     rows
 }
 
-fn copy_unescape_field(field: [u8]) -> Option<str> fails { SqlError } {
-    if field.len() == 2 && field[0] == 92 && field[1] == 78 {
+fn copy_unescape_field(field: [u8], null_text: str) -> Option<str> fails { SqlError } {
+    if copy_field_equals_text(field, null_text) {
         return .None
     }
     let out = std.bytes.Bytes.with_capacity(field.len())

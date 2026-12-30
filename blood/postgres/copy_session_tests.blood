@@ -18,7 +18,7 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
         let _ = pdb.execute("INSERT INTO t VALUES (1, 'alice'), (2, NULL)", Vec.new<Option<postgres.sql.Value>>())?
         let dbs = postgres.sql.DbSession.new()
 
-        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false }
+        let out_spec = postgres.sql.CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
         let out_frames = copy_out_responses(mut pdb, mut dbs, out_spec)?
         assert(out_frames.len() == 6)
         assert(copy_decode(out_frames, 0).tag == MSG_COPY_OUT_RESPONSE)
@@ -29,7 +29,7 @@ test "COPY TO STDOUT and FROM STDIN round-trip through protocol frames and WAL" 
         assert(copy_decode(out_frames, 4).tag == MSG_COMMAND_COMPLETE)
         assert(copy_decode(out_frames, 5).tag == MSG_READY_FOR_QUERY)
 
-        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false }
+        let in_spec = postgres.sql.CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
         let start = copy_in_start_frame(pdb, in_spec)?
         assert(decode_frame(start)?.tag == MSG_COPY_IN_RESPONSE)
         let data: [u8] = [51, 9, 99, 97, 114, 111, 108, 10, 52, 9, 92, 78, 10]

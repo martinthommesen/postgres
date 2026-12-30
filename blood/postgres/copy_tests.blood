@@ -9,7 +9,7 @@ test "COPY parser recognizes STDIN and STDOUT forms" {
     assert(out_spec is .Some(CopySpec { direction: 0, table: "t", .. }))
     let out_value = match out_spec {
         .Some(spec) => spec,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
     }
     assert(out_value.columns.len() == 2)
     assert(out_value.columns[1] == "b")
@@ -30,7 +30,7 @@ test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
             [Value.Null, Value.Bool(true)].to_vec(),
         ].to_vec()
     }
-    let text_spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false }
+    let text_spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" }
     let lines = copy_format_rows(set, text_spec)
     assert(lines.len() == 2)
     assert(lines[0] == "1\ta\\tb\n")
@@ -50,7 +50,7 @@ test "COPY CSV formatting parsing and options" {
     let parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, HEADER true)")?
     let spec = match parsed {
         .Some(value) => value,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
     }
     assert(spec.format == 1)
     assert(spec.header)
@@ -90,4 +90,21 @@ test "COPY CSV formatting parsing and options" {
     assert(rows[1][1] == .Some(""))
     assert(rows[2][0] == .Some("3"))
     assert(rows[2][1] is .None)
+    let custom_parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER ';', NULL 'NULL', HEADER true)")?
+    let custom_spec = match custom_parsed {
+        .Some(value) => value,
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N" },
+    }
+    assert(custom_spec.delimiter == 59)
+    assert(custom_spec.null_text == "NULL")
+    let custom_lines = copy_format_rows(set, custom_spec)
+    assert(custom_lines[0] == "id;label\n")
+    assert(custom_lines[1] == "1;a,b\n")
+    assert(custom_lines[4] == "4;NULL\n")
+    let custom_csv: [u8] = [105, 100, 59, 108, 97, 98, 101, 108, 10, 49, 59, 34, 97, 59, 98, 34, 10, 50, 59, 78, 85, 76, 76, 10, 51, 59, 34, 34, 10]
+    let custom_rows = copy_parse_rows(custom_csv, 2, custom_spec)?
+    assert(custom_rows.len() == 3)
+    assert(custom_rows[0][1] == .Some("a;b"))
+    assert(custom_rows[1][1] is .None)
+    assert(custom_rows[2][1] == .Some(""))
 }
