@@ -318,7 +318,7 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         return execute_truncate(mut db, tokens, xid, snapshot)?
     }
     if keyword == "alter" {
-        return execute_alter_table(mut db, tokens, params)?
+        return execute_alter_table(mut db, tokens, params, xid, snapshot)?
     }
     fail .Unsupported { feature: keyword.clone(), position: tokens[0].start }
 }
@@ -536,7 +536,7 @@ fn execute_drop_publication(mut db: Database, tokens: [Token]) -> StatementResul
     }
 }
 
-fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("table") {
         fail .Syntax { message: "expected TABLE", position: tokens[at].start }
@@ -544,7 +544,124 @@ fn execute_alter_table(mut db: Database, tokens: [Token], params: [Option<Value>
     at += 1
     let (table_name, after_table) = read_name(tokens, at)?
     at = after_table
-    if tokens[at].kind != .Ident("add") {
+    let action = match tokens[at].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "expected ALTER TABLE action", position: tokens[at].start },
+    }
+    if action == "alter" {
+        at += 1
+        if tokens[at].kind == .Ident("column") {
+            at += 1
+        }
+        let (column_name, after_column) = read_name(tokens, at)?
+        at = after_column
+        let found_table = find_table(db.tables, table_name)
+        let table_index = match found_table {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let found_column = find_column(db.tables[table_index].columns, column_name)
+        let column_index = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${column_name}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if tokens[at].kind == .Ident("set") {
+            at += 1
+            if tokens[at].kind == .Ident("default") {
+                at += 1
+                let (value, next) = eval_expression(tokens, at, params)?
+                at = next
+                let column = db.tables[table_index].columns[column_index]
+                let converted = apply_numeric_typmod(coerce_value(value, column.type_oid)?, column.typmod)?
+                db.tables[table_index].columns[column_index].default_value = .Some(converted)
+            } else if tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("null") {
+                at += 2
+                let row_count = db.tables[table_index].rows.len()
+                for row_index in 0..row_count {
+                    let row = db.tables[table_index].rows[row_index]
+                    if row_visible(db, row, snapshot, xid) && row.values[column_index] is .Null {
+                        let message = "column \"${column_name}\" of relation \"${table_name}\" contains null values"
+                        fail .Runtime { code: "23502", message }
+                    }
+                }
+                db.tables[table_index].columns[column_index].nullable = false
+            } else {
+                fail .Unsupported { feature: "ALTER COLUMN SET action", position: tokens[at].start }
+            }
+        } else if tokens[at].kind == .Ident("drop") {
+            at += 1
+            if tokens[at].kind == .Ident("default") {
+                at += 1
+                db.tables[table_index].columns[column_index].default_value = .None
+            } else if tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("null") {
+                at += 2
+                db.tables[table_index].columns[column_index].nullable = true
+            } else {
+                fail .Unsupported { feature: "ALTER COLUMN DROP action", position: tokens[at].start }
+            }
+        } else {
+            fail .Unsupported { feature: "ALTER COLUMN action", position: tokens[at].start }
+        }
+        finish_statement(tokens, at)?
+        return .Command("ALTER TABLE")
+    }
+    if action == "rename" {
+        at += 1
+        if tokens[at].kind == .Ident("column") {
+            at += 1
+        }
+        let (old_name, after_old) = read_name(tokens, at)?
+        at = after_old
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO", position: tokens[at].start }
+        }
+        at += 1
+        let (new_name, after_new) = read_name(tokens, at)?
+        finish_statement(tokens, after_new)?
+        let found_table = find_table(db.tables, table_name)
+        let table_index = match found_table {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let found_column = find_column(db.tables[table_index].columns, old_name)
+        let column_index = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${old_name}\" of relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if find_column(db.tables[table_index].columns, new_name) is .Some(_) {
+            let message = "column \"${new_name}\" of relation \"${table_name}\" already exists"
+            fail .Runtime { code: "42701", message }
+        }
+        db.tables[table_index].columns[column_index].name = new_name.clone()
+        for t in 0..db.tables.len() {
+            for c in 0..db.tables[t].columns.len() {
+                if db.tables[t].columns[c].references is .Some(reference) {
+                    if reference.table == table_name && reference.column == old_name {
+                        db.tables[t].columns[c].references = .Some(ForeignKeyRef {
+                            table: reference.table.clone()
+                            column: new_name.clone()
+                            on_delete: reference.on_delete
+                            on_update: reference.on_update
+                        })
+                    }
+                }
+            }
+        }
+        return .Command("ALTER TABLE")
+    }
+    if action != "add" {
         fail .Unsupported { feature: "ALTER TABLE action", position: tokens[at].start }
     }
     at += 1

@@ -1828,6 +1828,32 @@ test "ALTER TABLE ADD COLUMN adds columns with defaults to existing rows" {
     }
 }
 
+test "ALTER TABLE ALTER COLUMN defaults nullability and rename" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ac (id int PRIMARY KEY, v text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ac VALUES (1,'a',1)", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ac ALTER COLUMN n SET DEFAULT 9", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ac (id, v) VALUES (2, 'b')", empty_params())?
+    let with_default = require_rows(execute_statement(mut db, "SELECT * FROM ac ORDER BY id", empty_params())?)
+    assert(value_text(with_default.rows[1][2]) == .Some("9"))
+    let _ = execute_statement(mut db, "ALTER TABLE ac ALTER COLUMN v SET NOT NULL", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ac ALTER COLUMN n DROP DEFAULT", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ac (id, v) VALUES (3, 'c')", empty_params())?
+    let after_drop = require_rows(execute_statement(mut db, "SELECT * FROM ac ORDER BY id", empty_params())?)
+    assert(value_text(after_drop.rows[2][2]) is .None)
+    let _ = execute_statement(mut db, "ALTER TABLE ac ALTER COLUMN v DROP NOT NULL", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ac (id, v) VALUES (4, NULL)", empty_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ac RENAME COLUMN v TO label", empty_params())?
+    let renamed = require_rows(execute_statement(mut db, "SELECT id, label, n FROM ac ORDER BY id", empty_params())?)
+    assert(renamed.columns[1].name == "label")
+    assert(renamed.rows.len() == 4)
+    assert(value_text(renamed.rows[3][1]) is .None)
+    let null_error = try execute_statement(mut db, "ALTER TABLE ac ALTER COLUMN n SET NOT NULL", empty_params())
+    assert(null_error is .Err(.Runtime { code: "23502", .. }))
+    let duplicate = try execute_statement(mut db, "ALTER TABLE ac RENAME COLUMN label TO n", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "42701", .. }))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

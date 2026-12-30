@@ -65,9 +65,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `DO UPDATE` with `EXCLUDED` references, and `INSERT ... SELECT` (including
   column lists, defaults, filters, ordering, limits, derived tables, and set
   operations),
-  `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE ...
-  ADD COLUMN` with defaults/`IF NOT EXISTS`, `RETURNING *`/column projections
-  on INSERT/UPDATE/DELETE,
+  `CREATE TABLE AS SELECT` with optional column aliases, `ALTER TABLE`
+  `ADD COLUMN`, `ALTER COLUMN` defaults/nullability, and `RENAME COLUMN`,
+  `RETURNING *`/column projections on INSERT/UPDATE/DELETE,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
   `IS NOT NULL`, `LIKE`/`ILIKE` with `NOT` and `%`/`_`/backslash escapes,
   `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `IS [NOT] DISTINCT FROM`, bare
@@ -123,7 +123,8 @@ grouping, wider HAVING
 expressions, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `ON CONFLICT` conflict `WHERE`/
 `ON CONSTRAINT`/exclusion constraints, expression `RETURNING`,
-`CREATE TABLE AS` constraints/options, other `ALTER TABLE` actions, mixed
+`CREATE TABLE AS` constraints/options, `ALTER TABLE` drop/type/constraint
+actions, mixed
 explicit-JOIN and comma join trees, broader set-returning functions,
 remaining JSONPath methods and advanced regex features,
 additional built-in scalar/string/date functions and
