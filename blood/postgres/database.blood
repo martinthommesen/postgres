@@ -2188,6 +2188,21 @@ struct JoinSelectItem {
     pub prefix: str
     pub column_name: str
     pub label: str
+    pub subscripts: Vec<ArraySubscript>
+}
+
+fn join_project_row(combined: [Value], projection: [u64], projection_subscripts: [Vec<ArraySubscript>]) -> Vec<Value> {
+    let output = Vec.with_capacity<Value>(projection.len())
+    for item_index in 0..projection.len() {
+        let column_index = projection[item_index]
+        let subscripts = projection_subscripts[item_index]
+        if subscripts.len() > 0 {
+            output.push(array_extract_value(combined[column_index], subscripts))
+        } else {
+            output.push(clone_value(combined[column_index]))
+        }
+    }
+    output
 }
 
 struct JoinTableInfo {
@@ -2309,13 +2324,16 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         loop {
             let (prefix, column_name, after) = read_column_ref(tokens, at)?
             at = after
+            let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+            let subscripts = parsed_subscripts.0
+            at = parsed_subscripts.1
             let label = column_name.clone()
             if tokens[at].kind == .Ident("as") {
                 let (alias, after_alias) = read_name(tokens, at + 1)?
                 label = alias
                 at = after_alias
             }
-            raw_items.push(JoinSelectItem { prefix, column_name, label })
+            raw_items.push(JoinSelectItem { prefix, column_name, label, subscripts })
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -2414,11 +2432,13 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let output_columns = Vec.new<ResultColumnInfo>()
     let projection = Vec.new<u64>()
+    let projection_subscripts = Vec.new<Vec<ArraySubscript>>()
     if star {
         for i in 0..combined_columns.len() {
             let column = combined_columns[i]
             output_columns.push(ResultColumnInfo { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
             projection.push(i)
+            projection_subscripts.push(Vec.new<ArraySubscript>())
         }
     } else {
         for i in 0..raw_items.len() {
@@ -2432,8 +2452,35 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 },
             }
             let column = combined_columns[combined_index]
-            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
+            let subscripts = item.subscripts
+            let has_slice = for j in 0..subscripts.len() {
+                if subscripts[j].is_slice {
+                    break true
+                }
+            } else {
+                false
+            }
+            let out_oid = column.type_oid
+            let out_size = column.type_size
+            let out_typmod = column.typmod
+            if subscripts.len() > 0 {
+                if has_slice {
+                    out_size = -1
+                    out_typmod = -1
+                } else {
+                    match element_oid_for_array(column.type_oid) {
+                        .Some(element_oid) => {
+                            out_oid = element_oid
+                            out_size = type_size_for_oid(element_oid)
+                            out_typmod = -1
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: out_oid, type_size: out_size, type_modifier: out_typmod })
             projection.push(combined_index)
+            projection_subscripts.push(clone_subscripts(subscripts))
         }
     }
 
@@ -2589,10 +2636,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             if !keep {
                 continue
             }
-            let output = Vec.with_capacity<Value>(projection.len())
-            for column_index in projection {
-                output.push(clone_value(combined[column_index]))
-            }
+            let output = join_project_row(combined, projection, projection_subscripts)
             result_rows.push(output)
             let key = match order_source {
                 .Some(index) => clone_value(combined[index]),
@@ -2616,10 +2660,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 true
             }
             if keep {
-                let output = Vec.with_capacity<Value>(projection.len())
-                for column_index in projection {
-                    output.push(clone_value(combined[column_index]))
-                }
+                let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
                 let key = match order_source {
                     .Some(index) => clone_value(combined[index]),
@@ -2650,10 +2691,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 true
             }
             if keep {
-                let output = Vec.with_capacity<Value>(projection.len())
-                for column_index in projection {
-                    output.push(clone_value(combined[column_index]))
-                }
+                let output = join_project_row(combined, projection, projection_subscripts)
                 result_rows.push(output)
                 let key = match order_source {
                     .Some(index) => clone_value(combined[index]),

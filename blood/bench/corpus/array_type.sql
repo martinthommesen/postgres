@@ -46,3 +46,8 @@ SELECT id FROM diff_matrices WHERE m[1:2] = '{{1,2},{3,4}}'::int[] ORDER BY id;
 SELECT id FROM diff_matrices WHERE m[1:1] = '{{1,2}}'::int[] ORDER BY id;
 SELECT id, nums[1], nums[2:3], words[1] FROM diff_arrays ORDER BY id;
 SELECT id, m[1][2], m[1:1] FROM diff_matrices ORDER BY id;
+CREATE TABLE diff_join_a (id integer PRIMARY KEY, nums integer[]);
+CREATE TABLE diff_join_b (id integer PRIMARY KEY, words text[], m integer[][]);
+INSERT INTO diff_join_a VALUES (1, ARRAY[10,20,30]), (2, ARRAY[5,6]);
+INSERT INTO diff_join_b VALUES (1, ARRAY['x','y'], '{{1,2},{3,4}}'), (2, ARRAY['p','q'], '{{7,8},{9,10}}');
+SELECT diff_join_a.id, diff_join_a.nums[1] AS first, diff_join_b.words[2], diff_join_b.m[1][2], diff_join_a.nums[2:3] FROM diff_join_a JOIN diff_join_b ON diff_join_a.id = diff_join_b.id ORDER BY first DESC;
