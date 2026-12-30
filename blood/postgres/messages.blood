@@ -17,6 +17,7 @@ pub const MSG_EMPTY_QUERY_RESPONSE: u8 = 73
 pub const MSG_ERROR_RESPONSE: u8 = 69
 pub const MSG_EXECUTE: u8 = 69
 pub const MSG_FLUSH: u8 = 72
+pub const MSG_FUNCTION_CALL: u8 = 70
 pub const MSG_NO_DATA: u8 = 110
 pub const MSG_NOTICE_RESPONSE: u8 = 78
 pub const MSG_PARAMETER_DESCRIPTION: u8 = 116
