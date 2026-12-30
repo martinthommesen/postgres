@@ -209,6 +209,13 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
                 session = DbSession.new()
                 fail .Runtime { code: "25000", message: "transaction is not active" }
             }
+            validate_catalog_commit(db.db, tx.xid) catch {
+                error => {
+                    abort_xid(mut db.db, tx.xid)
+                    session = DbSession.new()
+                    fail error
+                },
+            }
             if session.pending.len() > 0 {
                 db.wal.append_transaction(session.pending) catch {
                     std.sys.IoError { .. } => {

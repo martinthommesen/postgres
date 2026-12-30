@@ -1,0 +1,95 @@
+namespace postgres.sql
+
+pub struct CatalogSnapshot {
+    pub xid: u64
+    pub stale: bool
+    pub tables: Vec<Table>
+    pub views: Vec<ViewDef>
+    pub publications: Vec<Publication>
+}
+
+pub fn snapshot_catalog(db: view Database, xid: u64) -> CatalogSnapshot {
+    CatalogSnapshot {
+        xid
+        stale: false
+        tables: db.tables.clone()
+        views: db.views.clone()
+        publications: db.publications.clone()
+    }
+}
+
+pub fn swap_catalog(mut db: Database, mut catalog: CatalogSnapshot) -> () {
+    let old_tables = std.mem.replace(mut db.tables, move catalog.tables)
+    catalog.tables = old_tables
+    let old_views = std.mem.replace(mut db.views, move catalog.views)
+    catalog.views = old_views
+    let old_publications = std.mem.replace(mut db.publications, move catalog.publications)
+    catalog.publications = old_publications
+}
+
+fn catalog_position(db: view Database, xid: u64) -> Option<u64> {
+    for i in 0..db.pending_catalogs.len() {
+        if db.pending_catalogs[i].xid == xid { return .Some(i) }
+    }
+    .None
+}
+
+// Snapshots include row versions as well as schema. Until there is per-relation
+// locking, a concurrent write forces the schema owner to retry at commit.
+fn invalidate_catalogs(mut db: Database) {
+    for i in 0..db.pending_catalogs.len() {
+        db.pending_catalogs[i].stale = true
+    }
+}
+
+fn validate_catalog_commit(db: view Database, xid: u64) -> () fails { SqlError } {
+    if catalog_position(db, xid) is .Some(index) && db.pending_catalogs[index].stale {
+        fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent write" }
+    }
+}
+
+// Swap only the three catalog vectors. The transaction status array and xid
+// allocator remain shared between sessions.
+fn execute_catalog_query(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let keyword = match tokens[0].kind {
+        .Ident("with") => keyword_from_sql(sql)?,
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
+    let position = catalog_position(db, xid)
+    if position is .None && (keyword == "create" || keyword == "alter" || keyword == "drop") {
+        for other in snapshot.active {
+            if catalog_position(db, other) is .None {
+                fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent transaction" }
+            }
+        }
+        position = .Some(db.pending_catalogs.len())
+        let staged = snapshot_catalog(db, xid)
+        db.pending_catalogs.push(staged)
+    }
+    if position is .Some(index) {
+        let pending = std.Vec.try_remove(mut db.pending_catalogs, index)
+        match move pending {
+            .Some(catalog) => {
+                swap_catalog(mut db, mut catalog)
+                let result = try execute_catalog_body(mut db, tokens, sql, params, xid, snapshot)
+                swap_catalog(mut db, mut catalog)
+                db.pending_catalogs.push(catalog)
+                return match move result {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+            },
+            .None => fail .Runtime { code: "XX000", message: "missing staged catalog" },
+        }
+    }
+    if writes_database(keyword) { invalidate_catalogs(mut db) }
+    execute_catalog_body(mut db, tokens, sql, params, xid, snapshot)?
+}
+
+fn execute_catalog_body(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if tokens[0].kind == .Ident("with") {
+        return execute_recursive_cte(mut db, tokens, sql, params, xid, snapshot)?
+    }
+    execute_with_xid(mut db, tokens, sql, params, xid, snapshot)?
+}

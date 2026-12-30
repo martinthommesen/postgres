@@ -1,0 +1,121 @@
+namespace postgres.sql
+
+fn snapshot_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn seeded_catalog_db() -> Database fails { SqlError } {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE parent (id int PRIMARY KEY, code text UNIQUE)", snapshot_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE child (id int PRIMARY KEY, parent_id int REFERENCES parent(id), note text DEFAULT 'x', UNIQUE (note), FOREIGN KEY (parent_id) REFERENCES parent (id))", snapshot_params())?
+    let _ = execute_statement(mut db, "INSERT INTO parent VALUES (1, 'one')", snapshot_params())?
+    let _ = execute_statement(mut db, "INSERT INTO child VALUES (10, 1, 'first')", snapshot_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX child_note_idx ON child (note)", snapshot_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW parent_view AS SELECT id, code FROM parent", snapshot_params())?
+    let _ = execute_statement(mut db, "CREATE PUBLICATION parent_pub FOR TABLE parent (id) WHERE (id > 0)", snapshot_params())?
+    db
+}
+
+test "catalog snapshot deep clones tables views and publications" {
+    let db = seeded_catalog_db()?
+    let snapshot = snapshot_catalog(db, 42)
+    assert(snapshot.xid == 42)
+    assert(snapshot.tables.len() == db.tables.len())
+    assert(snapshot.views.len() == db.views.len())
+    assert(snapshot.publications.len() == db.publications.len())
+    assert(snapshot.tables[0].name == "parent")
+    assert(snapshot.tables[1].rows.len() == 1)
+    assert(snapshot.tables[1].columns.len() == 3)
+    assert(snapshot.tables[1].columns[1].references is .Some(_))
+    assert(snapshot.tables[1].columns[2].default_value is .Some(.Text("x")))
+    assert(snapshot.tables[1].indexes.len() > 0)
+    assert(snapshot.tables[1].composite_uniques.len() > 0)
+    assert(snapshot.tables[1].foreign_keys.len() == 1)
+    assert(snapshot.views[0].name == "parent_view")
+    assert(snapshot.views[0].tokens.len() > 0)
+    assert(snapshot.publications[0].name == "parent_pub")
+    assert(snapshot.publications[0].tables[0].name == "parent")
+
+    let _ = execute_statement(mut db, "INSERT INTO parent VALUES (2, 'two')", snapshot_params())?
+    let _ = execute_statement(mut db, "DROP VIEW parent_view", snapshot_params())?
+    let _ = execute_statement(mut db, "DROP PUBLICATION parent_pub", snapshot_params())?
+    assert(db.tables[0].rows.len() == 2)
+    assert(snapshot.tables[0].rows.len() == 1)
+    assert(snapshot.tables[0].rows[0].values[1] is .Text("one"))
+    assert(snapshot.views.len() == 1)
+    assert(snapshot.publications.len() == 1)
+}
+
+test "catalog snapshot is independent from later database and snapshot mutations" {
+    let db = seeded_catalog_db()?
+    let snapshot = snapshot_catalog(db, 7)
+    let _ = execute_statement(mut db, "UPDATE parent SET code = 'changed' WHERE id = 1", snapshot_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE child ADD COLUMN extra int", snapshot_params())?
+    assert(snapshot.tables[0].rows[0].values[1] is .Text("one"))
+    assert(snapshot.tables[1].columns.len() == 3)
+    assert(snapshot.tables[1].rows[0].values[2] is .Text("first"))
+    assert(snapshot.tables[0].rows.len() == 1)
+    assert(db.tables[0].rows.len() == 2)
+    assert(db.tables[0].rows[1].values[1] is .Text("changed"))
+    assert(db.tables[1].columns.len() == 4)
+
+    snapshot.tables[0].rows[0].values[1] = .Text("mutated")
+    snapshot.tables[1].indexes[0].name = "renamed_idx"
+    snapshot.tables[1].columns[0].name = "renamed_col"
+    snapshot.views[0].name = "renamed_view"
+    snapshot.publications[0].tables[0].name = "renamed_pub_table"
+    assert(db.tables[0].rows[0].values[1] is .Text("one"))
+    assert(db.tables[0].rows[1].values[1] is .Text("changed"))
+    assert(db.tables[1].indexes[0].name != "renamed_idx")
+    assert(db.tables[1].columns[0].name != "renamed_col")
+    assert(db.views[0].name == "parent_view")
+    assert(db.publications[0].tables[0].name == "parent")
+}
+
+test "swap catalog exchanges all three vectors without changing xid" {
+    let db = seeded_catalog_db()?
+    let original_tables = db.tables.len()
+    let original_views = db.views.len()
+    let original_publications = db.publications.len()
+    let catalog = CatalogSnapshot {
+        xid: 99
+        stale: false
+        tables: Vec.new<Table>()
+        views: Vec.new<ViewDef>()
+        publications: Vec.new<Publication>()
+    }
+    swap_catalog(mut db, mut catalog)
+    assert(db.tables.len() == 0)
+    assert(db.views.len() == 0)
+    assert(db.publications.len() == 0)
+    assert(catalog.xid == 99)
+    assert(catalog.tables.len() == original_tables)
+    assert(catalog.views.len() == original_views)
+    assert(catalog.publications.len() == original_publications)
+    assert(catalog.tables[0].name == "parent")
+    assert(catalog.views[0].name == "parent_view")
+    assert(catalog.publications[0].name == "parent_pub")
+
+    let restored = CatalogSnapshot {
+        xid: 100
+        stale: false
+        tables: catalog.tables.clone()
+        views: catalog.views.clone()
+        publications: catalog.publications.clone()
+    }
+    swap_catalog(mut db, mut restored)
+    assert(db.tables.len() == original_tables)
+    assert(db.views.len() == original_views)
+    assert(db.publications.len() == original_publications)
+    assert(db.tables[0].name == "parent")
+    assert(db.views[0].name == "parent_view")
+    assert(db.publications[0].name == "parent_pub")
+    assert(restored.tables.len() == 0)
+    assert(restored.views.len() == 0)
+    assert(restored.publications.len() == 0)
+
+    swap_catalog(mut db, mut restored)
+    assert(db.tables.len() == 0)
+    assert(restored.tables.len() == original_tables)
+    assert(restored.tables[0].name == "parent")
+}

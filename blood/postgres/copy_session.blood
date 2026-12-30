@@ -1,7 +1,7 @@
 namespace postgres.protocol
 
 pub fn copy_in_start_frames(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
-    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
+    let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
         error => return (false, copy_failure(mut pdb, mut dbs, error)?),
     }
     let formats = Vec.filled<u16>(resolved.len(), 0)
@@ -35,7 +35,7 @@ pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.
 }
 
 pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
-    let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
+    let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
         error => return copy_failure(mut pdb, mut dbs, error)?,
     }
     let rows = postgres.sql.copy_parse_rows(data, resolved.len(), spec) catch {

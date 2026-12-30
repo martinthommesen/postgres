@@ -1,0 +1,624 @@
+namespace postgres.sql
+
+fn ct_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn ct_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn ct_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn ct_status(dbs: view DbSession) -> u8 {
+    postgres.protocol.session_tx_status(dbs)
+}
+
+test "embedded execute_statement rolls back CREATE TABLE and INSERT" {
+    let db = Database.new()
+    let begun = execute_statement(mut db, "BEGIN", ct_params())?
+    assert(ct_command(move begun) == "BEGIN")
+    let created = execute_statement(mut db, "CREATE TABLE embedded_tx (id int PRIMARY KEY, label text)", ct_params())?
+    assert(ct_command(move created) == "CREATE TABLE")
+    let inserted = execute_statement(mut db, "INSERT INTO embedded_tx VALUES (1, 'draft')", ct_params())?
+    assert(ct_command(move inserted) == "INSERT 0 1")
+    let own = ct_rows(execute_statement(mut db, "SELECT id, label FROM embedded_tx", ct_params())?)
+    assert(own.rows.len() == 1)
+    assert(value_text(own.rows[0][1]) == .Some("draft"))
+
+    let rolled = execute_statement(mut db, "ROLLBACK", ct_params())?
+    assert(ct_command(move rolled) == "ROLLBACK")
+    let missing = try execute_statement(mut db, "SELECT * FROM embedded_tx", ct_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+
+    let recreated = execute_statement(mut db, "CREATE TABLE embedded_tx (id int PRIMARY KEY)", ct_params())?
+    assert(ct_command(move recreated) == "CREATE TABLE")
+    let empty = ct_rows(execute_statement(mut db, "SELECT id FROM embedded_tx", ct_params())?)
+    assert(empty.rows.len() == 0)
+}
+
+test "execute_session rolls back CREATE TABLE and INSERT across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let dbs = DbSession.new()
+        let begun = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        assert(ct_command(move begun) == "BEGIN")
+        let created = pdb.execute_session(mut dbs, "CREATE TABLE session_tx (id int PRIMARY KEY, label text)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let inserted = pdb.execute_session(mut dbs, "INSERT INTO session_tx VALUES (1, 'draft')", ct_params())?
+        assert(ct_command(move inserted) == "INSERT 0 1")
+        assert(ct_status(dbs) == postgres.protocol.TX_IN_TRANSACTION)
+        let own = ct_rows(pdb.execute_session(mut dbs, "SELECT id, label FROM session_tx", ct_params())?)
+        assert(own.rows.len() == 1)
+
+        let rolled = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        assert(ct_command(move rolled) == "ROLLBACK")
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ct_status(dbs) == postgres.protocol.TX_IDLE)
+        let missing = try pdb.execute_session(mut dbs, "SELECT * FROM session_tx", ct_params())
+        assert(missing is .Err(.Runtime { code: "42P01", .. }))
+
+        let reopened = PersistentDb.open(dir)?
+        let missing_after_reopen = try reopened.execute("SELECT * FROM session_tx", ct_params())
+        assert(missing_after_reopen is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "explicit rollback restores DROP TABLE and rows across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE dropped_tx (id int PRIMARY KEY, label text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO dropped_tx VALUES (1, 'one'), (2, 'two')", ct_params())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let dropped = pdb.execute_session(mut dbs, "DROP TABLE dropped_tx", ct_params())?
+        assert(ct_command(move dropped) == "DROP TABLE")
+        let rolled = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        assert(ct_command(move rolled) == "ROLLBACK")
+        assert(!dbs.failed)
+        assert(ct_status(dbs) == postgres.protocol.TX_IDLE)
+
+        let rows = ct_rows(pdb.execute_session(mut dbs, "SELECT id, label FROM dropped_tx ORDER BY id", ct_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("one"))
+        assert(value_text(rows.rows[1][1]) == .Some("two"))
+
+        let reopened = PersistentDb.open(dir)?
+        let after = ct_rows(reopened.execute("SELECT id, label FROM dropped_tx ORDER BY id", ct_params())?)
+        assert(after.rows.len() == 2)
+        assert(value_text(after.rows[0][0]) == .Some("1"))
+        assert(value_text(after.rows[1][1]) == .Some("two"))
+    }
+}
+
+test "explicit rollback restores ALTER TABLE schema changes across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE altered_tx (id int PRIMARY KEY, amount int)", ct_params())?
+        let _ = pdb.execute("INSERT INTO altered_tx VALUES (1, 10), (2, 20)", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let added = pdb.execute_session(mut dbs, "ALTER TABLE altered_tx ADD COLUMN note text DEFAULT 'pending'", ct_params())?
+        assert(ct_command(move added) == "ALTER TABLE")
+        let own_added = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount, note FROM altered_tx ORDER BY id", ct_params())?)
+        assert(own_added.rows.len() == 2)
+        assert(value_text(own_added.rows[0][2]) == .Some("pending"))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let no_note = try pdb.execute_session(mut dbs, "SELECT note FROM altered_tx", ct_params())
+        assert(no_note is .Err(.Runtime { code: "42703", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let dropped_column = pdb.execute_session(mut dbs, "ALTER TABLE altered_tx DROP COLUMN amount", ct_params())?
+        assert(ct_command(move dropped_column) == "ALTER TABLE")
+        let own_dropped = ct_rows(pdb.execute_session(mut dbs, "SELECT id FROM altered_tx ORDER BY id", ct_params())?)
+        assert(own_dropped.rows.len() == 2)
+        assert(own_dropped.columns.len() == 1)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let restored_column = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount FROM altered_tx ORDER BY id", ct_params())?)
+        assert(restored_column.rows.len() == 2)
+        assert(value_text(restored_column.rows[0][1]) == .Some("10"))
+        assert(value_text(restored_column.rows[1][1]) == .Some("20"))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let renamed = pdb.execute_session(mut dbs, "ALTER TABLE altered_tx RENAME TO altered_tx_new", ct_params())?
+        assert(ct_command(move renamed) == "ALTER TABLE")
+        let own_renamed = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount FROM altered_tx_new ORDER BY id", ct_params())?)
+        assert(own_renamed.rows.len() == 2)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let new_missing = try pdb.execute_session(mut dbs, "SELECT * FROM altered_tx_new", ct_params())
+        assert(new_missing is .Err(.Runtime { code: "42P01", .. }))
+        let old_present = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount FROM altered_tx ORDER BY id", ct_params())?)
+        assert(old_present.rows.len() == 2)
+
+        let reopened = PersistentDb.open(dir)?
+        let after = ct_rows(reopened.execute("SELECT id, amount FROM altered_tx ORDER BY id", ct_params())?)
+        assert(after.rows.len() == 2)
+        assert(value_text(after.rows[0][1]) == .Some("10"))
+        let after_note = try reopened.execute("SELECT note FROM altered_tx", ct_params())
+        assert(after_note is .Err(.Runtime { code: "42703", .. }))
+        let after_rename = try reopened.execute("SELECT * FROM altered_tx_new", ct_params())
+        assert(after_rename is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "explicit rollback reverts CREATE and DROP INDEX" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE indexed_tx (id int PRIMARY KEY, amount int)", ct_params())?
+        let _ = pdb.execute("INSERT INTO indexed_tx VALUES (1, 10), (2, 20)", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut dbs, "CREATE INDEX indexed_tx_amount_idx ON indexed_tx (amount)", ct_params())?
+        assert(ct_command(move created) == "CREATE INDEX")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let missing = try pdb.execute_session(mut dbs, "DROP INDEX indexed_tx_amount_idx", ct_params())
+        assert(missing is .Err(.Runtime { code: "42704", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "CREATE INDEX indexed_tx_amount_idx ON indexed_tx (amount)", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let dropped = pdb.execute_session(mut dbs, "DROP INDEX indexed_tx_amount_idx", ct_params())?
+        assert(ct_command(move dropped) == "DROP INDEX")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let duplicate = try pdb.execute_session(mut dbs, "CREATE INDEX indexed_tx_amount_idx ON indexed_tx (amount)", ct_params())
+        assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
+
+        let reopened = PersistentDb.open(dir)?
+        let duplicate_after_reopen = try reopened.execute("CREATE INDEX indexed_tx_amount_idx ON indexed_tx (amount)", ct_params())
+        assert(duplicate_after_reopen is .Err(.Runtime { code: "42P07", .. }))
+        let rows = ct_rows(reopened.execute("SELECT id FROM indexed_tx ORDER BY id", ct_params())?)
+        assert(rows.rows.len() == 2)
+    }
+}
+
+test "explicit rollback reverts CREATE, replace, and DROP VIEW" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE viewed_tx (id int PRIMARY KEY, amount int)", ct_params())?
+        let _ = pdb.execute("INSERT INTO viewed_tx VALUES (1, 5), (2, 20), (3, 30)", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut dbs, "CREATE VIEW high_tx AS SELECT id, amount FROM viewed_tx WHERE amount > 10", ct_params())?
+        assert(ct_command(move created) == "CREATE VIEW")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let missing = try pdb.execute_session(mut dbs, "SELECT * FROM high_tx", ct_params())
+        assert(missing is .Err(.Runtime { code: "42P01", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "CREATE VIEW high_tx AS SELECT id, amount FROM viewed_tx WHERE amount > 10", ct_params())?
+        let visible = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount FROM high_tx ORDER BY id", ct_params())?)
+        assert(visible.rows.len() == 2)
+        assert(value_text(visible.rows[0][0]) == .Some("2"))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let replaced = pdb.execute_session(mut dbs, "CREATE OR REPLACE VIEW high_tx AS SELECT id, amount FROM viewed_tx WHERE amount > 100", ct_params())?
+        assert(ct_command(move replaced) == "CREATE VIEW")
+        let own_replaced = ct_rows(pdb.execute_session(mut dbs, "SELECT id FROM high_tx ORDER BY id", ct_params())?)
+        assert(own_replaced.rows.len() == 0)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let restored_view = ct_rows(pdb.execute_session(mut dbs, "SELECT id, amount FROM high_tx ORDER BY id", ct_params())?)
+        assert(restored_view.rows.len() == 2)
+        assert(value_text(restored_view.rows[1][0]) == .Some("3"))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let dropped = pdb.execute_session(mut dbs, "DROP VIEW high_tx", ct_params())?
+        assert(ct_command(move dropped) == "DROP VIEW")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let after_drop_rollback = ct_rows(pdb.execute_session(mut dbs, "SELECT id FROM high_tx ORDER BY id", ct_params())?)
+        assert(after_drop_rollback.rows.len() == 2)
+
+        let reopened = PersistentDb.open(dir)?
+        let after = ct_rows(reopened.execute("SELECT id, amount FROM high_tx ORDER BY id", ct_params())?)
+        assert(after.rows.len() == 2)
+        assert(value_text(after.rows[0][1]) == .Some("20"))
+    }
+}
+
+test "explicit rollback reverts CREATE and DROP PUBLICATION" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE published_tx (id int PRIMARY KEY, note text)", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut dbs, "CREATE PUBLICATION tx_pub FOR TABLE published_tx", ct_params())?
+        assert(ct_command(move created) == "CREATE PUBLICATION")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let missing = try pdb.execute_session(mut dbs, "DROP PUBLICATION tx_pub", ct_params())
+        assert(missing is .Err(.Runtime { code: "42704", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "CREATE PUBLICATION tx_pub FOR TABLE published_tx", ct_params())?
+        let duplicate = try pdb.execute_session(mut dbs, "CREATE PUBLICATION tx_pub FOR TABLE published_tx", ct_params())
+        assert(duplicate is .Err(.Runtime { code: "42710", .. }))
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let dropped = pdb.execute_session(mut dbs, "DROP PUBLICATION tx_pub", ct_params())?
+        assert(ct_command(move dropped) == "DROP PUBLICATION")
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ct_params())?
+        let still_exists = try pdb.execute_session(mut dbs, "CREATE PUBLICATION tx_pub FOR TABLE published_tx", ct_params())
+        assert(still_exists is .Err(.Runtime { code: "42710", .. }))
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.db.publications.len() == 1)
+        assert(reopened.db.publications[0].name == "tx_pub")
+        assert(reopened.db.publications[0].tables.len() == 1)
+        assert(reopened.db.publications[0].tables[0].name == "published_tx")
+    }
+}
+
+test "failed DDL aborts transaction and COMMIT returns ROLLBACK" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE existing_tx (id int PRIMARY KEY, label text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO existing_tx VALUES (1, 'kept')", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut dbs, "CREATE TABLE failed_tx (id int PRIMARY KEY, amount int)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let inserted = pdb.execute_session(mut dbs, "INSERT INTO failed_tx VALUES (1, 10)", ct_params())?
+        assert(ct_command(move inserted) == "INSERT 0 1")
+        let failed = try pdb.execute_session(mut dbs, "CREATE TABLE failed_tx (id int PRIMARY KEY)", ct_params())
+        assert(failed is .Err(.Runtime { code: "42P07", .. }))
+        assert(dbs.failed)
+        assert(ct_status(dbs) == postgres.protocol.TX_FAILED)
+        let rejected = try pdb.execute_session(mut dbs, "INSERT INTO failed_tx VALUES (2, 20)", ct_params())
+        assert(rejected is .Err(.Runtime { code: "25P02", .. }))
+        let commit = pdb.execute_session(mut dbs, "COMMIT", ct_params())?
+        assert(ct_command(move commit) == "ROLLBACK")
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ct_status(dbs) == postgres.protocol.TX_IDLE)
+        let missing = try pdb.execute_session(mut dbs, "SELECT * FROM failed_tx", ct_params())
+        assert(missing is .Err(.Runtime { code: "42P01", .. }))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let bad_alter = try pdb.execute_session(mut dbs, "ALTER TABLE missing_tx ADD COLUMN note text", ct_params())
+        assert(bad_alter is .Err(.Runtime { code: "42P01", .. }))
+        assert(dbs.failed)
+        let failed_commit = pdb.execute_session(mut dbs, "COMMIT", ct_params())?
+        assert(ct_command(move failed_commit) == "ROLLBACK")
+        assert(ct_status(dbs) == postgres.protocol.TX_IDLE)
+
+        let reopened = PersistentDb.open(dir)?
+        let missing_after_reopen = try reopened.execute("SELECT * FROM failed_tx", ct_params())
+        assert(missing_after_reopen is .Err(.Runtime { code: "42P01", .. }))
+        let kept = ct_rows(reopened.execute("SELECT id, label FROM existing_tx ORDER BY id", ct_params())?)
+        assert(kept.rows.len() == 1)
+        assert(value_text(kept.rows[0][1]) == .Some("kept"))
+    }
+}
+
+test "DML before and after DDL commits together and survives reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE orders_tx (id int PRIMARY KEY, status text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO orders_tx VALUES (1, 'new')", ct_params())?
+        let dbs = DbSession.new()
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let first_insert = pdb.execute_session(mut dbs, "INSERT INTO orders_tx VALUES (2, 'new')", ct_params())?
+        assert(ct_command(move first_insert) == "INSERT 0 1")
+        let created = pdb.execute_session(mut dbs, "CREATE TABLE audit_tx (id int PRIMARY KEY, order_id int, note text)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let audit_insert = pdb.execute_session(mut dbs, "INSERT INTO audit_tx VALUES (10, 2, 'created')", ct_params())?
+        assert(ct_command(move audit_insert) == "INSERT 0 1")
+        let updated = pdb.execute_session(mut dbs, "UPDATE orders_tx SET status = 'processed' WHERE id = 2", ct_params())?
+        assert(ct_command(move updated) == "UPDATE 1")
+        let indexed = pdb.execute_session(mut dbs, "CREATE INDEX orders_tx_status_idx ON orders_tx (status)", ct_params())?
+        assert(ct_command(move indexed) == "CREATE INDEX")
+        let later_insert = pdb.execute_session(mut dbs, "INSERT INTO audit_tx VALUES (11, 1, 'backfill')", ct_params())?
+        assert(ct_command(move later_insert) == "INSERT 0 1")
+        let commit = pdb.execute_session(mut dbs, "COMMIT", ct_params())?
+        assert(ct_command(move commit) == "COMMIT")
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        assert(ct_status(dbs) == postgres.protocol.TX_IDLE)
+
+        let reopened = PersistentDb.open(dir)?
+        let orders = ct_rows(reopened.execute("SELECT id, status FROM orders_tx ORDER BY id", ct_params())?)
+        assert(orders.rows.len() == 2)
+        assert(value_text(orders.rows[0][1]) == .Some("new"))
+        assert(value_text(orders.rows[1][1]) == .Some("processed"))
+        let audit = ct_rows(reopened.execute("SELECT id, order_id, note FROM audit_tx ORDER BY id", ct_params())?)
+        assert(audit.rows.len() == 2)
+        assert(value_text(audit.rows[0][2]) == .Some("created"))
+        assert(value_text(audit.rows[1][2]) == .Some("backfill"))
+        let duplicate_index = try reopened.execute("CREATE INDEX orders_tx_status_idx ON orders_tx (status)", ct_params())
+        assert(duplicate_index is .Err(.Runtime { code: "42P07", .. }))
+    }
+}
+
+test "observer does not see uncommitted catalog objects until commit" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE observer_base (id int PRIMARY KEY, note text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO observer_base VALUES (1, 'base')", ct_params())?
+        let writer = DbSession.new()
+        let observer = DbSession.new()
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut writer, "CREATE TABLE hidden_tx (id int PRIMARY KEY, label text)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let inserted = pdb.execute_session(mut writer, "INSERT INTO hidden_tx VALUES (1, 'secret')", ct_params())?
+        assert(ct_command(move inserted) == "INSERT 0 1")
+        let view = pdb.execute_session(mut writer, "CREATE VIEW hidden_tx_view AS SELECT id, label FROM hidden_tx", ct_params())?
+        assert(ct_command(move view) == "CREATE VIEW")
+        let own = ct_rows(pdb.execute_session(mut writer, "SELECT id, label FROM hidden_tx", ct_params())?)
+        assert(own.rows.len() == 1)
+        let own_view = ct_rows(pdb.execute_session(mut writer, "SELECT id FROM hidden_tx_view", ct_params())?)
+        assert(own_view.rows.len() == 1)
+
+        let hidden_table = try pdb.execute_session(mut observer, "SELECT * FROM hidden_tx", ct_params())
+        assert(hidden_table is .Err(.Runtime { code: "42P01", .. }))
+        let hidden_view = try pdb.execute_session(mut observer, "SELECT * FROM hidden_tx_view", ct_params())
+        assert(hidden_view is .Err(.Runtime { code: "42P01", .. }))
+        let base = ct_rows(pdb.execute_session(mut observer, "SELECT id, note FROM observer_base ORDER BY id", ct_params())?)
+        assert(base.rows.len() == 1)
+
+        let commit = pdb.execute_session(mut writer, "COMMIT", ct_params())?
+        assert(ct_command(move commit) == "COMMIT")
+        let visible = ct_rows(pdb.execute_session(mut observer, "SELECT id, label FROM hidden_tx ORDER BY id", ct_params())?)
+        assert(visible.rows.len() == 1)
+        assert(value_text(visible.rows[0][1]) == .Some("secret"))
+        let visible_view = ct_rows(pdb.execute_session(mut observer, "SELECT id, label FROM hidden_tx_view ORDER BY id", ct_params())?)
+        assert(visible_view.rows.len() == 1)
+    }
+}
+
+test "aborted DDL releases the staged catalog for other sessions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE lock_base (id int PRIMARY KEY, note text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO lock_base VALUES (1, 'base')", ct_params())?
+        let writer = DbSession.new()
+        let observer = DbSession.new()
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut writer, "CREATE TABLE lock_created (id int PRIMARY KEY, note text)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let rolled = pdb.execute_session(mut writer, "ROLLBACK", ct_params())?
+        assert(ct_command(move rolled) == "ROLLBACK")
+        let observer_create = pdb.execute_session(mut observer, "CREATE TABLE lock_created (id int PRIMARY KEY, note text)", ct_params())?
+        assert(ct_command(move observer_create) == "CREATE TABLE")
+        let observer_insert = pdb.execute_session(mut observer, "INSERT INTO lock_created VALUES (1, 'observer')", ct_params())?
+        assert(ct_command(move observer_insert) == "INSERT 0 1")
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let altered = pdb.execute_session(mut writer, "ALTER TABLE lock_base ADD COLUMN pending text DEFAULT 'x'", ct_params())?
+        assert(ct_command(move altered) == "ALTER TABLE")
+        let _ = pdb.execute_session(mut writer, "ROLLBACK", ct_params())?
+        let base_insert = pdb.execute_session(mut observer, "INSERT INTO lock_base VALUES (2, 'second')", ct_params())?
+        assert(ct_command(move base_insert) == "INSERT 0 1")
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let pending_drop = pdb.execute_session(mut writer, "DROP TABLE lock_created", ct_params())?
+        assert(ct_command(move pending_drop) == "DROP TABLE")
+        let failed = try pdb.execute_session(mut writer, "ALTER TABLE missing_lock_table ADD COLUMN x int", ct_params())
+        assert(failed is .Err(.Runtime { code: "42P01", .. }))
+        assert(writer.failed)
+        let failed_commit = pdb.execute_session(mut writer, "COMMIT", ct_params())?
+        assert(ct_command(move failed_commit) == "ROLLBACK")
+        assert(ct_status(writer) == postgres.protocol.TX_IDLE)
+        let observer_after_abort = pdb.execute_session(mut observer, "INSERT INTO lock_created VALUES (2, 'after abort')", ct_params())?
+        assert(ct_command(move observer_after_abort) == "INSERT 0 1")
+        let created_rows = ct_rows(pdb.execute_session(mut observer, "SELECT id, note FROM lock_created ORDER BY id", ct_params())?)
+        assert(created_rows.rows.len() == 2)
+
+        let reopened = PersistentDb.open(dir)?
+        let base_rows = ct_rows(reopened.execute("SELECT id, note FROM lock_base ORDER BY id", ct_params())?)
+        assert(base_rows.rows.len() == 2)
+        assert(value_text(base_rows.rows[1][1]) == .Some("second"))
+        let pending_missing = try reopened.execute("SELECT pending FROM lock_base", ct_params())
+        assert(pending_missing is .Err(.Runtime { code: "42703", .. }))
+        let created_after = ct_rows(reopened.execute("SELECT id, note FROM lock_created ORDER BY id", ct_params())?)
+        assert(created_after.rows.len() == 2)
+        assert(value_text(created_after.rows[1][1]) == .Some("after abort"))
+    }
+}
+
+test "a stale schema commit cannot erase a concurrent committed write" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE safe (n int)", ct_params())?
+        let writer = DbSession.new()
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let _ = pdb.execute_session(mut writer, "ALTER TABLE safe ADD COLUMN more text", ct_params())?
+        let _ = pdb.execute("INSERT INTO safe VALUES (1)", ct_params())?
+        let lsn = pdb.wal.next_lsn
+        let committed = try pdb.execute_session(mut writer, "COMMIT", ct_params())
+        assert(committed is .Err(.Runtime { code: "40001", .. }))
+        assert(writer.tx is .None && pdb.wal.next_lsn == lsn)
+        let current = ct_rows(pdb.execute("SELECT * FROM safe", ct_params())?)
+        assert(current.columns.len() == 1 && current.rows[0][0] is .Int(1))
+        let reopened = PersistentDb.open(temp.path())?
+        let saved = ct_rows(reopened.execute("SELECT * FROM safe", ct_params())?)
+        assert(saved.columns.len() == 1 && saved.rows[0][0] is .Int(1))
+    }
+}
+
+test "WAL failure discards pending schema changes before publication" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE current_table (n int)", ct_params())?
+        let _ = pdb.execute("BEGIN", ct_params())?
+        let _ = pdb.execute("DROP TABLE current_table", ct_params())?
+        pdb.wal.path = temp.path().clone()
+        assert((try pdb.execute("COMMIT", ct_params())) is .Err(.Runtime { code: "58030", .. }))
+        assert((try pdb.execute("ALTER TABLE current_table ADD COLUMN ghost int", ct_params())) is .Err(.Runtime { code: "58030", .. }))
+        let rows = ct_rows(pdb.execute("SELECT * FROM current_table", ct_params())?)
+        assert(rows.columns.len() == 1 && rows.columns[0].name == "n")
+    }
+}
+
+test "observer accesses unrelated rows while DDL is pending" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE locked_target (id int PRIMARY KEY, value int)", ct_params())?
+        let _ = pdb.execute("INSERT INTO locked_target VALUES (1, 10)", ct_params())?
+        let _ = pdb.execute("CREATE TABLE unrelated_tx (id int PRIMARY KEY, note text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO unrelated_tx VALUES (1, 'before')", ct_params())?
+        let writer = DbSession.new()
+        let observer = DbSession.new()
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let altered = pdb.execute_session(mut writer, "ALTER TABLE locked_target ADD COLUMN pending text DEFAULT 'pending'", ct_params())?
+        assert(ct_command(move altered) == "ALTER TABLE")
+
+        let before = ct_rows(pdb.execute_session(mut observer, "SELECT id, note FROM unrelated_tx ORDER BY id", ct_params())?)
+        assert(before.rows.len() == 1)
+        assert(value_text(before.rows[0][1]) == .Some("before"))
+        let inserted = pdb.execute_session(mut observer, "INSERT INTO unrelated_tx VALUES (2, 'during')", ct_params())?
+        assert(ct_command(move inserted) == "INSERT 0 1")
+        let updated = pdb.execute_session(mut observer, "UPDATE unrelated_tx SET note = 'updated' WHERE id = 1", ct_params())?
+        assert(ct_command(move updated) == "UPDATE 1")
+        let created = pdb.execute_session(mut observer, "CREATE TABLE unrelated_new (id int PRIMARY KEY)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let new_insert = pdb.execute_session(mut observer, "INSERT INTO unrelated_new VALUES (1)", ct_params())?
+        assert(ct_command(move new_insert) == "INSERT 0 1")
+        let during = ct_rows(pdb.execute_session(mut observer, "SELECT id, note FROM unrelated_tx ORDER BY id", ct_params())?)
+        assert(during.rows.len() == 2)
+        assert(value_text(during.rows[0][1]) == .Some("updated"))
+        assert(value_text(during.rows[1][1]) == .Some("during"))
+
+        let own = ct_rows(pdb.execute_session(mut writer, "SELECT id, value, pending FROM locked_target ORDER BY id", ct_params())?)
+        assert(own.rows.len() == 1)
+        assert(value_text(own.rows[0][2]) == .Some("pending"))
+        let rolled = pdb.execute_session(mut writer, "ROLLBACK", ct_params())?
+        assert(ct_command(move rolled) == "ROLLBACK")
+
+        let pending_missing = try pdb.execute_session(mut observer, "SELECT pending FROM locked_target", ct_params())
+        assert(pending_missing is .Err(.Runtime { code: "42703", .. }))
+        let target_rows = ct_rows(pdb.execute_session(mut observer, "SELECT id, value FROM locked_target ORDER BY id", ct_params())?)
+        assert(target_rows.rows.len() == 1)
+        assert(value_text(target_rows.rows[0][1]) == .Some("10"))
+
+        let reopened = PersistentDb.open(dir)?
+        let unrelated = ct_rows(reopened.execute("SELECT id, note FROM unrelated_tx ORDER BY id", ct_params())?)
+        assert(unrelated.rows.len() == 2)
+        assert(value_text(unrelated.rows[0][1]) == .Some("updated"))
+        assert(value_text(unrelated.rows[1][1]) == .Some("during"))
+        let new_rows = ct_rows(reopened.execute("SELECT id FROM unrelated_new ORDER BY id", ct_params())?)
+        assert(new_rows.rows.len() == 1)
+        let target_after = ct_rows(reopened.execute("SELECT id, value FROM locked_target ORDER BY id", ct_params())?)
+        assert(target_after.rows.len() == 1)
+        assert(value_text(target_after.rows[0][1]) == .Some("10"))
+    }
+}
+
+test "observer checkpoint during pending DDL does not persist rolled back changes" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE keep_tx (id int PRIMARY KEY, label text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO keep_tx VALUES (1, 'keep'), (2, 'stay')", ct_params())?
+        let _ = pdb.execute("CREATE TABLE guard_tx (id int PRIMARY KEY)", ct_params())?
+        let _ = pdb.execute("INSERT INTO guard_tx VALUES (1)", ct_params())?
+        let _ = pdb.execute("CREATE TABLE checkpoint_other (id int PRIMARY KEY, note text)", ct_params())?
+        let _ = pdb.execute("INSERT INTO checkpoint_other VALUES (1, 'visible')", ct_params())?
+        let writer = DbSession.new()
+        let observer = DbSession.new()
+
+        let _ = pdb.execute_session(mut writer, "BEGIN", ct_params())?
+        let created = pdb.execute_session(mut writer, "CREATE TABLE ghost_tx (id int PRIMARY KEY, label text)", ct_params())?
+        assert(ct_command(move created) == "CREATE TABLE")
+        let inserted = pdb.execute_session(mut writer, "INSERT INTO ghost_tx VALUES (1, 'ghost')", ct_params())?
+        assert(ct_command(move inserted) == "INSERT 0 1")
+        let altered = pdb.execute_session(mut writer, "ALTER TABLE keep_tx ADD COLUMN ghost text DEFAULT 'x'", ct_params())?
+        assert(ct_command(move altered) == "ALTER TABLE")
+        let dropped = pdb.execute_session(mut writer, "DROP TABLE guard_tx", ct_params())?
+        assert(ct_command(move dropped) == "DROP TABLE")
+        let view = pdb.execute_session(mut writer, "CREATE VIEW ghost_tx_view AS SELECT id FROM ghost_tx", ct_params())?
+        assert(ct_command(move view) == "CREATE VIEW")
+
+        let checkpoint = pdb.execute_session(mut observer, "CHECKPOINT", ct_params())?
+        assert(ct_command(move checkpoint) == "CHECKPOINT")
+        assert(ct_status(observer) == postgres.protocol.TX_IDLE)
+        let other = ct_rows(pdb.execute_session(mut observer, "SELECT id, note FROM checkpoint_other ORDER BY id", ct_params())?)
+        assert(other.rows.len() == 1)
+        assert(value_text(other.rows[0][1]) == .Some("visible"))
+        let ghost_hidden = try pdb.execute_session(mut observer, "SELECT * FROM ghost_tx", ct_params())
+        assert(ghost_hidden is .Err(.Runtime { code: "42P01", .. }))
+
+        let rolled = pdb.execute_session(mut writer, "ROLLBACK", ct_params())?
+        assert(ct_command(move rolled) == "ROLLBACK")
+        let ghost_gone = try pdb.execute_session(mut observer, "SELECT * FROM ghost_tx", ct_params())
+        assert(ghost_gone is .Err(.Runtime { code: "42P01", .. }))
+        let view_gone = try pdb.execute_session(mut observer, "SELECT * FROM ghost_tx_view", ct_params())
+        assert(view_gone is .Err(.Runtime { code: "42P01", .. }))
+        let ghost_column = try pdb.execute_session(mut observer, "SELECT ghost FROM keep_tx", ct_params())
+        assert(ghost_column is .Err(.Runtime { code: "42703", .. }))
+        let guard_restored = ct_rows(pdb.execute_session(mut observer, "SELECT id FROM guard_tx ORDER BY id", ct_params())?)
+        assert(guard_restored.rows.len() == 1)
+        let keep_restored = ct_rows(pdb.execute_session(mut observer, "SELECT id, label FROM keep_tx ORDER BY id", ct_params())?)
+        assert(keep_restored.rows.len() == 2)
+
+        let reopened = PersistentDb.open(dir)?
+        let ghost_after_reopen = try reopened.execute("SELECT * FROM ghost_tx", ct_params())
+        assert(ghost_after_reopen is .Err(.Runtime { code: "42P01", .. }))
+        let view_after_reopen = try reopened.execute("SELECT * FROM ghost_tx_view", ct_params())
+        assert(view_after_reopen is .Err(.Runtime { code: "42P01", .. }))
+        let column_after_reopen = try reopened.execute("SELECT ghost FROM keep_tx", ct_params())
+        assert(column_after_reopen is .Err(.Runtime { code: "42703", .. }))
+        let keep_after = ct_rows(reopened.execute("SELECT id, label FROM keep_tx ORDER BY id", ct_params())?)
+        assert(keep_after.rows.len() == 2)
+        assert(value_text(keep_after.rows[0][1]) == .Some("keep"))
+        assert(value_text(keep_after.rows[1][1]) == .Some("stay"))
+        let guard_after = ct_rows(reopened.execute("SELECT id FROM guard_tx ORDER BY id", ct_params())?)
+        assert(guard_after.rows.len() == 1)
+    }
+}

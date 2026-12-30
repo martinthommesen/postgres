@@ -101,6 +101,7 @@ pub struct Database {
     pub tables: Vec<Table>
     pub views: Vec<ViewDef>
     pub publications: Vec<Publication>
+    pub pending_catalogs: Vec<CatalogSnapshot>
     pub in_transaction: bool
     pub current_xid: u64
     pub next_xid: u64
@@ -146,6 +147,7 @@ pub fn Database.new() -> Database {
         tables: Vec.new<Table>()
         views: Vec.new<ViewDef>()
         publications: Vec.new<Publication>()
+        pending_catalogs: Vec.new<CatalogSnapshot>()
         in_transaction: false
         current_xid: 0
         next_xid: 1
@@ -162,14 +164,15 @@ pub fn commit_transaction(mut db: Database, tx: Transaction) -> () fails { SqlEr
     if tx.xid == 0 || tx.xid >= db.next_xid || db.tx_status[tx.xid] != TX_ACTIVE {
         fail .Runtime { code: "25000", message: "transaction is not active" }
     }
-    db.tx_status[tx.xid] = TX_COMMITTED
+    validate_catalog_commit(db, tx.xid)?
+    commit_xid(mut db, tx.xid)
 }
 
 pub fn abort_transaction(mut db: Database, tx: Transaction) -> () fails { SqlError } {
     if tx.xid == 0 || tx.xid >= db.next_xid || db.tx_status[tx.xid] != TX_ACTIVE {
         fail .Runtime { code: "25000", message: "transaction is not active" }
     }
-    db.tx_status[tx.xid] = TX_ABORTED
+    abort_xid(mut db, tx.xid)
 }
 
 struct CteDefinition {
@@ -556,10 +559,13 @@ fn execute_recursive_cte(mut db: Database, tokens: [Token], sql: str, params: [O
 }
 
 pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    if status_of(db, tx.xid) != TX_ACTIVE {
+        fail .Runtime { code: "25000", message: "transaction is not active" }
+    }
     let tokens = lex(sql)?
     if tokens.len() >= 2 && tokens[0].kind == .Ident("with") && tokens[1].kind == .Ident("recursive") {
         let snapshot = make_snapshot(db, tx.xid)
-        return execute_recursive_cte(mut db, tokens, sql, params, tx.xid, snapshot)?
+        return execute_catalog_query(mut db, tokens, sql, params, tx.xid, snapshot)?
     }
     let tokens = match expand_with_tokens(tokens)? {
         .Some(value) => value,
@@ -576,16 +582,36 @@ pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, param
         fail .Runtime { code: "25001", message: "VACUUM cannot run inside a transaction block" }
     }
     let snapshot = make_snapshot(db, tx.xid)
-    execute_with_xid(mut db, tokens, sql, params, tx.xid, snapshot)?
+    execute_catalog_query(mut db, tokens, sql, params, tx.xid, snapshot)?
 }
 
 pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    if db.in_transaction && status_of(db, db.current_xid) == TX_ABORTED {
+        let keyword = keyword_from_sql(sql)?
+        if keyword == "rollback" || keyword == "commit" {
+            db.current_xid = 0
+            db.in_transaction = false
+            return .Command("ROLLBACK")
+        }
+        fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
+    }
+    execute_statement_inner(mut db, sql, params) catch {
+        error => {
+            if db.in_transaction {
+                abort_xid(mut db, db.current_xid)
+            }
+            fail error
+        },
+    }
+}
+
+fn execute_statement_inner(mut db: Database, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let tokens = lex(sql)?
     if tokens.len() >= 2 && tokens[0].kind == .Ident("with") && tokens[1].kind == .Ident("recursive") {
         let own_transaction = db.current_xid == 0
         let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
         let snapshot = make_snapshot(db, xid)
-        let result = execute_recursive_cte(mut db, tokens, sql, params, xid, snapshot) catch {
+        let result = execute_catalog_query(mut db, tokens, sql, params, xid, snapshot) catch {
             error => {
                 if own_transaction {
                     abort_xid(mut db, xid)
@@ -611,7 +637,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
     }
     if keyword == "begin" {
         if db.in_transaction {
-            fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
+            return .Command("BEGIN")
         }
         let xid = allocate_xid(mut db)
         db.current_xid = xid
@@ -620,6 +646,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
     }
     if keyword == "commit" {
         if db.in_transaction {
+            validate_catalog_commit(db, db.current_xid)?
             commit_xid(mut db, db.current_xid)
             db.current_xid = 0
             db.in_transaction = false
@@ -647,7 +674,7 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
     let own_transaction = db.current_xid == 0
     let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
     let snapshot = make_snapshot(db, xid)
-    let result = execute_with_xid(mut db, tokens, sql, params, xid, snapshot) catch {
+    let result = execute_catalog_query(mut db, tokens, sql, params, xid, snapshot) catch {
         error => {
             if own_transaction {
                 abort_xid(mut db, xid)
@@ -989,12 +1016,23 @@ fn allocate_xid(mut db: Database) -> u64 {
 
 fn commit_xid(mut db: Database, xid: u64) {
     if xid > 0 && xid < db.next_xid {
+        if catalog_position(db, xid) is .Some(index) {
+            let pending = std.Vec.try_remove(mut db.pending_catalogs, index)
+            match move pending {
+                .Some(staged) => swap_catalog(mut db, mut staged),
+                .None => {},
+            }
+            invalidate_catalogs(mut db)
+        }
         db.tx_status[xid] = TX_COMMITTED
     }
 }
 
 fn abort_xid(mut db: Database, xid: u64) {
     if xid > 0 && xid < db.next_xid {
+        if catalog_position(db, xid) is .Some(index) {
+            let _ = std.Vec.try_remove(mut db.pending_catalogs, index)
+        }
         db.tx_status[xid] = TX_ABORTED
     }
 }
@@ -7235,7 +7273,18 @@ fn copy_text_delimiter_is_unsafe(byte: u8) -> bool {
 }
 
 pub fn copy_resolve_columns(db: view Database, spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
-    let found = find_table(db.tables, spec.table)
+    resolve_copy_columns(db.tables, spec)?
+}
+
+pub fn session_copy_columns(db: view Database, session: view DbSession, spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
+    if session.tx is .Some(tx) && catalog_position(db, tx.xid) is .Some(index) {
+        return resolve_copy_columns(db.pending_catalogs[index].tables, spec)?
+    }
+    copy_resolve_columns(db, spec)?
+}
+
+fn resolve_copy_columns(tables: [Table], spec: view CopySpec) -> Vec<(str, u32)> fails { SqlError } {
+    let found = find_table(tables, spec.table)
     let table_index = match found {
         .Some(index) => index,
         .None => {
@@ -7243,7 +7292,7 @@ pub fn copy_resolve_columns(db: view Database, spec: view CopySpec) -> Vec<(str,
             fail .Runtime { code: "42P01", message }
         },
     }
-    let table = db.tables[table_index]
+    let table = tables[table_index]
     let resolved = Vec.new<(str, u32)>()
     if spec.columns.len() == 0 {
         for column in table.columns {
