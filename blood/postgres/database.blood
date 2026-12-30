@@ -2128,7 +2128,11 @@ fn execute_drop_index(mut db: Database, tokens: [Token]) -> StatementResult fail
         false
     }
     let (index_name, after_name) = read_name(tokens, at)?
-    finish_statement(tokens, after_name)?
+    at = after_name
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
     let found = find_index_global(db.tables, index_name)
     if found is .Some(location) {
         let (table_index, index_index) = location
@@ -2159,19 +2163,43 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
         false
     }
     let (name, after_name) = read_name(tokens, at)?
-    finish_statement(tokens, after_name)?
+    at = after_name
+    let cascade = false
+    if tokens[at].kind == .Ident("cascade") {
+        cascade = true
+        at += 1
+    } else if tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
     let existing = find_table(db.tables, name)
     if existing is .Some(index) {
         for other_index in 0..db.tables.len() {
             if other_index == index {
                 continue
             }
-            let other = db.tables[other_index]
-            for column_index in 0..other.columns.len() {
-                let column = other.columns[column_index]
-                if column.references is .Some(reference) && reference.table == name {
-                    let message = "cannot drop table \"${name}\" because other objects depend on it"
-                    fail .Runtime { code: "2BP01", message }
+            let column_count = db.tables[other_index].columns.len()
+            for column_index in 0..column_count {
+                if db.tables[other_index].columns[column_index].references is .Some(reference) && reference.table == name {
+                    if cascade {
+                        db.tables[other_index].columns[column_index].references = .None
+                    } else {
+                        let message = "cannot drop table \"${name}\" because other objects depend on it"
+                        fail .Runtime { code: "2BP01", message }
+                    }
+                }
+            }
+            let fk_count = db.tables[other_index].foreign_keys.len()
+            let i = fk_count
+            while i > 0 {
+                i -= 1
+                if db.tables[other_index].foreign_keys[i].ref_table == name {
+                    if cascade {
+                        let _ = std.Vec.try_remove(mut db.tables[other_index].foreign_keys, i)
+                    } else {
+                        let message = "cannot drop table \"${name}\" because other objects depend on it"
+                        fail .Runtime { code: "2BP01", message }
+                    }
                 }
             }
         }

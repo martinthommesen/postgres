@@ -2667,6 +2667,26 @@ test "ALTER TABLE ALTER COLUMN TYPE converts existing values" {
     assert(lookup.rows.len() == 1)
 }
 
+test "DROP TABLE CASCADE removes dependent foreign keys" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dcp (id int PRIMARY KEY)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dcc (id int PRIMARY KEY, pid int REFERENCES dcp(id))", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dcp VALUES (1)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dcc VALUES (10, 1)", empty_params())?
+    let blocked = try execute_statement(mut db, "DROP TABLE dcp", empty_params())
+    assert(blocked is .Err(.Runtime { code: "2BP01", .. }))
+    let dropped = execute_statement(mut db, "DROP TABLE dcp CASCADE", empty_params())?
+    match dropped {
+        .Command(tag) => assert(tag == "DROP TABLE"),
+        _ => assert(false),
+    }
+    let _ = execute_statement(mut db, "INSERT INTO dcc VALUES (11, 999)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id FROM dcc ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 2)
+    let _ = execute_statement(mut db, "CREATE INDEX dcc_pid_idx ON dcc (pid)", empty_params())?
+    let _ = execute_statement(mut db, "DROP INDEX dcc_pid_idx CASCADE", empty_params())?
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

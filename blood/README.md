@@ -67,7 +67,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
   numeric arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
-  `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
+  `CREATE TABLE`, `DROP TABLE [CASCADE]`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`
   with boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, row
   expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`, typed
