@@ -95,7 +95,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   qualified columns,
   `CREATE [UNIQUE] INDEX`,
   `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`AVG`/
-  `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and aggregate `HAVING`,
+  `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and
+  boolean `HAVING` expressions over aggregates (`AND`/`OR`/`NOT`, parentheses,
+  aggregate arithmetic, aggregate-to-aggregate comparisons),
   `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol,
   replication-mode startup with `IDENTIFY_SYSTEM`, `CREATE_REPLICATION_SLOT`/
   `DROP_REPLICATION_SLOT` protocol commands with persisted logical/physical
@@ -135,8 +137,7 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
-grouping, wider HAVING
-expressions, lateral sources in multi-source comma join trees, subqueries
+grouping, lateral sources in multi-source comma join trees, subqueries
 across join/group/constant select paths, `ON CONFLICT` conflict `WHERE`/
 `ON CONSTRAINT`/exclusion constraints, expression `RETURNING`,
 `CREATE TABLE AS` constraints/options, `ALTER TABLE` type/constraint actions,

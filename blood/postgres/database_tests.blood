@@ -2228,6 +2228,25 @@ test "concatenation operator for text arrays and jsonb" {
     assert(value_text(updated.rows[0][1]) == .Some("foo!"))
 }
 
+test "HAVING boolean expressions with aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE hav (id int PRIMARY KEY, grp text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hav VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'b',5),(5,'c',100)", empty_params())?
+    let grouped = require_rows(execute_statement(mut db, "SELECT grp, count(*), sum(n) FROM hav GROUP BY grp HAVING NOT (count(*) = 1) OR sum(n) > 100 ORDER BY grp", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][0]) == .Some("a"))
+    assert(value_text(grouped.rows[1][0]) == .Some("b"))
+    let combined = require_rows(execute_statement(mut db, "SELECT grp, count(*) FROM hav GROUP BY grp HAVING (count(*) >= 2 AND sum(n) < 25) OR max(n) = 100 ORDER BY grp", empty_params())?)
+    assert(combined.rows.len() == 2)
+    assert(value_text(combined.rows[0][0]) == .Some("b"))
+    assert(value_text(combined.rows[1][0]) == .Some("c"))
+    let aggregate_pair = require_rows(execute_statement(mut db, "SELECT grp FROM hav GROUP BY grp HAVING max(n) > min(n) * 1.5 ORDER BY grp", empty_params())?)
+    assert(aggregate_pair.rows.len() == 1)
+    assert(value_text(aggregate_pair.rows[0][0]) == .Some("a"))
+    let not_null = require_rows(execute_statement(mut db, "SELECT grp FROM hav GROUP BY grp HAVING sum(n) IS NOT NULL ORDER BY grp", empty_params())?)
+    assert(not_null.rows.len() == 3)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

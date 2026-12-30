@@ -2450,6 +2450,225 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
     }
 }
 
+fn find_having_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .Ident(name) => if depth == 0 && (name == "order" || name == "limit" || name == "offset" || name == "union" || name == "intersect" || name == "except" || name == "for") { break },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn having_aggregate_value(function_name: str, tokens: [Token], at: u64, table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after aggregate name", position: tokens[at].start }
+    }
+    let cursor = at + 1
+    let agg_kind: u8 = 0
+    let column: u64 = 0
+    if tokens[cursor].kind == .Symbol(42) {
+        if function_name != "count" {
+            fail .Runtime { code: "42809", message: "aggregate does not accept *" }
+        }
+        agg_kind = 0
+        cursor += 1
+    } else {
+        let (arg_name, after_arg) = read_name(tokens, cursor)?
+        cursor = after_arg
+        if function_name == "count" {
+            agg_kind = 1
+        } else if function_name == "sum" {
+            agg_kind = 2
+        } else if function_name == "min" {
+            agg_kind = 3
+        } else if function_name == "max" {
+            agg_kind = 4
+        } else if function_name == "avg" {
+            agg_kind = 5
+        } else {
+            fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
+        }
+        let found_column = find_column(table_columns, arg_name)
+        column = match found_column {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${arg_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+    }
+    if tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected closing parenthesis", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let value = compute_group_aggregate(agg_kind, column, group_rows)?
+    (value, cursor)
+}
+
+fn eval_having_primary(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
+    if tokens[at].kind is .Ident(name) && tokens[at + 1].kind == .Symbol(40) && (name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max") {
+        return having_aggregate_value(name, tokens, at + 1, table_columns, group_rows)?
+    }
+    match tokens[at].kind {
+        .Int(number) => (.Int(number), at + 1),
+        .Float(number) => (.Float(number), at + 1),
+        .String(text) => (.Text(text.clone()), at + 1),
+        .Param(index) => {
+            if index.to_u64() > params.len() {
+                fail .MissingParameter { index }
+            }
+            let value: Value = match params[index.to_u64() - 1] {
+                .Some(bound) => clone_value(bound),
+                .None => Value.Null,
+            }
+            (value, at + 1)
+        },
+        .Symbol(40) => {
+            let (value, next) = eval_having_expr(tokens, at + 1, params, table_columns, group_rows)?
+            if tokens[next].kind != .Symbol(41) {
+                fail .Syntax { message: "expected closing parenthesis in HAVING", position: tokens[next].start }
+            }
+            (value, next + 1)
+        },
+        .Symbol(45) => {
+            let (value, next) = eval_having_primary(tokens, at + 1, params, table_columns, group_rows)?
+            let negated = arithmetic(Value.Int(0), 45, value)?
+            (negated, next)
+        },
+        .Ident(name) => {
+            if name == "null" {
+                (.Null, at + 1)
+            } else if name == "true" {
+                (.Bool(true), at + 1)
+            } else if name == "false" {
+                (.Bool(false), at + 1)
+            } else {
+                eval_expression(tokens, at, params)?
+            }
+        },
+        _ => eval_expression(tokens, at, params)?,
+    }
+}
+
+fn eval_having_term(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = eval_having_primary(tokens, at, params, table_columns, group_rows)?
+    let cursor = next
+    let value = left
+    loop {
+        if tokens[cursor].kind != .Symbol(42) && tokens[cursor].kind != .Symbol(47) && tokens[cursor].kind != .Symbol(37) {
+            break
+        }
+        let op = match tokens[cursor].kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let (right, after) = eval_having_primary(tokens, cursor + 1, params, table_columns, group_rows)?
+        value = arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_having_expr(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = eval_having_term(tokens, at, params, table_columns, group_rows)?
+    let cursor = next
+    let value = left
+    loop {
+        if tokens[cursor].kind != .Symbol(43) && tokens[cursor].kind != .Symbol(45) {
+            break
+        }
+        let op = match tokens[cursor].kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let (right, after) = eval_having_term(tokens, cursor + 1, params, table_columns, group_rows)?
+        value = arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_having_predicate_or(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
+    let (left, next) = eval_having_predicate_and(tokens, at, params, table_columns, group_rows)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Ident("or") {
+        let (right, after) = eval_having_predicate_and(tokens, cursor + 1, params, table_columns, group_rows)?
+        value = sql_or(value, right)
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_having_predicate_and(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
+    let (left, next) = eval_having_predicate_not(tokens, at, params, table_columns, group_rows)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Ident("and") {
+        let (right, after) = eval_having_predicate_not(tokens, cursor + 1, params, table_columns, group_rows)?
+        value = sql_and(value, right)
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_having_predicate_not(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("not") {
+        let (inner, next) = eval_having_predicate_not(tokens, at + 1, params, table_columns, group_rows)?
+        return (sql_not(inner), next)
+    }
+    eval_having_predicate_leaf(tokens, at, params, table_columns, group_rows)?
+}
+
+fn eval_having_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef], group_rows: [Vec<Value>]) -> (Option<bool>, u64) fails { SqlError } {
+    if tokens[at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, at)?
+        if predicate_group_inside(tokens, at, close) {
+            let (inner, after_inner) = eval_having_predicate_or(tokens, at + 1, params, table_columns, group_rows)?
+            if after_inner != close {
+                fail .Syntax { message: "expected closing parenthesis in HAVING", position: tokens[after_inner].start }
+            }
+            return (inner, close + 1)
+        }
+    }
+    let (left, after_left) = eval_having_expr(tokens, at, params, table_columns, group_rows)?
+    let cursor = after_left
+    if tokens[cursor].kind == .Ident("is") {
+        let negated = tokens[cursor + 1].kind == .Ident("not")
+        let test_start = if negated { cursor + 2 } else { cursor + 1 }
+        if tokens[test_start].kind == .Ident("null") {
+            let result = left is .Null
+            return (.Some(if negated { !result } else { result }), test_start + 1)
+        }
+        fail .Syntax { message: "expected NULL after IS in HAVING", position: tokens[test_start].start }
+    }
+    let comparison_symbol = match tokens[cursor].kind {
+        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,
+        _ => false,
+    }
+    if comparison_symbol {
+        let (op, after_op) = parse_comparison(tokens, cursor)?
+        let (right, after_right) = eval_having_expr(tokens, after_op, params, table_columns, group_rows)?
+        if left is .Null || right is .Null {
+            return (.None, after_right)
+        }
+        return (.Some(compare_values(left, op, right)), after_right)
+    }
+    match left {
+        .Bool(flag) => (.Some(flag), cursor),
+        .Null => (.None, cursor),
+        _ => fail .Runtime { code: "42804", message: "argument of HAVING must be type boolean" },
+    }
+}
+
 fn eval_join_keep(tokens: [Token], use_row_predicate: bool, where_start: u64, where_end: u64, params: [Option<Value>], source: view JoinSourceData, combined: [Value], conditions: [Condition]) -> bool fails { SqlError } {
     if use_row_predicate {
         let (result, after_predicate) = eval_row_predicate_or(tokens, where_start, params, source, combined)?
@@ -7528,13 +7747,6 @@ struct GroupItem {
     pub subscripts: Vec<ArraySubscript>
 }
 
-struct HavingSpec {
-    pub agg_kind: u8
-    pub column: u64
-    pub op: u8
-    pub value: Value
-}
-
 struct GroupBucket {
     pub key: Vec<Value>
     pub rows: Vec<Vec<Value>>
@@ -7921,64 +8133,14 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         }
     }
 
-    let havings = Vec.new<HavingSpec>()
+    let has_having = false
+    let having_start: u64 = 0
+    let having_end: u64 = 0
     if tokens[at].kind == .Ident("having") {
-        at += 1
-        loop {
-            let (function_name, after_name) = read_name(tokens, at)?
-            at = after_name
-            if tokens[at].kind != .Symbol(40) {
-                fail .Unsupported { feature: "HAVING without aggregate", position: tokens[at].start }
-            }
-            at += 1
-            let agg_kind: u8 = 0
-            let column: u64 = 0
-            if tokens[at].kind == .Symbol(42) {
-                if function_name != "count" {
-                    fail .Runtime { code: "42809", message: "aggregate does not accept *" }
-                }
-                agg_kind = 0
-                at += 1
-            } else {
-                let (arg_name, after_arg) = read_name(tokens, at)?
-                at = after_arg
-                if function_name == "count" {
-                    agg_kind = 1
-                } else if function_name == "sum" {
-                    agg_kind = 2
-                } else if function_name == "min" {
-                    agg_kind = 3
-                } else if function_name == "max" {
-                    agg_kind = 4
-                } else if function_name == "avg" {
-                    agg_kind = 5
-                } else {
-                    fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
-                }
-                let found_column = find_column(table_columns, arg_name)
-                column = match found_column {
-                    .Some(index) => index,
-                    .None => {
-                        let message = "column \"${arg_name}\" does not exist"
-                        fail .Runtime { code: "42703", message }
-                    },
-                }
-            }
-            if tokens[at].kind != .Symbol(41) {
-                fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
-            }
-            at += 1
-            let (op, after_op) = parse_comparison(tokens, at)?
-            at = after_op
-            let (value, after_value) = eval_expression(tokens, at, params)?
-            at = after_value
-            havings.push(HavingSpec { agg_kind, column, op, value })
-            if tokens[at].kind == .Ident("and") {
-                at += 1
-                continue
-            }
-            break
-        }
+        has_having = true
+        having_start = at + 1
+        having_end = find_having_end(tokens, having_start)
+        at = having_end
     }
 
     let order_specs = Vec.new<(u64, bool)>()
@@ -8145,10 +8307,14 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     }
     let result_rows = Vec.new<Vec<Value>>()
     for group in groups {
-        let keep = for having in havings {
-            let computed = compute_group_aggregate(having.agg_kind, having.column, group.rows)?
-            if !compare_values(computed, having.op, having.value) {
-                break false
+        let keep = if has_having {
+            let (result, after_having) = eval_having_predicate_or(tokens, having_start, params, table_columns, group.rows)?
+            if after_having != having_end {
+                fail .Unsupported { feature: "HAVING predicate", position: tokens[after_having].start }
+            }
+            match result {
+                .Some(true) => true,
+                _ => false,
             }
         } else {
             true
