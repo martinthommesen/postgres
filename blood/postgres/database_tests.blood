@@ -651,6 +651,24 @@ test "array subscripting works in where conditions" {
     let params: [Option<Value>] = [Option.Some(Value.Int(2))]
     let parameterized = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[$1] = 2", params)?)
     assert(parameterized.rows.len() == 1)
+    let slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[2:3] = ARRAY[2,3] ORDER BY id", empty_params())?)
+    assert(slice.rows.len() == 1)
+    let prefix_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[:2] = ARRAY[1,2] ORDER BY id", empty_params())?)
+    assert(prefix_slice.rows.len() == 1)
+    let suffix_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[2:] = ARRAY[2,3] ORDER BY id", empty_params())?)
+    assert(suffix_slice.rows.len() == 1)
+    let clamped_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[0:2] = ARRAY[1,2] ORDER BY id", empty_params())?)
+    assert(clamped_slice.rows.len() == 1)
+    let empty_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[3:2] = '{}'::int[] ORDER BY id", empty_params())?)
+    assert(empty_slice.rows.len() == 2)
+    let out_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE nums[6:8] = '{}'::int[] ORDER BY id", empty_params())?)
+    assert(out_slice.rows.len() == 2)
+    let word_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE words[1:2] = ARRAY['a','b c'] ORDER BY id", empty_params())?)
+    assert(word_slice.rows.len() == 1)
+    let matrix_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE m[1:2] = '{{1,2},{3,4}}'::int[] ORDER BY id", empty_params())?)
+    assert(matrix_slice.rows.len() == 1)
+    let matrix_row_slice = require_rows(move execute_statement(mut db, "SELECT id FROM arrs WHERE m[1:1] = '{{1,2}}'::int[] ORDER BY id", empty_params())?)
+    assert(matrix_row_slice.rows.len() == 1)
 }
 
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
