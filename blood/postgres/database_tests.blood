@@ -2196,6 +2196,38 @@ test "UPDATE FROM and DELETE USING join other tables" {
     assert(value_text(remaining.rows[1][0]) == .Some("3"))
 }
 
+test "concatenation operator for text arrays and jsonb" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE cat (id int PRIMARY KEY, a text, b text, nums int[])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO cat VALUES (1,'foo','bar',ARRAY[1,2]),(2,'x',NULL,ARRAY[3]),(3,NULL,'z','{}')", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT id, a || b AS joined, 'pre-' || a AS prefixed FROM cat ORDER BY id", empty_params())?)
+    assert(value_text(joined.rows[0][1]) == .Some("foobar"))
+    assert(value_text(joined.rows[0][2]) == .Some("pre-foo"))
+    assert(value_text(joined.rows[1][1]) is .None)
+    assert(value_text(joined.rows[1][2]) == .Some("pre-x"))
+    assert(value_text(joined.rows[2][1]) is .None)
+    assert(value_text(joined.rows[2][2]) is .None)
+    let tag = require_rows(execute_statement(mut db, "SELECT id, a || '-' || b AS tag FROM cat ORDER BY id", empty_params())?)
+    assert(value_text(tag.rows[0][1]) == .Some("foo-bar"))
+    let predicate = require_rows(execute_statement(mut db, "SELECT id FROM cat WHERE a || b = 'foobar' ORDER BY id", empty_params())?)
+    assert(predicate.rows.len() == 1)
+    assert(value_text(predicate.rows[0][0]) == .Some("1"))
+    let arrays = require_rows(execute_statement(mut db, "SELECT id, nums || ARRAY[9] AS more FROM cat ORDER BY id", empty_params())?)
+    assert(value_text(arrays.rows[0][1]) == .Some("{1,2,9}"))
+    assert(value_text(arrays.rows[1][1]) == .Some("{3,9}"))
+    assert(value_text(arrays.rows[2][1]) == .Some("{9}"))
+    let docs = require_rows(execute_statement(mut db, "SELECT id, '{\"a\":1}'::jsonb || '{\"b\":2}'::jsonb AS doc FROM cat ORDER BY id", empty_params())?)
+    assert(value_text(docs.rows[0][1]) == .Some("{\"a\": 1, \"b\": 2}"))
+    let _ = execute_statement(mut db, "INSERT INTO cat VALUES (4, 'foo' || 'bar', 'x' || 'y', ARRAY[1] || ARRAY[2])", empty_params())?
+    let inserted = require_rows(execute_statement(mut db, "SELECT id, a, b, nums FROM cat WHERE id = 4", empty_params())?)
+    assert(value_text(inserted.rows[0][1]) == .Some("foobar"))
+    assert(value_text(inserted.rows[0][2]) == .Some("xy"))
+    assert(value_text(inserted.rows[0][3]) == .Some("{1,2}"))
+    let _ = execute_statement(mut db, "UPDATE cat SET b = a || '!' WHERE id = 1", empty_params())?
+    let updated = require_rows(execute_statement(mut db, "SELECT a, b FROM cat WHERE id = 1", empty_params())?)
+    assert(value_text(updated.rows[0][1]) == .Some("foo!"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

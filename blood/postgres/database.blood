@@ -2226,7 +2226,7 @@ fn where_has_boolean_features(tokens: [Token], start: u64, end: u64) -> bool {
     for i in start..end {
         match tokens[i].kind {
             .Ident(name) => if name == "or" || name == "not" || name == "true" || name == "false" || name == "case" { return true },
-            .Symbol(40) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(46) => return true,
+            .Symbol(40) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(46) | .Symbol(124) => return true,
             _ => (),
         }
     }
@@ -2236,7 +2236,7 @@ fn where_has_boolean_features(tokens: [Token], start: u64, end: u64) -> bool {
 fn where_predicate_compatible(tokens: [Token], start: u64, end: u64, has_json_columns: bool) -> bool {
     for i in start..end {
         match tokens[i].kind {
-            .Symbol(91) | .Symbol(64) | .Symbol(35) | .Symbol(63) | .Symbol(124) => return false,
+            .Symbol(91) | .Symbol(64) | .Symbol(35) | .Symbol(63) => return false,
             .Symbol(45) => if has_json_columns || (i + 1 < end && (tokens[i + 1].kind == .Symbol(62) || tokens[i + 1].kind == .Symbol(45))) { return false },
             .Ident(name) => if name == "exists" || name == "select" || name == "any" || name == "all" { return false },
             _ => (),
@@ -6388,7 +6388,7 @@ fn eval_correlated_term(tokens: [Token], at: u64, params: [Option<Value>], sourc
     (value, cursor)
 }
 
-fn eval_correlated_expr(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
+fn eval_correlated_additive(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
     let (left, next) = eval_correlated_term(tokens, at, params, source, row)?
     let cursor = next
     let value = left
@@ -6402,6 +6402,18 @@ fn eval_correlated_expr(tokens: [Token], at: u64, params: [Option<Value>], sourc
         }
         let (right, after) = eval_correlated_term(tokens, cursor + 1, params, source, row)?
         value = correlated_arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn eval_correlated_expr(tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = eval_correlated_additive(tokens, at, params, source, row)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
+        let (right, after) = eval_correlated_additive(tokens, cursor + 2, params, source, row)?
+        value = concat_values(value, right)?
         cursor = after
     }
     (value, cursor)

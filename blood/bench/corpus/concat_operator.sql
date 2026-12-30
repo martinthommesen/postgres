@@ -1,0 +1,11 @@
+CREATE TABLE diff_cat (id integer PRIMARY KEY, a text, b text, nums integer[]);
+INSERT INTO diff_cat VALUES (1,'foo','bar',ARRAY[1,2]),(2,'x',NULL,ARRAY[3]),(3,NULL,'z','{}');
+SELECT id, a || b AS joined, 'pre-' || a AS prefixed FROM diff_cat ORDER BY id;
+SELECT id, a || '-' || b AS tag FROM diff_cat ORDER BY id;
+SELECT id FROM diff_cat WHERE a || b = 'foobar' ORDER BY id;
+SELECT id, nums || ARRAY[9] AS more FROM diff_cat ORDER BY id;
+SELECT id, '{"a":1}'::jsonb || '{"b":2}'::jsonb AS doc FROM diff_cat ORDER BY id;
+INSERT INTO diff_cat VALUES (4, 'foo' || 'bar', 'x' || 'y', ARRAY[1] || ARRAY[2]);
+SELECT id, a, b, nums FROM diff_cat WHERE id = 4;
+UPDATE diff_cat SET b = a || '!' WHERE id = 1;
+SELECT a, b FROM diff_cat WHERE id = 1;

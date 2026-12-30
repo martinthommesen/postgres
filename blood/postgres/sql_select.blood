@@ -6794,7 +6794,7 @@ fn read_alias(tokens: [Token], at: u64) -> str fails { SqlError } {
     }
 }
 
-fn parse_expr(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+fn parse_additive(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     let (left, next) = parse_term(tokens, at, params)?
     let cursor = next
     let value = left
@@ -6808,6 +6808,18 @@ fn parse_expr(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64)
         }
         let (right, after) = parse_term(tokens, cursor + 1, params)?
         value = arithmetic(value, op, right)?
+        cursor = after
+    }
+    (value, cursor)
+}
+
+fn parse_expr(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    let (left, next) = parse_additive(tokens, at, params)?
+    let cursor = next
+    let value = left
+    while tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
+        let (right, after) = parse_additive(tokens, cursor + 2, params)?
+        value = concat_values(value, right)?
         cursor = after
     }
     (value, cursor)
@@ -7154,6 +7166,48 @@ pub fn clone_value(value: view Value) -> Value {
             }
             .BoundedArray(out, element_oid, out_lowers)
         },
+    }
+}
+
+pub fn concat_values(left: Value, right: Value) -> Value fails { SqlError } {
+    if left is .Null || right is .Null {
+        return Value.Null
+    }
+    if left is .Array(_, _) || left is .BoundedArray(_, _, _) || right is .Array(_, _) || right is .BoundedArray(_, _, _) {
+        let args = Vec.new<Value>()
+        args.push(clone_value(right))
+        return scalar_array_op(left, 27, args)
+    }
+    if left is .Jsonb(_) || right is .Jsonb(_) {
+        let left_text = match left {
+            .Jsonb(text) => text,
+            .Json(text) => text,
+            _ => fail .Unsupported { feature: "jsonb concatenation", position: 0 },
+        }
+        let right_text = match right {
+            .Jsonb(text) => text,
+            .Json(text) => text,
+            _ => fail .Unsupported { feature: "jsonb concatenation", position: 0 },
+        }
+        return .Jsonb(jsonb_concat_text(left_text, right_text))
+    }
+    match (left, right) {
+        (.Text(a), .Text(b)) => Value.Text("${a}${b}"),
+        (.Text(a), other) => {
+            let text = match value_text(other) {
+                .Some(value) => value,
+                .None => return Value.Null,
+            }
+            Value.Text("${a}${text}")
+        },
+        (other, .Text(b)) => {
+            let text = match value_text(other) {
+                .Some(value) => value,
+                .None => return Value.Null,
+            }
+            Value.Text("${text}${b}")
+        },
+        _ => fail .Unsupported { feature: "concatenation operator", position: 0 },
     }
 }
 
