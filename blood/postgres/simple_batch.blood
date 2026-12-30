@@ -23,6 +23,18 @@ pub fn SimpleBatch.new(sql: str) -> SimpleBatch fails { postgres.sql.SqlError } 
     }
 }
 
+// A Query arriving without Sync continues the open implicit block. The batch
+// now owns its commit/rollback, including while waiting for COPY input.
+pub fn ExtendedSession.simple_query(mut session: ExtendedSession, sql: str) -> SimpleBatch fails { postgres.sql.SqlError } {
+    if find_statement(session.statements, "") is .Some(index) {
+        let _ = std.Vec.try_remove(mut session.statements, index)
+    }
+    let batch = SimpleBatch.new(sql)?
+    batch.implicit = session.implicit
+    session.implicit = false
+    batch
+}
+
 // A Query with multiple statements starts an implicit block whenever it
 // resumes outside a transaction. A user BEGIN promotes that block to explicit.
 fn SimpleBatch.next(mut batch: SimpleBatch, idle: bool) -> Option<BatchStep> {

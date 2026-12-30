@@ -19,6 +19,7 @@ pub struct ExtendedSession {
     pub statements: Vec<PreparedStatement>
     pub portals: Vec<Portal>
     pub skip_until_sync: bool
+    implicit: bool
 }
 
 pub fn ExtendedSession.new() -> ExtendedSession {
@@ -26,12 +27,41 @@ pub fn ExtendedSession.new() -> ExtendedSession {
         statements: Vec.new<PreparedStatement>()
         portals: Vec.new<Portal>()
         skip_until_sync: false
+        implicit: false
     }
+}
+
+// Execute starts a transaction that may span multiple Execute and Flush
+// messages. Explicit transaction control and standalone utilities manage their
+// own boundaries. Parse, Bind and Describe alone need no write transaction.
+fn starts_pipeline(session: view ExtendedSession, message: view FrontendMessage) -> bool {
+    if message is .Execute(command) && find_portal(session.portals, command.portal) is .Some(index) {
+        let sql = session.portals[index].query
+        if sql.is_empty() { return false }
+        let keyword = postgres.sql.keyword_from_sql(sql) ?? ""
+        return keyword != "begin" && keyword != "commit" && keyword != "rollback" && keyword != "vacuum" && keyword != "checkpoint"
+    }
+    false
+}
+
+fn ExtendedSession.sync_failure(mut session: ExtendedSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = false
+    session.portals = Vec.new<Portal>()
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_sql_error(error)?)
+    push_ready(mut frames, TX_IDLE)?
+    frames
 }
 
 pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Database, move message: FrontendMessage) -> Vec<Vec<u8>> fails { ProtocolError } {
     if session.skip_until_sync && !(message is .Sync) {
         return Vec.new<Vec<u8>>()
+    }
+    if !db.in_transaction && starts_pipeline(session, message) {
+        let _ = postgres.sql.execute_statement(mut db, "BEGIN", []) catch {
+            error => return extended_sql_error_frame(mut session, error)?,
+        }
+        session.implicit = true
     }
     let responses = match message {
         .Parse(command) => {
@@ -51,7 +81,15 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
         .Describe(command) => session.describe(mut db, command)?,
         .Execute(command) => session.execute(mut db, command)?,
         .Close(command) => session.close(command),
-        .Sync => session.synchronize(tx_status(db))?,
+        .Sync => {
+            if session.implicit {
+                session.implicit = false
+                let _ = postgres.sql.execute_statement(mut db, "COMMIT", []) catch {
+                    error => return session.sync_failure(error)?,
+                }
+            }
+            session.synchronize(tx_status(db))?
+        },
         .Flush => Vec.new<Vec<u8>>(),
         _ => {
             session.skip_until_sync = true
@@ -62,6 +100,11 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
     }
     if session.skip_until_sync && db.in_transaction {
         postgres.sql.abort_xid(mut db, db.current_xid)
+        if session.implicit {
+            db.in_transaction = false
+            db.current_xid = 0
+            session.implicit = false
+        }
     }
     responses
 }
@@ -70,15 +113,35 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
     if session.skip_until_sync && !(message is .Sync) {
         return Vec.new<Vec<u8>>()
     }
+    if dbs.tx is .None && starts_pipeline(session, message) {
+        dbs.tx = .Some(postgres.sql.begin_transaction(mut pdb.db))
+        session.implicit = true
+    }
+    let frames = dispatch_extended(mut session, mut pdb, mut dbs, move message)?
+    if session.skip_until_sync {
+        session.abort_pipeline(mut pdb, mut dbs)
+    }
+    frames
+}
+
+pub fn ExtendedSession.abort_pipeline(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
+    pdb.fail_session(mut dbs)
+    if session.implicit {
+        dbs = postgres.sql.DbSession.new()
+        session.implicit = false
+    }
+}
+
+fn dispatch_extended(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move message: FrontendMessage) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
     match message {
         .Parse(command) => {
             if dbs.failed && !is_transaction_end(command.query) {
-                return persistent_failed_transaction(mut session, mut pdb, mut dbs)?
+                return persistent_failed_transaction(mut session)?
             }
             let result = try session.parse(command)
             match result {
                 .Ok(frames) => frames,
-                .Err(error) => persistent_extended_error(mut session, mut pdb, mut dbs, error)?,
+                .Err(error) => extended_sql_error_frame(mut session, error)?,
             }
         },
         .Bind(command) => {
@@ -88,24 +151,20 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
                     .None => false,
                 }
                 if !allowed {
-                    return persistent_failed_transaction(mut session, mut pdb, mut dbs)?
+                    return persistent_failed_transaction(mut session)?
                 }
             }
             let result = try session.bind(command)
             match result {
                 .Ok(frames) => frames,
-                .Err(error) => persistent_extended_error(mut session, mut pdb, mut dbs, error)?,
+                .Err(error) => extended_sql_error_frame(mut session, error)?,
             }
         },
         .Describe(command) => {
             if dbs.failed && !describe_target_is_transaction_end(session, command) {
-                return persistent_failed_transaction(mut session, mut pdb, mut dbs)?
+                return persistent_failed_transaction(mut session)?
             }
-            let frames = session.describe_with_tx(mut pdb.db, dbs.tx, command)?
-            if session.skip_until_sync {
-                pdb.fail_session(mut dbs)
-            }
-            frames
+            session.describe_with_tx(mut pdb.db, dbs.tx, command)?
         },
         .Execute(command) => {
             if dbs.failed {
@@ -114,20 +173,23 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
                     .None => false,
                 }
                 if !allowed {
-                    return persistent_failed_transaction(mut session, mut pdb, mut dbs)?
+                    return persistent_failed_transaction(mut session)?
                 }
             }
-            let frames = session.execute_persistent(mut pdb, mut dbs, command)?
-            if session.skip_until_sync {
-                pdb.fail_session(mut dbs)
-            }
-            frames
+            session.execute_persistent(mut pdb, mut dbs, command)?
         },
         .Close(command) => session.close(command),
-        .Sync => session.synchronize(session_tx_status(dbs))?,
+        .Sync => {
+            if session.implicit {
+                session.implicit = false
+                let _ = pdb.execute_session(mut dbs, "COMMIT", []) catch {
+                    error => return session.sync_failure(error)?,
+                }
+            }
+            session.synchronize(session_tx_status(dbs))?
+        },
         .Flush => Vec.new<Vec<u8>>(),
         _ => {
-            pdb.fail_session(mut dbs)
             session.skip_until_sync = true
             let frames = Vec.new<Vec<u8>>()
             frames.push(error_response("0A000", "unsupported extended message", 0)?)
@@ -146,13 +208,7 @@ fn ExtendedSession.synchronize(mut session: ExtendedSession, status: u8) -> Vec<
     frames
 }
 
-fn persistent_extended_error(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
-    pdb.fail_session(mut dbs)
-    extended_sql_error_frame(mut session, error)?
-}
-
-fn persistent_failed_transaction(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) -> Vec<Vec<u8>> fails { ProtocolError } {
-    pdb.fail_session(mut dbs)
+fn persistent_failed_transaction(mut session: ExtendedSession) -> Vec<Vec<u8>> fails { ProtocolError } {
     session.skip_until_sync = true
     let frames = Vec.new<Vec<u8>>()
     frames.push(error_response("25P02", "current transaction is aborted, commands ignored until end of transaction block", 0)?)
@@ -238,7 +294,15 @@ fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, 
     let portal = session.portals[index]
     match portal.result {
         .None => frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response())),
-        .Some(.Command(tag)) => frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(tag)?)),
+        .Some(.Command(tag)) => {
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(tag)?))
+            if tag == "BEGIN" || tag == "COMMIT" || tag == "ROLLBACK" {
+                session.implicit = false
+            }
+            if tag == "COMMIT" || tag == "ROLLBACK" {
+                session.portals = Vec.new<Portal>()
+            }
+        },
         .Some(.Rows(set)) => {
             if portal.result_formats.len() > 1 && portal.result_formats.len() != set.columns.len() {
                 return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?

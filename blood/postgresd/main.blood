@@ -481,9 +481,11 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 transport_send(mut transport, error)?
                 continue
             }
-            let batch = postgres.protocol.SimpleBatch.new(sql) catch {
+            let previous_tx = dbs.tx
+            let batch = extended.simple_query(sql) catch {
                 error => {
                     let frames = shared.with_mutex { mut db =>
+                        extended.abort_pipeline(mut db, mut dbs)
                         postgres.protocol.copy_failure(mut db, mut dbs, error)?
                     }
                     send_frames(mut transport, frames)?
@@ -544,6 +546,9 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     return false
                 }
             }
+            if dbs.tx is .None || dbs.failed || previous_tx != dbs.tx {
+                extended.portals = Vec.new<postgres.protocol.Portal>()
+            }
             if dbs.tx is .None && postgres.sql.is_constant_select_sql(sql) {
                 cached_query = Vec.new<u8>()
                 for i in 0..sql.len() {
@@ -555,6 +560,7 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             }
             continue
         }
+        cache_valid = false
         let frames = shared.with_mutex { mut db =>
             postgres.protocol.handle_extended_persistent(mut extended, mut db, mut dbs, move message)?
         }
