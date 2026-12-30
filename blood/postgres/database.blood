@@ -15,10 +15,24 @@ pub struct RowVersion {
     pub values: Vec<Value>
 }
 
+pub struct IndexEntry {
+    pub key: Value
+    pub row: u64
+}
+
+pub struct Index {
+    pub name: str
+    pub column: u64
+    pub unique: bool
+    pub implicit: bool
+    pub entries: Vec<IndexEntry>
+}
+
 pub struct Table {
     pub name: str
     pub columns: Vec<ColumnDef>
     pub rows: Vec<RowVersion>
+    pub indexes: Vec<Index>
 }
 
 @derive(Copy, Eq, Show)
@@ -187,10 +201,16 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         return .Rows(ResultSet { columns: info, rows })
     }
     if keyword == "create" {
-        return execute_create_table(mut db, tokens)?
+        if tokens[1].kind == .Ident("table") {
+            return execute_create_table(mut db, tokens)?
+        }
+        return execute_create_index(mut db, tokens, xid, snapshot)?
     }
     if keyword == "drop" {
-        return execute_drop_table(mut db, tokens)?
+        if tokens[1].kind == .Ident("table") {
+            return execute_drop_table(mut db, tokens)?
+        }
+        return execute_drop_index(mut db, tokens)?
     }
     if keyword == "insert" {
         return execute_insert(mut db, tokens, params, xid, snapshot)?
@@ -227,6 +247,14 @@ pub fn vacuum(mut db: Database) -> u64 {
             kept.push(version)
         }
         db.tables[table_index].rows = kept
+        for index_index in 0..db.tables[table_index].indexes.len() {
+            db.tables[table_index].indexes[index_index].entries = Vec.new<IndexEntry>()
+            let column = db.tables[table_index].indexes[index_index].column
+            for row_index in 0..db.tables[table_index].rows.len() {
+                let key = clone_value(db.tables[table_index].rows[row_index].values[column])
+                db.tables[table_index].indexes[index_index].insert(move key, row_index)
+            }
+        }
     }
     removed
 }
@@ -360,8 +388,135 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         let message = "relation \"${name}\" already exists"
         fail .Runtime { code: "42P07", message }
     }
-    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>() })
+    let indexes = Vec.new<Index>()
+    for i in 0..columns.len() {
+        let column = columns[i]
+        if column.unique {
+            indexes.push(Index {
+                name: "${name}_${column.name}_key"
+                column: i
+                unique: true
+                implicit: true
+                entries: Vec.new<IndexEntry>()
+            })
+        }
+    }
+    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>(), indexes })
     .Command("CREATE TABLE")
+}
+
+fn execute_create_index(mut db: Database, tokens: [Token], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let unique = tokens[at].kind == .Ident("unique")
+    if unique {
+        at += 1
+    }
+    if tokens[at].kind != .Ident("index") {
+        fail .Syntax { message: "expected INDEX", position: tokens[at].start }
+    }
+    at += 1
+    let if_not_exists = match_if_not_exists(tokens, at)
+    if if_not_exists {
+        at += 3
+    }
+    let (index_name, after_name) = read_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON", position: tokens[at].start }
+    }
+    at += 1
+    let (table_name, after_table) = read_name(tokens, at)?
+    at = after_table
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected indexed column", position: tokens[at].start }
+    }
+    at += 1
+    let (column_name, after_column) = read_name(tokens, at)?
+    at = after_column
+    if tokens[at].kind != .Symbol(41) {
+        fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
+    }
+    at += 1
+    finish_statement(tokens, at)?
+
+    let existing = find_index_global(db.tables, index_name)
+    if existing is .Some(_) {
+        if if_not_exists {
+            return .Command("CREATE INDEX")
+        }
+        let message = "relation \"${index_name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    let found_table = find_table(db.tables, table_name)
+    let table_index = match found_table {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let found_column = find_column(db.tables[table_index].columns, column_name)
+    let column_index = match found_column {
+        .Some(index) => index,
+        .None => {
+            let message = "column \"${column_name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        },
+    }
+    let index = Index {
+        name: index_name
+        column: column_index
+        unique
+        implicit: false
+        entries: Vec.new<IndexEntry>()
+    }
+    for row_index in 0..db.tables[table_index].rows.len() {
+        if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
+            continue
+        }
+        let key = clone_value(db.tables[table_index].rows[row_index].values[column_index])
+        if unique && !(key is .Null) {
+            let existing_rows = index_equal_rows(index, key)
+            if existing_rows.len() > 0 {
+                let message = "could not create unique index \"${index.name}\""
+                fail .Runtime { code: "23505", message }
+            }
+        }
+        index.insert(move key, row_index)
+    }
+    db.tables[table_index].indexes.push(index)
+    .Command("CREATE INDEX")
+}
+
+fn execute_drop_index(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("index") {
+        fail .Syntax { message: "expected INDEX", position: tokens[at].start }
+    }
+    at += 1
+    let if_exists = if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        at += 2
+        true
+    } else {
+        false
+    }
+    let (index_name, after_name) = read_name(tokens, at)?
+    finish_statement(tokens, after_name)?
+    let found = find_index_global(db.tables, index_name)
+    if found is .Some(location) {
+        let (table_index, index_index) = location
+        if db.tables[table_index].indexes[index_index].implicit {
+            let message = "cannot drop index \"${index_name}\" because constraint requires it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        let _ = Vec.try_remove(mut db.tables[table_index].indexes, index_index)
+        return .Command("DROP INDEX")
+    }
+    if if_exists {
+        return .Command("DROP INDEX")
+    }
+    let message = "index \"${index_name}\" does not exist"
+    fail .Runtime { code: "42704", message }
 }
 
 fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
@@ -498,6 +653,8 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let count = mapped.len()
     for row in move mapped {
+        let row_index = db.tables[table_index].rows.len()
+        add_row_to_indexes(mut db.tables[table_index], row_index, row)
         db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
     }
     let tag = "INSERT 0 ${count}"
@@ -615,6 +772,8 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     }
     let updated = new_rows.len()
     for row in move new_rows {
+        let row_index = db.tables[table_index].rows.len()
+        add_row_to_indexes(mut db.tables[table_index], row_index, row)
         db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
     }
     .Command("UPDATE ${updated}")
@@ -690,6 +849,9 @@ pub struct Condition {
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if is_aggregate_query(tokens) {
+        return execute_select_aggregate(db, tokens, params, xid, snapshot)?
+    }
     let at: u64 = 1
     let star = tokens[at].kind == .Symbol(42)
     let requested = Vec.new<str>()
@@ -838,26 +1000,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         }
     }
 
-    let filtered = Vec.new<Vec<Value>>()
-    for row in table.rows {
-        if !row_visible(db, row, snapshot, xid) {
-            continue
-        }
-        let keep = for condition in conditions {
-            if !compare_values(row.values[condition.column], condition.op, condition.value) {
-                break false
-            }
-        } else {
-            true
-        }
-        if keep {
-            let cloned = Vec.with_capacity<Value>(row.values.len())
-            for value in row.values {
-                cloned.push(clone_value(value))
-            }
-            filtered.push(cloned)
-        }
-    }
+    let filtered = collect_matching_rows(db, table, conditions, snapshot, xid)
     if order_column is .Some(order_col) {
         for i in 1..filtered.len() {
             let cursor = i
@@ -884,6 +1027,335 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         rows.push(output)
     }
     .Rows(ResultSet { columns, rows })
+}
+
+fn collect_matching_rows(db: view Database, table: view Table, conditions: [Condition], snapshot: view Snapshot, xid: u64) -> Vec<Vec<Value>> {
+    let filtered = Vec.new<Vec<Value>>()
+    let usable = choose_index_condition(table, conditions)
+    if usable is .Some(choice) {
+        let (index_index, condition_index) = choice
+        let condition = conditions[condition_index]
+        let candidates = index_scan_rows(table.indexes[index_index], condition.op, condition.value)
+        for row_index in candidates {
+            if select_row_matches(db, table, row_index, conditions, snapshot, xid) is .Some(row) {
+                filtered.push(row)
+            }
+        }
+    } else {
+        for row_index in 0..table.rows.len() {
+            if select_row_matches(db, table, row_index, conditions, snapshot, xid) is .Some(row) {
+                filtered.push(row)
+            }
+        }
+    }
+    filtered
+}
+
+fn is_aggregate_query(tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "from" {
+                    return false
+                }
+                if (name == "count" || name == "sum" || name == "min" || name == "max") && tokens[i + 1].kind == .Symbol(40) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+struct AggregateSpec {
+    pub kind: u8
+    pub column_name: str
+    pub column: u64
+    pub name: str
+    pub type_oid: u32
+    pub type_size: i16
+}
+
+fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let raw_specs = Vec.new<AggregateSpec>()
+    loop {
+        let (function_name, after_name) = read_name(tokens, at)?
+        at = after_name
+        if tokens[at].kind != .Symbol(40) {
+            fail .Syntax { message: "expected aggregate function call", position: tokens[at].start }
+        }
+        at += 1
+        let kind: u8 = 0
+        let column_name = ""
+        if tokens[at].kind == .Symbol(42) {
+            if function_name != "count" {
+                fail .Runtime { code: "42809", message: "aggregate does not accept *" }
+            }
+            kind = 0
+            at += 1
+        } else {
+            let (name, after_column) = read_name(tokens, at)?
+            column_name = name
+            at = after_column
+            if function_name == "count" {
+                kind = 1
+            } else if function_name == "sum" {
+                kind = 2
+            } else if function_name == "min" {
+                kind = 3
+            } else if function_name == "max" {
+                kind = 4
+            } else {
+                fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
+            }
+        }
+        if tokens[at].kind != .Symbol(41) {
+            fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
+        }
+        at += 1
+        let label = function_name.clone()
+        if tokens[at].kind == .Ident("as") {
+            let (alias, after_alias) = read_name(tokens, at + 1)?
+            label = alias
+            at = after_alias
+        }
+        raw_specs.push(AggregateSpec {
+            kind
+            column_name
+            column: 0
+            name: label
+            type_oid: 20
+            type_size: 8
+        })
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let (table_name, after_table) = read_name(tokens, at)?
+    at = after_table
+    let found = find_table(db.tables, table_name)
+    let table_index = match found {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table = db.tables[table_index]
+
+    let specs = Vec.new<AggregateSpec>()
+    for i in 0..raw_specs.len() {
+        let source = raw_specs[i]
+        let spec = AggregateSpec {
+            kind: source.kind
+            column_name: source.column_name.clone()
+            column: 0
+            name: source.name.clone()
+            type_oid: source.type_oid
+            type_size: source.type_size
+        }
+        if spec.kind != 0 {
+            let found_column = find_column(table.columns, spec.column_name)
+            let column_index = match found_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${spec.column_name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            spec.column = column_index
+            if spec.kind == 2 {
+                let type_oid = table.columns[column_index].type_oid
+                if type_oid != 23 && type_oid != 20 {
+                    fail .Runtime { code: "42883", message: "function sum does not accept this column type" }
+                }
+                spec.type_oid = 20
+                spec.type_size = 8
+            } else if spec.kind == 3 || spec.kind == 4 {
+                spec.type_oid = table.columns[column_index].type_oid
+                spec.type_size = table.columns[column_index].type_size
+            }
+        }
+        specs.push(spec)
+    }
+
+    let conditions = Vec.new<Condition>()
+    if tokens[at].kind == .Ident("where") {
+        at += 1
+        loop {
+            let (condition, next) = parse_condition(tokens, at, params, table.columns)?
+            conditions.push(condition)
+            at = next
+            if tokens[at].kind == .Ident("and") {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[at].kind == .Ident("order") {
+        fail .Unsupported { feature: "ORDER BY with aggregates", position: tokens[at].start }
+    }
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    loop {
+        if tokens[at].kind == .Ident("limit") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
+                    }
+                    limit = .Some(number.to_u64())
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
+            }
+        } else if tokens[at].kind == .Ident("offset") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
+                    }
+                    offset = number.to_u64()
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
+            }
+        } else {
+            break
+        }
+    }
+    finish_statement(tokens, at)?
+
+    let rows = collect_matching_rows(db, table, conditions, snapshot, xid)
+    let values = Vec.new<Value>()
+    let columns = Vec.new<ResultColumnInfo>()
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let computed: Value = Value.Null
+        if spec.kind == 0 {
+            computed = .Int(rows.len().to_i64())
+        } else if spec.kind == 1 {
+            let count: u64 = 0
+            for row in rows {
+                if !(row[spec.column] is .Null) {
+                    count += 1
+                }
+            }
+            computed = .Int(count.to_i64())
+        } else if spec.kind == 2 {
+            let sum: i64 = 0
+            let seen = false
+            for row in rows {
+                let cell = row[spec.column]
+                if cell is .Null {
+                    continue
+                }
+                let number = match cell {
+                    .Int(value) => value,
+                    _ => fail .Runtime { code: "42883", message: "function sum does not accept this column type" },
+                }
+                sum = std.i64.checked_add(sum, number) catch { _ => fail .NumericOverflow }
+                seen = true
+            }
+            if seen {
+                computed = .Int(sum)
+            }
+        } else {
+            let best: Value = Value.Null
+            let seen = false
+            for row in rows {
+                let cell = row[spec.column]
+                if cell is .Null {
+                    continue
+                }
+                if !seen {
+                    best = clone_value(cell)
+                    seen = true
+                } else {
+                    let ordering = match compare_same_type(cell, best) {
+                        .Some(value) => value,
+                        .None => 0,
+                    }
+                    if (spec.kind == 3 && ordering < 0) || (spec.kind == 4 && ordering > 0) {
+                        best = clone_value(cell)
+                    }
+                }
+            }
+            if seen {
+                computed = best
+            }
+        }
+        values.push(computed)
+        columns.push(ResultColumnInfo { name: spec.name.clone(), type_oid: spec.type_oid, type_size: spec.type_size })
+    }
+    let result_rows = Vec.new<Vec<Value>>()
+    if offset == 0 {
+        let allowed = match limit {
+            .Some(maximum) => maximum > 0,
+            .None => true,
+        }
+        if allowed {
+            result_rows.push(values)
+        }
+    }
+    .Rows(ResultSet { columns, rows: result_rows })
+}
+
+fn choose_index_condition(table: view Table, conditions: [Condition]) -> Option<(u64, u64)> {
+    for condition_index in 0..conditions.len() {
+        let condition = conditions[condition_index]
+        if condition.op == 1 || condition.value is .Null {
+            continue
+        }
+        for index_index in 0..table.indexes.len() {
+            if table.indexes[index_index].column == condition.column {
+                return .Some((index_index, condition_index))
+            }
+        }
+    }
+    .None
+}
+
+fn select_row_matches(db: view Database, table: view Table, row_index: u64, conditions: [Condition], snapshot: view Snapshot, xid: u64) -> Option<Vec<Value>> {
+    let row = table.rows[row_index]
+    if !row_visible(db, row, snapshot, xid) {
+        return .None
+    }
+    let keep = for condition in conditions {
+        if !compare_values(row.values[condition.column], condition.op, condition.value) {
+            break false
+        }
+    } else {
+        true
+    }
+    if !keep {
+        return .None
+    }
+    let cloned = Vec.with_capacity<Value>(row.values.len())
+    for value in row.values {
+        cloned.push(clone_value(value))
+    }
+    .Some(cloned)
 }
 
 fn parse_condition(tokens: [Token], at: u64, params: [Option<Value>], columns: [ColumnDef]) -> (Condition, u64) fails { SqlError } {
@@ -1021,19 +1493,28 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
             }
             continue
         }
-        if column.unique {
-            for row_index in 0..table.rows.len() {
-                if exclude is .Some(excluded) && excluded == row_index {
-                    continue
-                }
-                let existing = table.rows[row_index]
-                if !row_visible(db, existing, snapshot, xid) {
-                    continue
-                }
-                if compare_values(existing.values[i], 0, values[i]) {
-                    let message = "duplicate key value violates unique constraint \"${table.name}_${column.name}_key\""
-                    fail .Runtime { code: "23505", message }
-                }
+    }
+    for index_index in 0..table.indexes.len() {
+        let index = table.indexes[index_index]
+        if !index.unique {
+            continue
+        }
+        let column_index = index.column
+        if values[column_index] is .Null {
+            continue
+        }
+        let candidates = index_equal_rows(index, values[column_index])
+        for row_index in candidates {
+            if exclude is .Some(excluded) && excluded == row_index {
+                continue
+            }
+            let existing = table.rows[row_index]
+            if existing.xmin != 0 && existing.xmin != xid && status_of(db, existing.xmin) == TX_ACTIVE {
+                fail .Runtime { code: "40001", message: "could not serialize access due to concurrent unique key" }
+            }
+            if row_visible(db, existing, snapshot, xid) {
+                let message = "duplicate key value violates unique constraint \"${index.name}\""
+                fail .Runtime { code: "23505", message }
             }
         }
     }
@@ -1041,14 +1522,18 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
 
 fn validate_batch_unique(db: view Database, table_index: u64, values: [Value], prior: [Vec<Value>], prior_count: u64) -> () fails { SqlError } {
     let table = db.tables[table_index]
-    for column_index in 0..table.columns.len() {
-        let column = table.columns[column_index]
-        if !column.unique || values[column_index] is .Null {
+    for index_index in 0..table.indexes.len() {
+        let index = table.indexes[index_index]
+        if !index.unique {
+            continue
+        }
+        let column_index = index.column
+        if values[column_index] is .Null {
             continue
         }
         for i in 0..prior_count {
             if compare_values(prior[i][column_index], 0, values[column_index]) {
-                let message = "duplicate key value violates unique constraint \"${table.name}_${column.name}_key\""
+                let message = "duplicate key value violates unique constraint \"${index.name}\""
                 fail .Runtime { code: "23505", message }
             }
         }
@@ -1143,6 +1628,113 @@ fn has_top_level_from(tokens: [Token]) -> bool {
         }
     }
     false
+}
+
+fn Index.insert(mut index: Index, move key: Value, row: u64) {
+    index.entries.push(IndexEntry { key, row })
+    let cursor = index.entries.len() - 1
+    while cursor > 0 && compare_order(index.entries[cursor - 1].key, index.entries[cursor].key, false) > 0 {
+        std.Vec.swap(mut index.entries, cursor - 1, cursor)
+        cursor -= 1
+    }
+}
+
+fn index_lower_bound(index: view Index, key: view Value) -> u64 {
+    let low: u64 = 0
+    let high = index.entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if compare_order(index.entries[mid].key, key, false) < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+fn index_upper_bound(index: view Index, key: view Value) -> u64 {
+    let low: u64 = 0
+    let high = index.entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if compare_order(index.entries[mid].key, key, false) <= 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+fn index_equal_rows(index: view Index, key: view Value) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    let start = index_lower_bound(index, key)
+    let end = index_upper_bound(index, key)
+    for i in start..end {
+        rows.push(index.entries[i].row)
+    }
+    rows
+}
+
+fn index_scan_rows(index: view Index, op: u8, key: view Value) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    let start: u64 = 0
+    let end: u64 = 0
+    if op == 0 {
+        start = index_lower_bound(index, key)
+        end = index_upper_bound(index, key)
+    } else if op == 2 || op == 3 {
+        start = 0
+        if op == 2 {
+            end = index_lower_bound(index, key)
+        } else {
+            end = index_upper_bound(index, key)
+        }
+    } else if op == 4 || op == 5 {
+        if op == 4 {
+            start = index_upper_bound(index, key)
+        } else {
+            start = index_lower_bound(index, key)
+        }
+        end = index.entries.len()
+    } else {
+        return rows
+    }
+    for i in start..end {
+        rows.push(index.entries[i].row)
+    }
+    std.Vec.sort_u64(mut rows)
+    rows
+}
+
+fn find_index_for_column(table: view Table, column: u64) -> Option<u64> {
+    for i in 0..table.indexes.len() {
+        if table.indexes[i].column == column && table.indexes[i].unique {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_index_global(tables: [Table], name: str) -> Option<(u64, u64)> {
+    for table_index in 0..tables.len() {
+        let table = tables[table_index]
+        for index_index in 0..table.indexes.len() {
+            if table.indexes[index_index].name == name {
+                return .Some((table_index, index_index))
+            }
+        }
+    }
+    .None
+}
+
+fn add_row_to_indexes(mut table: Table, row_index: u64, values: [Value]) {
+    for index_index in 0..table.indexes.len() {
+        let column = table.indexes[index_index].column
+        let key = clone_value(values[column])
+        table.indexes[index_index].insert(move key, row_index)
+    }
 }
 
 fn find_table(tables: [Table], name: str) -> Option<u64> {

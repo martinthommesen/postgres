@@ -161,6 +161,97 @@ test "not-null, unique, and primary-key constraints are enforced" {
     assert(value_text(unchanged.rows[0][1]) == .Some("bob"))
 }
 
+test "explicit indexes are created, used for scans, maintained, and dropped" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, code text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX idx_code ON t (code)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE UNIQUE INDEX uq_code ON t (code)", empty_params())?
+    assert(db.tables[0].indexes.len() == 2)
+    let duplicate_index = try execute_statement(mut db, "CREATE INDEX idx_code ON t (id)", empty_params())
+    assert(duplicate_index is .Err(.Runtime { code: "42P07", .. }))
+
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')", empty_params())?
+    let duplicate = try execute_statement(mut db, "INSERT INTO t VALUES (4, 'b')", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+    let found = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE code = 'b'", empty_params())?)
+    assert(found.rows.len() == 1)
+    assert(value_text(found.rows[0][0]) == .Some("2"))
+    let range = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE code >= 'b' ORDER BY code", empty_params())?)
+    assert(range.rows.len() == 2)
+    assert(value_text(range.rows[0][0]) == .Some("2"))
+    assert(value_text(range.rows[1][0]) == .Some("3"))
+
+    let _ = execute_statement(mut db, "UPDATE t SET code = 'z' WHERE id = 2", empty_params())?
+    let _ = execute_statement(mut db, "DELETE FROM t WHERE id = 1", empty_params())?
+    let _ = execute_statement(mut db, "VACUUM", empty_params())?
+    let after = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE code = 'z'", empty_params())?)
+    assert(after.rows.len() == 1)
+    assert(value_text(after.rows[0][0]) == .Some("2"))
+
+    let _ = execute_statement(mut db, "DROP INDEX idx_code", empty_params())?
+    assert(db.tables[0].indexes.len() == 1)
+    let missing = try execute_statement(mut db, "DROP INDEX idx_code", empty_params())
+    assert(missing is .Err(.Runtime { code: "42704", .. }))
+    let _ = execute_statement(mut db, "DROP INDEX IF EXISTS idx_code", empty_params())?
+}
+
+test "implicit constraint indexes cannot be dropped and unique index build rejects duplicates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, code text)", empty_params())?
+    let drop_pk = try execute_statement(mut db, "DROP INDEX t_id_key", empty_params())
+    assert(drop_pk is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'dup'), (2, 'dup')", empty_params())?
+    let unique_build = try execute_statement(mut db, "CREATE UNIQUE INDEX uq ON t (code)", empty_params())
+    assert(unique_build is .Err(.Runtime { code: "23505", .. }))
+}
+
+test "unique index rejects concurrent uncommitted duplicate keys" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, code text UNIQUE)", empty_params())?
+    let tx_a = begin_transaction(mut db)
+    let tx_b = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx_a, "INSERT INTO t VALUES (1, 'same')", empty_params())?
+    let conflict = try execute_in_transaction(mut db, tx_b, "INSERT INTO t VALUES (2, 'same')", empty_params())
+    assert(conflict is .Err(.Runtime { code: "40001", .. }))
+    abort_transaction(mut db, tx_a)?
+    let _ = execute_in_transaction(mut db, tx_b, "INSERT INTO t VALUES (2, 'same')", empty_params())?
+    commit_transaction(mut db, tx_b)?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id FROM t", empty_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][0]) == .Some("2"))
+}
+
+test "aggregates compute count, sum, min, and max over visible rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, v int, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'c')", empty_params())?
+    let result = require_rows(move execute_statement(mut db, "SELECT count(*) AS n, count(v), sum(v), min(v), max(v), min(label), max(label) FROM t", empty_params())?)
+    assert(result.columns.len() == 7)
+    assert(result.columns[0].name == "n")
+    assert(result.columns[0].type_oid == 20)
+    assert(result.columns[3].type_oid == 23)
+    assert(result.rows.len() == 1)
+    let row = result.rows[0]
+    assert(value_text(row[0]) == .Some("3"))
+    assert(value_text(row[1]) == .Some("2"))
+    assert(value_text(row[2]) == .Some("30"))
+    assert(value_text(row[3]) == .Some("10"))
+    assert(value_text(row[4]) == .Some("20"))
+    assert(value_text(row[5]) == .Some("a"))
+    assert(value_text(row[6]) == .Some("c"))
+
+    let filtered = require_rows(move execute_statement(mut db, "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE id >= 2", empty_params())?)
+    assert(value_text(filtered.rows[0][0]) == .Some("2"))
+    assert(value_text(filtered.rows[0][1]) == .Some("20"))
+    assert(value_text(filtered.rows[0][2]) == .Some("20"))
+    assert(value_text(filtered.rows[0][3]) == .Some("20"))
+
+    let empty = require_rows(move execute_statement(mut db, "SELECT count(*), sum(v), min(v) FROM t WHERE id > 99", empty_params())?)
+    assert(value_text(empty.rows[0][0]) == .Some("0"))
+    assert(value_text(empty.rows[0][1]) is .None)
+    assert(value_text(empty.rows[0][2]) is .None)
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

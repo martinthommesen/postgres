@@ -473,6 +473,23 @@ fn dump_statements(db: view Database) -> Vec<str> {
             insert.push(");")
             statements.push(insert)
         }
+        for index in table.indexes {
+            if index.implicit {
+                continue
+            }
+            let create_index = "CREATE "
+            if index.unique {
+                create_index.push("UNIQUE ")
+            }
+            create_index.push("INDEX ")
+            create_index.push(quote_ident(index.name))
+            create_index.push(" ON ")
+            create_index.push(quote_ident(table.name))
+            create_index.push(" (")
+            create_index.push(quote_ident(table.columns[index.column].name))
+            create_index.push(");")
+            statements.push(create_index)
+        }
     }
     statements
 }
