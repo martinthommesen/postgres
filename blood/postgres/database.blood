@@ -8692,21 +8692,32 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         result_rows = deduplicate_rows(result_rows)
     }
     if order_output is .Some(column_index) {
-        for i in 1..result_rows.len() {
-            let cursor = i
-            while cursor > 0 && compare_order(result_rows[cursor - 1][column_index], result_rows[cursor][column_index], order_desc) > 0 {
-                std.Vec.swap(mut result_rows, cursor - 1, cursor)
-                cursor -= 1
+        let already_sorted = for i in 1..result_rows.len() {
+            if compare_order_nulls(result_rows[i - 1][column_index], result_rows[i][column_index], order_desc, order_desc) > 0 {
+                break false
             }
+        } else {
+            true
+        }
+        if !already_sorted {
+            let keys = Vec.with_capacity<Value>(result_rows.len())
+            for i in 0..result_rows.len() {
+                keys.push(clone_value(result_rows[i][column_index]))
+            }
+            let order_key = OrderKey { column: 0, desc: order_desc, nulls_first: order_desc, expr_is: false, expr_start: 0, expr_end: 0 }
+            sort_single_key_rows(mut result_rows, mut keys, order_key)
         }
     } else if order_source is .Some(_) {
-        for i in 1..result_rows.len() {
-            let cursor = i
-            while cursor > 0 && compare_order(order_keys[cursor - 1], order_keys[cursor], order_desc) > 0 {
-                std.Vec.swap(mut result_rows, cursor - 1, cursor)
-                std.Vec.swap(mut order_keys, cursor - 1, cursor)
-                cursor -= 1
+        let already_sorted = for i in 1..order_keys.len() {
+            if compare_order_nulls(order_keys[i - 1], order_keys[i], order_desc, order_desc) > 0 {
+                break false
             }
+        } else {
+            true
+        }
+        if !already_sorted {
+            let order_key = OrderKey { column: 0, desc: order_desc, nulls_first: order_desc, expr_is: false, expr_start: 0, expr_end: 0 }
+            sort_single_key_rows(mut result_rows, mut order_keys, order_key)
         }
     }
     let start = if offset > result_rows.len() { result_rows.len() } else { offset }
