@@ -19,6 +19,10 @@ pub fn eval_select(sql: str) -> Vec<ResultColumn> fails { SqlError } {
 
 pub fn eval_select_with_params(sql: str, params: [Option<Value>]) -> Vec<ResultColumn> fails { SqlError } {
     let tokens = lex(sql)?
+    eval_select_tokens(tokens, params)?
+}
+
+pub fn eval_select_tokens(tokens: [Token], params: [Option<Value>]) -> Vec<ResultColumn> fails { SqlError } {
     if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
         fail .Unsupported { feature: "only SELECT is implemented", position: 0 }
     }

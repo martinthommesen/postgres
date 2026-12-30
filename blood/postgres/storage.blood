@@ -40,11 +40,7 @@ pub fn DbSession.new() -> DbSession {
 }
 
 pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
-    let tokens = lex(sql)?
-    let keyword = match tokens[0].kind {
-        .Ident(name) => name.clone(),
-        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
-    }
+    let keyword = keyword_from_sql(sql)?
     if session.tx is .Some(tx) {
         if keyword == "begin" {
             fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
@@ -144,11 +140,7 @@ pub fn PersistentDb.checkpoint(mut db: PersistentDb) -> u64 needs { std.sys.Fs }
 }
 
 pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
-    let tokens = lex(sql)?
-    let keyword = match tokens[0].kind {
-        .Ident(name) => name.clone(),
-        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
-    }
+    let keyword = keyword_from_sql(sql)?
     if keyword == "commit" {
         let result = execute_statement(mut db.db, sql, params)?
         db.flush_pending()?
@@ -661,6 +653,47 @@ fn type_name_for(type_oid: u32) -> str {
         "double precision"
     } else {
         "text"
+    }
+}
+
+fn keyword_from_sql(sql: str) -> str fails { SqlError } {
+    let at: u64 = 0
+    while at < sql.len() {
+        let byte = sql.byte(at)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 12 || byte == 11 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    let start = at
+    while at < sql.len() {
+        let byte = sql.byte(at)
+        if (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at > start {
+        let lower = std.bytes.Bytes.with_capacity(at - start)
+        for i in start..at {
+            let byte = sql.byte(i)
+            if byte >= 65 && byte <= 90 {
+                lower.push_byte(byte + 32)
+            } else {
+                lower.push_byte(byte)
+            }
+        }
+        let keyword = lower.into_str() catch {
+            _ => fail .Syntax { message: "invalid character", position: start }
+        }
+        return keyword
+    }
+    let tokens = lex(sql)?
+    match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
 }
 
