@@ -54,7 +54,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `left`, `right`, `replace`, `strpos`, `split_part`, `repeat`, `reverse`,
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
   `ascii`, `chr`, `nullif`, `greatest`, `least`, `round`, `ceil`/`ceiling`,
-  `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`) on
+  `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`,
+  `extract`/`date_part` for date/time/timestamp/interval fields) on
   arbitrary expressions, mixed int/float/numeric comparisons,
   projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary

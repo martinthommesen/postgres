@@ -4301,6 +4301,8 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 .Ident(name) => {
                     if name == "unnest" {
                         false
+                    } else if name == "date_part" {
+                        true
                     } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                         true
                     } else {
@@ -6400,6 +6402,20 @@ fn eval_correlated_primary_base(tokens: [Token], at: u64, params: [Option<Value>
                     fail .Syntax { message: "expected END in CASE", position: tokens[cursor].start }
                 }
                 (result, cursor + 1)
+            } else if name == "extract" && tokens[at + 1].kind == .Symbol(40) {
+                let field = match tokens[at + 2].kind {
+                    .Ident(value) => value.clone(),
+                    .String(value) => value.clone(),
+                    _ => fail .Syntax { message: "expected field name in EXTRACT", position: tokens[at + 2].start },
+                }
+                if tokens[at + 3].kind != .Ident("from") {
+                    fail .Syntax { message: "expected FROM in EXTRACT", position: tokens[at + 3].start }
+                }
+                let (source_value, after_source) = eval_correlated_expr(tokens, at + 4, params, source, row)?
+                if tokens[after_source].kind != .Symbol(41) {
+                    fail .Syntax { message: "expected ) after EXTRACT argument", position: tokens[after_source].start }
+                }
+                (extract_value(field, source_value), after_source + 1)
             } else if tokens[at + 1].kind is .String(literal) && (name == "date" || name == "timestamp" || name == "bytea" || name == "time" || name == "json" || name == "jsonb" || name == "interval" || name == "numeric" || name == "decimal") {
                 let literal_text = match tokens[at + 1].kind {
                     .String(value) => value,

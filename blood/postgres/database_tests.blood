@@ -2247,6 +2247,40 @@ test "HAVING boolean expressions with aggregates" {
     assert(not_null.rows.len() == 3)
 }
 
+test "EXTRACT and date_part over dates times timestamps and intervals" {
+    let constants = eval_select("SELECT extract(year FROM DATE '2024-02-29'), extract(month FROM DATE '2024-02-29'), extract(day FROM DATE '2024-02-29'), extract(dow FROM DATE '2024-02-29'), extract(doy FROM DATE '2024-02-29'), extract(quarter FROM DATE '2024-02-29'), extract(epoch FROM DATE '1970-01-02')")?
+    assert(value_text(constants[0].value) == .Some("2024"))
+    assert(value_text(constants[1].value) == .Some("2"))
+    assert(value_text(constants[2].value) == .Some("29"))
+    assert(value_text(constants[3].value) == .Some("4"))
+    assert(value_text(constants[4].value) == .Some("60"))
+    assert(value_text(constants[5].value) == .Some("1"))
+    assert(value_text(constants[6].value) == .Some("86400"))
+    let time_values = eval_select("SELECT extract(hour FROM TIME '12:34:56.5'), extract(minute FROM TIME '12:34:56.5'), extract(second FROM TIME '12:34:56.5'), date_part('hour', TIME '12:34:56.5')")?
+    assert(value_text(time_values[0].value) == .Some("12"))
+    assert(value_text(time_values[1].value) == .Some("34"))
+    assert(value_text(time_values[2].value) == .Some("56.500000"))
+    assert(value_text(time_values[3].value) == .Some("12"))
+    let interval_values = eval_select("SELECT extract(year FROM INTERVAL '2 years 3 months'), extract(month FROM INTERVAL '2 years 3 months'), extract(day FROM INTERVAL '5 days 4 hours'), extract(hour FROM INTERVAL '5 days 4 hours'), date_part('epoch', INTERVAL '1 day')")?
+    assert(value_text(interval_values[0].value) == .Some("2"))
+    assert(value_text(interval_values[1].value) == .Some("3"))
+    assert(value_text(interval_values[2].value) == .Some("5"))
+    assert(value_text(interval_values[3].value) == .Some("4"))
+    assert(value_text(interval_values[4].value) == .Some("86400"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dt (id int PRIMARY KEY, d date, ts timestamp, tm time)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dt VALUES (1,'2024-02-29','2024-03-01 05:06:07.25','12:34:56.5'),(2,NULL,NULL,NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, extract(year FROM d), date_part('dow', d), extract(hour FROM ts), extract(second FROM ts) FROM dt ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("2024"))
+    assert(value_text(rows.rows[0][2]) == .Some("4"))
+    assert(value_text(rows.rows[0][3]) == .Some("5"))
+    assert(value_text(rows.rows[0][4]) == .Some("7.250000"))
+    assert(value_text(rows.rows[1][1]) is .None)
+    let filtered = require_rows(execute_statement(mut db, "SELECT id FROM dt WHERE extract(year FROM d) = 2024 OR date_part('hour', tm) = 12 ORDER BY id", empty_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

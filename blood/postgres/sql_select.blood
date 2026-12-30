@@ -3012,6 +3012,8 @@ pub fn scalar_function_code(name: str) -> u8 {
         83
     } else if name == "exp" {
         84
+    } else if name == "date_part" {
+        85
     } else {
         0
     }
@@ -3292,6 +3294,16 @@ fn substring_string_value(text: str, start: i64, count: Option<i64>) -> Value {
 }
 
 fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 85 {
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let field = match left {
+            .Text(text) => text.clone(),
+            _ => return Value.Null,
+        }
+        return extract_value(field, args[0])
+    }
     if function_code == 40 || function_code == 41 {
         return match left {
             .Text(text) => Value.Int(utf8_character_count(text).to_i64()),
@@ -6695,7 +6707,7 @@ pub fn parse_timestamp_text(text: str) -> Option<i64> {
     .Some(seconds * 1_000_000 + fraction)
 }
 
-pub fn format_date(days: i64) -> str {
+fn date_year_month_day(days: i64) -> (i64, i64, i64) {
     let z = days + 719468
     let era = if z >= 0 { z } else { z - 146096 } / 146097
     let doe = z - era * 146097
@@ -6706,6 +6718,142 @@ pub fn format_date(days: i64) -> str {
     let day = doy - (153 * mp + 2) / 5 + 1
     let month = if mp < 10 { mp + 3 } else { mp - 9 }
     let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day)
+}
+
+fn date_day_of_year(year: i64, month: i64, day: i64) -> i64 {
+    let before: i64 = 0
+    if month > 1 { before += 31 }
+    if month > 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        before += if leap { 29 } else { 28 }
+    }
+    if month > 3 { before += 31 }
+    if month > 4 { before += 30 }
+    if month > 5 { before += 31 }
+    if month > 6 { before += 30 }
+    if month > 7 { before += 31 }
+    if month > 8 { before += 31 }
+    if month > 9 { before += 30 }
+    if month > 10 { before += 31 }
+    if month > 11 { before += 30 }
+    before + day
+}
+
+fn format_fixed6_micros(micros: i64) -> str {
+    let negative = micros < 0
+    let absolute = if negative { -micros } else { micros }
+    let whole = absolute / 1_000_000
+    let fraction = absolute % 1_000_000
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    let whole_text = std.text.show(whole)
+    out.push(whole_text)
+    out.push(".")
+    append_padded_date_part(mut out, fraction, 6)
+    out
+}
+
+fn extract_time_fields(field: str, micros: i64) -> Value {
+    let hour = micros / 3_600_000_000
+    let minute = (micros % 3_600_000_000) / 60_000_000
+    let second_micros = micros % 60_000_000
+    let second = second_micros / 1_000_000
+    let fraction = second_micros % 1_000_000
+    if field == "hour" {
+        return Value.Int(hour)
+    }
+    if field == "minute" {
+        return Value.Int(minute)
+    }
+    if field == "second" {
+        let out = ""
+        let second_text = std.text.show(second)
+        out.push(second_text)
+        out.push(".")
+        append_padded_date_part(mut out, fraction, 6)
+        return Value.Numeric(out)
+    }
+    if field == "epoch" {
+        return Value.Numeric(format_fixed6_micros(micros))
+    }
+    Value.Null
+}
+
+fn extract_from_date_days(field: str, days: i64) -> Value {
+    let (year, month, day) = date_year_month_day(days)
+    if field == "year" {
+        return Value.Int(year)
+    }
+    if field == "month" {
+        return Value.Int(month)
+    }
+    if field == "day" {
+        return Value.Int(day)
+    }
+    if field == "quarter" {
+        return Value.Int((month - 1) / 3 + 1)
+    }
+    if field == "dow" {
+        let dow = ((days + 4) % 7 + 7) % 7
+        return Value.Int(dow)
+    }
+    if field == "doy" {
+        return Value.Int(date_day_of_year(year, month, day))
+    }
+    if field == "epoch" {
+        return Value.Int(days * 86400)
+    }
+    Value.Null
+}
+
+pub fn extract_value(field: str, value: view Value) -> Value {
+    let lowered = std.text.ascii_lower_str(field)
+    match value {
+        .Date(days) => extract_from_date_days(lowered, days),
+        .Timestamp(micros) => {
+            let day_micros: i64 = 86_400_000_000
+            let q = micros / day_micros
+            let r = micros % day_micros
+            let days = if r != 0 && micros < 0 { q - 1 } else { q }
+            let rem = micros - days * day_micros
+            if lowered == "epoch" {
+                return Value.Numeric(format_fixed6_micros(micros))
+            }
+            let date_field = extract_from_date_days(lowered, days)
+            if !(date_field is .Null) {
+                return date_field
+            }
+            extract_time_fields(lowered, rem)
+        },
+        .Time(micros) => extract_time_fields(lowered, micros),
+        .Interval(months, days, micros) => {
+            if lowered == "year" {
+                return Value.Int(months / 12)
+            }
+            if lowered == "month" {
+                return Value.Int(months % 12)
+            }
+            if lowered == "day" {
+                return Value.Int(days)
+            }
+            if lowered == "epoch" {
+                let total_micros = (months * 30 + days) * 86_400_000_000 + micros
+                if total_micros % 1_000_000 == 0 {
+                    return Value.Int(total_micros / 1_000_000)
+                }
+                return Value.Float(total_micros.to_f64() / 1_000_000.0)
+            }
+            extract_time_fields(lowered, micros)
+        },
+        _ => Value.Null,
+    }
+}
+
+pub fn format_date(days: i64) -> str {
+    let (year, month, day) = date_year_month_day(days)
     let out = ""
     append_padded_date_part(mut out, year, 4)
     out.push("-")
@@ -6991,6 +7139,21 @@ fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Val
         },
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
+            if name == "extract" && tokens[at + 1].kind == .Symbol(40) {
+                let field = match tokens[at + 2].kind {
+                    .Ident(value) => value.clone(),
+                    .String(value) => value.clone(),
+                    _ => fail .Syntax { message: "expected field name in EXTRACT", position: tokens[at + 2].start },
+                }
+                if tokens[at + 3].kind != .Ident("from") {
+                    fail .Syntax { message: "expected FROM in EXTRACT", position: tokens[at + 3].start }
+                }
+                let (source_value, after_source) = parse_expr(tokens, at + 4, params)?
+                if tokens[after_source].kind != .Symbol(41) {
+                    fail .Syntax { message: "expected ) after EXTRACT argument", position: tokens[after_source].start }
+                }
+                return (extract_value(field, source_value), after_source + 1)
+            }
             let function_code = scalar_function_code(name)
             if function_code != 0 && tokens[at + 1].kind == .Symbol(40) {
                 let args = Vec.new<Value>()
