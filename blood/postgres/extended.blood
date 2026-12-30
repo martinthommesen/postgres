@@ -366,6 +366,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             let pg_micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
             return .Some(.Timestamp(pg_micros + 946_684_800_000_000))
         }
+        if oid == 17 {
+            let data = Vec.with_capacity<u8>(bytes.len())
+            for i in 0..bytes.len() {
+                data.push(bytes[i])
+            }
+            return .Some(.Bytea(data))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -410,6 +417,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Timestamp(micros))
+    }
+    if oid == 17 {
+        let data = match postgres.sql.parse_bytea_text(text) {
+            .Some(parsed_data) => parsed_data,
+            .None => {
+                let message = "invalid input syntax for type bytea: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Bytea(data))
     }
     .Some(.Text(text))
 }

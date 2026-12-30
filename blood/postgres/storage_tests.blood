@@ -190,6 +190,25 @@ test "WAL and checkpoint snapshots preserve timestamp values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve bytea values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE blobs (id int PRIMARY KEY, data bytea)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Bytea([0u8, 1u8, 255u8].to_vec()))]
+        let _ = pdb.execute("INSERT INTO blobs VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO blobs VALUES (2, BYTEA '\\xdeadbeef')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, data FROM blobs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("\\x0001ff"))
+        assert(value_text(rows.rows[1][1]) == .Some("\\xdeadbeef"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

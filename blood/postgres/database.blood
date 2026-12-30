@@ -2017,6 +2017,16 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
         }
         return .Timestamp(micros)
     }
+    if type_oid == 17 {
+        let data = match parse_bytea_text(text) {
+            .Some(value) => value,
+            .None => {
+                let message = "invalid input syntax for type bytea: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Bytea(data)
+    }
     .Text(text)
 }
 
@@ -3538,6 +3548,7 @@ fn compare_same_type(left: view Value, right: view Value) -> Option<i64> {
         },
         (.Date(a), .Date(b)) => .Some(compare_i64(a, b)),
         (.Timestamp(a), .Timestamp(b)) => .Some(compare_i64(a, b)),
+        (.Bytea(a), .Bytea(b)) => .Some(compare_bytea_data(a, b)),
         _ => .None,
     }
 }
@@ -3560,6 +3571,7 @@ fn values_equal(left: view Value, right: view Value) -> bool {
         (.Text(a), .Text(b)) => a == b,
         (.Date(a), .Date(b)) => a == b,
         (.Timestamp(a), .Timestamp(b)) => a == b,
+        (.Bytea(a), .Bytea(b)) => compare_bytea_data(a, b) == 0,
         _ => false,
     }
 }
@@ -4157,6 +4169,15 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                     },
                 }
                 .Timestamp(micros)
+            } else if type_oid == 17 {
+                let data = match parse_bytea_text(text) {
+                    .Some(parsed_data) => parsed_data,
+                    .None => {
+                        let message = "invalid input syntax for type bytea: \"${text}\""
+                        fail .Runtime { code: "22P02", message }
+                    },
+                }
+                .Bytea(data)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4171,6 +4192,13 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Timestamp(micros) => {
             if type_oid == 1114 {
                 .Timestamp(micros)
+            } else {
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+        },
+        .Bytea(data) => {
+            if type_oid == 17 {
+                .Bytea(data)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4238,6 +4266,8 @@ fn type_oid_for(name: str, _position: u64) -> u32 fails { SqlError } {
         1082
     } else if name == "timestamp" {
         1114
+    } else if name == "bytea" {
+        17
     } else {
         let message = "type \"${name}\" does not exist"
         fail .Runtime { code: "42704", message }

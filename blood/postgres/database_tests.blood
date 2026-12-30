@@ -126,6 +126,46 @@ test "timestamp literals, coercion, ordering, indexes, and validation" {
     assert(bad_literal is .Err(.Runtime { code: "22007", .. }))
 }
 
+test "bytea literals, hex and escape input, ordering, indexes, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE blobs (id int PRIMARY KEY, data bytea)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO blobs VALUES (1, '\\xDEADBEEF'), (2, BYTEA '\\x00ff'), (3, '\\000\\001\\377'), (4, '\\x'), (5, NULL), (6, 'abc')", empty_params())?
+    let ordered = require_rows(move execute_statement(mut db, "SELECT id, data FROM blobs ORDER BY data", empty_params())?)
+    assert(ordered.rows.len() == 6)
+    assert(value_text(ordered.rows[0][0]) == .Some("4"))
+    assert(value_text(ordered.rows[0][1]) == .Some("\\x"))
+    assert(value_text(ordered.rows[1][0]) == .Some("3"))
+    assert(value_text(ordered.rows[1][1]) == .Some("\\x0001ff"))
+    assert(value_text(ordered.rows[2][0]) == .Some("2"))
+    assert(value_text(ordered.rows[2][1]) == .Some("\\x00ff"))
+    assert(value_text(ordered.rows[3][1]) == .Some("\\x616263"))
+    assert(value_text(ordered.rows[4][0]) == .Some("1"))
+    assert(value_text(ordered.rows[4][1]) == .Some("\\xdeadbeef"))
+    assert(value_text(ordered.rows[5][1]) is .None)
+    assert(ordered.columns[1].type_oid == 17)
+    assert(ordered.columns[1].type_size == -1)
+    let filtered = require_rows(move execute_statement(mut db, "SELECT id FROM blobs WHERE data >= BYTEA '\\x00ff' ORDER BY data", empty_params())?)
+    assert(filtered.rows.len() == 3)
+    assert(value_text(filtered.rows[0][0]) == .Some("2"))
+    assert(value_text(filtered.rows[1][0]) == .Some("6"))
+    assert(value_text(filtered.rows[2][0]) == .Some("1"))
+    let bounds = require_rows(move execute_statement(mut db, "SELECT min(data), max(data), count(data) FROM blobs", empty_params())?)
+    assert(value_text(bounds.rows[0][0]) == .Some("\\x"))
+    assert(value_text(bounds.rows[0][1]) == .Some("\\xdeadbeef"))
+    assert(value_text(bounds.rows[0][2]) == .Some("5"))
+    let _ = execute_statement(mut db, "CREATE INDEX idx_blobs_data ON blobs (data)", empty_params())?
+    let indexed = require_rows(move execute_statement(mut db, "SELECT id FROM blobs WHERE data = BYTEA '\\xdeadbeef'", empty_params())?)
+    assert(indexed.rows.len() == 1)
+    assert(value_text(indexed.rows[0][0]) == .Some("1"))
+    let constant = eval_select("SELECT BYTEA '\\xDEADBEEF'")?
+    assert(value_text(constant[0].value) == .Some("\\xdeadbeef"))
+    assert(value_type_oid(constant[0].value) == 17)
+    let bad_hex = try execute_statement(mut db, "INSERT INTO blobs VALUES (7, '\\xabc')", empty_params())
+    assert(bad_hex is .Err(.Runtime { code: "22P02", .. }))
+    let bad_escape = try execute_statement(mut db, "INSERT INTO blobs VALUES (8, '\\9')", empty_params())
+    assert(bad_escape is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
