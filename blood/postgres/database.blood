@@ -247,6 +247,9 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
     if keyword == "select" {
+        if has_top_level_multi_comma_join(tokens) {
+            return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
+        }
         if has_top_level_join(tokens) {
             return execute_join_query(db, tokens, params, xid, snapshot)?
         }
@@ -2745,6 +2748,43 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
     .Text(text)
 }
 
+fn has_top_level_multi_comma_join(tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    let seen_from = false
+    let commas: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Symbol(44) => {
+                if depth == 0 && seen_from {
+                    commas += 1
+                    if commas >= 2 {
+                        return true
+                    }
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "from" {
+                    seen_from = true
+                }
+                if depth == 0 && (name == "where" || name == "order" || name == "group" || name == "having" || name == "limit" || name == "offset" || name == "union") {
+                    seen_from = false
+                }
+                if depth == 0 && name == "join" {
+                    return false
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
 fn has_top_level_join(tokens: [Token]) -> bool {
     let depth: u64 = 0
     let seen_from = false
@@ -3250,6 +3290,384 @@ fn eval_lateral_source(template: view LateralTemplate, tokens: [Token], params: 
         }
     }
     (columns, rows)
+}
+
+struct MultiJoinSourceInfo {
+    pub table: str
+    pub alias: str
+    pub start: u64
+    pub count: u64
+}
+
+@derive(Copy)
+struct MultiOrderItem {
+    pub index: u64
+    pub desc: bool
+}
+
+struct MultiWhereCondition {
+    pub left_column: u64
+    pub op: u8
+    pub right_column: Option<u64>
+    pub value: Value
+}
+
+fn find_multi_join_column(prefix: str, name: str, sources: [MultiJoinSourceInfo], columns: [ColumnDef]) -> Option<u64> {
+    if prefix != "" {
+        for s in 0..sources.len() {
+            let info = sources[s]
+            if prefix == info.table || (info.alias != "" && prefix == info.alias) {
+                for j in 0..info.count {
+                    let index = info.start + j
+                    if columns[index].name == name {
+                        return .Some(index)
+                    }
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    let found: Option<u64> = .None
+    let matches: u64 = 0
+    for i in 0..columns.len() {
+        if columns[i].name == name {
+            found = .Some(i)
+            matches += 1
+        }
+    }
+    if matches == 1 {
+        found
+    } else {
+        .None
+    }
+}
+
+fn resolve_multi_join_column(tokens: [Token], at: u64, sources: [MultiJoinSourceInfo], columns: [ColumnDef]) -> (u64, u64) fails { SqlError } {
+    let (prefix, name, after) = read_column_ref(tokens, at)?
+    let found = find_multi_join_column(prefix, name, sources, columns)
+    match found {
+        .Some(index) => (index, after),
+        .None => {
+            let message = if prefix == "" {
+                "column \"${name}\" does not exist or is ambiguous"
+            } else {
+                "column \"${prefix}.${name}\" does not exist"
+            }
+            fail .Runtime { code: "42703", message }
+        },
+    }
+}
+
+fn compare_multi_order(left: [Value], right: [Value], items: [MultiOrderItem]) -> i64 {
+    for i in 0..items.len() {
+        let item = items[i]
+        let ordering = compare_order(left[item.index], right[item.index], item.desc)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    0
+}
+
+fn execute_multi_comma_join_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let distinct = tokens[at].kind == .Ident("distinct")
+    if distinct || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
+    let star = tokens[at].kind == .Symbol(42)
+    let raw_items = Vec.new<JoinSelectItem>()
+    if star {
+        at += 1
+    } else {
+        loop {
+            let (prefix, column_name, after) = read_column_ref(tokens, at)?
+            at = after
+            let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+            let subscripts = parsed_subscripts.0
+            at = parsed_subscripts.1
+            let label = column_name.clone()
+            if tokens[at].kind == .Ident("as") {
+                let (alias, after_alias) = read_name(tokens, at + 1)?
+                label = alias
+                at = after_alias
+            }
+            raw_items.push(JoinSelectItem { prefix, column_name, label, subscripts })
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let sources = Vec.new<MultiJoinSourceInfo>()
+    let combined_columns = Vec.new<ColumnDef>()
+    let combined_rows = Vec.new<Vec<Value>>()
+    let parsed_first = parse_join_source(db, tokens, at, params, xid, snapshot)?
+    let first = parsed_first.0
+    at = parsed_first.1
+    sources.push(MultiJoinSourceInfo { table: first.table.clone(), alias: first.alias.clone(), start: 0, count: first.columns.len() })
+    for i in 0..first.columns.len() {
+        combined_columns.push(clone_column_def(first.columns[i]))
+    }
+    for i in 0..first.rows.len() {
+        combined_rows.push(clone_row_values(first.rows[i]))
+    }
+    while tokens[at].kind == .Symbol(44) {
+        at += 1
+        if tokens[at].kind == .Ident("lateral") {
+            at += 1
+        }
+        let parsed_next = parse_join_source(db, tokens, at, params, xid, snapshot)?
+        let next = parsed_next.0
+        at = parsed_next.1
+        let start_index = combined_columns.len()
+        for i in 0..next.columns.len() {
+            combined_columns.push(clone_column_def(next.columns[i]))
+        }
+        sources.push(MultiJoinSourceInfo { table: next.table.clone(), alias: next.alias.clone(), start: start_index, count: next.columns.len() })
+        let old_rows = combined_rows
+        let new_rows = Vec.new<Vec<Value>>()
+        for i in 0..old_rows.len() {
+            for j in 0..next.rows.len() {
+                let row = Vec.with_capacity<Value>(old_rows[i].len() + next.rows[j].len())
+                for value in old_rows[i] {
+                    row.push(clone_value(value))
+                }
+                for value in next.rows[j] {
+                    row.push(clone_value(value))
+                }
+                new_rows.push(row)
+            }
+        }
+        combined_rows = new_rows
+    }
+    let output_columns = Vec.new<ResultColumnInfo>()
+    let projection = Vec.new<u64>()
+    let projection_subscripts = Vec.new<Vec<ArraySubscript>>()
+    if star {
+        for i in 0..combined_columns.len() {
+            let column = combined_columns[i]
+            output_columns.push(ResultColumnInfo { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
+            projection.push(i)
+            projection_subscripts.push(Vec.new<ArraySubscript>())
+        }
+    } else {
+        for i in 0..raw_items.len() {
+            let item = raw_items[i]
+            let found = find_multi_join_column(item.prefix, item.column_name, sources, combined_columns)
+            let combined_index = match found {
+                .Some(value) => value,
+                .None => {
+                    let message = "column reference \"${item.column_name}\" is ambiguous or does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let column = combined_columns[combined_index]
+            let subscripts = item.subscripts
+            let has_slice = for j in 0..subscripts.len() {
+                if subscripts[j].is_slice {
+                    break true
+                }
+            } else {
+                false
+            }
+            let out_oid = column.type_oid
+            let out_size = column.type_size
+            let out_typmod = column.typmod
+            if subscripts.len() > 0 {
+                if has_slice {
+                    out_size = -1
+                    out_typmod = -1
+                } else {
+                    match element_oid_for_array(column.type_oid) {
+                        .Some(element_oid) => {
+                            out_oid = element_oid
+                            out_size = type_size_for_oid(element_oid)
+                            out_typmod = -1
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: out_oid, type_size: out_size, type_modifier: out_typmod })
+            projection.push(combined_index)
+            projection_subscripts.push(clone_subscripts(subscripts))
+        }
+    }
+    let conditions = Vec.new<MultiWhereCondition>()
+    if tokens[at].kind == .Ident("where") {
+        at += 1
+        loop {
+            let (left_column, after_where_column) = resolve_multi_join_column(tokens, at, sources, combined_columns)?
+            at = after_where_column
+            let (op, after_op) = parse_comparison(tokens, at)?
+            at = after_op
+            let right_column: Option<u64> = .None
+            let value = Value.Null
+            let resolved_right = if tokens[at].kind is .Ident(name) && name != "null" && name != "true" && name != "false" {
+                let (prefix, column_name, after_ref) = read_column_ref(tokens, at)?
+                let found = find_multi_join_column(prefix, column_name, sources, combined_columns)
+                if found is .Some(index) {
+                    right_column = .Some(index)
+                    at = after_ref
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if !resolved_right {
+                let (parsed_value, after_value) = eval_expression(tokens, at, params)?
+                value = parsed_value
+                at = after_value
+            }
+            conditions.push(MultiWhereCondition { left_column, op, right_column, value })
+            if tokens[at].kind == .Ident("and") {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    let order_items = Vec.new<MultiOrderItem>()
+    if tokens[at].kind == .Ident("order") {
+        at += 1
+        if tokens[at].kind != .Ident("by") {
+            fail .Syntax { message: "expected BY", position: tokens[at].start }
+        }
+        at += 1
+        loop {
+            let (order_prefix, order_name, after_order) = read_column_ref(tokens, at)?
+            at = after_order
+            let order_index: u64 = 0
+            if order_prefix == "" {
+                let found_output = find_output_info(output_columns, order_name)
+                if found_output is .Some(out_index) {
+                    order_index = projection[out_index]
+                } else {
+                    let found_source = find_multi_join_column("", order_name, sources, combined_columns)
+                    order_index = match found_source {
+                        .Some(value) => value,
+                        .None => {
+                            let message = "column \"${order_name}\" does not exist"
+                            fail .Runtime { code: "42703", message }
+                        },
+                    }
+                }
+            } else {
+                let found_source = find_multi_join_column(order_prefix, order_name, sources, combined_columns)
+                order_index = match found_source {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "column \"${order_prefix}.${order_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+            }
+            let order_desc = false
+            if tokens[at].kind == .Ident("desc") {
+                order_desc = true
+                at += 1
+            } else if tokens[at].kind == .Ident("asc") {
+                at += 1
+            }
+            order_items.push(MultiOrderItem { index: order_index, desc: order_desc })
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    loop {
+        if tokens[at].kind == .Ident("limit") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
+                    }
+                    limit = .Some(number.to_u64())
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
+            }
+        } else if tokens[at].kind == .Ident("offset") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
+                    }
+                    offset = number.to_u64()
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
+            }
+        } else {
+            break
+        }
+    }
+    finish_statement(tokens, at)?
+    let filtered = Vec.new<Vec<Value>>()
+    for row_index in 0..combined_rows.len() {
+        let row = combined_rows[row_index]
+        let keep = for condition in conditions {
+            let left_value = row[condition.left_column]
+            if condition.right_column is .Some(right_index) {
+                let right_value = row[right_index]
+                if left_value is .Null || right_value is .Null || !compare_values(left_value, condition.op, right_value) {
+                    break false
+                }
+            } else if left_value is .Null || condition.value is .Null || !compare_values(left_value, condition.op, condition.value) {
+                break false
+            }
+        } else {
+            true
+        }
+        if keep {
+            filtered.push(clone_row_values(row))
+        }
+    }
+    if order_items.len() > 0 {
+        for i in 1..filtered.len() {
+            let cursor = i
+            while cursor > 0 && compare_multi_order(filtered[cursor - 1], filtered[cursor], order_items) > 0 {
+                std.Vec.swap(mut filtered, cursor - 1, cursor)
+                cursor -= 1
+            }
+        }
+    }
+    let projected = Vec.new<Vec<Value>>()
+    for row_index in 0..filtered.len() {
+        let output = join_project_row(filtered[row_index], projection, projection_subscripts)
+        projected.push(output)
+    }
+    let final_rows = if distinct { deduplicate_rows(projected) } else { projected }
+    let start = if offset > final_rows.len() { final_rows.len() } else { offset }
+    let end = match limit {
+        .Some(maximum) => {
+            let remaining = final_rows.len() - start
+            if maximum > remaining { final_rows.len() } else { start + maximum }
+        },
+        .None => final_rows.len(),
+    }
+    let rows_out = Vec.new<Vec<Value>>()
+    for i in start..end {
+        rows_out.push(clone_row_values(final_rows[i]))
+    }
+    .Rows(ResultSet { columns: output_columns, rows: rows_out })
 }
 
 fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {

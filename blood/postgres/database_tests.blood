@@ -1226,6 +1226,39 @@ test "WITH ORDINALITY and joins against table functions" {
     assert(value_text(func_func.rows[1][1]) == .Some("2"))
 }
 
+test "multi-source comma joins with qualified columns and filters" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE mb (id int PRIMARY KEY, a_id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE mc (id int PRIMARY KEY, b_id int, z int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ma VALUES (1, 10), (2, 20)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mb VALUES (10, 1, 100), (20, 2, 200)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mc VALUES (100, 10, 1000), (200, 20, 2000)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT ma.id, mb.id, mc.id FROM ma, mb, mc WHERE mb.a_id = ma.id AND mc.b_id = mb.id ORDER BY ma.id, mb.id, mc.id", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("10"))
+    assert(value_text(rows.rows[0][2]) == .Some("100"))
+    assert(value_text(rows.rows[1][2]) == .Some("200"))
+    let desc = require_rows(execute_statement(mut db, "SELECT ma.id, mb.id, mc.id FROM ma, mb, mc WHERE mb.a_id = ma.id AND mc.b_id = mb.id ORDER BY ma.id DESC, mb.id DESC, mc.id DESC", empty_params())?)
+    assert(value_text(desc.rows[0][0]) == .Some("2"))
+    assert(value_text(desc.rows[1][0]) == .Some("1"))
+    let offset = require_rows(execute_statement(mut db, "SELECT * FROM ma, mb, mc WHERE mb.a_id = ma.id AND mc.b_id = mb.id ORDER BY ma.id, mb.id, mc.id LIMIT 1 OFFSET 1", empty_params())?)
+    assert(offset.rows.len() == 1)
+    assert(offset.rows[0].len() == 8)
+    assert(value_text(offset.rows[0][0]) == .Some("2"))
+    assert(value_text(offset.rows[0][7]) == .Some("2000"))
+    let mixed = require_rows(execute_statement(mut db, "SELECT ma.id, g.x, mb.id FROM ma, generate_series(1,2) AS g(x), mb WHERE mb.a_id = ma.id ORDER BY ma.id, g.x, mb.id", empty_params())?)
+    assert(mixed.rows.len() == 4)
+    assert(value_text(mixed.rows[0][1]) == .Some("1"))
+    assert(value_text(mixed.rows[3][1]) == .Some("2"))
+    let distinct = require_rows(execute_statement(mut db, "SELECT DISTINCT ma.id FROM ma, mb, mc WHERE mb.a_id = ma.id AND mc.b_id = mb.id ORDER BY ma.id", empty_params())?)
+    assert(distinct.rows.len() == 2)
+    let literal = require_rows(execute_statement(mut db, "SELECT ma.id, mb.id FROM ma, mb, mc WHERE mb.a_id = ma.id AND mc.b_id = mb.id AND ma.id = 2 ORDER BY ma.id", empty_params())?)
+    assert(literal.rows.len() == 1)
+    assert(value_text(literal.rows[0][1]) == .Some("20"))
+}
+
 test "LATERAL and correlated table function joins" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE lt (id int PRIMARY KEY, n int)", empty_params())?
