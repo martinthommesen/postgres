@@ -108,9 +108,11 @@ pub fn is_constant_select_sql(sql: str) -> bool {
     if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
         return false
     }
-    for token in tokens {
-        if token.kind is .Symbol(59) {
-            return false
+    for i in 0..tokens.len() {
+        if tokens[i].kind is .Symbol(59) {
+            if i + 1 >= tokens.len() || tokens[i + 1].kind != .End {
+                return false
+            }
         }
     }
     !has_top_level_from(tokens)

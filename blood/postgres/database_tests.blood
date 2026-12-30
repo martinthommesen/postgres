@@ -58,6 +58,13 @@ test "select projects columns, aliases, and filters with where" {
     assert(value_text(result.rows[1][1]) == .Some("3"))
 }
 
+test "constant select cache eligibility allows one trailing semicolon" {
+    assert(is_constant_select_sql("SELECT 1"))
+    assert(is_constant_select_sql("SELECT 1;"))
+    assert(!is_constant_select_sql("SELECT 1; SELECT 2"))
+    assert(!is_constant_select_sql("SELECT * FROM t;"))
+}
+
 test "where supports like, ilike, and negated patterns" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, label text)", empty_params())?
