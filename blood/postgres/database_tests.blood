@@ -2281,6 +2281,42 @@ test "EXTRACT and date_part over dates times timestamps and intervals" {
     assert(value_text(filtered.rows[0][0]) == .Some("1"))
 }
 
+test "IS TRUE FALSE UNKNOWN ISNULL NOTNULL and BETWEEN SYMMETRIC" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE nullp (id int PRIMARY KEY, flag boolean, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO nullp VALUES (1,true,5),(2,false,10),(3,NULL,15),(4,true,NULL)", empty_params())?
+    let is_true = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS TRUE ORDER BY id", empty_params())?)
+    assert(is_true.rows.len() == 2)
+    assert(value_text(is_true.rows[0][0]) == .Some("1"))
+    assert(value_text(is_true.rows[1][0]) == .Some("4"))
+    let not_true = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS NOT TRUE ORDER BY id", empty_params())?)
+    assert(not_true.rows.len() == 2)
+    assert(value_text(not_true.rows[0][0]) == .Some("2"))
+    assert(value_text(not_true.rows[1][0]) == .Some("3"))
+    let is_false = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS FALSE ORDER BY id", empty_params())?)
+    assert(is_false.rows.len() == 1)
+    assert(value_text(is_false.rows[0][0]) == .Some("2"))
+    let not_false = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS NOT FALSE ORDER BY id", empty_params())?)
+    assert(not_false.rows.len() == 3)
+    let unknown = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS UNKNOWN ORDER BY id", empty_params())?)
+    assert(unknown.rows.len() == 1)
+    assert(value_text(unknown.rows[0][0]) == .Some("3"))
+    let not_unknown = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE flag IS NOT UNKNOWN ORDER BY id", empty_params())?)
+    assert(not_unknown.rows.len() == 3)
+    let isnull = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE n ISNULL ORDER BY id", empty_params())?)
+    assert(isnull.rows.len() == 1)
+    assert(value_text(isnull.rows[0][0]) == .Some("4"))
+    let notnull = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE n NOTNULL ORDER BY id", empty_params())?)
+    assert(notnull.rows.len() == 3)
+    let symmetric = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE n BETWEEN SYMMETRIC 10 AND 5 ORDER BY id", empty_params())?)
+    assert(symmetric.rows.len() == 2)
+    assert(value_text(symmetric.rows[0][0]) == .Some("1"))
+    assert(value_text(symmetric.rows[1][0]) == .Some("2"))
+    let not_symmetric = require_rows(execute_statement(mut db, "SELECT id FROM nullp WHERE n NOT BETWEEN SYMMETRIC 10 AND 5 ORDER BY id", empty_params())?)
+    assert(not_symmetric.rows.len() == 1)
+    assert(value_text(not_symmetric.rows[0][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

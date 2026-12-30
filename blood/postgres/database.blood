@@ -2225,7 +2225,7 @@ fn find_select_where_end(tokens: [Token], start: u64) -> u64 {
 fn where_has_boolean_features(tokens: [Token], start: u64, end: u64) -> bool {
     for i in start..end {
         match tokens[i].kind {
-            .Ident(name) => if name == "or" || name == "not" || name == "true" || name == "false" || name == "case" { return true },
+            .Ident(name) => if name == "or" || name == "not" || name == "true" || name == "false" || name == "case" || name == "isnull" || name == "notnull" || name == "symmetric" || name == "unknown" { return true },
             .Symbol(40) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(46) | .Symbol(124) => return true,
             _ => (),
         }
@@ -2342,6 +2342,34 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
             let result = left is .Null
             return (.Some(if negated { !result } else { result }), test_start + 1)
         }
+        if tokens[test_start].kind is .Ident(word) && (word == "true" || word == "false" || word == "unknown") {
+            let truth: Option<bool> = match left {
+                .Bool(flag) => .Some(flag),
+                .Null => .None,
+                _ => fail .Runtime { code: "42804", message: "argument of IS TRUE must be type boolean" },
+            }
+            let word_name = match tokens[test_start].kind {
+                .Ident(value) => value.clone(),
+                _ => "",
+            }
+            let result = if word_name == "true" {
+                match truth {
+                    .Some(true) => true,
+                    _ => false,
+                }
+            } else if word_name == "false" {
+                match truth {
+                    .Some(false) => true,
+                    _ => false,
+                }
+            } else {
+                match truth {
+                    .None => true,
+                    _ => false,
+                }
+            }
+            return (.Some(if negated { !result } else { result }), test_start + 1)
+        }
         if tokens[test_start].kind == .Ident("distinct") && tokens[test_start + 1].kind == .Ident("from") {
             let (right, after_right) = eval_correlated_expr(tokens, test_start + 2, params, source, row)?
             let both_null = left is .Null && right is .Null
@@ -2354,6 +2382,12 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
             return (.Some(if negated { !distinct } else { distinct }), after_right)
         }
         fail .Syntax { message: "expected NULL or DISTINCT FROM after IS", position: tokens[test_start].start }
+    }
+    if tokens[cursor].kind == .Ident("isnull") {
+        return (.Some(left is .Null), cursor + 1)
+    }
+    if tokens[cursor].kind == .Ident("notnull") {
+        return (.Some(!(left is .Null)), cursor + 1)
     }
     let negated_word = tokens[cursor].kind == .Ident("not")
     let op_cursor = if negated_word { cursor + 1 } else { cursor }
@@ -2413,7 +2447,13 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
         return (if negated_word { sql_not(result) } else { result }, close + 1)
     }
     if keyword == "between" {
-        let (low, after_low) = eval_correlated_expr(tokens, op_cursor + 1, params, source, row)?
+        let range_cursor = op_cursor + 1
+        let symmetric = false
+        if tokens[range_cursor].kind == .Ident("symmetric") {
+            symmetric = true
+            range_cursor += 1
+        }
+        let (low, after_low) = eval_correlated_expr(tokens, range_cursor, params, source, row)?
         if tokens[after_low].kind != .Ident("and") {
             fail .Syntax { message: "expected AND in BETWEEN", position: tokens[after_low].start }
         }
@@ -2428,8 +2468,21 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
         } else {
             .Some(compare_values(left, 3, high))
         }
-        let result = sql_and(lower_bound, upper_bound)
-        return (if negated_word { sql_not(result) } else { result }, after_high)
+        let mut_result = sql_and(lower_bound, upper_bound)
+        if symmetric {
+            let swapped_lower: Option<bool> = if left is .Null || high is .Null {
+                .None
+            } else {
+                .Some(compare_values(left, 5, high))
+            }
+            let swapped_upper: Option<bool> = if left is .Null || low is .Null {
+                .None
+            } else {
+                .Some(compare_values(left, 3, low))
+            }
+            mut_result = sql_or(mut_result, sql_and(swapped_lower, swapped_upper))
+        }
+        return (if negated_word { sql_not(mut_result) } else { mut_result }, after_high)
     }
     let comparison_symbol = match tokens[cursor].kind {
         .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,
@@ -2648,7 +2701,41 @@ fn eval_having_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>],
             let result = left is .Null
             return (.Some(if negated { !result } else { result }), test_start + 1)
         }
+        if tokens[test_start].kind is .Ident(word) && (word == "true" || word == "false" || word == "unknown") {
+            let truth: Option<bool> = match left {
+                .Bool(flag) => .Some(flag),
+                .Null => .None,
+                _ => fail .Runtime { code: "42804", message: "argument of IS TRUE must be type boolean" },
+            }
+            let word_name = match tokens[test_start].kind {
+                .Ident(value) => value.clone(),
+                _ => "",
+            }
+            let result = if word_name == "true" {
+                match truth {
+                    .Some(true) => true,
+                    _ => false,
+                }
+            } else if word_name == "false" {
+                match truth {
+                    .Some(false) => true,
+                    _ => false,
+                }
+            } else {
+                match truth {
+                    .None => true,
+                    _ => false,
+                }
+            }
+            return (.Some(if negated { !result } else { result }), test_start + 1)
+        }
         fail .Syntax { message: "expected NULL after IS in HAVING", position: tokens[test_start].start }
+    }
+    if tokens[cursor].kind == .Ident("isnull") {
+        return (.Some(left is .Null), cursor + 1)
+    }
+    if tokens[cursor].kind == .Ident("notnull") {
+        return (.Some(!(left is .Null)), cursor + 1)
     }
     let comparison_symbol = match tokens[cursor].kind {
         .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,

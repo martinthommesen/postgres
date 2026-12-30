@@ -74,7 +74,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `UPDATE` with row-referencing `SET` expressions and `FROM` sources,
   `DELETE ... USING` other tables, `UPDATE`/`DELETE` with
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
-  left-hand expressions, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS DISTINCT FROM`),
+  left-hand expressions, `IN`, `BETWEEN`/`BETWEEN SYMMETRIC`,
+  `LIKE`/`ILIKE`, `IS DISTINCT FROM`, `IS TRUE`/`FALSE`/`UNKNOWN`,
+  `ISNULL`/`NOTNULL`),
   `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`/
   `DO UPDATE` with row-referencing `SET` expressions, `EXCLUDED` references,
   and a boolean `WHERE` filter, and `INSERT ... SELECT` (including
