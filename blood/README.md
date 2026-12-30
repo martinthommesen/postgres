@@ -29,7 +29,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `#>`, `#>>`, `?`, `?|`, `?&`, `@>`, `<@`, `||`, `-`, `#-`), JSON path
   existence operators (`@?`, `@@`), JSONB functions (`jsonb_typeof`,
   `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
-  `jsonb_insert`) in projections and predicates, ordering,
+  `jsonb_insert`), scalar functions (`length`, `char_length`, `octet_length`,
+  `lower`, `upper`, `abs`, `coalesce`, `concat`) on arbitrary expressions,
+  projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
   numeric/jsonb/interval/array, and WAL/checkpoint persistence) with mixed
   numeric arithmetic, constant
@@ -79,8 +81,8 @@ but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
 expressions, remaining array functions (prepend/fill/unnest), full JSONPath
-filter/method language and scalar function calls on arbitrary expressions,
-broader SQL features, TLS 1.2, PostgreSQL physical
+filter/method language, additional built-in scalar/string/date functions and
+expression coverage, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

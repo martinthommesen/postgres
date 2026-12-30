@@ -1497,11 +1497,11 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let out_oid = column.type_oid
             let out_size = column.type_size
             let out_typmod = column.typmod
-            if function_code == 8 || function_code == 11 || function_code == 20 || function_code == 28 {
+            if function_code == 8 || function_code == 11 || function_code == 20 || function_code == 28 || function_code == 43 || function_code == 44 || function_code == 47 {
                 out_oid = 25
                 out_size = -1
                 out_typmod = -1
-            } else if function_code == 9 || (function_code >= 21 && function_code <= 25) || function_code == 29 {
+            } else if function_code == 9 || (function_code >= 21 && function_code <= 25) || function_code == 29 || function_code == 40 || function_code == 41 || function_code == 42 {
                 out_oid = 23
                 out_size = 4
                 out_typmod = -1
@@ -1513,6 +1513,10 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 out_oid = column.type_oid
                 out_size = -1
                 out_typmod = -1
+            } else if function_code == 45 || function_code == 46 {
+                out_oid = column.type_oid
+                out_size = column.type_size
+                out_typmod = column.typmod
             } else if subscripts.len() > 0 {
                 if has_slice {
                     out_oid = column.type_oid
@@ -3680,9 +3684,9 @@ fn parse_column_condition_with(tokens: [Token], after_column: u64, params: [Opti
     } else {
         false
     }
-    let effective_oid: u32 = if json_op == 2 || json_op == 4 || json_op == 8 || json_op == 11 || json_op == 20 || json_op == 28 {
+    let effective_oid: u32 = if json_op == 2 || json_op == 4 || json_op == 8 || json_op == 11 || json_op == 20 || json_op == 28 || json_op == 43 || json_op == 44 || json_op == 47 {
         25
-    } else if json_op == 9 || (json_op >= 21 && json_op <= 25) || json_op == 29 {
+    } else if json_op == 9 || (json_op >= 21 && json_op <= 25) || json_op == 29 || json_op == 40 || json_op == 41 || json_op == 42 {
         23
     } else if json_op == 10 || json_op == 12 || json_op == 13 {
         3802

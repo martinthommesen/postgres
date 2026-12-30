@@ -2657,9 +2657,124 @@ pub fn scalar_function_code(name: str) -> u8 {
         30
     } else if name == "array_replace" {
         31
+    } else if name == "length" {
+        40
+    } else if name == "char_length" {
+        41
+    } else if name == "octet_length" {
+        42
+    } else if name == "lower" {
+        43
+    } else if name == "upper" {
+        44
+    } else if name == "abs" {
+        45
+    } else if name == "coalesce" {
+        46
+    } else if name == "concat" {
+        47
     } else {
         0
     }
+}
+
+fn utf8_character_count(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 128 || byte >= 192 {
+            count += 1
+        }
+    }
+    count
+}
+
+fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 40 || function_code == 41 {
+        return match left {
+            .Text(text) => Value.Int(utf8_character_count(text).to_i64()),
+            .Null => Value.Null,
+            _ => Value.Null,
+        }
+    }
+    if function_code == 42 {
+        return match left {
+            .Text(text) => Value.Int(text.len().to_i64()),
+            .Bytea(data) => Value.Int(data.len().to_i64()),
+            .Null => Value.Null,
+            _ => Value.Null,
+        }
+    }
+    if function_code == 43 {
+        return match left {
+            .Text(text) => Value.Text(std.text.ascii_lower_str(text)),
+            .Null => Value.Null,
+            _ => Value.Null,
+        }
+    }
+    if function_code == 44 {
+        return match left {
+            .Text(text) => Value.Text(std.text.ascii_upper_str(text)),
+            .Null => Value.Null,
+            _ => Value.Null,
+        }
+    }
+    if function_code == 45 {
+        return match left {
+            .Int(number) => {
+                if number < 0 {
+                    let positive = std.i64.checked_neg(number) catch {
+                        std.Overflow => return Value.Null,
+                    }
+                    Value.Int(positive)
+                } else {
+                    Value.Int(number)
+                }
+            },
+            .Float(number) => Value.Float(if number < 0.0 { -number } else { number }),
+            .Numeric(text) => {
+                if text.len() > 0 && text.byte(0) == 45 {
+                    Value.Numeric(numeric_negate_text(text))
+                } else {
+                    Value.Numeric(text.clone())
+                }
+            },
+            .Null => Value.Null,
+            _ => Value.Null,
+        }
+    }
+    if function_code == 46 {
+        if !(left is .Null) {
+            return clone_value(left)
+        }
+        for i in 0..args.len() {
+            if !(args[i] is .Null) {
+                return clone_value(args[i])
+            }
+        }
+        return Value.Null
+    }
+    if function_code == 47 {
+        let out = ""
+        match left {
+            .Null => (),
+            _ => match value_text(left) {
+                .Some(text) => out.push(text),
+                .None => (),
+            },
+        }
+        for i in 0..args.len() {
+            if args[i] is .Null {
+                continue
+            }
+            match value_text(args[i]) {
+                .Some(text) => out.push(text),
+                .None => (),
+            }
+        }
+        return Value.Text(out)
+    }
+    Value.Null
 }
 
 fn jsonb_type_name(text: str) -> str {
@@ -3233,6 +3348,9 @@ fn scalar_array_op(left: view Value, function_code: u8, args: [Value]) -> Value 
 }
 
 pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code >= 40 {
+        return scalar_generic_function_value(left, function_code, args)
+    }
     if function_code >= 20 {
         if function_code >= 26 {
             return scalar_array_op(left, function_code, args)
@@ -4561,7 +4679,46 @@ fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Val
         },
         .String(text) => (.Text(text.clone()), at + 1),
         .Ident(name) => {
-            if name == "array" && tokens[at + 1].kind == .Symbol(91) {
+            let function_code = scalar_function_code(name)
+            if function_code != 0 && tokens[at + 1].kind == .Symbol(40) {
+                let args = Vec.new<Value>()
+                let cursor = at + 2
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                } else {
+                    loop {
+                        let (value, next) = parse_expr(tokens, cursor, params)?
+                        args.push(value)
+                        cursor = next
+                        if tokens[cursor].kind == .Symbol(44) {
+                            cursor += 1
+                            continue
+                        }
+                        if tokens[cursor].kind == .Symbol(41) {
+                            cursor += 1
+                            break
+                        }
+                        fail .Syntax { message: "expected comma or ) in function call", position: tokens[cursor].start }
+                    }
+                }
+                if args.len() == 0 {
+                    fail .Syntax { message: "function ${name} requires arguments", position: tokens[at].start }
+                }
+                let left_value = clone_value(args[0])
+                if function_code >= 8 && function_code <= 13 && left_value is .Text(_) {
+                    let coerced = coerce_value(left_value, 3802)?
+                    let rest = Vec.with_capacity<Value>(args.len() - 1)
+                    for i in 1..args.len() {
+                        rest.push(clone_value(args[i]))
+                    }
+                    return (scalar_function_value(coerced, function_code, rest), cursor)
+                }
+                let rest = Vec.with_capacity<Value>(args.len() - 1)
+                for i in 1..args.len() {
+                    rest.push(clone_value(args[i]))
+                }
+                return (scalar_function_value(left_value, function_code, rest), cursor)
+            } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                 return parse_array_brackets(tokens, at + 1, params)?
             } else if name == "date" && tokens[at + 1].kind is .String(literal) {
                 let days = match parse_date_text(literal) {
