@@ -6,16 +6,38 @@ pub struct ColumnDef {
     pub type_size: i16
 }
 
+pub struct RowVersion {
+    pub xmin: u64
+    pub xmax: u64
+    pub values: Vec<Value>
+}
+
 pub struct Table {
     pub name: str
     pub columns: Vec<ColumnDef>
-    pub rows: Vec<Vec<Value>>
+    pub rows: Vec<RowVersion>
 }
+
+@derive(Copy, Eq, Show)
+pub struct Transaction {
+    pub xid: u64
+}
+
+pub struct Snapshot {
+    pub xmax: u64
+    pub active: Vec<u64>
+}
+
+const TX_ACTIVE: u8 = 1
+const TX_COMMITTED: u8 = 2
+const TX_ABORTED: u8 = 3
 
 pub struct Database {
     pub tables: Vec<Table>
     pub in_transaction: bool
-    pub snapshot: Vec<Table>
+    pub current_xid: u64
+    pub next_xid: u64
+    pub tx_status: Vec<u8>
 }
 
 pub struct ResultColumnInfo {
@@ -38,8 +60,42 @@ pub fn Database.new() -> Database {
     Database {
         tables: Vec.new<Table>()
         in_transaction: false
-        snapshot: Vec.new<Table>()
+        current_xid: 0
+        next_xid: 1
+        tx_status: [0u8].to_vec()
     }
+}
+
+pub fn begin_transaction(mut db: Database) -> Transaction {
+    let xid = allocate_xid(mut db)
+    Transaction { xid }
+}
+
+pub fn commit_transaction(mut db: Database, tx: Transaction) -> () fails { SqlError } {
+    if tx.xid == 0 || tx.xid >= db.next_xid || db.tx_status[tx.xid] != TX_ACTIVE {
+        fail .Runtime { code: "25000", message: "transaction is not active" }
+    }
+    db.tx_status[tx.xid] = TX_COMMITTED
+}
+
+pub fn abort_transaction(mut db: Database, tx: Transaction) -> () fails { SqlError } {
+    if tx.xid == 0 || tx.xid >= db.next_xid || db.tx_status[tx.xid] != TX_ACTIVE {
+        fail .Runtime { code: "25000", message: "transaction is not active" }
+    }
+    db.tx_status[tx.xid] = TX_ABORTED
+}
+
+pub fn execute_in_transaction(mut db: Database, tx: Transaction, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let tokens = lex(sql)?
+    let keyword = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
+    if keyword == "begin" || keyword == "commit" || keyword == "rollback" {
+        fail .Runtime { code: "25001", message: "transaction control is not allowed inside an explicit transaction handle" }
+    }
+    let snapshot = make_snapshot(db, tx.xid)
+    execute_with_xid(mut db, tokens, sql, params, tx.xid, snapshot)?
 }
 
 pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) -> StatementResult fails { SqlError } {
@@ -51,9 +107,56 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
         .Ident(name) => name.clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
+    if keyword == "begin" {
+        if db.in_transaction {
+            fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
+        }
+        let xid = allocate_xid(mut db)
+        db.current_xid = xid
+        db.in_transaction = true
+        return .Command("BEGIN")
+    }
+    if keyword == "commit" {
+        if db.in_transaction {
+            commit_xid(mut db, db.current_xid)
+            db.current_xid = 0
+            db.in_transaction = false
+        }
+        return .Command("COMMIT")
+    }
+    if keyword == "rollback" {
+        if db.in_transaction {
+            abort_xid(mut db, db.current_xid)
+            db.current_xid = 0
+            db.in_transaction = false
+        }
+        return .Command("ROLLBACK")
+    }
+    let own_transaction = db.current_xid == 0
+    let xid = if own_transaction { allocate_xid(mut db) } else { db.current_xid }
+    let snapshot = make_snapshot(db, xid)
+    let result = execute_with_xid(mut db, tokens, sql, params, xid, snapshot) catch {
+        error => {
+            if own_transaction {
+                abort_xid(mut db, xid)
+            }
+            fail error
+        }
+    }
+    if own_transaction {
+        commit_xid(mut db, xid)
+    }
+    result
+}
+
+fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let keyword = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
     if keyword == "select" {
         if has_top_level_from(tokens) {
-            return execute_select_table(db, tokens, params)?
+            return execute_select_table(db, tokens, params, xid, snapshot)?
         }
         let columns = eval_select_with_params(sql, params)?
         let info = Vec.with_capacity<ResultColumnInfo>(columns.len())
@@ -77,37 +180,70 @@ pub fn execute_statement(mut db: Database, sql: str, params: [Option<Value>]) ->
         return execute_drop_table(mut db, tokens)?
     }
     if keyword == "insert" {
-        return execute_insert(mut db, tokens, params)?
+        return execute_insert(mut db, tokens, params, xid)?
     }
     if keyword == "update" {
-        return execute_update(mut db, tokens, params)?
+        return execute_update(mut db, tokens, params, xid, snapshot)?
     }
     if keyword == "delete" {
-        return execute_delete(mut db, tokens, params)?
-    }
-    if keyword == "begin" {
-        if db.in_transaction {
-            fail .Runtime { code: "25001", message: "there is already a transaction in progress" }
-        }
-        db.snapshot = clone_tables(db.tables)
-        db.in_transaction = true
-        return .Command("BEGIN")
-    }
-    if keyword == "commit" {
-        db.in_transaction = false
-        db.snapshot = Vec.new<Table>()
-        return .Command("COMMIT")
-    }
-    if keyword == "rollback" {
-        if db.in_transaction {
-            let restored = clone_tables(db.snapshot)
-            db.tables = restored
-            db.snapshot = Vec.new<Table>()
-            db.in_transaction = false
-        }
-        return .Command("ROLLBACK")
+        return execute_delete(mut db, tokens, params, xid, snapshot)?
     }
     fail .Unsupported { feature: keyword.clone(), position: tokens[0].start }
+}
+
+fn allocate_xid(mut db: Database) -> u64 {
+    let xid = db.next_xid
+    db.next_xid += 1
+    db.tx_status.push(TX_ACTIVE)
+    xid
+}
+
+fn commit_xid(mut db: Database, xid: u64) {
+    if xid > 0 && xid < db.next_xid {
+        db.tx_status[xid] = TX_COMMITTED
+    }
+}
+
+fn abort_xid(mut db: Database, xid: u64) {
+    if xid > 0 && xid < db.next_xid {
+        db.tx_status[xid] = TX_ABORTED
+    }
+}
+
+fn make_snapshot(db: view Database, own_xid: u64) -> Snapshot {
+    let active = Vec.new<u64>()
+    for xid in 1..db.next_xid {
+        if xid != own_xid && db.tx_status[xid] == TX_ACTIVE {
+            active.push(xid)
+        }
+    }
+    Snapshot { xmax: db.next_xid, active }
+}
+
+fn xid_visible(db: view Database, xid: u64, snapshot: view Snapshot, own_xid: u64) -> bool {
+    if xid == own_xid {
+        return true
+    }
+    if xid == 0 || xid >= snapshot.xmax {
+        return false
+    }
+    if snapshot.active.contains(xid) {
+        return false
+    }
+    xid < db.tx_status.len() && db.tx_status[xid] == TX_COMMITTED
+}
+
+fn row_visible(db: view Database, row: view RowVersion, snapshot: view Snapshot, own_xid: u64) -> bool {
+    if !xid_visible(db, row.xmin, snapshot, own_xid) {
+        return false
+    }
+    if row.xmax == 0 {
+        return true
+    }
+    if row.xmax == own_xid {
+        return false
+    }
+    !xid_visible(db, row.xmax, snapshot, own_xid)
 }
 
 fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
@@ -154,7 +290,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         let message = "relation \"${name}\" already exists"
         fail .Runtime { code: "42P07", message }
     }
-    db.tables.push(Table { name, columns, rows: Vec.new<Vec<Value>>() })
+    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>() })
     .Command("CREATE TABLE")
 }
 
@@ -184,7 +320,7 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
     fail .Runtime { code: "42P01", message }
 }
 
-fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("into") {
         fail .Syntax { message: "expected INTO", position: tokens[at].start }
@@ -288,13 +424,13 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>]) ->
     }
     let count = mapped.len()
     for row in move mapped {
-        db.tables[table_index].rows.push(row)
+        db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
     }
     let tag = "INSERT 0 ${count}"
     .Command(tag)
 }
 
-fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let (table_name, next) = read_name(tokens, at)?
     at = next
@@ -373,38 +509,35 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>]) ->
         }
     }
     let updated: u64 = 0
-    let kept = Vec.new<Vec<Value>>()
-    let appended = Vec.new<Vec<Value>>()
-    for row_index in 0..db.tables[table_index].rows.len() {
-        let matches = !has_where || values_equal(db.tables[table_index].rows[row_index][where_column], where_value)
-        if matches {
-            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
-            for value in db.tables[table_index].rows[row_index] {
-                row.push(clone_value(value))
-            }
-            for i in 0..target_columns.len() {
-                let column_index = target_columns[i]
-                let replacement = clone_value(converted_values[i])
-                let _ = std.mem.replace(mut row[column_index], replacement)
-            }
-            appended.push(row)
-            updated += 1
-        } else {
-            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
-            for value in db.tables[table_index].rows[row_index] {
-                row.push(clone_value(value))
-            }
-            kept.push(row)
+    let version_count = db.tables[table_index].rows.len()
+    for row_index in 0..version_count {
+        if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
+            continue
         }
+        let matches = !has_where || compare_values(db.tables[table_index].rows[row_index].values[where_column], 0, where_value)
+        if !matches {
+            continue
+        }
+        if db.tables[table_index].rows[row_index].xmax != 0 && db.tables[table_index].rows[row_index].xmax != xid {
+            fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
+        }
+        let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].values.len())
+        for value in db.tables[table_index].rows[row_index].values {
+            row.push(clone_value(value))
+        }
+        for i in 0..target_columns.len() {
+            let column_index = target_columns[i]
+            let replacement = clone_value(converted_values[i])
+            let _ = std.mem.replace(mut row[column_index], replacement)
+        }
+        db.tables[table_index].rows[row_index].xmax = xid
+        db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
+        updated += 1
     }
-    for row in move appended {
-        kept.push(row)
-    }
-    db.tables[table_index].rows = kept
     .Command("UPDATE ${updated}")
 }
 
-fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("from") {
         fail .Syntax { message: "expected FROM", position: tokens[at].start }
@@ -448,21 +581,22 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>]) ->
             },
         }
     }
-    let kept = Vec.new<Vec<Value>>()
     let removed: u64 = 0
-    for row_index in 0..db.tables[table_index].rows.len() {
-        let matches = !has_where || values_equal(db.tables[table_index].rows[row_index][where_column], where_value)
-        if matches {
-            removed += 1
-        } else {
-            let row = Vec.with_capacity<Value>(db.tables[table_index].rows[row_index].len())
-            for value in db.tables[table_index].rows[row_index] {
-                row.push(clone_value(value))
-            }
-            kept.push(row)
+    let version_count = db.tables[table_index].rows.len()
+    for row_index in 0..version_count {
+        if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
+            continue
         }
+        let matches = !has_where || compare_values(db.tables[table_index].rows[row_index].values[where_column], 0, where_value)
+        if !matches {
+            continue
+        }
+        if db.tables[table_index].rows[row_index].xmax != 0 && db.tables[table_index].rows[row_index].xmax != xid {
+            fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
+        }
+        db.tables[table_index].rows[row_index].xmax = xid
+        removed += 1
     }
-    db.tables[table_index].rows = kept
     .Command("DELETE ${removed}")
 }
 
@@ -472,7 +606,7 @@ pub struct Condition {
     pub value: Value
 }
 
-fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let star = tokens[at].kind == .Symbol(42)
     let requested = Vec.new<str>()
@@ -623,16 +757,19 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>]) 
 
     let filtered = Vec.new<Vec<Value>>()
     for row in table.rows {
+        if !row_visible(db, row, snapshot, xid) {
+            continue
+        }
         let keep = for condition in conditions {
-            if !compare_values(row[condition.column], condition.op, condition.value) {
+            if !compare_values(row.values[condition.column], condition.op, condition.value) {
                 break false
             }
         } else {
             true
         }
         if keep {
-            let cloned = Vec.with_capacity<Value>(row.len())
-            for value in row {
+            let cloned = Vec.with_capacity<Value>(row.values.len())
+            for value in row.values {
                 cloned.push(clone_value(value))
             }
             filtered.push(cloned)
@@ -898,22 +1035,4 @@ fn find_column(columns: [ColumnDef], name: str) -> Option<u64> {
     .None
 }
 
-fn clone_tables(tables: [Table]) -> Vec<Table> {
-    let out = Vec.with_capacity<Table>(tables.len())
-    for table in tables {
-        let columns = Vec.with_capacity<ColumnDef>(table.columns.len())
-        for column in table.columns {
-            columns.push(ColumnDef { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size })
-        }
-        let rows = Vec.with_capacity<Vec<Value>>(table.rows.len())
-        for row in table.rows {
-            let cloned_row = Vec.with_capacity<Value>(row.len())
-            for value in row {
-                cloned_row.push(clone_value(value))
-            }
-            rows.push(cloned_row)
-        }
-        out.push(Table { name: table.name.clone(), columns, rows })
-    }
-    out
-}
+

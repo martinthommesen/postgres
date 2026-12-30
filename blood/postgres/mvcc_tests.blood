@@ -1,0 +1,119 @@
+namespace postgres.sql
+
+fn mvcc_no_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn mvcc_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn mvcc_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "MVCC hides uncommitted inserts and exposes them after commit" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let tx_a = begin_transaction(mut db)
+    let inserted = execute_in_transaction(mut db, tx_a, "INSERT INTO t VALUES (1, 'a')", mvcc_no_params())?
+    assert(mvcc_command(move inserted) == "INSERT 0 1")
+
+    let tx_b = begin_transaction(mut db)
+    let hidden = mvcc_rows(execute_in_transaction(mut db, tx_b, "SELECT * FROM t", mvcc_no_params())?)
+    assert(hidden.rows.len() == 0)
+    let own = mvcc_rows(execute_in_transaction(mut db, tx_a, "SELECT * FROM t", mvcc_no_params())?)
+    assert(own.rows.len() == 1)
+    assert(value_text(own.rows[0][1]) == .Some("a"))
+
+    commit_transaction(mut db, tx_a)?
+    let visible = mvcc_rows(execute_in_transaction(mut db, tx_b, "SELECT * FROM t", mvcc_no_params())?)
+    assert(visible.rows.len() == 1)
+    assert(value_text(visible.rows[0][1]) == .Some("a"))
+    abort_transaction(mut db, tx_b)?
+}
+
+test "MVCC update keeps the old row version visible to a concurrent transaction" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'old')", mvcc_no_params())?
+    let writer = begin_transaction(mut db)
+    let reader = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, writer, "UPDATE t SET label = 'new' WHERE id = 1", mvcc_no_params())?
+
+    let writer_view = mvcc_rows(execute_in_transaction(mut db, writer, "SELECT label FROM t", mvcc_no_params())?)
+    assert(writer_view.rows.len() == 1)
+    assert(value_text(writer_view.rows[0][0]) == .Some("new"))
+
+    let reader_view = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT label FROM t", mvcc_no_params())?)
+    assert(reader_view.rows.len() == 1)
+    assert(value_text(reader_view.rows[0][0]) == .Some("old"))
+
+    commit_transaction(mut db, writer)?
+    let reader_after_commit = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT label FROM t", mvcc_no_params())?)
+    assert(reader_after_commit.rows.len() == 1)
+    assert(value_text(reader_after_commit.rows[0][0]) == .Some("new"))
+    abort_transaction(mut db, reader)?
+}
+
+test "MVCC aborted update restores visibility of the previous version" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'original')", mvcc_no_params())?
+    let tx = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx, "UPDATE t SET label = 'bad' WHERE id = 1", mvcc_no_params())?
+    let during = mvcc_rows(execute_in_transaction(mut db, tx, "SELECT label FROM t", mvcc_no_params())?)
+    assert(value_text(during.rows[0][0]) == .Some("bad"))
+    abort_transaction(mut db, tx)?
+    let after = mvcc_rows(execute_statement(mut db, "SELECT label FROM t", mvcc_no_params())?)
+    assert(after.rows.len() == 1)
+    assert(value_text(after.rows[0][0]) == .Some("original"))
+}
+
+test "MVCC rejects concurrent write-write updates with serialization failure" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'original')", mvcc_no_params())?
+    let tx_a = begin_transaction(mut db)
+    let tx_b = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx_a, "UPDATE t SET label = 'a' WHERE id = 1", mvcc_no_params())?
+    let conflict = try execute_in_transaction(mut db, tx_b, "UPDATE t SET label = 'b' WHERE id = 1", mvcc_no_params())
+    assert(conflict is .Err(.Runtime { code: "40001", .. }))
+    abort_transaction(mut db, tx_a)?
+    abort_transaction(mut db, tx_b)?
+    let after = mvcc_rows(execute_statement(mut db, "SELECT label FROM t", mvcc_no_params())?)
+    assert(after.rows.len() == 1)
+    assert(value_text(after.rows[0][0]) == .Some("original"))
+}
+
+test "MVCC delete hides the row from concurrent readers until commit" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1), (2)", mvcc_no_params())?
+    let writer = begin_transaction(mut db)
+    let reader = begin_transaction(mut db)
+    let deleted = execute_in_transaction(mut db, writer, "DELETE FROM t WHERE id = 1", mvcc_no_params())?
+    assert(mvcc_command(move deleted) == "DELETE 1")
+    let writer_view = mvcc_rows(execute_in_transaction(mut db, writer, "SELECT id FROM t", mvcc_no_params())?)
+    assert(writer_view.rows.len() == 1)
+    assert(value_text(writer_view.rows[0][0]) == .Some("2"))
+    let reader_view = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT id FROM t", mvcc_no_params())?)
+    assert(reader_view.rows.len() == 2)
+    commit_transaction(mut db, writer)?
+    let reader_after = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT id FROM t", mvcc_no_params())?)
+    assert(reader_after.rows.len() == 1)
+    assert(value_text(reader_after.rows[0][0]) == .Some("2"))
+    abort_transaction(mut db, reader)?
+}
