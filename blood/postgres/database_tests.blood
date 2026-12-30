@@ -835,6 +835,43 @@ test "json path existence operators work in where predicates" {
     assert(root.rows.len() == 3)
 }
 
+test "array lower bounds parse, format, compare, subscript, and slice" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, a int[], m int[][])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, '[0:1]={10,20}', '[0:1][2:3]={{1,2},{3,4}}'), (2, '[2:3]={10,20}', '{}'), (3, '{10,20}', '{}'), (4, NULL, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, a, m FROM t ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[0][1]) == .Some("[0:1]={10,20}"))
+    assert(value_text(rows.rows[0][2]) == .Some("[0:1][2:3]={{1,2},{3,4}}"))
+    assert(value_text(rows.rows[1][1]) == .Some("[2:3]={10,20}"))
+    assert(value_text(rows.rows[2][1]) == .Some("{10,20}"))
+    assert(value_text(rows.rows[3][1]) is .None)
+    let bounded_equal = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a = '[0:1]={10,20}'::int[] ORDER BY id", empty_params())?)
+    assert(bounded_equal.rows.len() == 1)
+    assert(value_text(bounded_equal.rows[0][0]) == .Some("1"))
+    let default_equal = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a = '[1:2]={10,20}'::int[] ORDER BY id", empty_params())?)
+    assert(default_equal.rows.len() == 1)
+    assert(value_text(default_equal.rows[0][0]) == .Some("3"))
+    let sub0 = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a[0] = 10 ORDER BY id", empty_params())?)
+    assert(sub0.rows.len() == 1)
+    let sub2 = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a[2] = 10 ORDER BY id", empty_params())?)
+    assert(sub2.rows.len() == 1)
+    assert(value_text(sub2.rows[0][0]) == .Some("2"))
+    let sub_null = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a[0] IS NULL ORDER BY id", empty_params())?)
+    assert(sub_null.rows.len() == 3)
+    let slice = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a[0:1] = '{10,20}'::int[] ORDER BY id", empty_params())?)
+    assert(slice.rows.len() == 1)
+    let slice2 = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE a[2:3] = '{10,20}'::int[] ORDER BY id", empty_params())?)
+    assert(slice2.rows.len() == 1)
+    assert(value_text(slice2.rows[0][0]) == .Some("2"))
+    let nested = require_rows(move execute_statement(mut db, "SELECT id FROM t WHERE m[0][2] = 1 AND m[1][3] = 4 ORDER BY id", empty_params())?)
+    assert(nested.rows.len() == 1)
+    let cast_value = eval_select("SELECT '[0:1]={10,20}'::int[]")?
+    assert(value_text(cast_value[0].value) == .Some("[0:1]={10,20}"))
+    let invalid = try eval_select("SELECT '[0:2]={10,20}'::int[]")
+    assert(invalid is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

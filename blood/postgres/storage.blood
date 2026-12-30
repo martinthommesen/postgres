@@ -350,6 +350,19 @@ fn encode_param_value(value: view Value) -> Vec<u8> {
                 out.push_bytes(encoded)
             }
         },
+        .BoundedArray(elements, element_oid, lowers) => {
+            out.push_byte(14)
+            out.push_u32_be(element_oid)
+            out.push_u32_be(lowers.len().to_u32())
+            for i in 0..lowers.len() {
+                out.push_u64_be(std.i64.cast_unsigned(lowers[i]))
+            }
+            out.push_u32_be(elements.len().to_u32())
+            for i in 0..elements.len() {
+                let encoded = encode_param_value(elements[i])
+                out.push_bytes(encoded)
+            }
+        },
     }
     out.into_vec()
 }
@@ -509,6 +522,37 @@ fn decode_param_value(payload: [u8], at: u64) -> Option<(Option<Value>, u64)> {
             }
         }
         return .Some((.Some(.Array(elements, element_oid)), position))
+    }
+    if tag == 14 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        let element_oid = std.bytes.load_u32_be(payload, cursor)
+        let lower_count = std.bytes.load_u32_be(payload, cursor + 4).to_u64()
+        let next = cursor + 8
+        if lower_count > payload.len() || next + lower_count * 8 + 4 > payload.len() {
+            return .None
+        }
+        let lowers = Vec.with_capacity<i64>(lower_count)
+        let position = next
+        for _ in 0..lower_count {
+            let bound = std.u64.cast_signed(std.bytes.load_u64_be(payload, position))
+            lowers.push(bound)
+            position += 8
+        }
+        let count = std.bytes.load_u32_be(payload, position).to_u64()
+        position += 4
+        let elements = Vec.with_capacity<Value>(count)
+        for _ in 0..count {
+            let decoded = decode_param_value(payload, position)?
+            let (value, after) = decoded
+            position = after
+            match value {
+                .Some(element) => elements.push(element),
+                .None => elements.push(Value.Null),
+            }
+        }
+        return .Some((.Some(.BoundedArray(elements, element_oid, lowers)), position))
     }
     .None
 }
@@ -835,6 +879,13 @@ fn append_sql_literal(mut out: str, value: view Value) {
         },
         .Array(elements, _) => {
             let text = format_array(elements)
+            let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .BoundedArray(elements, _, lowers) => {
+            let text = format_bounded_array(elements, lowers)
             let escaped = text.replace("'", "''")
             out.push("'")
             out.push(escaped)

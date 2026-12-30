@@ -552,13 +552,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
                 fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
             }
             let dims = Vec.with_capacity<i64>(dim_count)
+            let lowers = Vec.with_capacity<i64>(dim_count)
             let offset: u64 = 12
             for _ in 0..dim_count {
                 let length = std.bytes.load_i32_be(bytes, offset).to_i64()
+                let lower = std.bytes.load_i32_be(bytes, offset + 4).to_i64()
                 if length < 0 {
                     fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
                 }
                 dims.push(length)
+                lowers.push(lower)
                 offset += 8
             }
             let decoded = decode_binary_array_level(bytes, offset, dims, 0, element_oid)?
@@ -568,6 +571,19 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             if position != bytes.len() {
                 fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let nondefault = for i in 0..lowers.len() {
+                if lowers[i] != 1 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if nondefault {
+                return match array_value {
+                    .Array(elements, elem_oid) => .Some(.BoundedArray(elements, elem_oid, lowers)),
+                    other => .Some(other),
+                }
             }
             return .Some(array_value)
         }
@@ -674,11 +690,11 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
         return .Some(.Interval(months, days, micros))
     }
     if postgres.sql.element_oid_for_array(oid) is .Some(element_oid) {
-        let elements = match postgres.sql.parse_array_text(text, element_oid) {
-            .Some(parsed_elements) => parsed_elements,
+        let parsed_array = match postgres.sql.parse_array_value_text(text, element_oid) {
+            .Some(parsed_value) => parsed_value,
             .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
         }
-        return .Some(.Array(elements, element_oid))
+        return .Some(parsed_array)
     }
     .Some(.Text(text))
 }

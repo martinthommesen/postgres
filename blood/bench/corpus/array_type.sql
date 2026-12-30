@@ -56,3 +56,22 @@ INSERT INTO diff_groups VALUES (1, ARRAY[1,2,3], 'a'), (2, ARRAY[1,2,3], 'b'), (
 SELECT nums[1] AS first, count(*) FROM diff_groups GROUP BY nums ORDER BY first;
 SELECT nums[2:3] AS tail, count(*) FROM diff_groups GROUP BY nums ORDER BY tail;
 SELECT nums[1] AS first, count(*) FROM diff_groups GROUP BY nums HAVING count(*) > 1 ORDER BY first;
+CREATE TABLE diff_bounded (id integer PRIMARY KEY, a integer[], m integer[][]);
+INSERT INTO diff_bounded VALUES
+  (1, '[0:1]={10,20}', '[0:1][2:3]={{1,2},{3,4}}'),
+  (2, '[2:3]={10,20}', '{}'),
+  (3, '{10,20}', '{}'),
+  (4, NULL, NULL);
+SELECT id, a, m FROM diff_bounded ORDER BY id;
+SELECT id FROM diff_bounded WHERE a = '[0:1]={10,20}'::int[] ORDER BY id;
+SELECT id FROM diff_bounded WHERE a = '[1:2]={10,20}'::int[] ORDER BY id;
+SELECT id FROM diff_bounded WHERE a[0] = 10 ORDER BY id;
+SELECT id FROM diff_bounded WHERE a[2] = 10 ORDER BY id;
+SELECT id FROM diff_bounded WHERE a[0] IS NULL ORDER BY id;
+SELECT id FROM diff_bounded WHERE a[0:1] = '{10,20}'::int[] ORDER BY id;
+SELECT id FROM diff_bounded WHERE a[2:3] = '{10,20}'::int[] ORDER BY id;
+SELECT id FROM diff_bounded WHERE m[0][2] = 1 AND m[1][3] = 4 ORDER BY id;
+SELECT '[0:1]={10,20}'::int[];
+CREATE TABLE diff_copy_bounded (a integer[]);
+INSERT INTO diff_copy_bounded VALUES ('[0:1]={10,20}'), (NULL), ('{10,20}');
+COPY diff_copy_bounded TO STDOUT;

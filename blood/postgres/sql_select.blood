@@ -15,6 +15,7 @@ pub enum Value {
     Jsonb(str)
     Interval(i64, i64, i64)
     Array(Vec<Value>, u32)
+    BoundedArray(Vec<Value>, u32, Vec<i64>)
 }
 
 pub struct ResultColumn {
@@ -169,6 +170,10 @@ pub fn value_type_oid(value: view Value) -> u32 {
             .Some(oid) => oid,
             .None => 1009,
         },
+        .BoundedArray(_, element_oid, _) => match array_oid_for_element(element_oid) {
+            .Some(oid) => oid,
+            .None => 1009,
+        },
     }
 }
 
@@ -194,6 +199,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Jsonb(_) => -1,
         .Interval(_, _, _) => 16,
         .Array(_, _) => -1,
+        .BoundedArray(_, _, _) => -1,
     }
 }
 
@@ -213,6 +219,7 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Jsonb(text) => .Some(text.clone()),
         .Interval(months, days, micros) => .Some(format_interval(months, days, micros)),
         .Array(elements, _) => .Some(format_array(elements)),
+        .BoundedArray(elements, _, lowers) => .Some(format_bounded_array(elements, lowers)),
     }
 }
 
@@ -249,6 +256,8 @@ pub fn format_array(elements: [Value]) -> str {
         let element = elements[i]
         if element is .Array(inner, _) {
             out.push(format_array(inner))
+        } else if element is .BoundedArray(inner, _, lowers) {
+            out.push(format_bounded_array(inner, lowers))
         } else if element is .Null {
             out.push("NULL")
         } else {
@@ -490,6 +499,104 @@ fn parse_array_literal_range(text: str, start: u64, end: u64, element_oid: u32) 
 
 pub fn parse_array_text(text: str, element_oid: u32) -> Option<Vec<Value>> {
     parse_array_literal_range(text, 0, text.len(), element_oid)
+}
+
+pub fn format_bounded_array(elements: [Value], lowers: [i64]) -> str {
+    let shape = match array_shape(elements) {
+        .Some(value) => value,
+        .None => Vec.new<u64>(),
+    }
+    let prefix = ""
+    for i in 0..lowers.len() {
+        let length = if i < shape.len() { shape[i].to_i64() } else { 0 }
+        let upper = lowers[i] + length - 1
+        prefix.push("[")
+        prefix.push(std.text.show(lowers[i]))
+        prefix.push(":")
+        prefix.push(std.text.show(upper))
+        prefix.push("]")
+    }
+    prefix.push("=")
+    prefix.push(format_array(elements))
+    prefix
+}
+
+fn scan_signed_int(text: str, at: u64, limit: u64) -> Option<(i64, u64)> {
+    let i = at
+    let negative = false
+    if i < limit && (text.byte(i) == 45 || text.byte(i) == 43) {
+        negative = text.byte(i) == 45
+        i += 1
+    }
+    let start = i
+    let value: i64 = 0
+    while i < limit && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        value = value * 10 + (text.byte(i) - 48).to_i64()
+        i += 1
+    }
+    if i == start {
+        return .None
+    }
+    .Some((if negative { -value } else { value }, i))
+}
+
+pub fn parse_array_value_text(text: str, element_oid: u32) -> Option<Value> {
+    let trimmed = json_trim_range(text, 0, text.len())
+    if trimmed.1 <= trimmed.0 {
+        return .None
+    }
+    if text.byte(trimmed.0) != 91 {
+        let elements = parse_array_literal_range(text, trimmed.0, trimmed.1, element_oid)?
+        return .Some(.Array(elements, element_oid))
+    }
+    let lowers = Vec.new<i64>()
+    let bounds = Vec.new<i64>()
+    let cursor = trimmed.0
+    let position = cursor
+    while position < trimmed.1 && text.byte(position) == 91 {
+        let lower_parsed = match scan_signed_int(text, position + 1, trimmed.1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let lower = lower_parsed.0
+        let after_lower = lower_parsed.1
+        if after_lower >= trimmed.1 || text.byte(after_lower) != 58 {
+            return .None
+        }
+        let upper_parsed = match scan_signed_int(text, after_lower + 1, trimmed.1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let upper = upper_parsed.0
+        let after_upper = upper_parsed.1
+        if after_upper >= trimmed.1 || text.byte(after_upper) != 93 {
+            return .None
+        }
+        lowers.push(lower)
+        bounds.push(upper - lower + 1)
+        position = after_upper + 1
+    }
+    if position >= trimmed.1 || text.byte(position) != 61 {
+        return .None
+    }
+    position += 1
+    while position < trimmed.1 && interval_whitespace(text.byte(position)) {
+        position += 1
+    }
+    let elements = parse_array_literal_range(text, position, trimmed.1, element_oid)?
+    let shape = match array_shape(elements) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if bounds.len() != shape.len() {
+        return .None
+    }
+    for i in 0..bounds.len() {
+        if bounds[i] < 0 || bounds[i].to_u64() != shape[i] {
+            return .None
+        }
+    }
+    .Some(.BoundedArray(elements, element_oid, lowers))
 }
 
 priv fn append_interval_component(mut out: str, started: bool, any_negative: bool, value: i64, singular: str, plural: str) -> (bool, bool) {
@@ -4275,6 +4382,17 @@ pub fn clone_value(value: view Value) -> Value {
                 out.push(clone_value(elements[i]))
             }
             .Array(out, element_oid)
+        },
+        .BoundedArray(elements, element_oid, lowers) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(clone_value(elements[i]))
+            }
+            let out_lowers = Vec.with_capacity<i64>(lowers.len())
+            for i in 0..lowers.len() {
+                out_lowers.push(lowers[i])
+            }
+            .BoundedArray(out, element_oid, out_lowers)
         },
     }
 }

@@ -371,6 +371,27 @@ test "WAL and checkpoint snapshots preserve multidimensional arrays" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve array lower bounds" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, a int[])", no_params())?
+        let elements = [Value.Int(10), Value.Int(20)].to_vec()
+        let lowers = [0i64].to_vec()
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.BoundedArray(elements, 23, lowers))]
+        let _ = pdb.execute("INSERT INTO t VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, '[2:3]={10,20}')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, a FROM t ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("[0:1]={10,20}"))
+        assert(value_text(rows.rows[1][1]) == .Some("[2:3]={10,20}"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
