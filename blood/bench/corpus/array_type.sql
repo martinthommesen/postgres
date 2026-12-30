@@ -51,3 +51,8 @@ CREATE TABLE diff_join_b (id integer PRIMARY KEY, words text[], m integer[][]);
 INSERT INTO diff_join_a VALUES (1, ARRAY[10,20,30]), (2, ARRAY[5,6]);
 INSERT INTO diff_join_b VALUES (1, ARRAY['x','y'], '{{1,2},{3,4}}'), (2, ARRAY['p','q'], '{{7,8},{9,10}}');
 SELECT diff_join_a.id, diff_join_a.nums[1] AS first, diff_join_b.words[2], diff_join_b.m[1][2], diff_join_a.nums[2:3] FROM diff_join_a JOIN diff_join_b ON diff_join_a.id = diff_join_b.id ORDER BY first DESC;
+CREATE TABLE diff_groups (id integer PRIMARY KEY, nums integer[], label text);
+INSERT INTO diff_groups VALUES (1, ARRAY[1,2,3], 'a'), (2, ARRAY[1,2,3], 'b'), (3, ARRAY[4,5], 'c'), (4, NULL, 'd'), (5, NULL, 'e');
+SELECT nums[1] AS first, count(*) FROM diff_groups GROUP BY nums ORDER BY first;
+SELECT nums[2:3] AS tail, count(*) FROM diff_groups GROUP BY nums ORDER BY tail;
+SELECT nums[1] AS first, count(*) FROM diff_groups GROUP BY nums HAVING count(*) > 1 ORDER BY first;

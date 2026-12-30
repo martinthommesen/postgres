@@ -2779,6 +2779,7 @@ struct GroupItem {
     pub type_size: i16
     pub typmod: i32
     pub agg_kind: u8
+    pub subscripts: Vec<ArraySubscript>
 }
 
 struct HavingSpec {
@@ -2912,6 +2913,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         let label = name.clone()
         let kind: u8 = 0
         let agg_kind: u8 = 0
+        let subscripts = Vec.new<ArraySubscript>()
         if tokens[at].kind == .Symbol(40) {
             kind = 1
             at += 1
@@ -2942,6 +2944,10 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                 fail .Syntax { message: "expected closing parenthesis", position: tokens[at].start }
             }
             at += 1
+        } else {
+            let parsed_subscripts = parse_array_subscripts(tokens, at, params)?
+            subscripts = parsed_subscripts.0
+            at = parsed_subscripts.1
         }
         if tokens[at].kind == .Ident("as") {
             let (alias, after_alias) = read_name(tokens, at + 1)?
@@ -2956,6 +2962,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             type_size: 8
             typmod: -1
             agg_kind
+            subscripts
         })
         if tokens[at].kind == .Symbol(44) {
             at += 1
@@ -2981,6 +2988,8 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             }
         } else {
             source_names.push(name)
+            let skipped_subscripts = parse_array_subscripts(tokens, cursor, params)?
+            cursor = skipped_subscripts.1
         }
         if tokens[cursor].kind == .Ident("as") {
             cursor += 2
@@ -3015,6 +3024,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             type_size: source.type_size
             typmod: -1
             agg_kind: source.agg_kind
+            subscripts: clone_subscripts(source.subscripts)
         }
         if item.kind == 0 {
             let found_column = find_column(table.columns, source_names[i])
@@ -3025,9 +3035,32 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                     fail .Runtime { code: "42703", message }
                 },
             }
-            item.type_oid = table.columns[item.column].type_oid
-            item.type_size = table.columns[item.column].type_size
-            item.typmod = table.columns[item.column].typmod
+            let column_def = table.columns[item.column]
+            item.type_oid = column_def.type_oid
+            item.type_size = column_def.type_size
+            item.typmod = column_def.typmod
+            if item.subscripts.len() > 0 {
+                let has_slice = for j in 0..item.subscripts.len() {
+                    if item.subscripts[j].is_slice {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_slice {
+                    item.type_size = -1
+                    item.typmod = -1
+                } else {
+                    match element_oid_for_array(column_def.type_oid) {
+                        .Some(element_oid) => {
+                            item.type_oid = element_oid
+                            item.type_size = type_size_for_oid(element_oid)
+                            item.typmod = -1
+                        },
+                        .None => (),
+                    }
+                }
+            }
         } else if item.agg_kind != 0 {
             let found_column = find_column(table.columns, source_names[i])
             item.column = match found_column {
@@ -3277,7 +3310,12 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                     .Some(value) => value,
                     .None => 0,
                 }
-                output.push(clone_value(group.key[position]))
+                let base_value = group.key[position]
+                if item.subscripts.len() > 0 {
+                    output.push(array_extract_value(base_value, item.subscripts))
+                } else {
+                    output.push(clone_value(base_value))
+                }
             } else {
                 output.push(compute_group_aggregate(item.agg_kind, item.column, group.rows)?)
             }

@@ -715,6 +715,35 @@ test "join projections support array subscripts and slices" {
     assert(rows.columns[3].type_size == -1)
 }
 
+test "grouped projections support array subscripts and slices" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE groups (id int PRIMARY KEY, nums int[], label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO groups VALUES (1, ARRAY[1,2,3], 'a'), (2, ARRAY[1,2,3], 'b'), (3, ARRAY[4,5], 'c'), (4, NULL, 'd'), (5, NULL, 'e')", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT nums[1] AS first, count(*) FROM groups GROUP BY nums ORDER BY first", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("2"))
+    assert(value_text(rows.rows[1][0]) == .Some("4"))
+    assert(value_text(rows.rows[1][1]) == .Some("1"))
+    assert(value_text(rows.rows[2][0]) is .None)
+    assert(value_text(rows.rows[2][1]) == .Some("2"))
+    assert(rows.columns[0].type_oid == 23)
+    assert(rows.columns[0].type_size == 4)
+    let slices = require_rows(move execute_statement(mut db, "SELECT nums[2:3] AS tail, count(*) FROM groups GROUP BY nums ORDER BY tail", empty_params())?)
+    assert(slices.rows.len() == 3)
+    assert(value_text(slices.rows[0][0]) == .Some("{2,3}"))
+    assert(value_text(slices.rows[0][1]) == .Some("2"))
+    assert(value_text(slices.rows[1][0]) == .Some("{5}"))
+    assert(value_text(slices.rows[1][1]) == .Some("1"))
+    assert(value_text(slices.rows[2][0]) is .None)
+    assert(slices.columns[0].type_oid == 1007)
+    assert(slices.columns[0].type_size == -1)
+    let having = require_rows(move execute_statement(mut db, "SELECT nums[1] AS first, count(*) FROM groups GROUP BY nums HAVING count(*) > 1 ORDER BY first", empty_params())?)
+    assert(having.rows.len() == 2)
+    assert(value_text(having.rows[0][0]) == .Some("1"))
+    assert(value_text(having.rows[1][0]) is .None)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
