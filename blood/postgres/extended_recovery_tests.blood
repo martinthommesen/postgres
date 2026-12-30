@@ -1,0 +1,384 @@
+namespace postgres.protocol
+
+fn er_params() -> Vec<Option<postgres.sql.Value>> {
+    Vec.new<Option<postgres.sql.Value>>()
+}
+
+fn er_parse(move statement: str, move query: str, move param_types: Vec<u32>) -> FrontendMessage {
+    FrontendMessage.Parse(ParseCommand { statement, query, param_types })
+}
+
+fn er_bind(move portal: str, move statement: str, move params: Vec<Option<Vec<u8>>>) -> FrontendMessage {
+    FrontendMessage.Bind(BindCommand {
+        portal
+        statement
+        param_formats: Vec.new<u16>()
+        params
+        result_formats: Vec.new<u16>()
+    })
+}
+
+fn er_describe(kind: u8, move name: str) -> FrontendMessage {
+    FrontendMessage.Describe(DescribeCommand { kind, name })
+}
+
+fn er_execute(move portal: str) -> FrontendMessage {
+    FrontendMessage.Execute(ExecuteCommand { portal, max_rows: 0 })
+}
+
+fn er_frame(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+fn er_error_code(frame: Frame) -> str {
+    let fields = decode_error_fields(frame.payload) catch {
+        _ => {
+            assert(false)
+            return ""
+        }
+    }
+    for field in fields {
+        if field.code == FIELD_SQLSTATE {
+            return field.value.clone()
+        }
+    }
+    ""
+}
+
+fn er_assert_error(frames: [Vec<u8>], code: str) -> () {
+    assert(frames.len() == 1)
+    let frame = er_frame(frames, 0)
+    assert(frame.tag == MSG_ERROR_RESPONSE)
+    assert(er_error_code(frame) == code)
+}
+
+fn er_assert_sync(frames: [Vec<u8>], status: u8) -> () {
+    assert(frames.len() == 1)
+    let frame = er_frame(frames, 0)
+    assert(frame.tag == MSG_READY_FOR_QUERY)
+    assert(frame.payload.len() == 1)
+    assert(frame.payload[0] == status)
+}
+
+test "extended recovery ignores pipelined INSERT after duplicate error until Sync" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", er_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("dup", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
+        assert(parsed.len() == 1)
+        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("dup_portal", "dup", [Option.Some([49u8].to_vec())].to_vec()))?
+        assert(bound.len() == 1)
+        assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+        let executed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("dup_portal"))?
+        er_assert_error(executed, "23505")
+        assert(!dbs.failed)
+        assert(session.skip_until_sync)
+
+        let ignored_parse = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("after", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
+        assert(ignored_parse.len() == 0)
+        let ignored_bind = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("after_portal", "after", [Option.Some([50u8].to_vec())].to_vec()))?
+        assert(ignored_bind.len() == 0)
+        let ignored_execute = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("after_portal"))?
+        assert(ignored_execute.len() == 0)
+        let ignored_flush = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Flush)?
+        assert(ignored_flush.len() == 0)
+        let synced = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        er_assert_sync(synced, TX_IDLE)
+        assert(!session.skip_until_sync)
+
+        let selected = pdb.execute_session(mut dbs, "SELECT id FROM t ORDER BY id", er_params())?
+        match selected {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(postgres.sql.value_text(set.rows[0][0]) == .Some("1"))
+            },
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "extended Describe missing table fails transaction and failed COMMIT rolls back" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", er_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", er_params())?
+
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("missing", "SELECT id FROM missing_table WHERE id = $1", [23u32].to_vec()))?
+        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("missing_portal", "missing", [Option.Some([49u8].to_vec())].to_vec()))?
+        assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+        let described = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "missing"))?
+        er_assert_error(described, "42P01")
+        assert(dbs.failed)
+        assert(dbs.tx is .Some(_))
+        assert(dbs.pending.len() == 0)
+        assert(session_tx_status(dbs) == TX_FAILED)
+        let synced_failed = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        er_assert_sync(synced_failed, TX_FAILED)
+
+        let rejected = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("other", "SELECT 1", Vec.new<u32>()))?
+        er_assert_error(rejected, "25P02")
+        let ignored = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("missing_portal"))?
+        assert(ignored.len() == 0)
+        let synced_still_failed = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        er_assert_sync(synced_still_failed, TX_FAILED)
+
+        let parsed_commit = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("commit", "COMMIT", Vec.new<u32>()))?
+        assert(parsed_commit.len() == 1)
+        assert(er_frame(parsed_commit, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_commit = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("commit_portal", "commit", Vec.new<Option<Vec<u8>>>()))?
+        assert(bound_commit.len() == 1)
+        assert(er_frame(bound_commit, 0).tag == MSG_BIND_COMPLETE)
+        let executed_commit = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("commit_portal"))?
+        assert(executed_commit.len() == 1)
+        let commit_frame = er_frame(executed_commit, 0)
+        assert(commit_frame.tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(commit_frame.payload, [82, 79, 76, 76, 66, 65, 67, 75, 0]))
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        let synced_idle = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        er_assert_sync(synced_idle, TX_IDLE)
+
+        let reopened = postgres.sql.PersistentDb.open(dir)?
+        let selected = reopened.execute("SELECT id FROM t", er_params())?
+        match selected {
+            .Rows(set) => assert(set.rows.len() == 0),
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "extended failed transaction rejects operations except transaction end" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", er_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+
+        let parsed_sel = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("sel", "SELECT 1", Vec.new<u32>()))?
+        assert(er_frame(parsed_sel, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_sel = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("p", "sel", Vec.new<Option<Vec<u8>>>()))?
+        assert(er_frame(bound_sel, 0).tag == MSG_BIND_COMPLETE)
+        let _ = pdb.execute_session(mut dbs, "BEGIN", er_params())?
+
+        let parsed_dup = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("dup", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
+        assert(er_frame(parsed_dup, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_dup = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("dup_portal", "dup", [Option.Some([49u8].to_vec())].to_vec()))?
+        assert(er_frame(bound_dup, 0).tag == MSG_BIND_COMPLETE)
+        let executed_dup = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("dup_portal"))?
+        er_assert_error(executed_dup, "23505")
+        assert(dbs.failed)
+        assert(session_tx_status(dbs) == TX_FAILED)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let rejected_bind = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("p2", "sel", Vec.new<Option<Vec<u8>>>()))?
+        er_assert_error(rejected_bind, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let rejected_describe_stmt = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "sel"))?
+        er_assert_error(rejected_describe_stmt, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let rejected_describe_portal = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "p"))?
+        er_assert_error(rejected_describe_portal, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let rejected_execute = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("p"))?
+        er_assert_error(rejected_execute, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let rejected_parse = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("other", "SELECT 1", Vec.new<u32>()))?
+        er_assert_error(rejected_parse, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let parsed_rollback = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("rb", "ROLLBACK", Vec.new<u32>()))?
+        assert(er_frame(parsed_rollback, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_rollback = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("rb_portal", "rb", Vec.new<Option<Vec<u8>>>()))?
+        assert(er_frame(bound_rollback, 0).tag == MSG_BIND_COMPLETE)
+        let described_rollback = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "rb"))?
+        assert(described_rollback.len() == 2)
+        assert(er_frame(described_rollback, 0).tag == MSG_PARAMETER_DESCRIPTION)
+        assert(er_frame(described_rollback, 1).tag == MSG_NO_DATA)
+        let executed_rollback = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("rb_portal"))?
+        assert(executed_rollback.len() == 1)
+        assert(er_frame(executed_rollback, 0).tag == MSG_COMMAND_COMPLETE)
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_IDLE)
+
+        let selected = pdb.execute_session(mut dbs, "SELECT id FROM t ORDER BY id", er_params())?
+        match selected {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(postgres.sql.value_text(set.rows[0][0]) == .Some("1"))
+            },
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "extended Bind errors fail explicit transactions and recover after rollback" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", er_params())?
+
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("bad", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
+        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("bad_portal", "bad", [Option.Some([110u8, 111u8, 116u8].to_vec())].to_vec()))?
+        er_assert_error(bound, "22P02")
+        assert(dbs.failed)
+        assert(session_tx_status(dbs) == TX_FAILED)
+        let ignored = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("bad_portal"))?
+        assert(ignored.len() == 0)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", er_params())?
+        assert(!dbs.failed)
+        assert(session_tx_status(dbs) == TX_IDLE)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_IDLE)
+        let selected = pdb.execute_session(mut dbs, "SELECT id FROM t", er_params())?
+        match selected {
+            .Rows(set) => assert(set.rows.len() == 0),
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "extended Describe does not execute mutating statements" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY)", er_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+
+        let parsed_insert = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("ins", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
+        assert(er_frame(parsed_insert, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_insert = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("ins_portal", "ins", [Option.Some([55u8].to_vec())].to_vec()))?
+        assert(er_frame(bound_insert, 0).tag == MSG_BIND_COMPLETE)
+        let described_stmt = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "ins"))?
+        assert(described_stmt.len() == 2)
+        assert(er_frame(described_stmt, 0).tag == MSG_PARAMETER_DESCRIPTION)
+        assert(er_frame(described_stmt, 1).tag == MSG_NO_DATA)
+        let described_portal = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "ins_portal"))?
+        assert(described_portal.len() == 1)
+        assert(er_frame(described_portal, 0).tag == MSG_NO_DATA)
+
+        let parsed_update = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("upd", "UPDATE t SET id = 2", Vec.new<u32>()))?
+        assert(er_frame(parsed_update, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_update = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("upd_portal", "upd", Vec.new<Option<Vec<u8>>>()))?
+        assert(er_frame(bound_update, 0).tag == MSG_BIND_COMPLETE)
+        let described_update = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "upd_portal"))?
+        assert(described_update.len() == 1)
+        assert(er_frame(described_update, 0).tag == MSG_NO_DATA)
+
+        let selected = pdb.execute_session(mut dbs, "SELECT id FROM t ORDER BY id", er_params())?
+        match selected {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(postgres.sql.value_text(set.rows[0][0]) == .Some("1"))
+            },
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "extended Describe uses the transaction snapshot for own rows" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int)", er_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", er_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (5)", er_params())?
+
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("own", "SELECT id FROM t WHERE id = $1", [23u32].to_vec()))?
+        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("own_portal", "own", [Option.Some([53u8].to_vec())].to_vec()))?
+        assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+        let described = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "own_portal"))?
+        assert(described.len() == 1)
+        assert(er_frame(described, 0).tag == MSG_ROW_DESCRIPTION)
+        assert(!dbs.failed)
+        assert(dbs.tx is .Some(_))
+        let executed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("own_portal"))?
+        assert(executed.len() == 2)
+        assert(er_frame(executed, 0).tag == MSG_DATA_ROW)
+        assert(er_frame(executed, 1).tag == MSG_COMMAND_COMPLETE)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_IN_TRANSACTION)
+
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (0)", er_params())?
+        let parsed_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("div", "SELECT 1 / id FROM t WHERE id = 0", Vec.new<u32>()))?
+        assert(er_frame(parsed_div, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("div_portal", "div", Vec.new<Option<Vec<u8>>>()))?
+        assert(er_frame(bound_div, 0).tag == MSG_BIND_COMPLETE)
+        let described_div = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "div"))?
+        er_assert_error(described_div, "22012")
+        assert(dbs.failed)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", er_params())?
+        assert(!dbs.failed)
+        assert(dbs.tx is .None)
+    }
+}
+
+test "in-memory extended handler converts errors to frames and ignores until Sync" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let failed_bind = handle_extended(mut session, mut db, er_bind("p", "missing", Vec.new<Option<Vec<u8>>>()))?
+    er_assert_error(failed_bind, "26000")
+    assert(session.skip_until_sync)
+    let ignored = handle_extended(mut session, mut db, er_parse("s", "SELECT 1", Vec.new<u32>()))?
+    assert(ignored.len() == 0)
+    let synced = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    er_assert_sync(synced, TX_IDLE)
+
+    let parsed = handle_extended(mut session, mut db, er_parse("s2", "SELECT id FROM missing_table", Vec.new<u32>()))?
+    assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+    let bound = handle_extended(mut session, mut db, er_bind("p2", "s2", Vec.new<Option<Vec<u8>>>()))?
+    assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+    let described = handle_extended(mut session, mut db, er_describe(83, "s2"))?
+    er_assert_error(described, "42P01")
+    assert(session.skip_until_sync)
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
+    let _ = postgres.sql.execute_statement(mut db, "BEGIN", er_params())?
+    let bad = handle_extended(mut session, mut db, er_bind("p", "missing", Vec.new<Option<Vec<u8>>>()))?
+    er_assert_error(bad, "26000")
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_FAILED)
+    assert(postgres.sql.execute_statement(mut db, "COMMIT", er_params())? is .Command("ROLLBACK"))
+}

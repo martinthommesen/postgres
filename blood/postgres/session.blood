@@ -229,7 +229,9 @@ pub fn build_result_row(row: Vec<postgres.sql.Value>) -> Vec<u8> fails { Protoco
 }
 
 fn tx_status(db: view postgres.sql.Database) -> u8 {
-    if db.in_transaction {
+    if db.in_transaction && postgres.sql.status_of(db, db.current_xid) == postgres.sql.TX_ABORTED {
+        TX_FAILED
+    } else if db.in_transaction {
         TX_IN_TRANSACTION
     } else {
         TX_IDLE

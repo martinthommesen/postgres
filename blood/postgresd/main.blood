@@ -213,7 +213,7 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     let cached_output = Vec.new<u8>()
     let cache_valid = false
     loop {
-        if cache_valid && dbs.tx is .None && auth_stage == 0 && !replication_mode {
+        if cache_valid && !extended.skip_until_sync && dbs.tx is .None && auth_stage == 0 && !replication_mode {
             let served = transport_serve_cached_query(mut transport, cached_query, cached_output)?
             if served {
                 continue
@@ -231,6 +231,9 @@ fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             fail postgres.protocol.ProtocolError.InvalidLength
         }
         let payload = transport_read_exact(mut transport, declared - 4)?
+        if extended.skip_until_sync && tag_byte != postgres.protocol.MSG_SYNC && tag_byte != postgres.protocol.MSG_TERMINATE {
+            continue
+        }
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }
         let message = postgres.protocol.decode_frontend(move frame)?
         if auth_stage != 0 {
