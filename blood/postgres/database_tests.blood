@@ -1715,6 +1715,32 @@ test "INSERT DEFAULT VALUES and ON CONFLICT DO NOTHING" {
     assert(rows.rows.len() == 3)
 }
 
+test "ON CONFLICT DO UPDATE with excluded references" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE oc (id int PRIMARY KEY, v text, n int DEFAULT 5)", empty_params())?
+    let first = require_rows(execute_statement(mut db, "INSERT INTO oc (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = 'b' RETURNING *", empty_params())?)
+    assert(first.rows.len() == 1)
+    assert(value_text(first.rows[0][1]) == .Some("a"))
+    let updated = require_rows(execute_statement(mut db, "INSERT INTO oc (id, v) VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *", empty_params())?)
+    assert(updated.rows.len() == 1)
+    assert(value_text(updated.rows[0][0]) == .Some("1"))
+    assert(value_text(updated.rows[0][1]) == .Some("c"))
+    assert(value_text(updated.rows[0][2]) == .Some("5"))
+    let constant = require_rows(execute_statement(mut db, "INSERT INTO oc (id, v) VALUES (1, 'd') ON CONFLICT (id) DO UPDATE SET v = 'const' RETURNING id, v", empty_params())?)
+    assert(constant.rows.len() == 1)
+    assert(value_text(constant.rows[0][1]) == .Some("const"))
+    let multi = require_rows(execute_statement(mut db, "INSERT INTO oc (id, v) VALUES (2, 'x'), (3, 'y') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, v", empty_params())?)
+    assert(multi.rows.len() == 2)
+    let updated_again = require_rows(execute_statement(mut db, "INSERT INTO oc (id, v) VALUES (2, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, v", empty_params())?)
+    assert(updated_again.rows.len() == 1)
+    assert(value_text(updated_again.rows[0][1]) == .Some("z"))
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM oc ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("const"))
+    assert(value_text(rows.rows[1][1]) == .Some("z"))
+    assert(value_text(rows.rows[2][1]) == .Some("y"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

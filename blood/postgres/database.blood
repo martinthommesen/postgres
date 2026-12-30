@@ -1343,6 +1343,150 @@ fn build_returning_result(table_columns: [ColumnDef], spec: view ReturningSpec, 
     ResultSet { columns, rows: out_rows }
 }
 
+struct OnConflictSpec {
+    pub mode: u8
+    pub targets: Vec<u64>
+    pub update_columns: Vec<u64>
+    pub update_excluded: Vec<Option<u64>>
+    pub update_values: Vec<Value>
+}
+
+fn parse_on_conflict_clause(tokens: [Token], at: u64, params: [Option<Value>], table_columns: [ColumnDef]) -> (OnConflictSpec, u64) fails { SqlError } {
+    let spec = OnConflictSpec {
+        mode: 0
+        targets: Vec.new<u64>()
+        update_columns: Vec.new<u64>()
+        update_excluded: Vec.new<Option<u64>>()
+        update_values: Vec.new<Value>()
+    }
+    if tokens[at].kind != .Ident("on") || tokens[at + 1].kind != .Ident("conflict") {
+        return (spec, at)
+    }
+    let cursor = at + 2
+    if tokens[cursor].kind == .Symbol(40) {
+        let close_index = find_matching_paren(tokens, cursor)?
+        let name_cursor = cursor + 1
+        while name_cursor < close_index {
+            let (column_name, after_column) = read_name(tokens, name_cursor)?
+            let found = find_column(table_columns, column_name)
+            let column_index = match found {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${column_name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            spec.targets.push(column_index)
+            name_cursor = after_column
+            if tokens[name_cursor].kind == .Symbol(44) {
+                name_cursor += 1
+                continue
+            }
+            if name_cursor != close_index {
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[name_cursor].start }
+            }
+        }
+        cursor = close_index + 1
+    }
+    if tokens[cursor].kind != .Ident("do") {
+        fail .Syntax { message: "expected DO in ON CONFLICT", position: tokens[cursor].start }
+    }
+    cursor += 1
+    if tokens[cursor].kind == .Ident("nothing") {
+        spec.mode = 1
+        return (spec, cursor + 1)
+    }
+    if tokens[cursor].kind != .Ident("update") {
+        fail .Unsupported { feature: "ON CONFLICT action", position: tokens[cursor].start }
+    }
+    if spec.targets.len() == 0 {
+        fail .Runtime { code: "42601", message: "ON CONFLICT DO UPDATE requires inference specification or constraint name" }
+    }
+    spec.mode = 2
+    cursor += 1
+    if tokens[cursor].kind != .Ident("set") {
+        fail .Syntax { message: "expected SET in ON CONFLICT DO UPDATE", position: tokens[cursor].start }
+    }
+    cursor += 1
+    loop {
+        let (column_name, after_column) = read_name(tokens, cursor)?
+        cursor = after_column
+        let found = find_column(table_columns, column_name)
+        let column_index = match found {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${column_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if tokens[cursor].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in ON CONFLICT SET", position: tokens[cursor].start }
+        }
+        cursor += 1
+        let excluded_name = match tokens[cursor].kind {
+            .Ident(name) => std.text.ascii_lower_str(name),
+            _ => "",
+        }
+        if excluded_name == "excluded" && tokens[cursor + 1].kind == .Symbol(46) {
+            let (source_name, after_source) = read_name(tokens, cursor + 2)?
+            let found_source = find_column(table_columns, source_name)
+            let source_index = match found_source {
+                .Some(index) => index,
+                .None => {
+                    let message = "column excluded.${source_name} does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            spec.update_columns.push(column_index)
+            spec.update_excluded.push(.Some(source_index))
+            spec.update_values.push(Value.Null)
+            cursor = after_source
+        } else {
+            let (value, next) = eval_expression(tokens, cursor, params)?
+            spec.update_columns.push(column_index)
+            spec.update_excluded.push(.None)
+            spec.update_values.push(value)
+            cursor = next
+        }
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (spec, cursor)
+}
+
+fn find_conflict_row(db: view Database, table_index: u64, values: [Value], targets: [u64], snapshot: view Snapshot, xid: u64) -> Option<u64> {
+    if targets.len() == 0 {
+        return .None
+    }
+    for i in 0..targets.len() {
+        if values[targets[i]] is .Null {
+            return .None
+        }
+    }
+    let table = db.tables[table_index]
+    for row_index in 0..table.rows.len() {
+        let row = table.rows[row_index]
+        if !row_visible(db, row, snapshot, xid) {
+            continue
+        }
+        let matched = for k in 0..targets.len() {
+            let column = targets[k]
+            if !compare_values(row.values[column], 0, values[column]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(row_index)
+        }
+    }
+    .None
+}
+
 fn validate_insert_row(db: view Database, table_index: u64, values: [Value], prior: [Vec<Value>], xid: u64, snapshot: view Snapshot) -> () fails { SqlError } {
     validate_constraints(db, table_index, values, .None, xid, snapshot)?
     validate_batch_unique(db, table_index, values, prior, prior.len())?
@@ -1431,19 +1575,6 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
     } else {
         fail .Syntax { message: "expected VALUES, DEFAULT VALUES, or SELECT", position: tokens[at].start }
     }
-    let on_conflict_do_nothing = false
-    if tokens[at].kind == .Ident("on") && tokens[at + 1].kind == .Ident("conflict") {
-        at += 2
-        if tokens[at].kind == .Symbol(40) {
-            let close_index = find_matching_paren(tokens, at)?
-            at = close_index + 1
-        }
-        if tokens[at].kind != .Ident("do") || tokens[at + 1].kind != .Ident("nothing") {
-            fail .Unsupported { feature: "ON CONFLICT action", position: tokens[at].start }
-        }
-        at += 2
-        on_conflict_do_nothing = true
-    }
     let found = find_table(db.tables, table_name)
     let table_index = match found {
         .Some(index) => index,
@@ -1452,6 +1583,9 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             fail .Runtime { code: "42P01", message }
         },
     }
+    let parsed_conflict = parse_on_conflict_clause(tokens, at, params, db.tables[table_index].columns)?
+    let conflict_spec = parsed_conflict.0
+    at = parsed_conflict.1
     let parsed_returning = parse_returning_clause(tokens, at, db.tables[table_index].columns)?
     let returning = parsed_returning.0
     at = parsed_returning.1
@@ -1497,9 +1631,28 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
                 let _ = std.mem.replace(mut row[i], converted)
             }
         }
-        if on_conflict_do_nothing {
+        mapped.push(row)
+    }
+    let returned_rows = Vec.new<Vec<Value>>()
+    let affected_count: u64 = 0
+    if conflict_spec.mode == 0 {
+        for i in 0..mapped.len() {
+            validate_constraints(db, table_index, mapped[i], .None, xid, snapshot)?
+            validate_batch_unique(db, table_index, mapped[i], mapped, i)?
+        }
+        for i in 0..mapped.len() {
+            let row = clone_row_values(mapped[i])
+            returned_rows.push(clone_row_values(row))
+            let row_index = db.tables[table_index].rows.len()
+            add_row_to_indexes(mut db.tables[table_index], row_index, row)
+            db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
+            affected_count += 1
+        }
+    } else if conflict_spec.mode == 1 {
+        for i in 0..mapped.len() {
+            let row = mapped[i]
             let conflict = false
-            let _ = validate_insert_row(db, table_index, row, mapped, xid, snapshot) catch {
+            let _ = validate_insert_row(db, table_index, row, returned_rows, xid, snapshot) catch {
                 postgres.sql.SqlError.Runtime { code, message } => {
                     if code == "23505" {
                         conflict = true
@@ -1517,27 +1670,53 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             if conflict {
                 continue
             }
-        } else {
-            validate_insert_row(db, table_index, row, mapped, xid, snapshot)?
+            let inserted = clone_row_values(row)
+            returned_rows.push(clone_row_values(inserted))
+            let row_index = db.tables[table_index].rows.len()
+            add_row_to_indexes(mut db.tables[table_index], row_index, inserted)
+            db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: inserted })
+            affected_count += 1
         }
-        mapped.push(row)
-    }
-    let count = mapped.len()
-    let inserted_base = db.tables[table_index].rows.len()
-    for row in move mapped {
-        let row_index = db.tables[table_index].rows.len()
-        add_row_to_indexes(mut db.tables[table_index], row_index, row)
-        db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
+    } else {
+        for i in 0..mapped.len() {
+            let row = mapped[i]
+            let found = find_conflict_row(db, table_index, row, conflict_spec.targets, snapshot, xid)
+            if found is .Some(existing_index) {
+                let existing = db.tables[table_index].rows[existing_index]
+                let updated_row = clone_row_values(existing.values)
+                for j in 0..conflict_spec.update_columns.len() {
+                    let target_column_index = conflict_spec.update_columns[j]
+                    let target_column = db.tables[table_index].columns[target_column_index]
+                    let source = match conflict_spec.update_excluded[j] {
+                        .Some(source_index) => clone_value(row[source_index]),
+                        .None => clone_value(conflict_spec.update_values[j]),
+                    }
+                    let converted = apply_numeric_typmod(coerce_value(source, target_column.type_oid)?, target_column.typmod)?
+                    let _ = std.mem.replace(mut updated_row[target_column_index], converted)
+                }
+                validate_constraints(db, table_index, updated_row, .Some(existing_index), xid, snapshot)?
+                db.tables[table_index].rows[existing_index].xmax = xid
+                let new_index = db.tables[table_index].rows.len()
+                returned_rows.push(clone_row_values(updated_row))
+                add_row_to_indexes(mut db.tables[table_index], new_index, updated_row)
+                db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: updated_row })
+                affected_count += 1
+            } else {
+                validate_insert_row(db, table_index, row, returned_rows, xid, snapshot)?
+                let inserted = clone_row_values(row)
+                returned_rows.push(clone_row_values(inserted))
+                let row_index = db.tables[table_index].rows.len()
+                add_row_to_indexes(mut db.tables[table_index], row_index, inserted)
+                db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: inserted })
+                affected_count += 1
+            }
+        }
     }
     if returning is .Some(spec) {
-        let returned_rows = Vec.with_capacity<Vec<Value>>(count)
-        for i in 0..count {
-            returned_rows.push(clone_row_values(db.tables[table_index].rows[inserted_base + i].values))
-        }
         let result = build_returning_result(db.tables[table_index].columns, spec, returned_rows)
         return .Rows(result)
     }
-    let tag = "INSERT 0 ${count}"
+    let tag = "INSERT 0 ${affected_count}"
     .Command(tag)
 }
 
