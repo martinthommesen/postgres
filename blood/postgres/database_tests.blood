@@ -501,6 +501,21 @@ test "multi-column GROUP BY groups by composite keys" {
     assert(bad is .Err(.Runtime { code: "42803", .. }))
 }
 
+test "composite PRIMARY KEY and UNIQUE constraints are enforced" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int, c int, d int, PRIMARY KEY (a, b), UNIQUE (c, d))", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 1, 1, 1), (1, 2, 1, 2), (2, 1, NULL, NULL), (2, 2, NULL, NULL)", empty_params())?
+    let dup_pk = try execute_statement(mut db, "INSERT INTO t VALUES (1, 1, 9, 9)", empty_params())
+    assert(dup_pk is .Err(.Runtime { code: "23505", .. }))
+    let dup_unique = try execute_statement(mut db, "INSERT INTO t VALUES (3, 3, 1, 1)", empty_params())
+    assert(dup_unique is .Err(.Runtime { code: "23505", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (2, 3, NULL, NULL)", empty_params())?
+    let bad_update = try execute_statement(mut db, "UPDATE t SET a = 1 WHERE a = 2", empty_params())
+    assert(bad_update is .Err(.Runtime { code: "23505", .. }))
+    let rows = require_rows(move execute_statement(mut db, "SELECT count(*) FROM t", empty_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("5"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

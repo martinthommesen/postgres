@@ -37,11 +37,18 @@ pub struct Index {
     pub entries: Vec<IndexEntry>
 }
 
+pub struct CompositeUnique {
+    pub name: str
+    pub columns: Vec<u64>
+    pub primary: bool
+}
+
 pub struct Table {
     pub name: str
     pub columns: Vec<ColumnDef>
     pub rows: Vec<RowVersion>
     pub indexes: Vec<Index>
+    pub composite_uniques: Vec<CompositeUnique>
 }
 
 @derive(Copy, Eq, Show)
@@ -348,7 +355,48 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
     }
     at += 1
     let columns = Vec.new<ColumnDef>()
+    let composite_raw = Vec.new<(bool, Vec<str>)>()
     loop {
+        if tokens[at].kind == .Ident("primary") || tokens[at].kind == .Ident("unique") {
+            let primary = tokens[at].kind == .Ident("primary")
+            if primary {
+                if tokens[at + 1].kind != .Ident("key") {
+                    fail .Syntax { message: "expected KEY", position: tokens[at + 1].start }
+                }
+                at += 2
+            } else {
+                at += 1
+            }
+            if tokens[at].kind != .Symbol(40) {
+                fail .Syntax { message: "expected constraint column list", position: tokens[at].start }
+            }
+            at += 1
+            let names = Vec.new<str>()
+            loop {
+                let (name, after) = read_name(tokens, at)?
+                names.push(name)
+                at = after
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+            }
+            composite_raw.push((primary, names))
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+        }
         let (column_name, next) = read_name(tokens, at)?
         at = next
         let (raw_type_name, next) = read_name(tokens, at)?
@@ -499,7 +547,37 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             })
         }
     }
-    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>(), indexes })
+    let composite_uniques = Vec.new<CompositeUnique>()
+    for i in 0..composite_raw.len() {
+        let primary = composite_raw[i].0
+        let names = composite_raw[i].1
+        let resolved = Vec.new<u64>()
+        let constraint_name = name.clone()
+        for j in 0..names.len() {
+            let found = find_column(columns, names[j])
+            let column_index = match found {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${names[j]}\" named in key does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            resolved.push(column_index)
+            constraint_name.push("_")
+            constraint_name.push(names[j])
+            if primary {
+                columns[column_index].nullable = false
+                columns[column_index].primary_key = true
+            }
+        }
+        if primary {
+            constraint_name.push("_pkey")
+        } else {
+            constraint_name.push("_key")
+        }
+        composite_uniques.push(CompositeUnique { name: constraint_name, columns: resolved, primary })
+    }
+    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>(), indexes, composite_uniques })
     .Command("CREATE TABLE")
 }
 
@@ -3115,6 +3193,43 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
             }
         }
     }
+    for composite_index in 0..table.composite_uniques.len() {
+        let composite = table.composite_uniques[composite_index]
+        if !composite_complete(values, composite.columns) {
+            continue
+        }
+        for row_index in 0..table.rows.len() {
+            if exclude is .Some(excluded) && excluded == row_index {
+                continue
+            }
+            let existing = table.rows[row_index]
+            if existing.xmin != 0 && existing.xmin != xid && status_of(db, existing.xmin) == TX_ACTIVE {
+                fail .Runtime { code: "40001", message: "could not serialize access due to concurrent unique key" }
+            }
+            if row_visible(db, existing, snapshot, xid) && composite_values_match(existing.values, values, composite.columns) {
+                let message = "duplicate key value violates unique constraint \"${composite.name}\""
+                fail .Runtime { code: "23505", message }
+            }
+        }
+    }
+}
+
+fn composite_complete(values: [Value], columns: [u64]) -> bool {
+    for i in 0..columns.len() {
+        if values[columns[i]] is .Null {
+            return false
+        }
+    }
+    true
+}
+
+fn composite_values_match(left: [Value], right: [Value], columns: [u64]) -> bool {
+    for i in 0..columns.len() {
+        if compare_order(left[columns[i]], right[columns[i]], false) != 0 {
+            return false
+        }
+    }
+    true
 }
 
 fn validate_batch_unique(db: view Database, table_index: u64, values: [Value], prior: [Vec<Value>], prior_count: u64) -> () fails { SqlError } {
@@ -3131,6 +3246,18 @@ fn validate_batch_unique(db: view Database, table_index: u64, values: [Value], p
         for i in 0..prior_count {
             if compare_values(prior[i][column_index], 0, values[column_index]) {
                 let message = "duplicate key value violates unique constraint \"${index.name}\""
+                fail .Runtime { code: "23505", message }
+            }
+        }
+    }
+    for composite_index in 0..table.composite_uniques.len() {
+        let composite = table.composite_uniques[composite_index]
+        if !composite_complete(values, composite.columns) {
+            continue
+        }
+        for i in 0..prior_count {
+            if composite_complete(prior[i], composite.columns) && composite_values_match(prior[i], values, composite.columns) {
+                let message = "duplicate key value violates unique constraint \"${composite.name}\""
                 fail .Runtime { code: "23505", message }
             }
         }

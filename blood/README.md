@@ -16,7 +16,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
   comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `IS NULL`/
   `IS NOT NULL`, column `NOT NULL`,
-  `UNIQUE`, `PRIMARY KEY`, `DEFAULT`, `CHECK`, and column `REFERENCES`
+  `UNIQUE`, `PRIMARY KEY` (including composite table-level keys), `DEFAULT`,
+  `CHECK`, and column `REFERENCES`
   foreign-key constraints, inner/`LEFT`/`RIGHT`/`FULL` `JOIN ... ON` with
   qualified columns,
   `CREATE [UNIQUE] INDEX`,
@@ -48,8 +49,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
-and multi-column/table foreign keys, cascading actions, multi-column check
-expressions, self joins and joins combined with grouping, wider HAVING
+and composite foreign keys, cascading actions, multi-column check expressions,
+self joins and joins combined with grouping, wider HAVING
 expressions, remaining types (numeric/decimal, date/time,
 JSON, arrays, bytea) and SQL features, TLS 1.2, replication, and broader
 performance benchmarking against the C server are still pending.

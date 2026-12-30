@@ -486,6 +486,22 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(")")
             }
         }
+        for composite_index in 0..table.composite_uniques.len() {
+            let composite = table.composite_uniques[composite_index]
+            create.push(", ")
+            if composite.primary {
+                create.push("PRIMARY KEY (")
+            } else {
+                create.push("UNIQUE (")
+            }
+            for j in 0..composite.columns.len() {
+                if j > 0 {
+                    create.push(", ")
+                }
+                create.push(quote_ident(table.columns[composite.columns[j]].name))
+            }
+            create.push(")")
+        }
         create.push(");")
         statements.push(create)
         for row in table.rows {

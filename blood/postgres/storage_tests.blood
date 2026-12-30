@@ -152,6 +152,25 @@ test "WAL and checkpoint snapshots preserve float8 values" {
     }
 }
 
+test "checkpoint snapshots preserve composite unique constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int, b int, c int, PRIMARY KEY (a, b), UNIQUE (c))", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 1, 10)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let dup_pk = try reopened.execute("INSERT INTO t VALUES (1, 1, 20)", no_params())
+        assert(dup_pk is .Err(.Runtime { code: "23505", .. }))
+        let dup_unique = try reopened.execute("INSERT INTO t VALUES (2, 2, 10)", no_params())
+        assert(dup_unique is .Err(.Runtime { code: "23505", .. }))
+        let rows = storage_require_rows(reopened.execute("SELECT count(*) FROM t", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("1"))
+    }
+}
+
 test "checkpoint snapshots preserve foreign keys" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
