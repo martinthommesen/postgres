@@ -57,3 +57,9 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.whole.bigint() == 1' ORDER B
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.integer() == 1' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.decimal() == 1.7' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.decimal() == 1' ORDER BY id;
+INSERT INTO diff_jsonpath_filter VALUES (9, '{"word":"hotdog","code":"abc123"}');
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.word like_regex "cat|dog"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.word like_regex "cat|bird"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.code like_regex "\\d+"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.word like_regex "\\d+"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.word like_regex "\\w+"' ORDER BY id;

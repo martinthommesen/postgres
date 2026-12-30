@@ -4904,7 +4904,29 @@ fn regex_token_matches(pat: str, token_start: u64, token_end: u64, byte: u8, ign
         return regex_class_matches(pat, token_start + 1, token_end - 1, byte, ignore_case)
     }
     if first == 92 && token_start + 1 < token_end {
-        return jsonpath_ascii_fold(pat.byte(token_start + 1), ignore_case) == jsonpath_ascii_fold(byte, ignore_case)
+        let escaped = pat.byte(token_start + 1)
+        if escaped == 100 || escaped == 68 || escaped == 119 || escaped == 87 || escaped == 115 || escaped == 83 {
+            let digit = byte >= 48 && byte <= 57
+            let word = digit || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+            let space = byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12
+            if escaped == 100 {
+                return digit
+            }
+            if escaped == 68 {
+                return !digit
+            }
+            if escaped == 119 {
+                return word
+            }
+            if escaped == 87 {
+                return !word
+            }
+            if escaped == 115 {
+                return space
+            }
+            return !space
+        }
+        return jsonpath_ascii_fold(escaped, ignore_case) == jsonpath_ascii_fold(byte, ignore_case)
     }
     jsonpath_ascii_fold(first, ignore_case) == jsonpath_ascii_fold(byte, ignore_case)
 }
@@ -4958,7 +4980,7 @@ fn regex_match_here(pat: str, p: u64, text: str, t: u64, ignore_case: bool) -> b
     false
 }
 
-fn regex_search(pattern: str, text: str, ignore_case: bool) -> bool {
+fn regex_search_single(pattern: str, text: str, ignore_case: bool) -> bool {
     if pattern.len() > 0 && pattern.byte(0) == 94 {
         return regex_match_here(pattern, 1, text, 0, ignore_case)
     }
@@ -4968,6 +4990,39 @@ fn regex_search(pattern: str, text: str, ignore_case: bool) -> bool {
         }
     }
     false
+}
+
+fn regex_search(pattern: str, text: str, ignore_case: bool) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    let in_class = false
+    while i < pattern.len() {
+        let byte = pattern.byte(i)
+        if byte == 92 {
+            i += 2
+            continue
+        }
+        if byte == 91 {
+            in_class = true
+            i += 1
+            continue
+        }
+        if byte == 93 {
+            in_class = false
+            i += 1
+            continue
+        }
+        if byte == 124 && !in_class {
+            let branch = pattern[start..i].clone()
+            if regex_search_single(branch, text, ignore_case) {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = pattern[start..pattern.len()].clone()
+    regex_search_single(tail, text, ignore_case)
 }
 
 fn jsonpath_parse_string_literal(path: str, at: u64) -> Option<(str, u64)> {
