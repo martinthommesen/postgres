@@ -205,6 +205,12 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     let cached_output = Vec.new<u8>()
     let cache_valid = false
     loop {
+        if cache_valid && dbs.tx is .None && auth_stage == 0 && !replication_mode {
+            let served = transport_serve_cached_query(mut transport, cached_query, cached_output)?
+            if served {
+                continue
+            }
+        }
         let tag = transport_read_tag(mut transport) catch {
             std.sys.IoError { .. } => return false,
         }
@@ -215,13 +221,6 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
         let declared = transport_read_u32_be(mut transport)?.to_u64()
         if declared < 4 || declared > MAX_MESSAGE_LENGTH {
             fail postgres.protocol.ProtocolError.InvalidLength
-        }
-        if cache_valid && dbs.tx is .None && auth_stage == 0 && !replication_mode && tag_byte == postgres.protocol.MSG_QUERY && declared - 4 == cached_query.len() {
-            let matched = transport_match_exact(mut transport, cached_query)?
-            if matched {
-                transport_send(mut transport, cached_output)?
-                continue
-            }
         }
         let payload = transport_read_exact(mut transport, declared - 4)?
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }

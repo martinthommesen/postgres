@@ -230,11 +230,11 @@ pub fn transport_read_u32_be(mut transport: Transport) -> u32 needs { std.sys.Ne
     }
 }
 
-pub fn transport_match_exact(mut transport: Transport, expected: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn transport_serve_cached_query(mut transport: Transport, cached_query: [u8], cached_output: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let current = std.mem.replace(mut transport, Transport.Closed)
     match move current {
         .Plain(fd, pending) => {
-            while pending.len() < expected.len() {
+            while pending.len() < 5 {
                 let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
                 let got = match received {
                     .Ok(value) => value,
@@ -249,22 +249,60 @@ pub fn transport_match_exact(mut transport: Transport, expected: [u8]) -> bool n
                     return false
                 }
             }
-            let matched = for i in 0..expected.len() {
-                if pending.byte(i) != expected[i] {
+            if pending.byte(0) != postgres.protocol.MSG_QUERY {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
+            }
+            let length_view = pending.view_range(1, 5)
+            let declared = std.bytes.load_u32_be(length_view, 0).to_u64()
+            if declared < 4 || declared - 4 != cached_query.len() {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
+            }
+            let total = 1 + declared
+            while pending.len() < total {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                let got = match received {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+                if got == 0 {
+                    transport_set(mut transport, .Plain(fd, pending))
+                    return false
+                }
+            }
+            let matched = for i in 0..cached_query.len() {
+                if pending.byte(5 + i) != cached_query[i] {
                     break false
                 }
             } else {
                 true
             }
-            if matched {
-                pending.consume(expected.len())
+            if !matched {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
             }
-            transport_set(mut transport, .Plain(fd, pending))
-            matched
+            pending.consume(total)
+            let sent = try std.sys.Net.send(fd, cached_output)
+            match sent {
+                .Ok(_) => {
+                    transport_set(mut transport, .Plain(fd, pending))
+                    true
+                },
+                .Err(error) => {
+                    pending.zeroize()
+                    std.sys.Net.close_quiet(move fd)
+                    fail error
+                },
+            }
         },
         .Tls(stream, pending) => {
             let active = stream
-            while pending.len() < expected.len() {
+            while pending.len() < 5 {
                 let (next, flow) = active.read(mut pending)
                 match flow {
                     .Moved { .. } => active = next,
@@ -279,18 +317,47 @@ pub fn transport_match_exact(mut transport: Transport, expected: [u8]) -> bool n
                     },
                 }
             }
-            let matched = for i in 0..expected.len() {
-                if pending.byte(i) != expected[i] {
+            if pending.byte(0) != postgres.protocol.MSG_QUERY {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
+            }
+            let length_view = pending.view_range(1, 5)
+            let declared = std.bytes.load_u32_be(length_view, 0).to_u64()
+            if declared < 4 || declared - 4 != cached_query.len() {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
+            }
+            let total = 1 + declared
+            while pending.len() < total {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => active = next,
+                    .Blocked => active = next,
+                    .Ended => {
+                        transport_set(mut transport, .Tls(next, pending))
+                        return false
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+            let matched = for i in 0..cached_query.len() {
+                if pending.byte(5 + i) != cached_query[i] {
                     break false
                 }
             } else {
                 true
             }
-            if matched {
-                pending.consume(expected.len())
+            if !matched {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
             }
+            pending.consume(total)
             transport_set(mut transport, .Tls(active, pending))
-            matched
+            transport_send(mut transport, cached_output)?
+            true
         },
         .Closed => false,
     }
