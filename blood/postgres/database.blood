@@ -3,6 +3,15 @@ namespace postgres.sql
 pub struct ForeignKeyRef {
     pub table: str
     pub column: str
+    pub on_delete: u8
+}
+
+pub struct TableForeignKey {
+    pub name: str
+    pub columns: Vec<u64>
+    pub ref_table: str
+    pub ref_columns: Vec<u64>
+    pub on_delete: u8
 }
 
 pub struct ColumnDef {
@@ -49,6 +58,7 @@ pub struct Table {
     pub rows: Vec<RowVersion>
     pub indexes: Vec<Index>
     pub composite_uniques: Vec<CompositeUnique>
+    pub foreign_keys: Vec<TableForeignKey>
 }
 
 @derive(Copy, Eq, Show)
@@ -356,7 +366,74 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
     at += 1
     let columns = Vec.new<ColumnDef>()
     let composite_raw = Vec.new<(bool, Vec<str>)>()
+    let foreign_raw = Vec.new<(Vec<str>, str, Vec<str>, u8)>()
     loop {
+        if tokens[at].kind == .Ident("foreign") {
+            if tokens[at + 1].kind != .Ident("key") {
+                fail .Syntax { message: "expected KEY", position: tokens[at + 1].start }
+            }
+            at += 2
+            if tokens[at].kind != .Symbol(40) {
+                fail .Syntax { message: "expected FOREIGN KEY column list", position: tokens[at].start }
+            }
+            at += 1
+            let child_names = Vec.new<str>()
+            loop {
+                let (name, after) = read_name(tokens, at)?
+                child_names.push(name)
+                at = after
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+            }
+            if tokens[at].kind != .Ident("references") {
+                fail .Syntax { message: "expected REFERENCES", position: tokens[at].start }
+            }
+            at += 1
+            let (parent_table, after_parent) = read_name(tokens, at)?
+            at = after_parent
+            if tokens[at].kind != .Symbol(40) {
+                fail .Syntax { message: "expected referenced column list", position: tokens[at].start }
+            }
+            at += 1
+            let parent_names = Vec.new<str>()
+            loop {
+                let (name, after) = read_name(tokens, at)?
+                parent_names.push(name)
+                at = after
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+            }
+            let on_delete: u8 = 0
+            if tokens[at].kind == .Ident("on") {
+                let (action, after_action) = parse_fk_action(tokens, at)?
+                on_delete = action
+                at = after_action
+            }
+            foreign_raw.push((child_names, parent_table, parent_names, on_delete))
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[at].start }
+        }
         if tokens[at].kind == .Ident("primary") || tokens[at].kind == .Ident("unique") {
             let primary = tokens[at].kind == .Ident("primary")
             if primary {
@@ -470,7 +547,13 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
                     fail .Syntax { message: "expected closing parenthesis after REFERENCES", position: tokens[at].start }
                 }
                 at += 1
-                references = .Some(ForeignKeyRef { table: parent_table, column: parent_column })
+                let on_delete: u8 = 0
+                if tokens[at].kind == .Ident("on") {
+                    let (action, after_action) = parse_fk_action(tokens, at)?
+                    on_delete = action
+                    at = after_action
+                }
+                references = .Some(ForeignKeyRef { table: parent_table, column: parent_column, on_delete })
             } else {
                 break
             }
@@ -577,7 +660,73 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         }
         composite_uniques.push(CompositeUnique { name: constraint_name, columns: resolved, primary })
     }
-    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>(), indexes, composite_uniques })
+    let foreign_keys = Vec.new<TableForeignKey>()
+    for i in 0..foreign_raw.len() {
+        let child_names = foreign_raw[i].0
+        let parent_table = ""
+        parent_table.push(foreign_raw[i].1)
+        let parent_names = foreign_raw[i].2
+        let on_delete = foreign_raw[i].3
+        if child_names.len() != parent_names.len() {
+            fail .Runtime { code: "42830", message: "foreign key column count mismatch" }
+        }
+        let child_columns = Vec.new<u64>()
+        let constraint_name = name.clone()
+        for j in 0..child_names.len() {
+            let found = find_column(columns, child_names[j])
+            let column_index = match found {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${child_names[j]}\" referenced in foreign key constraint does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            child_columns.push(column_index)
+            constraint_name.push("_")
+            constraint_name.push(child_names[j])
+        }
+        constraint_name.push("_fkey")
+        let found_parent = find_table(db.tables, parent_table)
+        let parent_index = match found_parent {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${parent_table}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let ref_columns = Vec.new<u64>()
+        for j in 0..parent_names.len() {
+            let found = find_column(db.tables[parent_index].columns, parent_names[j])
+            let parent_column = match found {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${parent_names[j]}\" referenced in foreign key constraint does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            if db.tables[parent_index].columns[parent_column].type_oid != columns[child_columns[j]].type_oid {
+                fail .Runtime { code: "42804", message: "foreign key column type mismatch" }
+            }
+            ref_columns.push(parent_column)
+        }
+        let has_unique = if ref_columns.len() == 1 {
+            find_index_for_column(db.tables[parent_index], ref_columns[0]) is .Some(_)
+        } else {
+            let matched = for u in 0..db.tables[parent_index].composite_uniques.len() {
+                if composite_columns_equal(db.tables[parent_index].composite_uniques[u].columns, ref_columns) {
+                    break true
+                }
+            } else {
+                false
+            }
+            matched
+        }
+        if !has_unique {
+            fail .Runtime { code: "42830", message: "there is no unique constraint matching given keys for referenced table" }
+        }
+        foreign_keys.push(TableForeignKey { name: constraint_name, columns: child_columns, ref_table: parent_table, ref_columns, on_delete })
+    }
+    db.tables.push(Table { name, columns, rows: Vec.new<RowVersion>(), indexes, composite_uniques, foreign_keys })
     .Command("CREATE TABLE")
 }
 
@@ -1034,7 +1183,8 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         targets.push(row_index)
     }
     for row_index in targets {
-        check_parent_delete(db, table_index, db.tables[table_index].rows[row_index].values, snapshot, xid)?
+        let old_values = clone_row_values(db.tables[table_index].rows[row_index].values)
+        apply_parent_delete(mut db, table_index, old_values, snapshot, xid, 0)?
     }
     let removed = targets.len()
     for row_index in targets {
@@ -1882,7 +2032,7 @@ fn clone_column_def(column: view ColumnDef) -> ColumnDef {
     }
     let references: Option<ForeignKeyRef> = .None
     if column.references is .Some(reference) {
-        references = .Some(ForeignKeyRef { table: reference.table.clone(), column: reference.column.clone() })
+        references = .Some(ForeignKeyRef { table: reference.table.clone(), column: reference.column.clone(), on_delete: reference.on_delete })
     }
     ColumnDef {
         name: column.name.clone()
@@ -3043,8 +3193,28 @@ fn values_equal(left: view Value, right: view Value) -> bool {
     }
 }
 
-fn check_parent_delete(db: view Database, table_index: u64, old_values: [Value], snapshot: view Snapshot, xid: u64) -> () fails { SqlError } {
-    let parent = db.tables[table_index]
+struct ParentDeleteRef {
+    pub child_table: u64
+    pub child_columns: Vec<u64>
+    pub parent_columns: Vec<u64>
+    pub action: u8
+    pub name: str
+}
+
+fn clone_row_values(values: [Value]) -> Vec<Value> {
+    let out = Vec.with_capacity<Value>(values.len())
+    for value in values {
+        out.push(clone_value(value))
+    }
+    out
+}
+
+fn apply_parent_delete(mut db: Database, table_index: u64, old_values: [Value], snapshot: view Snapshot, xid: u64, depth: u64) -> () fails { SqlError } {
+    if depth > 16 {
+        fail .Runtime { code: "54001", message: "foreign key cascade depth exceeded" }
+    }
+    let parent_name = db.tables[table_index].name.clone()
+    let refs = Vec.new<ParentDeleteRef>()
     for child_index in 0..db.tables.len() {
         if child_index == table_index {
             continue
@@ -3052,26 +3222,95 @@ fn check_parent_delete(db: view Database, table_index: u64, old_values: [Value],
         let child = db.tables[child_index]
         for column_index in 0..child.columns.len() {
             let column = child.columns[column_index]
-            if column.references is .Some(reference) && reference.table == parent.name {
-                let found_parent_column = find_column(parent.columns, reference.column)
-                let parent_column = match found_parent_column {
-                    .Some(index) => index,
-                    .None => continue,
+            if column.references is .Some(reference) && reference.table == parent_name {
+                let found_parent_column = find_column(db.tables[table_index].columns, reference.column)
+                if found_parent_column is .Some(parent_column) {
+                    let child_columns = Vec.new<u64>()
+                    child_columns.push(column_index)
+                    let parent_columns = Vec.new<u64>()
+                    parent_columns.push(parent_column)
+                    let name = "${child.name}_${column.name}_fkey"
+                    refs.push(ParentDeleteRef { child_table: child_index, child_columns, parent_columns, action: reference.on_delete, name })
                 }
-                let old_key = old_values[parent_column]
-                if old_key is .Null {
-                    continue
+            }
+        }
+        for fk_index in 0..child.foreign_keys.len() {
+            let fk = child.foreign_keys[fk_index]
+            if fk.ref_table == parent_name {
+                refs.push(ParentDeleteRef {
+                    child_table: child_index
+                    child_columns: fk.columns.clone()
+                    parent_columns: fk.ref_columns.clone()
+                    action: fk.on_delete
+                    name: fk.name.clone()
+                })
+            }
+        }
+    }
+    for r_index in 0..refs.len() {
+        let r = refs[r_index]
+        let parent_null = for pc in r.parent_columns {
+            if old_values[pc] is .Null {
+                break true
+            }
+        } else {
+            false
+        }
+        if parent_null {
+            continue
+        }
+        let matches = Vec.new<u64>()
+        for child_row_index in 0..db.tables[r.child_table].rows.len() {
+            let row = db.tables[r.child_table].rows[child_row_index]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            let matched = for k in 0..r.child_columns.len() {
+                let child_value = row.values[r.child_columns[k]]
+                if child_value is .Null || compare_order(child_value, old_values[r.parent_columns[k]], false) != 0 {
+                    break false
                 }
-                for row in child.rows {
-                    if !row_visible(db, row, snapshot, xid) {
-                        continue
-                    }
-                    let cell = row.values[column_index]
-                    if !(cell is .Null) && compare_values(cell, 0, old_key) {
-                        let message = "update or delete on table \"${parent.name}\" violates foreign key constraint \"${child.name}_${column.name}_fkey\" on table \"${child.name}\""
-                        fail .Runtime { code: "23503", message }
-                    }
+            } else {
+                true
+            }
+            if matched {
+                matches.push(child_row_index)
+            }
+        }
+        if matches.len() == 0 {
+            continue
+        }
+        if r.action == 0 {
+            let parent_table_name = db.tables[table_index].name
+            let child_table_name = db.tables[r.child_table].name
+            let message = "update or delete on table \"${parent_table_name}\" violates foreign key constraint \"${r.name}\" on table \"${child_table_name}\""
+            fail .Runtime { code: "23503", message }
+        }
+        if r.action == 1 {
+            for child_row_index in matches {
+                let row = db.tables[r.child_table].rows[child_row_index]
+                if row.xmax != 0 && row.xmax != xid {
+                    fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
                 }
+                let child_values = clone_row_values(row.values)
+                apply_parent_delete(mut db, r.child_table, child_values, snapshot, xid, depth + 1)?
+                db.tables[r.child_table].rows[child_row_index].xmax = xid
+            }
+        } else {
+            for child_row_index in matches {
+                let row = db.tables[r.child_table].rows[child_row_index]
+                if row.xmax != 0 && row.xmax != xid {
+                    fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
+                }
+                let new_values = clone_row_values(row.values)
+                for k in 0..r.child_columns.len() {
+                    let _ = std.mem.replace(mut new_values[r.child_columns[k]], Value.Null)
+                }
+                validate_constraints(db, r.child_table, new_values, .Some(child_row_index), xid, snapshot)?
+                db.tables[r.child_table].rows[child_row_index].xmax = xid
+                let new_index = db.tables[r.child_table].rows.len()
+                add_row_to_indexes(mut db.tables[r.child_table], new_index, new_values)
+                db.tables[r.child_table].rows.push(RowVersion { xmin: xid, xmax: 0, values: new_values })
             }
         }
     }
@@ -3106,6 +3345,40 @@ fn check_parent_update(db: view Database, table_index: u64, old_values: [Value],
                         let message = "update or delete on table \"${parent.name}\" violates foreign key constraint \"${child.name}_${column.name}_fkey\" on table \"${child.name}\""
                         fail .Runtime { code: "23503", message }
                     }
+                }
+            }
+        }
+        for fk_index in 0..child.foreign_keys.len() {
+            let fk = child.foreign_keys[fk_index]
+            if fk.ref_table != parent.name {
+                continue
+            }
+            let changed = for k in 0..fk.ref_columns.len() {
+                let pc = fk.ref_columns[k]
+                if compare_order(old_values[pc], new_values[pc], false) != 0 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !changed {
+                continue
+            }
+            for row in child.rows {
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                let matched = for k in 0..fk.columns.len() {
+                    let child_value = row.values[fk.columns[k]]
+                    if child_value is .Null || compare_order(child_value, old_values[fk.ref_columns[k]], false) != 0 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if matched {
+                    let message = "update or delete on table \"${parent.name}\" violates foreign key constraint \"${fk.name}\" on table \"${child.name}\""
+                    fail .Runtime { code: "23503", message }
                 }
             }
         }
@@ -3212,6 +3485,46 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
             }
         }
     }
+    for fk_index in 0..table.foreign_keys.len() {
+        let fk = table.foreign_keys[fk_index]
+        if !composite_complete(values, fk.columns) {
+            continue
+        }
+        let found_parent = find_table(db.tables, fk.ref_table)
+        let parent_index = match found_parent {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${fk.ref_table}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let parent = db.tables[parent_index]
+        let found_match = for parent_row_index in 0..parent.rows.len() {
+            let parent_row = parent.rows[parent_row_index]
+            let matched = for k in 0..fk.columns.len() {
+                if compare_order(parent_row.values[fk.ref_columns[k]], values[fk.columns[k]], false) != 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !matched {
+                continue
+            }
+            if parent_row.xmin != 0 && parent_row.xmin != xid && status_of(db, parent_row.xmin) == TX_ACTIVE {
+                fail .Runtime { code: "40001", message: "could not serialize access due to concurrent foreign key" }
+            }
+            if row_visible(db, parent_row, snapshot, xid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_match {
+            let message = "insert or update on table \"${table.name}\" violates foreign key constraint \"${fk.name}\""
+            fail .Runtime { code: "23503", message }
+        }
+    }
 }
 
 fn composite_complete(values: [Value], columns: [u64]) -> bool {
@@ -3303,6 +3616,35 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
             }
         },
     }
+}
+
+fn parse_fk_action(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("on") || tokens[at + 1].kind != .Ident("delete") {
+        fail .Syntax { message: "expected ON DELETE", position: tokens[at].start }
+    }
+    let cursor = at + 2
+    if tokens[cursor].kind == .Ident("cascade") {
+        return (1, cursor + 1)
+    }
+    if tokens[cursor].kind == .Ident("set") && tokens[cursor + 1].kind == .Ident("null") {
+        return (2, cursor + 2)
+    }
+    if tokens[cursor].kind == .Ident("restrict") {
+        return (0, cursor + 1)
+    }
+    fail .Unsupported { feature: "foreign key action", position: tokens[cursor].start }
+}
+
+fn composite_columns_equal(left: [u64], right: [u64]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
 }
 
 fn read_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {

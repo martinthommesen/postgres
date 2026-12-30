@@ -152,6 +152,26 @@ test "WAL and checkpoint snapshots preserve float8 values" {
     }
 }
 
+test "checkpoint snapshots preserve composite foreign keys and cascade" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (a int, b int, PRIMARY KEY (a, b))", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES p (a, b) ON DELETE CASCADE)", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1, 1)", no_params())?
+        let _ = pdb.execute("INSERT INTO c VALUES (1, 1, 1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let invalid = try reopened.execute("INSERT INTO c VALUES (2, 9, 9)", no_params())
+        assert(invalid is .Err(.Runtime { code: "23503", .. }))
+        let _ = reopened.execute("DELETE FROM p WHERE a = 1", no_params())?
+        let rows = storage_require_rows(reopened.execute("SELECT count(*) FROM c", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("0"))
+    }
+}
+
 test "checkpoint snapshots preserve composite unique constraints" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

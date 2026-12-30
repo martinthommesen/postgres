@@ -484,6 +484,11 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(" (")
                 create.push(quote_ident(reference.column))
                 create.push(")")
+                if reference.on_delete == 1 {
+                    create.push(" ON DELETE CASCADE")
+                } else if reference.on_delete == 2 {
+                    create.push(" ON DELETE SET NULL")
+                }
             }
         }
         for composite_index in 0..table.composite_uniques.len() {
@@ -501,6 +506,33 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(quote_ident(table.columns[composite.columns[j]].name))
             }
             create.push(")")
+        }
+        for fk_index in 0..table.foreign_keys.len() {
+            let fk = table.foreign_keys[fk_index]
+            create.push(", FOREIGN KEY (")
+            for j in 0..fk.columns.len() {
+                if j > 0 {
+                    create.push(", ")
+                }
+                create.push(quote_ident(table.columns[fk.columns[j]].name))
+            }
+            create.push(") REFERENCES ")
+            create.push(quote_ident(fk.ref_table))
+            create.push(" (")
+            let parent_name = fk.ref_table
+            for j in 0..fk.ref_columns.len() {
+                if j > 0 {
+                    create.push(", ")
+                }
+                let parent_column_name = find_parent_column_name(db, parent_name, fk.ref_columns[j])
+                create.push(quote_ident(parent_column_name))
+            }
+            create.push(")")
+            if fk.on_delete == 1 {
+                create.push(" ON DELETE CASCADE")
+            } else if fk.on_delete == 2 {
+                create.push(" ON DELETE SET NULL")
+            }
         }
         create.push(");")
         statements.push(create)
@@ -541,7 +573,16 @@ fn dump_statements(db: view Database) -> Vec<str> {
     statements
 }
 
-pub fn quote_ident(name: str) -> str {
+pub fn find_parent_column_name(db: view Database, table_name: str, column_index: u64) -> str {
+    for i in 0..db.tables.len() {
+        if db.tables[i].name == table_name {
+            return db.tables[i].columns[column_index].name.clone()
+        }
+    }
+    ""
+}
+
+fn quote_ident(name: str) -> str {
     let escaped = name.replace("\"", "\"\"")
     let out = "\""
     out.push(escaped)
