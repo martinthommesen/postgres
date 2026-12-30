@@ -991,6 +991,52 @@ test "scalar functions work on arbitrary expressions" {
     assert(value_text(filtered.rows[0][0]) == .Some("2"))
 }
 
+test "array_prepend, array_fill, and string_to_array functions" {
+    let values = eval_select("SELECT array_prepend(1, '{2,3}'::int[]), array_prepend(1, '[0:1]={2,3}'::int[]), array_prepend(NULL, '{2,3}'::int[]), array_prepend(1, NULL::int[]), array_fill(7, ARRAY[3]), array_fill(7, ARRAY[2,3]), array_fill(7, ARRAY[2], ARRAY[0]), array_fill(7, ARRAY[2,2], ARRAY[0,3]), array_fill(7, ARRAY[0]), array_fill(7, ARRAY[0,2])")?
+    assert(value_text(values[0].value) == .Some("{1,2,3}"))
+    assert(value_text(values[1].value) == .Some("[0:2]={1,2,3}"))
+    assert(value_text(values[2].value) == .Some("{NULL,2,3}"))
+    assert(value_text(values[3].value) == .Some("{1}"))
+    assert(value_text(values[4].value) == .Some("{7,7,7}"))
+    assert(value_text(values[5].value) == .Some("{{7,7,7},{7,7,7}}"))
+    assert(value_text(values[6].value) == .Some("[0:1]={7,7}"))
+    assert(value_text(values[7].value) == .Some("[0:1][3:4]={{7,7},{7,7}}"))
+    assert(value_text(values[8].value) == .Some("{}"))
+    assert(value_text(values[9].value) == .Some("{}"))
+    let strings = eval_select("SELECT string_to_array('a,b,c', ','), string_to_array('a,,c', ','), string_to_array('a,,c', ',', ''), string_to_array('a,b,c', ',', 'b'), string_to_array('abc', NULL), string_to_array('abc', ''), string_to_array('', ','), string_to_array('a,b,', ','), string_to_array(NULL, ','), string_to_array('héllo', NULL)")?
+    assert(value_text(strings[0].value) == .Some("{a,b,c}"))
+    assert(value_text(strings[1].value) == .Some("{a,\"\",c}"))
+    assert(value_text(strings[2].value) == .Some("{a,NULL,c}"))
+    assert(value_text(strings[3].value) == .Some("{a,NULL,c}"))
+    assert(value_text(strings[4].value) == .Some("{a,b,c}"))
+    assert(value_text(strings[5].value) == .Some("{abc}"))
+    assert(value_text(strings[6].value) == .Some("{}"))
+    assert(value_text(strings[7].value) == .Some("{a,b,\"\"}"))
+    assert(value_text(strings[8].value) is .None)
+    assert(value_text(strings[9].value) == .Some("{h,é,l,l,o}"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE sf (id int PRIMARY KEY, label text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO sf VALUES (1, 'a,b,c', 7), (2, 'x,,y', 8), (3, NULL, NULL)", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, string_to_array(label, ','), string_to_array(label, ',', ''), array_fill(n, ARRAY[2]) FROM sf ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("{a,b,c}"))
+    assert(value_text(rows.rows[0][3]) == .Some("{7,7}"))
+    assert(value_text(rows.rows[1][1]) == .Some("{x,\"\",y}"))
+    assert(value_text(rows.rows[1][2]) == .Some("{x,NULL,y}"))
+    assert(value_text(rows.rows[1][3]) == .Some("{8,8}"))
+    assert(value_text(rows.rows[2][1]) is .None)
+    assert(value_text(rows.rows[2][3]) == .Some("{NULL,NULL}"))
+    assert(rows.columns[1].type_oid == 1009)
+    assert(rows.columns[1].type_size == -1)
+    assert(rows.columns[3].type_oid == 1007)
+    let by_strings = require_rows(move execute_statement(mut db, "SELECT id FROM sf WHERE string_to_array(label, ',') = '{a,b,c}'::text[] ORDER BY id", empty_params())?)
+    assert(by_strings.rows.len() == 1)
+    let by_fill = require_rows(move execute_statement(mut db, "SELECT id FROM sf WHERE array_fill(n, ARRAY[2]) = '{8,8}'::int[] ORDER BY id", empty_params())?)
+    assert(by_fill.rows.len() == 1)
+    let by_bounds = require_rows(move execute_statement(mut db, "SELECT id FROM sf WHERE array_fill(n, ARRAY[2], ARRAY[0]) = '[0:1]={7,7}'::int[] ORDER BY id", empty_params())?)
+    assert(by_bounds.rows.len() == 1)
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

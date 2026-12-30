@@ -2657,6 +2657,10 @@ pub fn scalar_function_code(name: str) -> u8 {
         30
     } else if name == "array_replace" {
         31
+    } else if name == "array_prepend" {
+        32
+    } else if name == "array_fill" {
+        33
     } else if name == "length" {
         40
     } else if name == "char_length" {
@@ -2673,9 +2677,108 @@ pub fn scalar_function_code(name: str) -> u8 {
         46
     } else if name == "concat" {
         47
+    } else if name == "string_to_array" {
+        48
     } else {
         0
     }
+}
+
+fn scalar_utf8_width(byte: u8) -> u64 {
+    if byte < 128 {
+        1
+    } else if byte < 224 {
+        2
+    } else if byte < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+fn scalar_text_matches_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if text.byte(at + i) != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn string_to_array_fields(text: str, delimiter: Option<str>, null_string: Option<str>) -> Vec<Value> {
+    let fields = Vec.new<Value>()
+    if text.len() == 0 {
+        return fields
+    }
+    if delimiter is .None {
+        let i: u64 = 0
+        while i < text.len() {
+            let width = scalar_utf8_width(text.byte(i))
+            let end = if i + width > text.len() { text.len() } else { i + width }
+            let field = text[i..end].clone()
+            let is_null = match null_string {
+                .Some(replacement) => field == replacement,
+                .None => false,
+            }
+            if is_null {
+                fields.push(Value.Null)
+            } else {
+                fields.push(Value.Text(field))
+            }
+            i = end
+        }
+        return fields
+    }
+    let delim = match delimiter {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    if delim.len() == 0 {
+        let is_null = match null_string {
+            .Some(replacement) => text == replacement,
+            .None => false,
+        }
+        if is_null {
+            fields.push(Value.Null)
+        } else {
+            fields.push(Value.Text(text.clone()))
+        }
+        return fields
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if scalar_text_matches_at(text, i, delim) {
+            let field = text[start..i].clone()
+            let is_null = match null_string {
+                .Some(replacement) => field == replacement,
+                .None => false,
+            }
+            if is_null {
+                fields.push(Value.Null)
+            } else {
+                fields.push(Value.Text(field))
+            }
+            i += delim.len()
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    let tail = text[start..text.len()].clone()
+    let is_null = match null_string {
+        .Some(replacement) => tail == replacement,
+        .None => false,
+    }
+    if is_null {
+        fields.push(Value.Null)
+    } else {
+        fields.push(Value.Text(tail))
+    }
+    fields
 }
 
 fn utf8_character_count(text: str) -> u64 {
@@ -2773,6 +2876,31 @@ fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Val
             }
         }
         return Value.Text(out)
+    }
+    if function_code == 48 {
+        let source = match left {
+            .Text(text) => text.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let delimiter: Option<str> = match args[0] {
+            .Text(text) => .Some(text.clone()),
+            .Null => .None,
+            _ => return Value.Null,
+        }
+        let null_string: Option<str> = if args.len() >= 2 {
+            match args[1] {
+                .Text(text) => .Some(text.clone()),
+                .Null => .None,
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        return .Array(string_to_array_fields(source, delimiter, null_string), 25)
     }
     Value.Null
 }
@@ -3347,11 +3475,145 @@ fn scalar_array_op(left: view Value, function_code: u8, args: [Value]) -> Value 
     }
 }
 
+fn array_prepend_impl(elements: view Vec<Value>, element_oid: u32, lowers: [i64], bounded: bool, left: view Value) -> Value {
+    let out = Vec.with_capacity<Value>(elements.len() + 1)
+    out.push(clone_value(left))
+    for i in 0..elements.len() {
+        out.push(clone_value(elements[i]))
+    }
+    if bounded {
+        .BoundedArray(out, element_oid, clone_i64_values(lowers))
+    } else {
+        .Array(out, element_oid)
+    }
+}
+
+fn scalar_array_prepend(left: view Value, args: [Value]) -> Value {
+    if args.len() < 1 {
+        return Value.Null
+    }
+    match args[0] {
+        .Array(elements, element_oid) => array_prepend_impl(elements, element_oid, Vec.new<i64>(), false, left),
+        .BoundedArray(elements, element_oid, lowers) => array_prepend_impl(elements, element_oid, lowers, true, left),
+        .Text(text) => {
+            let guess = if left is .Null { 25 } else { value_type_oid(left) }
+            let parsed = match parse_array_value_text(text, guess) {
+                .Some(value) => value,
+                .None => return Value.Null,
+            }
+            match parsed {
+                .Array(elements, element_oid) => array_prepend_impl(elements, element_oid, Vec.new<i64>(), false, left),
+                .BoundedArray(elements, element_oid, lowers) => array_prepend_impl(elements, element_oid, lowers, true, left),
+                _ => Value.Null,
+            }
+        },
+        .Null => {
+            if left is .Null {
+                return Value.Null
+            }
+            let out = Vec.new<Value>()
+            out.push(clone_value(left))
+            .Array(out, value_type_oid(left))
+        },
+        _ => Value.Null,
+    }
+}
+
+fn array_int_list(value: view Value) -> Option<Vec<i64>> {
+    let elements: [Value] = match value {
+        .Array(items, _) => items,
+        .BoundedArray(items, _, _) => items,
+        .Text(text) => {
+            let parsed = match parse_array_value_text(text, 23) {
+                .Some(parsed_value) => parsed_value,
+                .None => return .None,
+            }
+            return array_int_list(parsed)
+        },
+        _ => return .None,
+    }
+    let out = Vec.with_capacity<i64>(elements.len())
+    for i in 0..elements.len() {
+        match elements[i] {
+            .Int(number) => out.push(number),
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+fn array_fill_level(fill: view Value, dims: [i64], depth: u64, element_oid: u32) -> Vec<Value> {
+    let count = dims[depth].to_u64()
+    let out = Vec.with_capacity<Value>(count)
+    for _ in 0..count {
+        if depth + 1 == dims.len() {
+            out.push(clone_value(fill))
+        } else {
+            let inner = array_fill_level(fill, dims, depth + 1, element_oid)
+            out.push(.Array(inner, element_oid))
+        }
+    }
+    out
+}
+
+fn scalar_array_fill(left: view Value, args: [Value]) -> Value {
+    if args.len() < 1 {
+        return Value.Null
+    }
+    let dims = match array_int_list(args[0]) {
+        .Some(value) => value,
+        .None => return Value.Null,
+    }
+    let lowers = if args.len() >= 2 {
+        match array_int_list(args[1]) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+    } else {
+        Vec.new<i64>()
+    }
+    if lowers.len() > 0 && lowers.len() != dims.len() {
+        return Value.Null
+    }
+    let element_oid = if left is .Null { 25 } else { value_type_oid(left) }
+    if dims.len() == 0 {
+        return .Array(Vec.new<Value>(), element_oid)
+    }
+    let bounded = for i in 0..lowers.len() {
+        if lowers[i] != 1 {
+            break true
+        }
+    } else {
+        false
+    }
+    for i in 0..dims.len() {
+        if dims[i] <= 0 {
+            if bounded {
+                let empty = Vec.new<Value>()
+                return .BoundedArray(empty, element_oid, clone_i64_values(lowers))
+            }
+            return .Array(Vec.new<Value>(), element_oid)
+        }
+    }
+    let out = array_fill_level(left, dims, 0, element_oid)
+    if bounded {
+        .BoundedArray(out, element_oid, clone_i64_values(lowers))
+    } else {
+        .Array(out, element_oid)
+    }
+}
+
 pub fn scalar_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
     if function_code >= 40 {
         return scalar_generic_function_value(left, function_code, args)
     }
     if function_code >= 20 {
+        if function_code == 32 {
+            return scalar_array_prepend(left, args)
+        }
+        if function_code == 33 {
+            return scalar_array_fill(left, args)
+        }
         if function_code >= 26 {
             return scalar_array_op(left, function_code, args)
         }
