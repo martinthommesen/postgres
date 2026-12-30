@@ -44,8 +44,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   existence operators (`@?`, `@@`) with nested filter predicates, `&&`/`||`/
   `!`, relative path continuation, `last`/`last-N` array indexing, `.*`
   member wildcards, and `.size()`/`.type()`/`.double()`/`.abs()`/`.floor()`/
-  `.ceiling()`/`.number()`/`.string()`/`.boolean()` methods, `starts with`
-  and `like_regex` string predicates, JSONB functions (`jsonb_typeof`,
+  `.ceiling()`/`.number()`/`.string()`/`.boolean()`/`.integer()`/`.bigint()`/
+  `.decimal()` methods, `starts with` and `like_regex` string predicates, JSONB
+  functions (`jsonb_typeof`,
   `jsonb_array_length`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_set`,
   `jsonb_insert`), scalar functions (`length`, `char_length`, `octet_length`,
   `lower`, `upper`, `abs`, `coalesce`, `concat`, `substring`, `substr`,

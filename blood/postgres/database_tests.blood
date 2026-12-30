@@ -1654,7 +1654,7 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     let filtered_type = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == \"string\"' ORDER BY id", empty_params())?)
     assert(filtered_type.rows.len() == 2)
     let _ = execute_statement(mut db, "CREATE TABLE jm (id int PRIMARY KEY, doc jsonb)", empty_params())?
-    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}'), (2, '{\"price\":1.7,\"flag\":true,\"num\":\"123\"}'), (3, '{\"name\":\"banana\"}')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}'), (2, '{\"price\":1.7,\"flag\":true,\"num\":\"123\"}'), (3, '{\"name\":\"banana\"}'), (4, '{\"whole\":1}')", empty_params())?
     let absolute = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id", empty_params())?)
     assert(absolute.rows.len() == 1)
     assert(value_text(absolute.rows[0][0]) == .Some("1"))
@@ -1686,6 +1686,17 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     assert(regex_dot.rows.len() == 1)
     let regex_class = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.name like_regex \"[a-c]+\"' ORDER BY id", empty_params())?)
     assert(regex_class.rows.len() == 1)
+    let integer_ok = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.whole.integer() == 1' ORDER BY id", empty_params())?)
+    assert(integer_ok.rows.len() == 1)
+    assert(value_text(integer_ok.rows[0][0]) == .Some("4"))
+    let bigint_ok = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.whole.bigint() == 1' ORDER BY id", empty_params())?)
+    assert(bigint_ok.rows.len() == 1)
+    let integer_fail = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.integer() == 1' ORDER BY id", empty_params())?)
+    assert(integer_fail.rows.len() == 0)
+    let decimal_ok = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.decimal() == 1.7' ORDER BY id", empty_params())?)
+    assert(decimal_ok.rows.len() == 1)
+    let decimal_fail = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.price.decimal() == 1' ORDER BY id", empty_params())?)
+    assert(decimal_fail.rows.len() == 0)
 }
 
 test "INSERT DEFAULT VALUES and ON CONFLICT DO NOTHING" {

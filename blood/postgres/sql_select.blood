@@ -4658,6 +4658,47 @@ fn jsonpath_floor_ceil_text(raw: str, floor_mode: bool) -> Option<str> {
     .Some(std.text.show(int_value + 1))
 }
 
+fn jsonpath_integer_text(raw: str) -> Option<str> {
+    if !jsonpath_is_number_text(raw) {
+        return .None
+    }
+    let negative = raw.byte(0) == 45
+    let start: u64 = if negative { 1 } else { 0 }
+    let dot: Option<u64> = .None
+    for i in start..raw.len() {
+        if raw.byte(i) == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let dot_pos = match dot {
+        .Some(value) => value,
+        .None => return .Some(raw.clone()),
+    }
+    for i in dot_pos + 1..raw.len() {
+        if raw.byte(i) != 48 {
+            return .None
+        }
+    }
+    let int_part = raw[start..dot_pos].clone()
+    let all_zero = for i in 0..int_part.len() {
+        if int_part.byte(i) != 48 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero {
+        return .Some("0")
+    }
+    if negative {
+        let out = "-"
+        out.push(int_part)
+        return .Some(out)
+    }
+    .Some(int_part)
+}
+
 fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Option<Vec<str>> {
     let out = Vec.new<str>()
     for i in 0..ranges.len() {
@@ -4713,6 +4754,28 @@ fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Opt
                 .None => return .None,
             }
             out.push(rounded)
+        } else if method == "integer" || method == "bigint" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            let integer = match jsonpath_integer_text(raw) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            out.push(integer)
+        } else if method == "decimal" {
+            let raw = text[trimmed.0..trimmed.1].clone()
+            if jsonpath_is_number_text(raw) {
+                out.push(raw)
+            } else if first == 34 {
+                let parsed_string = jsonb_parse_string_raw(raw, 1)?
+                let decoded = parsed_string.0
+                let canonical = parse_jsonb_text(decoded)?
+                if !jsonpath_is_number_text(canonical) {
+                    return .None
+                }
+                out.push(canonical)
+            } else {
+                return .None
+            }
         } else if method == "number" {
             let raw = text[trimmed.0..trimmed.1].clone()
             if jsonpath_is_number_text(raw) {

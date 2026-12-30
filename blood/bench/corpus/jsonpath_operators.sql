@@ -51,3 +51,9 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "NAN"' ORDER
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "NAN" flag "i"' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "b.*a"' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.name like_regex "[a-c]+"' ORDER BY id;
+INSERT INTO diff_jsonpath_filter VALUES (8, '{"whole":1}');
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.whole.integer() == 1' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.whole.bigint() == 1' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.integer() == 1' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.decimal() == 1.7' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.price.decimal() == 1' ORDER BY id;
