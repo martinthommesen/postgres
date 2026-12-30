@@ -25,15 +25,16 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   logging, parameter serialization, and `CHECKPOINT` snapshots with a base LSN
   and WAL compaction.
 - `postgresd`: TCP listener serving both simple and extended protocol for real
-  `psql`/libpq clients. Data is stored in `BLOOD_PG_DATA` (default
+  `psql`/libpq clients. Each connection runs on its own OS thread with a
+  per-session transaction handle, while shared `PersistentDb` access is
+  serialized by a mutex. Data is stored in `BLOOD_PG_DATA` (default
   `blood-pgdata`) as `wal.log`.
 
-This is not yet 1:1 PostgreSQL parity. MVCC is implemented in the engine with
-explicit transaction handles, but the TCP server still serves one connection at
-a time and does not yet expose parallel sessions. Vacuum/garbage collection,
-indexes, constraints, joins/aggregates, most SQL and types, authentication,
-TLS, COPY, replication, and performance benchmarking against the C server are
-still pending.
+This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
+but database access is serialized by one engine mutex (no row-level locking),
+and vacuum/garbage collection, indexes, constraints, joins/aggregates, most SQL
+and types, authentication, TLS, COPY, replication, and performance benchmarking
+against the C server are still pending.
 
 ## Verify
 

@@ -47,16 +47,16 @@ pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Databa
     }
 }
 
-pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, move message: FrontendMessage) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
+pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move message: FrontendMessage) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
     match message {
         .Parse(command) => session.parse(command)?,
         .Bind(command) => session.bind(command)?,
         .Describe(command) => session.describe(mut pdb.db, command)?,
-        .Execute(command) => session.execute_persistent(mut pdb, command)?,
+        .Execute(command) => session.execute_persistent(mut pdb, mut dbs, command)?,
         .Close(command) => session.close(command),
         .Sync => {
             let frames = Vec.new<Vec<u8>>()
-            let status = if pdb.db.in_transaction { TX_IN_TRANSACTION } else { TX_IDLE }
+            let status = if dbs.tx is .Some(_) { TX_IN_TRANSACTION } else { TX_IDLE }
             let ready = encode_ready_for_query(status)?
             frames.push(encode_frame(MSG_READY_FOR_QUERY, ready))
             frames
@@ -70,7 +70,7 @@ pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgre
     }
 }
 
-pub fn ExtendedSession.execute_persistent(session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, move command: ExecuteCommand) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
+pub fn ExtendedSession.execute_persistent(session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move command: ExecuteCommand) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError, postgres.sql.SqlError } {
     let frames = Vec.new<Vec<u8>>()
     let found = find_portal(session.portals, command.portal)
     let index = match found {
@@ -85,7 +85,7 @@ pub fn ExtendedSession.execute_persistent(session: ExtendedSession, mut pdb: pos
         frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
         return frames
     }
-    let result = pdb.execute(portal.query, portal.params) catch {
+    let result = pdb.execute_session(mut dbs, portal.query, portal.params) catch {
         error => {
             frames.push(encode_sql_error(error)?)
             return frames

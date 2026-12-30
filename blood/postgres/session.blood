@@ -57,22 +57,30 @@ pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Opt
     encode_result_frames(move result, tx_status(db))?
 }
 
-pub fn persistent_statement_responses(mut pdb: postgres.sql.PersistentDb, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+pub fn persistent_statement_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
     if is_empty_query(sql) {
         frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
-        push_ready(mut frames, tx_status(pdb.db))?
+        push_ready(mut frames, session_tx_status(dbs))?
         return frames
     }
-    let result = pdb.execute(sql, params) catch {
+    let result = pdb.execute_session(mut dbs, sql, params) catch {
         error => {
             let frame = encode_sql_error(error)?
             frames.push(frame)
-            push_ready(mut frames, tx_status(pdb.db))?
+            push_ready(mut frames, session_tx_status(dbs))?
             return frames
         }
     }
-    encode_result_frames(move result, tx_status(pdb.db))?
+    encode_result_frames(move result, session_tx_status(dbs))?
+}
+
+fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
+    if dbs.tx is .Some(_) {
+        TX_IN_TRANSACTION
+    } else {
+        TX_IDLE
+    }
 }
 
 pub fn encode_result_frames(move result: postgres.sql.StatementResult, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {

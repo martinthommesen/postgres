@@ -5,11 +5,18 @@ const MAX_MESSAGE_LENGTH: u64 = 0x3fffffff
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        serve()
+        provide { std.sys.Threads.Live } {
+            serve()
+        }
     }
 }
 
-fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
+struct ConnectionArg {
+    shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>
+    fd: std.os.Fd
+}
+
+fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads } {
     let port = match std.sys.Env.var("BLOOD_PG_PORT") {
         .Some(text) => std.num.parse_u16(text) ?? DEFAULT_PORT,
         .None => DEFAULT_PORT,
@@ -34,24 +41,56 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
         postgres.sql.StorageError.BadHeader => return 1,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return 1,
     }
+    let shared = std.sync.Shared.new_mutex(database)
+    let threads = Vec.new<std.sys.Thread<bool>>()
     while port != 0 {
         let fd = std.sys.Net.accept(listener) catch {
             std.sys.IoError { .. } => continue,
         }
-        let accepted = serve_connection(mut database, move fd) catch {
-            std.sys.IoError { .. } => false,
-            postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
-            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
+        let arg = ConnectionArg { shared: shared.share(), fd }
+        let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, connection_thread)
+        match spawned {
+            .Ok(thread) => threads.push(thread),
+            .Err(failure) => {
+                let failed_arg = failure.arg
+                std.sys.Net.close_quiet(move failed_arg.fd)
+                std.sync.Shared.release_mutex(move failed_arg.shared)
+                continue
+            },
         }
-        if !accepted {
-            continue
+        let index: u64 = 0
+        while index < threads.len() {
+            if std.sys.Thread.is_finished(threads[index]) {
+                let finished = Vec.try_remove(mut threads, index)
+                match move finished {
+                    .Some(thread) => {
+                        let _ = std.sys.Thread.join(move thread)
+                    },
+                    .None => {},
+                }
+                continue
+            }
+            index += 1
         }
     }
+    for thread in move threads {
+        let _ = std.sys.Thread.join(move thread)
+    }
+    std.sync.Shared.release_mutex(move shared)
     0
 }
 
-fn serve_connection(mut db: postgres.sql.PersistentDb, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs } {
+    serve_connection(move arg.shared, move arg.fd) catch {
+        std.sys.IoError { .. } => false,
+        postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
+    }
+}
+
+fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     defer std.sys.Net.close_quiet(move fd)
+    defer std.sync.Shared.release_mutex(move shared)
     let started = false
     while !started {
         let raw = read_startup_packet(fd)?
@@ -84,6 +123,7 @@ fn serve_connection(mut db: postgres.sql.PersistentDb, move fd: std.os.Fd) -> bo
     }
 
     let extended = postgres.protocol.ExtendedSession.new()
+    let dbs = postgres.sql.DbSession.new()
     loop {
         let tag = read_tag(fd) catch {
             std.sys.IoError { .. } => return false,
@@ -104,11 +144,15 @@ fn serve_connection(mut db: postgres.sql.PersistentDb, move fd: std.os.Fd) -> bo
             return true
         }
         if message is .Query(sql) {
-            let frames = postgres.protocol.persistent_statement_responses(mut db, sql, Vec.new<Option<postgres.sql.Value>>())?
+            let frames = shared.with_mutex { mut db =>
+                postgres.protocol.persistent_statement_responses(mut db, mut dbs, sql, Vec.new<Option<postgres.sql.Value>>())?
+            }
             send_frames(fd, frames)?
             continue
         }
-        let frames = postgres.protocol.handle_extended_persistent(mut extended, mut db, move message)?
+        let frames = shared.with_mutex { mut db =>
+            postgres.protocol.handle_extended_persistent(mut extended, mut db, mut dbs, move message)?
+        }
         send_frames(fd, frames)?
     }
 }
