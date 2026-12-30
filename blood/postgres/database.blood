@@ -6952,18 +6952,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         },
         .None => projected.len(),
     }
-    if start > 0 {
-        let removed: u64 = 0
-        while removed < start && projected.len() > 0 {
-            let _ = std.Vec.try_remove(mut projected, 0)
-            removed += 1
-        }
-    }
-    let max_len = if end > start { end - start } else { 0 }
-    while projected.len() > max_len {
-        let _ = std.Vec.try_remove(mut projected, projected.len() - 1)
-    }
-    .Rows(ResultSet { columns, rows: projected })
+    .Rows(ResultSet { columns, rows: slice_row_range(projected, start, end) })
 }
 
 fn collect_matching_rows(db: view Database, table: view Table, conditions: [Condition], snapshot: view Snapshot, xid: u64) -> Vec<Vec<Value>> {
@@ -8122,6 +8111,49 @@ struct JoinSelectItem {
     pub column_name: str
     pub label: str
     pub subscripts: Vec<ArraySubscript>
+}
+
+fn slice_row_range(rows: [Vec<Value>], start: u64, end: u64) -> Vec<Vec<Value>> {
+    let out = Vec.with_capacity<Vec<Value>>(if end > start { end - start } else { 0 })
+    for i in start..end {
+        out.push(clone_row_values(rows[i]))
+    }
+    out
+}
+
+fn join_split_conditions_match(left_row: [Value], right_row: [Value], conditions: [Condition]) -> bool {
+    let left_len = left_row.len()
+    for condition in conditions {
+        let cell = if condition.column < left_len {
+            left_row[condition.column]
+        } else {
+            right_row[condition.column - left_len]
+        }
+        if !compare_condition(cell, condition) {
+            return false
+        }
+    }
+    true
+}
+
+fn join_project_split_row(left_row: [Value], right_row: [Value], projection: [u64], projection_subscripts: [Vec<ArraySubscript>]) -> Vec<Value> {
+    let left_len = left_row.len()
+    let output = Vec.with_capacity<Value>(projection.len())
+    for item_index in 0..projection.len() {
+        let column_index = projection[item_index]
+        let value = if column_index < left_len {
+            left_row[column_index]
+        } else {
+            right_row[column_index - left_len]
+        }
+        let subscripts = projection_subscripts[item_index]
+        if subscripts.len() > 0 {
+            output.push(array_extract_value(value, subscripts))
+        } else {
+            output.push(clone_value(value))
+        }
+    }
+    output
 }
 
 fn join_project_row(combined: [Value], projection: [u64], projection_subscripts: [Vec<ArraySubscript>]) -> Vec<Value> {
@@ -10042,24 +10074,38 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 }
                 left_matched = true
                 right_matched[right_index] = true
-                let combined = Vec.with_capacity<Value>(left_row.len() + right_row.len())
-                for value in left_row {
-                    combined.push(clone_value(value))
+                if use_row_predicate {
+                    let combined = Vec.with_capacity<Value>(left_row.len() + right_row.len())
+                    for value in left_row {
+                        combined.push(clone_value(value))
+                    }
+                    for value in right_row {
+                        combined.push(clone_value(value))
+                    }
+                    let keep = eval_join_keep(tokens, true, where_start, where_end, params, predicate_source, combined, conditions)?
+                    if !keep {
+                        continue
+                    }
+                    let output = join_project_row(combined, projection, projection_subscripts)
+                    result_rows.push(output)
+                    let key = match order_source {
+                        .Some(index) => clone_value(combined[index]),
+                        .None => Value.Null,
+                    }
+                    order_keys.push(key)
+                } else {
+                    if !join_split_conditions_match(left_row, right_row, conditions) {
+                        continue
+                    }
+                    let output = join_project_split_row(left_row, right_row, projection, projection_subscripts)
+                    result_rows.push(output)
+                    let left_len = left_row.len()
+                    let key = match order_source {
+                        .Some(index) => if index < left_len { clone_value(left_row[index]) } else { clone_value(right_row[index - left_len]) },
+                        .None => Value.Null,
+                    }
+                    order_keys.push(key)
                 }
-                for value in right_row {
-                    combined.push(clone_value(value))
-                }
-                let keep = eval_join_keep(tokens, use_row_predicate, where_start, where_end, params, predicate_source, combined, conditions)?
-                if !keep {
-                    continue
-                }
-                let output = join_project_row(combined, projection, projection_subscripts)
-                result_rows.push(output)
-                let key = match order_source {
-                    .Some(index) => clone_value(combined[index]),
-                    .None => Value.Null,
-                }
-                order_keys.push(key)
             }
         }
         if (join_type == 1 || join_type == 3) && !left_matched {
@@ -10147,18 +10193,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
         },
         .None => result_rows.len(),
     }
-    if start > 0 {
-        let removed: u64 = 0
-        while removed < start && result_rows.len() > 0 {
-            let _ = std.Vec.try_remove(mut result_rows, 0)
-            removed += 1
-        }
-    }
-    let max_len = if end > start { end - start } else { 0 }
-    while result_rows.len() > max_len {
-        let _ = std.Vec.try_remove(mut result_rows, result_rows.len() - 1)
-    }
-    .Rows(ResultSet { columns: output_columns, rows: result_rows })
+    .Rows(ResultSet { columns: output_columns, rows: slice_row_range(result_rows, start, end) })
 }
 
 fn find_output_info(columns: [ResultColumnInfo], name: str) -> Option<u64> {
