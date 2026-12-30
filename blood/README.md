@@ -87,8 +87,9 @@ python3 bench/compare.py --blood-bin /tmp/postgresd \
   --c-postgres-bin /path/to/postgres
 ```
 
-The harness measures simple selects, table-scan aggregates, and indexed lookups;
-it is a microbenchmark, not yet a full PostgreSQL benchmark suite.
+The harness measures simple selects, table-scan aggregates, indexed lookups,
+and filtered aggregates with `LIKE`/`BETWEEN`; it is a microbenchmark, not yet
+a full PostgreSQL benchmark suite.
 
 ## Differential regression corpora
 

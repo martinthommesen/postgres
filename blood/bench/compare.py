@@ -77,6 +77,7 @@ def main():
     parser.add_argument("--simple-queries", type=int, default=2000)
     parser.add_argument("--scan-queries", type=int, default=300)
     parser.add_argument("--lookup-queries", type=int, default=2000)
+    parser.add_argument("--filter-queries", type=int, default=200)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.repeats < 1:
@@ -115,6 +116,12 @@ def main():
             for i in range(args.lookup_queries)
         ))
         workloads["indexed_lookup"] = lookup
+        filtered = tmp / "filtered.sql"
+        filtered.write_text(
+            "SELECT count(*), min(v), max(v) FROM bench "
+            "WHERE label LIKE 'row-1%' AND v BETWEEN 0 AND 1500;\n" * args.filter_queries
+        )
+        workloads["filtered_aggregate"] = filtered
 
         pg_port = free_port()
         blood_port = free_port()
