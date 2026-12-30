@@ -2156,6 +2156,38 @@ fn parse_unary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64
 }
 
 fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
+    let parsed = parse_primary_base(tokens, at, params)?
+    let (value, cursor) = parsed
+    let current = value
+    let position = cursor
+    while tokens[position].kind == .Symbol(58) && tokens[position + 1].kind == .Symbol(58) {
+        let type_token = position + 2
+        let raw_name = match tokens[type_token].kind {
+            .Ident(name) => name.clone(),
+            _ => fail .Syntax { message: "expected type name after ::", position: tokens[type_token].start },
+        }
+        let type_name = raw_name
+        let after_name = type_token + 1
+        let next_pos = after_name
+        if type_name == "double" && tokens[next_pos].kind == .Ident("precision") {
+            type_name = "double precision"
+            next_pos += 1
+        }
+        let type_oid = type_oid_for(type_name, tokens[type_token].start)?
+        if tokens[next_pos].kind == .Symbol(91) && tokens[next_pos + 1].kind == .Symbol(93) {
+            type_oid = match array_oid_for_element(type_oid) {
+                .Some(oid) => oid,
+                .None => fail .Unsupported { feature: "array type", position: tokens[next_pos].start },
+            }
+            next_pos += 2
+        }
+        current = coerce_value(current, type_oid)?
+        position = next_pos
+    }
+    (current, position)
+}
+
+fn parse_primary_base(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u64) fails { SqlError } {
     match tokens[at].kind {
         .Int(n) => (.Int(n), at + 1),
         .Float(number) => (.Float(number), at + 1),

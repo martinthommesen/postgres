@@ -4261,6 +4261,10 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                 .Int(number)
             } else if type_oid == 701 {
                 .Float(number.to_f64())
+            } else if type_oid == 1700 {
+                .Numeric(std.text.show(number))
+            } else if type_oid == 25 {
+                .Text(std.text.show(number))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4268,6 +4272,14 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Float(number) => {
             if type_oid == 701 {
                 .Float(number)
+            } else if type_oid == 1700 {
+                let canonical = match canonicalize_numeric_text(format_float(number)) {
+                    .Some(parsed_numeric) => parsed_numeric,
+                    .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type numeric" },
+                }
+                .Numeric(canonical)
+            } else if type_oid == 25 {
+                .Text(format_float(number))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4275,12 +4287,35 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Bool(flag) => {
             if type_oid == 16 {
                 .Bool(flag)
+            } else if type_oid == 25 {
+                if flag { .Text("true") } else { .Text("false") }
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
         },
         .Text(text) => {
-            if type_oid == 25 {
+            if type_oid == 23 || type_oid == 20 {
+                let number = std.num.parse_i64(text) catch {
+                    _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" },
+                }
+                if type_oid == 23 && (number < -2147483648 || number > 2147483647) {
+                    fail .Runtime { code: "22003", message: "integer out of range" }
+                }
+                .Int(number)
+            } else if type_oid == 701 {
+                let number = std.num.parse_f64(text) catch {
+                    _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision" },
+                }
+                .Float(number)
+            } else if type_oid == 16 {
+                if text == "t" || text == "true" || text == "1" || text == "on" || text == "yes" {
+                    .Bool(true)
+                } else if text == "f" || text == "false" || text == "0" || text == "off" || text == "no" {
+                    .Bool(false)
+                } else {
+                    fail .Runtime { code: "22P02", message: "invalid input syntax for type boolean" }
+                }
+            } else if type_oid == 25 {
                 .Text(text)
             } else if type_oid == 1082 {
                 let days = match parse_date_text(text) {
@@ -4364,6 +4399,10 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Date(days) => {
             if type_oid == 1082 {
                 .Date(days)
+            } else if type_oid == 1114 {
+                .Timestamp(days * 86_400_000_000)
+            } else if type_oid == 25 {
+                .Text(format_date(days))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4371,6 +4410,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Timestamp(micros) => {
             if type_oid == 1114 {
                 .Timestamp(micros)
+            } else if type_oid == 25 {
+                .Text(format_timestamp(micros))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4378,6 +4419,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Bytea(data) => {
             if type_oid == 17 {
                 .Bytea(data)
+            } else if type_oid == 25 {
+                .Text(format_bytea(data))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4385,6 +4428,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Time(micros) => {
             if type_oid == 1083 {
                 .Time(micros)
+            } else if type_oid == 25 {
+                .Text(format_time(micros))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4392,6 +4437,14 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Json(text) => {
             if type_oid == 114 {
                 .Json(text)
+            } else if type_oid == 3802 {
+                let canonical = match parse_jsonb_text(text) {
+                    .Some(parsed_jsonb) => parsed_jsonb,
+                    .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonb" },
+                }
+                .Jsonb(canonical)
+            } else if type_oid == 25 {
+                .Text(text)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4399,6 +4452,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Numeric(text) => {
             if type_oid == 1700 {
                 .Numeric(text)
+            } else if type_oid == 25 {
+                .Text(text)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4406,6 +4461,10 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Jsonb(text) => {
             if type_oid == 3802 {
                 .Jsonb(text)
+            } else if type_oid == 114 {
+                .Json(text)
+            } else if type_oid == 25 {
+                .Text(text)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4413,6 +4472,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Interval(months, days, micros) => {
             if type_oid == 1186 {
                 .Interval(months, days, micros)
+            } else if type_oid == 25 {
+                .Text(format_interval(months, days, micros))
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4424,6 +4485,8 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
             }
             if matches {
                 .Array(elements, element_oid)
+            } else if type_oid == 25 {
+                .Text(format_array(elements))
             } else {
                 let target_oid = match element_oid_for_array(type_oid) {
                     .Some(oid) => oid,

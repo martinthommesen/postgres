@@ -418,6 +418,47 @@ test "array types, literals, formatting, comparisons, indexes, and validation" {
     assert(invalid is .Err(.Runtime { code: "22P02", .. }))
 }
 
+test "type casts and literal coercion" {
+    let values = eval_select("SELECT '42'::int, '2024-01-02'::date, '12:30:00'::time, '2024-01-02 03:04:05'::timestamp, '1 day 2 hours'::interval, '1.20'::numeric, '\\xdeadbeef'::bytea, '{\"a\":1}'::jsonb, '{1,2,3}'::int[]")?
+    assert(value_text(values[0].value) == .Some("42"))
+    assert(value_text(values[1].value) == .Some("2024-01-02"))
+    assert(value_text(values[2].value) == .Some("12:30:00"))
+    assert(value_text(values[3].value) == .Some("2024-01-02 03:04:05"))
+    assert(value_text(values[4].value) == .Some("1 day 02:00:00"))
+    assert(value_text(values[5].value) == .Some("1.20"))
+    assert(value_text(values[6].value) == .Some("\\xdeadbeef"))
+    assert(value_text(values[7].value) == .Some("{\"a\": 1}"))
+    assert(value_text(values[8].value) == .Some("{1,2,3}"))
+    assert(value_type_oid(values[0].value) == 23)
+    assert(value_type_oid(values[1].value) == 1082)
+    assert(value_type_oid(values[2].value) == 1083)
+    assert(value_type_oid(values[3].value) == 1114)
+    assert(value_type_oid(values[4].value) == 1186)
+    assert(value_type_oid(values[5].value) == 1700)
+    assert(value_type_oid(values[6].value) == 17)
+    assert(value_type_oid(values[7].value) == 3802)
+    assert(value_type_oid(values[8].value) == 1007)
+    let to_text = eval_select("SELECT 42::text, true::text, 1.5::text, DATE '2024-01-02'::text, INTERVAL '2 hours'::text, ARRAY[1,2]::text")?
+    assert(value_text(to_text[0].value) == .Some("42"))
+    assert(value_text(to_text[1].value) == .Some("true"))
+    assert(value_text(to_text[2].value) == .Some("1.5"))
+    assert(value_text(to_text[3].value) == .Some("2024-01-02"))
+    assert(value_text(to_text[4].value) == .Some("02:00:00"))
+    assert(value_text(to_text[5].value) == .Some("{1,2}"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE coerced (a int, b bool, c double precision, d date, tags int[])", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO coerced VALUES ('7', 'true', '2.5', '2024-01-02', '{1,2}')", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT a, b, c, d, tags FROM coerced WHERE d = '2024-01-02'::date AND tags = '{1,2}'::int[]", empty_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][0]) == .Some("7"))
+    assert(value_text(rows.rows[0][1]) == .Some("t"))
+    assert(value_text(rows.rows[0][2]) == .Some("2.5"))
+    assert(value_text(rows.rows[0][3]) == .Some("2024-01-02"))
+    assert(value_text(rows.rows[0][4]) == .Some("{1,2}"))
+    let bad_cast = try eval_select("SELECT 'abc'::int")
+    assert(bad_cast is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
@@ -588,7 +629,7 @@ test "update and delete modify matching rows and report counts" {
     let missing_column = try execute_statement(mut db, "UPDATE t SET nope = 1", empty_params())
     assert(missing_column is .Err(.Runtime { code: "42703", .. }))
     let bad_type = try execute_statement(mut db, "UPDATE t SET id = 'text'", empty_params())
-    assert(bad_type is .Err(.Runtime { code: "42804", .. }))
+    assert(bad_type is .Err(.Runtime { code: "22P02", .. }))
 }
 
 test "select supports comparisons, AND, ORDER BY, LIMIT, and OFFSET" {
@@ -1063,7 +1104,7 @@ test "type coercion and unknown columns reject bad DML" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b text)", empty_params())?
     let bad_type = try execute_statement(mut db, "INSERT INTO t VALUES ('not int', 'x')", empty_params())
-    assert(bad_type is .Err(.Runtime { code: "42804", .. }))
+    assert(bad_type is .Err(.Runtime { code: "22P02", .. }))
     let bad_column = try execute_statement(mut db, "SELECT missing FROM t", empty_params())
     assert(bad_column is .Err(.Runtime { code: "42703", .. }))
     let overflow = try execute_statement(mut db, "INSERT INTO t VALUES (2147483648, 'x')", empty_params())
