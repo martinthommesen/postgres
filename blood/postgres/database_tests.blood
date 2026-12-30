@@ -385,6 +385,20 @@ test "interval parsing, formatting, comparisons, indexes, and validation" {
     assert(value_text(scaled[0].value) == .Some("02:00:00"))
     let scaled_left = eval_select("SELECT 2 * INTERVAL '1 hour'")?
     assert(value_text(scaled_left[0].value) == .Some("02:00:00"))
+    let iso = eval_select("SELECT INTERVAL 'P1Y2M3DT4H5M6S'")?
+    assert(value_text(iso[0].value) == .Some("1 year 2 mons 3 days 04:05:06"))
+    let iso_week = eval_select("SELECT INTERVAL 'P2W'")?
+    assert(value_text(iso_week[0].value) == .Some("14 days"))
+    let iso_frac_day = eval_select("SELECT INTERVAL 'P1.5D'")?
+    assert(value_text(iso_frac_day[0].value) == .Some("1 day 12:00:00"))
+    let iso_frac_second = eval_select("SELECT INTERVAL 'PT1.5S'")?
+    assert(value_text(iso_frac_second[0].value) == .Some("00:00:01.5"))
+    let iso_negative = eval_select("SELECT INTERVAL 'P-1D'")?
+    assert(value_text(iso_negative[0].value) == .Some("-1 days"))
+    let iso_alt = eval_select("SELECT INTERVAL 'P0001-02-03T04:05:06'")?
+    assert(value_text(iso_alt[0].value) == .Some("1 year 2 mons 3 days 04:05:06"))
+    let iso_invalid = try eval_select("SELECT INTERVAL '-P1D'")
+    assert(iso_invalid is .Err(.Runtime { code: "22007", .. }))
 }
 
 test "array types, literals, formatting, comparisons, indexes, and validation" {
