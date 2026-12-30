@@ -3044,6 +3044,14 @@ pub fn scalar_function_code(name: str) -> u8 {
         99
     } else if name == "jsonb_array_elements_text" {
         100
+    } else if name == "quote_ident" {
+        101
+    } else if name == "quote_literal" {
+        102
+    } else if name == "quote_nullable" {
+        103
+    } else if name == "translate" {
+        104
     } else {
         0
     }
@@ -3440,7 +3448,70 @@ fn sql_concat_ws(separator: view Value, args: [Value]) -> Value {
     Value.Text(out)
 }
 
+fn sql_value_as_text(value: view Value) -> Option<str> {
+    value_text(value)
+}
+
+fn sql_translate_text(text: str, from_text: str, to_text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let found: Option<u64> = .None
+        for j in 0..from_text.len() {
+            if from_text.byte(j) == byte {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(index) {
+            if index < to_text.len() {
+                out.push(std.text.from_scalar(to_text.byte(index).to_u32()))
+            }
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
 fn scalar_generic_function_value(left: view Value, function_code: u8, args: [Value]) -> Value {
+    if function_code == 101 || function_code == 102 || function_code == 103 {
+        if left is .Null {
+            if function_code == 103 {
+                return Value.Text("NULL")
+            }
+            return Value.Null
+        }
+        let text = match sql_value_as_text(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        if function_code == 101 {
+            return Value.Text(sql_quote_ident(text))
+        }
+        return Value.Text(sql_quote_literal(text))
+    }
+    if function_code == 104 {
+        if args.len() < 2 {
+            return Value.Null
+        }
+        let text = match left {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let from_text = match args[0] {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let to_text = match args[1] {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        return Value.Text(sql_translate_text(text, from_text, to_text))
+    }
     if function_code == 96 {
         let format_text = match left {
             .Text(text) => text.clone(),

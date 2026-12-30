@@ -60,7 +60,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
   `ascii`, `chr`, `nullif`, `greatest`, `least`, `round`, `ceil`/`ceiling`,
   `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`,
-  `format`, `concat_ws`,
+  `format`, `concat_ws`, `quote_ident`, `quote_literal`, `quote_nullable`,
+  `translate`,
   `extract`/`date_part` for date/time/timestamp/interval fields,
   `date_trunc` for timestamps, `regexp_like`) on arbitrary expressions, mixed
   int/float/numeric comparisons,

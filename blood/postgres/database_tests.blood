@@ -2757,6 +2757,28 @@ test "jsonb_each and jsonb_each_text table functions" {
     assert(value_text(joined.rows[1][2]) == .Some("1"))
 }
 
+test "quote_ident quote_literal quote_nullable and translate functions" {
+    let constants = eval_select("SELECT quote_ident('abc'), quote_ident('a b'), quote_ident('a\"b'), quote_literal('O''Brien'), quote_nullable(NULL), quote_nullable('x'), translate('hello','el','ip'), translate('abc','ac','x')")?
+    assert(value_text(constants[0].value) == .Some("abc"))
+    assert(value_text(constants[1].value) == .Some("\"a b\""))
+    assert(value_text(constants[2].value) == .Some("\"a\"\"b\""))
+    assert(value_text(constants[3].value) == .Some("'O''Brien'"))
+    assert(value_text(constants[4].value) == .Some("NULL"))
+    assert(value_text(constants[5].value) == .Some("'x'"))
+    assert(value_text(constants[6].value) == .Some("hippo"))
+    assert(value_text(constants[7].value) == .Some("xb"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE qstr (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO qstr VALUES (1,'a b'),(2,NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, quote_ident(name), quote_nullable(name), translate(name,'aeiou','') FROM qstr ORDER BY id", empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("\"a b\""))
+    assert(value_text(rows.rows[0][2]) == .Some("'a b'"))
+    assert(value_text(rows.rows[0][3]) == .Some(" b"))
+    assert(value_text(rows.rows[1][1]) is .None)
+    assert(value_text(rows.rows[1][2]) == .Some("NULL"))
+    assert(value_text(rows.rows[1][3]) is .None)
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
