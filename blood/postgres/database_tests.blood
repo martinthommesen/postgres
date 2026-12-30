@@ -1644,6 +1644,20 @@ test "JSONPath filter expressions support boolean logic and continuation" {
     assert(object_wildcard.rows.len() == 3)
     let nested_wildcard = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @? '$.items[*].*' ORDER BY id", empty_params())?)
     assert(nested_wildcard.rows.len() == 2)
+    let sized = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items.size() == 3' ORDER BY id", empty_params())?)
+    assert(sized.rows.len() == 1)
+    assert(value_text(sized.rows[0][0]) == .Some("1"))
+    let typed = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*].type() == \"object\"' ORDER BY id", empty_params())?)
+    assert(typed.rows.len() == 2)
+    let doubled = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*].price.double() > 20.0' ORDER BY id", empty_params())?)
+    assert(doubled.rows.len() == 1)
+    let filtered_type = require_rows(execute_statement(mut db, "SELECT id FROM jf WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == \"string\"' ORDER BY id", empty_params())?)
+    assert(filtered_type.rows.len() == 2)
+    let _ = execute_statement(mut db, "CREATE TABLE jm (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO jm VALUES (1, '{\"nums\":[-5,10]}')", empty_params())?
+    let absolute = require_rows(execute_statement(mut db, "SELECT id FROM jm WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id", empty_params())?)
+    assert(absolute.rows.len() == 1)
+    assert(value_text(absolute.rows[0][0]) == .Some("1"))
 }
 
 test "multi-source comma joins with qualified columns and filters" {

@@ -30,3 +30,9 @@ SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[last].name == "cherry"
 SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[last-1].name == "banana"' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.*' ORDER BY id;
 SELECT id FROM diff_jsonpath_filter WHERE doc @? '$.items[*].*' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items.size() == 3' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*].type() == "object"' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*].price.double() > 20.0' ORDER BY id;
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.items[*] ? (@.price > 10).name.type() == "string"' ORDER BY id;
+INSERT INTO diff_jsonpath_filter VALUES (5, '{"nums":[-5,10]}');
+SELECT id FROM diff_jsonpath_filter WHERE doc @@ '$.nums[*].abs() == 5' ORDER BY id;

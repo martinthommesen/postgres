@@ -4532,6 +4532,135 @@ fn jsonpath_node_compare(text: str, start: u64, end: u64, op: u8, rhs: str) -> b
     ordering >= 0
 }
 
+fn jsonpath_is_number_text(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    let first = text.byte(0)
+    first == 45 || (first >= 48 && first <= 57)
+}
+
+fn jsonpath_text_compare(left: str, op: u8, right: str) -> bool {
+    if op == 0 || op == 1 {
+        let equal = if left == right {
+            true
+        } else if jsonpath_is_number_text(left) && jsonpath_is_number_text(right) {
+            compare_numeric_text(left, right) == 0
+        } else {
+            false
+        }
+        if op == 0 {
+            return equal
+        }
+        return !equal
+    }
+    if !jsonpath_is_number_text(left) || !jsonpath_is_number_text(right) {
+        return false
+    }
+    let ordering = compare_numeric_text(left, right)
+    if op == 2 {
+        return ordering < 0
+    }
+    if op == 3 {
+        return ordering <= 0
+    }
+    if op == 4 {
+        return ordering > 0
+    }
+    ordering >= 0
+}
+
+fn jsonpath_parse_operator(path: str, at: u64) -> Option<(u8, u64)> {
+    let pos = json_skip_ws(path, at)
+    if pos >= path.len() {
+        return .None
+    }
+    let first = path.byte(pos)
+    if first == 61 {
+        if pos + 1 < path.len() && path.byte(pos + 1) == 61 {
+            return .Some((0, pos + 2))
+        }
+        return .Some((0, pos + 1))
+    }
+    if first == 33 {
+        if pos + 1 < path.len() && path.byte(pos + 1) == 61 {
+            return .Some((1, pos + 2))
+        }
+        return .None
+    }
+    if first == 60 {
+        if pos + 1 < path.len() && path.byte(pos + 1) == 62 {
+            return .Some((1, pos + 2))
+        }
+        if pos + 1 < path.len() && path.byte(pos + 1) == 61 {
+            return .Some((3, pos + 2))
+        }
+        return .Some((2, pos + 1))
+    }
+    if first == 62 {
+        if pos + 1 < path.len() && path.byte(pos + 1) == 61 {
+            return .Some((5, pos + 2))
+        }
+        return .Some((4, pos + 1))
+    }
+    .None
+}
+
+fn jsonpath_apply_method(text: str, ranges: Vec<(u64, u64)>, method: str) -> Option<Vec<str>> {
+    let out = Vec.new<str>()
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        let trimmed = json_trim_range(text, range.0, range.1)
+        if trimmed.1 <= trimmed.0 {
+            continue
+        }
+        let first = text.byte(trimmed.0)
+        if method == "size" {
+            if first != 91 {
+                return .None
+            }
+            let elements = jsonb_collect_array_elements(text, trimmed.0, trimmed.1)?
+            out.push(std.text.show(elements.len().to_i64()))
+        } else if method == "type" {
+            let type_name = if first == 123 {
+                "object"
+            } else if first == 91 {
+                "array"
+            } else if first == 34 {
+                "string"
+            } else if first == 116 || first == 102 {
+                "boolean"
+            } else if first == 110 {
+                "null"
+            } else {
+                "number"
+            }
+            let quoted = "\""
+            quoted.push(type_name)
+            quoted.push("\"")
+            out.push(quoted)
+        } else if method == "double" {
+            if !jsonpath_is_number_text(text[trimmed.0..trimmed.1]) {
+                return .None
+            }
+            out.push(text[trimmed.0..trimmed.1].clone())
+        } else if method == "abs" {
+            if !jsonpath_is_number_text(text[trimmed.0..trimmed.1]) {
+                return .None
+            }
+            let raw = text[trimmed.0..trimmed.1].clone()
+            if raw.byte(0) == 45 {
+                out.push(raw[1..raw.len()].clone())
+            } else {
+                out.push(raw)
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
 fn jsonpath_filter_relative(text: str, start_range: (u64, u64), path: str, at: u64) -> Option<(Vec<(u64, u64)>, u64)> {
     if at >= path.len() || path.byte(at) != 64 {
         return .None
@@ -4561,7 +4690,7 @@ fn jsonpath_filter_relative(text: str, start_range: (u64, u64), path: str, at: u
                 let start = pos
                 while pos < path.len() {
                     let current_byte = path.byte(pos)
-                    if current_byte == 46 || current_byte == 91 || current_byte == 93 || interval_whitespace(current_byte) || current_byte == 61 || current_byte == 33 || current_byte == 60 || current_byte == 62 || current_byte == 38 || current_byte == 124 || current_byte == 41 {
+                    if current_byte == 46 || current_byte == 91 || current_byte == 93 || interval_whitespace(current_byte) || current_byte == 61 || current_byte == 33 || current_byte == 60 || current_byte == 62 || current_byte == 38 || current_byte == 124 || current_byte == 41 || current_byte == 40 {
                         break
                     }
                     pos += 1
@@ -4921,7 +5050,7 @@ pub fn jsonpath_exists(text: str, path: str) -> bool {
                 let start = mut_pos
                 while mut_pos < path.len() {
                     let current_byte = path.byte(mut_pos)
-                    if current_byte == 46 || current_byte == 91 || current_byte == 93 || interval_whitespace(current_byte) || current_byte == 63 || current_byte == 61 || current_byte == 33 || current_byte == 60 || current_byte == 62 {
+                    if current_byte == 46 || current_byte == 91 || current_byte == 93 || interval_whitespace(current_byte) || current_byte == 63 || current_byte == 61 || current_byte == 33 || current_byte == 60 || current_byte == 62 || current_byte == 40 {
                         break
                     }
                     mut_pos += 1
@@ -4930,6 +5059,39 @@ pub fn jsonpath_exists(text: str, path: str) -> bool {
                     return false
                 }
                 key.push(path[start..mut_pos])
+            }
+            if mut_pos < path.len() && path.byte(mut_pos) == 40 {
+                let method = key
+                mut_pos += 1
+                mut_pos = json_skip_ws(path, mut_pos)
+                if mut_pos >= path.len() || path.byte(mut_pos) != 41 {
+                    return false
+                }
+                mut_pos += 1
+                let values = match jsonpath_apply_method(text, current, method) {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                mut_pos = json_skip_ws(path, mut_pos)
+                if mut_pos >= path.len() {
+                    return values.len() > 0
+                }
+                let op_parsed = jsonpath_parse_operator(path, mut_pos)
+                let (op, after_op) = match op_parsed {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                let rhs_parsed = jsonpath_filter_rhs(path, after_op)
+                let (rhs, _) = match rhs_parsed {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                for i in 0..values.len() {
+                    if jsonpath_text_compare(values[i], op, rhs) {
+                        return true
+                    }
+                }
+                return false
             }
             let next_ranges = Vec.new<(u64, u64)>()
             if key == "*" {
