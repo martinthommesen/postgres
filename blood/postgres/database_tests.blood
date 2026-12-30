@@ -1305,6 +1305,42 @@ test "scalar subqueries in select lists and IN/ANY/ALL subqueries" {
     assert(value_text(all_ne.rows[0][0]) == .Some("3"))
 }
 
+test "derived tables and subqueries in FROM" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dt (id int PRIMARY KEY, tier int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dt VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 40)", empty_params())?
+    let basic = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT id, v FROM dt WHERE tier = 1) AS sub ORDER BY id", empty_params())?)
+    assert(basic.rows.len() == 2)
+    assert(value_text(basic.rows[0][0]) == .Some("1"))
+    assert(value_text(basic.rows[0][1]) == .Some("10"))
+    assert(value_text(basic.rows[1][0]) == .Some("3"))
+    let qualified = require_rows(execute_statement(mut db, "SELECT sub.id, sub.v FROM (SELECT id, v FROM dt) AS sub WHERE sub.id > 1 ORDER BY sub.id", empty_params())?)
+    assert(qualified.rows.len() == 3)
+    assert(value_text(qualified.rows[0][0]) == .Some("2"))
+    assert(value_text(qualified.rows[2][1]) == .Some("40"))
+    let no_alias = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT id FROM dt) ORDER BY id", empty_params())?)
+    assert(no_alias.rows.len() == 4)
+    assert(value_text(no_alias.rows[3][0]) == .Some("4"))
+    let column_aliases = require_rows(execute_statement(mut db, "SELECT * FROM (SELECT id, v FROM dt) AS sub(a, b) ORDER BY a", empty_params())?)
+    assert(column_aliases.rows.len() == 4)
+    assert(column_aliases.columns[0].name == "a")
+    assert(column_aliases.columns[1].name == "b")
+    assert(value_text(column_aliases.rows[2][1]) == .Some("30"))
+    let joined = require_rows(execute_statement(mut db, "SELECT sub.id, d.v FROM (SELECT id FROM dt WHERE tier = 1) AS sub JOIN dt d ON sub.id = d.id ORDER BY sub.id", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[0][1]) == .Some("10"))
+    assert(value_text(joined.rows[1][0]) == .Some("3"))
+    let comma = require_rows(execute_statement(mut db, "SELECT * FROM dt, (SELECT id AS did FROM dt WHERE tier = 2) AS sub ORDER BY dt.id", empty_params())?)
+    assert(comma.rows.len() == 4)
+    assert(comma.rows[0].len() == 4)
+    assert(value_text(comma.rows[0][3]) == .Some("2"))
+    assert(value_text(comma.rows[3][0]) == .Some("4"))
+    let nested = require_rows(execute_statement(mut db, "SELECT id FROM dt WHERE id IN (SELECT id FROM (SELECT id FROM dt WHERE tier = 1) AS sub) ORDER BY id", empty_params())?)
+    assert(nested.rows.len() == 2)
+    assert(value_text(nested.rows[0][0]) == .Some("1"))
+    assert(value_text(nested.rows[1][0]) == .Some("3"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
