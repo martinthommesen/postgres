@@ -8512,6 +8512,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     let result_rows = Vec.new<Vec<Value>>()
     let order_keys = Vec.new<Value>()
     let right_matched = Vec.filled<bool>(right_source.rows.len(), false)
+    let candidate_indices = Vec.new<u64>()
     for left_index in 0..left_source.rows.len() {
         let left_row = left_source.rows[left_index]
         let left_matched = false
@@ -8563,7 +8564,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
                 order_keys.push(key)
             }
         } else {
-            let candidate_indices = Vec.new<u64>()
+            std.Vec.clear(mut candidate_indices)
             let candidate_count: u64 = 0
             if hash_join {
                 let left_key = left_row[left_column_index]
@@ -8617,7 +8618,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             for ci in 0..candidate_count {
                 let right_index = if hash_join { candidate_indices[ci] } else { ci }
                 let right_row = right_source.rows[right_index]
-                let matched = if match_all {
+                let matched = if hash_join {
+                    true
+                } else if match_all {
                     true
                 } else if match_none {
                     false
