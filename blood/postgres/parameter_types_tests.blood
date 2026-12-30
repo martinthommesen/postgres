@@ -75,8 +75,46 @@ test "parameter inference maps direct insert values and column lists" {
     assert((try infer_parameter_types(db, 0, "INSERT INTO pt_missing VALUES ($1)", [])) is .Err(.Runtime { code: "42P01", .. }))
 }
 
+test "parameter inference maps insert select target columns casts and predicates" {
+    let db = pt_test_db()?
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (name, id) SELECT $1, $2 FROM pt_items", [])? == [25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name, amount, active, made) SELECT $1, $2, $3, $4, $5 FROM pt_items", [])? == [23u32, 25u32, 20u32, 16u32, 1082u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1::bigint, $2 FROM pt_items", [])? == [20u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT id, $1 FROM pt_items WHERE id = $2 ORDER BY id LIMIT $3 OFFSET $4", [])? == [25u32, 23u32, 20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items WHERE name = $3 AND active = $4", [])? == [23u32, 25u32, 25u32, 16u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items WHERE $3 = id", [])? == [23u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items WHERE id = $3", [0u32, 0u32, 20u32])? == [23u32, 25u32, 20u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items WHERE id = $1", [])? == [23u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT id, $1 FROM pt_items UNION ALL SELECT id, $2 FROM pt_items WHERE id = $3", [])? == [25u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1::int, $2::text UNION ALL SELECT $3, $4", [])? == [23u32, 25u32, 23u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 RETURNING id + $3, name = $4, $5", [])? == [23u32, 25u32, 23u32, 25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 RETURNING $3::bigint", [])? == [23u32, 25u32, 20u32])
+    assert((try infer_parameter_types(db, 0, "INSERT INTO pt_missing SELECT $1", [])) is .Err(.Runtime { code: "42P01", .. }))
+}
+
+test "parameter inference maps on conflict update assignments and predicates" {
+    let db = pt_test_db()?
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id = $4", [])? == [23u32, 25u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name, amount) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET amount = $4, name = $5 WHERE excluded.amount > $6 AND pt_items.active = $7", [])? == [23u32, 25u32, 20u32, 20u32, 25u32, 20u32, 16u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name, amount) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET amount = $4::bigint, name = $5::text WHERE pt_items.id = $6", [])? == [23u32, 25u32, 20u32, 20u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, amount) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET amount = $3 + 1 WHERE pt_items.id = $4", [])? == [23u32, 20u32, 23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = excluded.name || $3 WHERE pt_items.name = $4", [])? == [23u32, 25u32, 25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.name LIKE $4", [])? == [23u32, 25u32, 25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id IN ($4, $5)", [])? == [23u32, 25u32, 25u32, 23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id BETWEEN $4 AND $5", [])? == [23u32, 25u32, 25u32, 23u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id = $4 RETURNING id = $5, $6", [])? == [23u32, 25u32, 25u32, 23u32, 23u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id = $4 RETURNING id + $5, $6::bigint", [])? == [23u32, 25u32, 25u32, 23u32, 23u32, 20u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items WHERE id = $3 ON CONFLICT (id) DO UPDATE SET name = $4 WHERE pt_items.name = $5 RETURNING id + $6", [])? == [23u32, 25u32, 23u32, 25u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) SELECT $1, $2 FROM pt_items ON CONFLICT DO NOTHING RETURNING id = $3", [])? == [23u32, 25u32, 23u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (name, id) SELECT $1::text, $2::int ON CONFLICT (id) DO UPDATE SET name = $3::text WHERE excluded.name = $4 RETURNING name || $5", [])? == [25u32, 23u32, 25u32, 25u32, 25u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3, active = $4 WHERE $5", [])? == [23u32, 25u32, 25u32, 16u32, 16u32])
+    assert(infer_parameter_types(db, 0, "INSERT INTO pt_items (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = $3 WHERE pt_items.id = $4", [20u32, 0u32, 0u32, 0u32])? == [20u32, 25u32, 25u32, 23u32])
+}
+
 test "parameter inference maps simple column comparisons" {
     let db = pt_test_db()?
+    assert(infer_parameter_types(db, 0, "SELECT 1 WHERE $1 LIMIT $2", [])? == [16u32, 20u32])
+    assert((try infer_parameter_types(db, 0, "SELECT $1 UNION ALL", [])) is .Err(.Syntax { .. }))
     assert(infer_parameter_types(db, 0, "SELECT * FROM pt_items WHERE id = $1", [])? == [23u32])
     assert(infer_parameter_types(db, 0, "SELECT * FROM pt_items WHERE $1 = id", [])? == [23u32])
     assert(infer_parameter_types(db, 0, "SELECT * FROM pt_items WHERE name = $1", [])? == [25u32])
