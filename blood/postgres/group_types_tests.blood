@@ -76,7 +76,7 @@ fn group_types_test_filled_source() -> JoinSourceData {
 fn group_types_test_oid(sql: str, source: view JoinSourceData, keys: [u64], params: [Option<Value>]) -> u32 fails { SqlError } {
     let tokens = lex(sql)?
     let calls = Vec.new<AggregateCall>()
-    let expr = bind_group_expression(tokens, 0, tokens.len() - 1, source, keys, mut calls)?
+    let expr = bind_group_expression(tokens, 0, tokens.len() - 1, source, keys, params, mut calls)?
     group_expression_oid(expr, keys, calls, source, params)?
 }
 

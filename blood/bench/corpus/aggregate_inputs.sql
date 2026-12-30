@@ -1,0 +1,11 @@
+SELECT count(1), count(NULL), sum(2), max(-1), bool_or(true);
+SELECT count(1), sum(2) WHERE false;
+CREATE TABLE diff_pieces (n int, label text);
+INSERT INTO diff_pieces VALUES (0, 'A'), (1, 'a'), (3, NULL);
+SELECT count(1), count(NULL), count(DISTINCT lower(label)), sum(12 / n) FILTER (WHERE n <> 0), sum(n::bigint * 2), max(n + 1) FROM diff_pieces;
+SELECT sum(n + 1), avg(n * 2), array_agg(upper(label) ORDER BY n) FROM diff_pieces WHERE false;
+SELECT array_agg(upper(label) ORDER BY n DESC), jsonb_agg(n + 5 ORDER BY n), avg(n * 2) FROM diff_pieces;
+SELECT sum(CASE WHEN n > 1 THEN n ELSE 0 END), count(CASE WHEN n = 1 THEN 'one' END) FROM diff_pieces;
+SELECT sum(coalesce(n, 1)), count(length(label)), max(lower(label)) FROM diff_pieces;
+SELECT sum(a.n * b.n), max(a.n - b.n) FROM diff_pieces a JOIN diff_pieces b ON a.n = b.n HAVING sum(a.n * b.n) > 0;
+SELECT label, sum(2 * n + 3) FROM diff_pieces GROUP BY label HAVING sum(n+1) >= 2 ORDER BY 1;
