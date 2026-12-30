@@ -111,7 +111,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `MIN`/`MAX` aggregates, multi-column `GROUP BY`, multi-key `ORDER BY`, and
   boolean `HAVING` expressions over aggregates (`AND`/`OR`/`NOT`, parentheses,
   aggregate arithmetic, aggregate-to-aggregate comparisons),
-  `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol,
+  `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text and CSV formats
+  (including `HEADER`),
   replication-mode startup with `IDENTIFY_SYSTEM`, `CREATE_REPLICATION_SLOT`/
   `DROP_REPLICATION_SLOT` protocol commands with persisted logical/physical
   slots, continuous `START_REPLICATION` live WAL streaming over

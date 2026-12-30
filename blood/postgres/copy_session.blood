@@ -16,7 +16,7 @@ pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.
         .Rows(value) => value,
         .Command(_) => return copy_error_frames(postgres.sql.SqlError.Runtime { code: "0A000", message: "COPY query did not return rows" }, dbs)?,
     }
-    let lines = postgres.sql.copy_format_rows(set)
+    let lines = postgres.sql.copy_format_rows(set, spec)
     let formats = Vec.filled<u16>(set.columns.len(), 0)
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_COPY_OUT_RESPONSE, encode_copy_response(0, formats)?))
@@ -34,7 +34,7 @@ pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.s
     let resolved = postgres.sql.copy_resolve_columns(pdb.db, spec) catch {
         error => return copy_error_frames(error, dbs)?,
     }
-    let rows = postgres.sql.copy_parse_rows(data, resolved.len()) catch {
+    let rows = postgres.sql.copy_parse_rows(data, resolved.len(), spec) catch {
         error => return copy_error_frames(error, dbs)?,
     }
     let insert_sql = build_copy_insert(spec, resolved)

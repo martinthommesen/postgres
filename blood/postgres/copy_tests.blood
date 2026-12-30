@@ -9,7 +9,7 @@ test "COPY parser recognizes STDIN and STDOUT forms" {
     assert(out_spec is .Some(CopySpec { direction: 0, table: "t", .. }))
     let out_value = match out_spec {
         .Some(spec) => spec,
-        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>() },
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false },
     }
     assert(out_value.columns.len() == 2)
     assert(out_value.columns[1] == "b")
@@ -30,12 +30,13 @@ test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
             [Value.Null, Value.Bool(true)].to_vec(),
         ].to_vec()
     }
-    let lines = copy_format_rows(set)
+    let text_spec = CopySpec { direction: 0, table: "t", columns: Vec.new<str>(), format: 0, header: false }
+    let lines = copy_format_rows(set, text_spec)
     assert(lines.len() == 2)
     assert(lines[0] == "1\ta\\tb\n")
     assert(lines[1] == "\\N\tt\n")
 
-    let rows = copy_parse_rows([49, 9, 97, 108, 105, 99, 101, 9, 120, 10, 50, 9, 92, 78, 9, 102, 10], 3)?
+    let rows = copy_parse_rows([49, 9, 97, 108, 105, 99, 101, 9, 120, 10, 50, 9, 92, 78, 9, 102, 10], 3, text_spec)?
     assert(rows.len() == 2)
     assert(rows[0][1] == .Some("alice"))
     assert(rows[0][2] == .Some("x"))
@@ -43,4 +44,50 @@ test "COPY text formatting and parsing handle tabs, backslashes, and nulls" {
     assert(rows[1][2] == .Some("f"))
     assert(copy_convert_value(.Some("42"), 23)? is .Int(42))
     assert(copy_convert_value(.None, 25)? is .Null)
+}
+
+test "COPY CSV formatting parsing and options" {
+    let parsed = parse_copy("COPY t TO STDOUT WITH (FORMAT csv, HEADER true)")?
+    let spec = match parsed {
+        .Some(value) => value,
+        .None => CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 0, header: false },
+    }
+    assert(spec.format == 1)
+    assert(spec.header)
+    let legacy = parse_copy("COPY t TO STDOUT CSV HEADER")?
+    match legacy {
+        .Some(value) => {
+            assert(value.format == 1)
+            assert(value.header)
+        },
+        .None => assert(false),
+    }
+    let set = ResultSet {
+        columns: [
+            ResultColumnInfo { name: "id", type_oid: 23, type_size: 4, type_modifier: -1 },
+            ResultColumnInfo { name: "label", type_oid: 25, type_size: -1, type_modifier: -1 },
+        ].to_vec()
+        rows: [
+            [Value.Int(1), Value.Text("a,b")].to_vec(),
+            [Value.Int(2), Value.Text("a\"b")].to_vec(),
+            [Value.Int(3), Value.Text("")].to_vec(),
+            [Value.Int(4), Value.Null].to_vec(),
+        ].to_vec()
+    }
+    let lines = copy_format_rows(set, spec)
+    assert(lines.len() == 5)
+    assert(lines[0] == "id,label\n")
+    assert(lines[1] == "1,\"a,b\"\n")
+    assert(lines[2] == "2,\"a\"\"b\"\n")
+    assert(lines[3] == "3,\"\"\n")
+    assert(lines[4] == "4,\n")
+    let csv_data: [u8] = [105, 100, 44, 108, 97, 98, 101, 108, 10, 49, 44, 34, 97, 44, 98, 34, 10, 50, 44, 34, 34, 10, 51, 44, 10]
+    let rows = copy_parse_rows(csv_data, 2, spec)?
+    assert(rows.len() == 3)
+    assert(rows[0][0] == .Some("1"))
+    assert(rows[0][1] == .Some("a,b"))
+    assert(rows[1][0] == .Some("2"))
+    assert(rows[1][1] == .Some(""))
+    assert(rows[2][0] == .Some("3"))
+    assert(rows[2][1] is .None)
 }
