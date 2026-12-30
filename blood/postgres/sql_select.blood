@@ -6300,6 +6300,46 @@ pub fn jsonb_object_keys_values(value: view Value) -> Vec<Value> {
     out
 }
 
+pub fn parse_jsonb_string_value(text: str) -> Option<str> {
+    if text.len() == 0 || text.byte(0) != 34 {
+        return .None
+    }
+    match jsonb_parse_string_raw(text, 1) {
+        .Some(parsed) => .Some(parsed.0),
+        .None => .None,
+    }
+}
+
+pub fn jsonb_object_entries(value: view Value) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let document = match value {
+        .Jsonb(text) => text.clone(),
+        .Json(text) => text.clone(),
+        .Text(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => canonical,
+            .None => return out,
+        },
+        _ => return out,
+    }
+    let trimmed = json_trim_range(document, 0, document.len())
+    if trimmed.1 <= trimmed.0 || document.byte(trimmed.0) != 123 {
+        return out
+    }
+    let members = match jsonb_collect_object_members(document, trimmed.0, trimmed.1) {
+        .Some(found) => found,
+        .None => return out,
+    }
+    for i in 0..members.len() {
+        let raw = jsonb_substring(document, members[i].value_start, members[i].value_end)
+        let canonical = match parse_jsonb_text(raw) {
+            .Some(parsed) => parsed,
+            .None => "null",
+        }
+        out.push((members[i].key.clone(), canonical))
+    }
+    out
+}
+
 pub fn jsonb_array_elements_values(value: view Value, as_text: bool) -> Vec<Value> {
     let document = match value {
         .Jsonb(text) => text.clone(),

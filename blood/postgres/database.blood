@@ -4062,7 +4062,7 @@ fn has_top_level_table_function(tokens: [Token]) -> bool {
             },
             .Ident(name) => {
                 if depth == 0 && name == "from" && i + 2 < tokens.len() {
-                    if tokens[i + 1].kind is .Ident(function_name) && (function_name == "unnest" || function_name == "generate_series" || function_name == "jsonb_path_query" || function_name == "jsonb_object_keys" || function_name == "jsonb_array_elements" || function_name == "jsonb_array_elements_text") && tokens[i + 2].kind == .Symbol(40) {
+                    if tokens[i + 1].kind is .Ident(function_name) && (function_name == "unnest" || function_name == "generate_series" || function_name == "jsonb_path_query" || function_name == "jsonb_object_keys" || function_name == "jsonb_array_elements" || function_name == "jsonb_array_elements_text" || function_name == "jsonb_each" || function_name == "jsonb_each_text") && tokens[i + 2].kind == .Symbol(40) {
                         return true
                     }
                 }
@@ -4896,6 +4896,32 @@ fn build_table_function_result(function_name: str, args: [Value]) -> (Vec<Column
         for i in 0..values.len() {
             let row = Vec.with_capacity<Value>(1)
             row.push(clone_value(values[i]))
+            rows.push(row)
+        }
+    } else if function_name == "jsonb_each" || function_name == "jsonb_each_text" {
+        if args.len() < 1 {
+            fail .Runtime { code: "42883", message: "function ${function_name} does not exist" }
+        }
+        let as_text = function_name == "jsonb_each_text"
+        columns.push(function_column("key", 25, -1))
+        columns.push(function_column("value", if as_text { 25 } else { 3802 }, -1))
+        let entries = jsonb_object_entries(args[0])
+        for i in 0..entries.len() {
+            let row = Vec.with_capacity<Value>(2)
+            row.push(Value.Text(entries[i].0.clone()))
+            let canonical = entries[i].1.clone()
+            if as_text {
+                if canonical.len() > 0 && canonical.byte(0) == 34 {
+                    match postgres.sql.parse_jsonb_string_value(canonical) {
+                        .Some(text) => row.push(Value.Text(text)),
+                        .None => row.push(Value.Text(canonical)),
+                    }
+                } else {
+                    row.push(Value.Text(canonical))
+                }
+            } else {
+                row.push(Value.Jsonb(canonical))
+            }
             rows.push(row)
         }
     } else if function_name == "jsonb_array_elements" || function_name == "jsonb_array_elements_text" {
@@ -7524,7 +7550,7 @@ fn parse_join_source(db: view Database, tokens: [Token], at: u64, params: [Optio
     if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
         return parse_derived_table_source(db, tokens, at, params, xid, snapshot)?
     }
-    if tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text") && tokens[at + 1].kind == .Symbol(40) {
+    if tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text" || candidate == "jsonb_each" || candidate == "jsonb_each_text") && tokens[at + 1].kind == .Symbol(40) {
         let parsed = parse_table_function_source(tokens, at, params)?
         let source = parsed.0
         return (JoinSourceData { table: source.function_name, alias: source.alias, columns: source.columns, rows: source.rows, extra_table: "", extra_alias: "", extra_columns: empty_extra_columns() }, parsed.1)
@@ -8651,7 +8677,7 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
     if is_lateral {
         at += 1
     }
-    let right_is_function = tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text") && tokens[at + 1].kind == .Symbol(40)
+    let right_is_function = tokens[at].kind is .Ident(candidate) && (candidate == "unnest" || candidate == "generate_series" || candidate == "jsonb_path_query" || candidate == "jsonb_object_keys" || candidate == "jsonb_array_elements" || candidate == "jsonb_array_elements_text" || candidate == "jsonb_each" || candidate == "jsonb_each_text") && tokens[at + 1].kind == .Symbol(40)
     let right_is_derived = tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select")
     let lateral_template: Option<LateralTemplate> = .None
     let lateral_derived: Option<LateralDerivedTemplate> = .None

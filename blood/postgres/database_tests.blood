@@ -2737,6 +2737,26 @@ test "jsonb_object_keys and jsonb_array_elements set-returning functions" {
     assert(value_text(from_text.rows[1][0]) == .Some("b"))
 }
 
+test "jsonb_each and jsonb_each_text table functions" {
+    let db = Database.new()
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_each('{\"b\":1,\"a\":\"x\"}'::jsonb)", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][0]) == .Some("a"))
+    assert(value_text(rows.rows[0][1]) == .Some("\"x\""))
+    assert(value_text(rows.rows[1][0]) == .Some("b"))
+    assert(value_text(rows.rows[1][1]) == .Some("1"))
+    let text_rows = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_each_text('{\"b\":1,\"a\":\"x\"}'::jsonb) AS e(k, v)", empty_params())?)
+    assert(text_rows.rows.len() == 2)
+    assert(value_text(text_rows.rows[0][0]) == .Some("a"))
+    assert(value_text(text_rows.rows[0][1]) == .Some("x"))
+    assert(value_text(text_rows.rows[1][1]) == .Some("1"))
+    let _ = execute_statement(mut db, "CREATE TABLE je (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO je VALUES (1,10),(2,20)", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT je.id, e.key, e.value FROM je JOIN jsonb_each('{\"a\":1}'::jsonb) AS e ON true ORDER BY je.id", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[1][2]) == .Some("1"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
