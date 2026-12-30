@@ -1341,6 +1341,35 @@ test "derived tables and subqueries in FROM" {
     assert(value_text(nested.rows[1][0]) == .Some("3"))
 }
 
+test "aggregates and grouping over derived tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dt (id int PRIMARY KEY, tier int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dt VALUES (1, 1, 10), (2, 2, 20), (3, 1, 30), (4, 3, 40)", empty_params())?
+    let counted = require_rows(execute_statement(mut db, "SELECT count(*) FROM (SELECT id FROM dt WHERE tier = 1) AS sub", empty_params())?)
+    assert(counted.rows.len() == 1)
+    assert(value_text(counted.rows[0][0]) == .Some("2"))
+    let aggregates = require_rows(execute_statement(mut db, "SELECT sum(v), min(v), max(v), avg(v) FROM (SELECT id, v FROM dt WHERE id > 1) AS sub", empty_params())?)
+    assert(value_text(aggregates.rows[0][0]) == .Some("90"))
+    assert(value_text(aggregates.rows[0][1]) == .Some("20"))
+    assert(value_text(aggregates.rows[0][2]) == .Some("40"))
+    assert(value_text(aggregates.rows[0][3]) == .Some("30.0000000000000000"))
+    let filtered = require_rows(execute_statement(mut db, "SELECT sum(v) FROM (SELECT id, v FROM dt) AS sub WHERE id > 1", empty_params())?)
+    assert(value_text(filtered.rows[0][0]) == .Some("90"))
+    let grouped = require_rows(execute_statement(mut db, "SELECT tier, count(*) FROM (SELECT id, tier FROM dt) AS sub GROUP BY tier ORDER BY tier", empty_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(value_text(grouped.rows[0][0]) == .Some("1"))
+    assert(value_text(grouped.rows[0][1]) == .Some("2"))
+    assert(value_text(grouped.rows[1][0]) == .Some("2"))
+    let having = require_rows(execute_statement(mut db, "SELECT tier, sum(v) FROM (SELECT id, tier, v FROM dt) AS sub GROUP BY tier HAVING count(*) > 1 ORDER BY tier", empty_params())?)
+    assert(having.rows.len() == 1)
+    assert(value_text(having.rows[0][0]) == .Some("1"))
+    assert(value_text(having.rows[0][1]) == .Some("40"))
+    let scalar = require_rows(execute_statement(mut db, "SELECT id, (SELECT count(*) FROM (SELECT id FROM dt WHERE tier = 1) AS sub) AS c FROM dt ORDER BY id", empty_params())?)
+    assert(scalar.rows.len() == 4)
+    assert(value_text(scalar.rows[0][1]) == .Some("2"))
+    assert(value_text(scalar.rows[3][1]) == .Some("2"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

@@ -1732,6 +1732,27 @@ fn numeric_divide_text(left: str, right: str) -> str fails { SqlError } {
     format_numeric_result(negative, quotient, out_scale)
 }
 
+pub fn numeric_average_text(sum: i64, count: u64) -> str fails { SqlError } {
+    if count == 0 {
+        fail .DivisionByZero
+    }
+    let negative = sum < 0
+    let magnitude = if negative {
+        std.i64.checked_neg(sum) catch { _ => fail .NumericOverflow }
+    } else {
+        sum
+    }
+    let dividend = append_numeric_zeros(std.text.show(magnitude), 16)
+    let divisor = std.text.show(count)
+    let (quotient_raw, remainder) = divide_unsigned_digits(dividend, divisor)
+    let quotient = quotient_raw
+    let doubled = add_unsigned_digits(remainder, remainder)
+    if compare_unsigned_digits(doubled, divisor) >= 0 {
+        quotient = add_unsigned_digits(quotient, "1")
+    }
+    format_numeric_result(negative, quotient, 16)
+}
+
 pub fn encode_numeric_typmod(precision: i64, scale: i64) -> i32 {
     std.i64.to_i32(((precision << 16) | scale) + 4)
 }
