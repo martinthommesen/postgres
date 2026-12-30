@@ -10,6 +10,7 @@ pub enum Value {
     Timestamp(i64)
     Bytea(Vec<u8>)
     Time(i64)
+    Json(str)
 }
 
 pub struct ResultColumn {
@@ -96,6 +97,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Timestamp(_) => 1114,
         .Bytea(_) => 17,
         .Time(_) => 1083,
+        .Json(_) => 114,
     }
 }
 
@@ -116,6 +118,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Timestamp(_) => 8,
         .Bytea(_) => -1,
         .Time(_) => 8,
+        .Json(_) => -1,
     }
 }
 
@@ -130,7 +133,231 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Timestamp(micros) => .Some(format_timestamp(micros)),
         .Bytea(data) => .Some(format_bytea(data)),
         .Time(micros) => .Some(format_time(micros)),
+        .Json(text) => .Some(text.clone()),
     }
+}
+
+fn json_skip_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn json_parse_string(text: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            return .Some(i + 1)
+        }
+        if byte < 32 {
+            return .None
+        }
+        if byte == 92 {
+            if i + 1 >= text.len() {
+                return .None
+            }
+            let escape = text.byte(i + 1)
+            if escape == 34 || escape == 92 || escape == 47 || escape == 98 || escape == 102 || escape == 110 || escape == 114 || escape == 116 {
+                i += 2
+                continue
+            }
+            if escape == 117 {
+                if i + 6 > text.len() {
+                    return .None
+                }
+                for k in 0..4 {
+                    match bytea_hex_nibble(text.byte(i + 2 + k)) {
+                        .Some(_) => (),
+                        .None => return .None,
+                    }
+                }
+                i += 6
+                continue
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+fn json_parse_number(text: str, at: u64) -> Option<u64> {
+    let i = at
+    if text.byte(i) == 45 {
+        i += 1
+    }
+    if i >= text.len() {
+        return .None
+    }
+    let first = text.byte(i)
+    if first == 48 {
+        i += 1
+    } else if first >= 49 && first <= 57 {
+        i += 1
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte >= 48 && byte <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        return .None
+    }
+    if i < text.len() && text.byte(i) == 46 {
+        i += 1
+        if i >= text.len() || text.byte(i) < 48 || text.byte(i) > 57 {
+            return .None
+        }
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte >= 48 && byte <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if i < text.len() && (text.byte(i) == 101 || text.byte(i) == 69) {
+        i += 1
+        if i < text.len() && (text.byte(i) == 43 || text.byte(i) == 45) {
+            i += 1
+        }
+        if i >= text.len() || text.byte(i) < 48 || text.byte(i) > 57 {
+            return .None
+        }
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte >= 48 && byte <= 57 {
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    .Some(i)
+}
+
+fn json_parse_array(text: str, at: u64, depth: u64) -> Option<u64> {
+    let i = json_skip_ws(text, at)
+    if i < text.len() && text.byte(i) == 93 {
+        return .Some(i + 1)
+    }
+    loop {
+        let next = match json_parse_value(text, i, depth) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        i = json_skip_ws(text, next)
+        if i >= text.len() {
+            return .None
+        }
+        let byte = text.byte(i)
+        if byte == 44 {
+            i = json_skip_ws(text, i + 1)
+            continue
+        }
+        if byte == 93 {
+            return .Some(i + 1)
+        }
+        return .None
+    }
+}
+
+fn json_parse_object(text: str, at: u64, depth: u64) -> Option<u64> {
+    let i = json_skip_ws(text, at)
+    if i < text.len() && text.byte(i) == 125 {
+        return .Some(i + 1)
+    }
+    loop {
+        if i >= text.len() || text.byte(i) != 34 {
+            return .None
+        }
+        let after_key = match json_parse_string(text, i + 1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        i = json_skip_ws(text, after_key)
+        if i >= text.len() || text.byte(i) != 58 {
+            return .None
+        }
+        let next = match json_parse_value(text, i + 1, depth) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        i = json_skip_ws(text, next)
+        if i >= text.len() {
+            return .None
+        }
+        let byte = text.byte(i)
+        if byte == 44 {
+            i = json_skip_ws(text, i + 1)
+            continue
+        }
+        if byte == 125 {
+            return .Some(i + 1)
+        }
+        return .None
+    }
+}
+
+fn json_parse_value(text: str, at: u64, depth: u64) -> Option<u64> {
+    if depth > 128 {
+        return .None
+    }
+    let i = json_skip_ws(text, at)
+    if i >= text.len() {
+        return .None
+    }
+    let byte = text.byte(i)
+    if byte == 123 {
+        return json_parse_object(text, i + 1, depth + 1)
+    }
+    if byte == 91 {
+        return json_parse_array(text, i + 1, depth + 1)
+    }
+    if byte == 34 {
+        return json_parse_string(text, i + 1)
+    }
+    if byte == 116 {
+        if i + 4 <= text.len() && text.byte(i + 1) == 114 && text.byte(i + 2) == 117 && text.byte(i + 3) == 101 {
+            return .Some(i + 4)
+        }
+        return .None
+    }
+    if byte == 102 {
+        if i + 5 <= text.len() && text.byte(i + 1) == 97 && text.byte(i + 2) == 108 && text.byte(i + 3) == 115 && text.byte(i + 4) == 101 {
+            return .Some(i + 5)
+        }
+        return .None
+    }
+    if byte == 110 {
+        if i + 4 <= text.len() && text.byte(i + 1) == 117 && text.byte(i + 2) == 108 && text.byte(i + 3) == 108 {
+            return .Some(i + 4)
+        }
+        return .None
+    }
+    if byte == 45 || (byte >= 48 && byte <= 57) {
+        return json_parse_number(text, i)
+    }
+    .None
+}
+
+pub fn validate_json_text(text: str) -> bool {
+    let end = match json_parse_value(text, 0, 0) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    json_skip_ws(text, end) == text.len()
 }
 
 pub fn format_time(micros: i64) -> str {
@@ -616,6 +843,12 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     },
                 }
                 (.Time(micros), at + 2)
+            } else if name == "json" && tokens[at + 1].kind is .String(literal) {
+                if !validate_json_text(literal) {
+                    let message = "invalid input syntax for type json"
+                    fail .Runtime { code: "22P02", message }
+                }
+                (.Json(literal.clone()), at + 2)
             } else if name == "null" {
                 (.Null, at + 1)
             } else if name == "true" {
@@ -658,6 +891,7 @@ pub fn clone_value(value: view Value) -> Value {
             .Bytea(out)
         },
         .Time(micros) => .Time(micros),
+        .Json(text) => .Json(text.clone()),
     }
 }
 

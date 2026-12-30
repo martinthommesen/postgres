@@ -380,6 +380,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             let micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
             return .Some(.Time(micros))
         }
+        if oid == 114 {
+            let text = decode_param_text(bytes)?
+            if !postgres.sql.validate_json_text(text) {
+                fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+            }
+            return .Some(.Json(text))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -444,6 +451,12 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Time(micros))
+    }
+    if oid == 114 {
+        if !postgres.sql.validate_json_text(text) {
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+        }
+        return .Some(.Json(text))
     }
     .Some(.Text(text))
 }

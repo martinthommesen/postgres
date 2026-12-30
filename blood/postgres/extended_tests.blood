@@ -279,6 +279,46 @@ test "extended protocol binds text and binary time parameters" {
     ]))
 }
 
+test "extended protocol binds text and binary json parameters" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.protocol.statement_responses(mut db, "CREATE TABLE json_values (id int, doc json)", Vec.new<Option<postgres.sql.Value>>())?
+    let _ = session.parse(ParseCommand {
+        statement: "ins"
+        query: "INSERT INTO json_values (id, doc) VALUES ($1, $2)"
+        param_types: [23u32, 114u32].to_vec()
+    })?
+    let _ = session.bind(BindCommand {
+        portal: "binary"
+        statement: "ins"
+        param_formats: [0u16, 1u16].to_vec()
+        params: [Option.Some([49u8].to_vec()), Option.Some([91u8, 49u8, 44u8, 50u8, 93u8].to_vec())].to_vec()
+        result_formats: Vec.new()
+    })?
+    let _ = session.execute(mut db, ExecuteCommand { portal: "binary", max_rows: 0 })?
+    let _ = session.bind(BindCommand {
+        portal: "text"
+        statement: "ins"
+        param_formats: Vec.new()
+        params: [Option.Some([50u8].to_vec()), Option.Some([91u8, 51u8, 44u8, 32u8, 52u8, 93u8].to_vec())].to_vec()
+        result_formats: Vec.new()
+    })?
+    let _ = session.execute(mut db, ExecuteCommand { portal: "text", max_rows: 0 })?
+    let selected = postgres.protocol.statement_responses(mut db, "SELECT doc FROM json_values ORDER BY id", Vec.new<Option<postgres.sql.Value>>())?
+    let first = decode_at(selected, 1)
+    assert(std.bytes.eq(first.payload, [
+        0, 1,
+        0, 0, 0, 5,
+        91, 49, 44, 50, 93,
+    ]))
+    let second = decode_at(selected, 2)
+    assert(std.bytes.eq(second.payload, [
+        0, 1,
+        0, 0, 0, 6,
+        91, 51, 44, 32, 52, 93,
+    ]))
+}
+
 test "wire-decoded Parse and Bind for INSERT preserve names and parameters" {
     let session = ExtendedSession.new()
     let db = postgres.sql.Database.new()

@@ -200,6 +200,31 @@ test "time literals, coercion, ordering, indexes, and validation" {
     assert(bad_minute is .Err(.Runtime { code: "22007", .. }))
 }
 
+test "json literals, validation, coercion, and formatting" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE docs (id int PRIMARY KEY, doc json)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO docs VALUES (1, '{\"a\": 1, \"b\": [true, null, \"x\"]}'), (2, JSON ' [1, 2, 3] '), (3, '\"hello\"'), (4, 'null'), (5, '123.45e-2'), (6, '{\"nested\":{\"k\":\"v\\n\"}}')", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, doc FROM docs ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 6)
+    assert(value_text(rows.rows[0][1]) == .Some("{\"a\": 1, \"b\": [true, null, \"x\"]}"))
+    assert(value_text(rows.rows[1][1]) == .Some(" [1, 2, 3] "))
+    assert(value_text(rows.rows[2][1]) == .Some("\"hello\""))
+    assert(value_text(rows.rows[3][1]) == .Some("null"))
+    assert(value_text(rows.rows[4][1]) == .Some("123.45e-2"))
+    assert(value_text(rows.rows[5][1]) == .Some("{\"nested\":{\"k\":\"v\\n\"}}"))
+    assert(rows.columns[1].type_oid == 114)
+    assert(rows.columns[1].type_size == -1)
+    let constant = eval_select("SELECT JSON '[1, 2]'")?
+    assert(value_text(constant[0].value) == .Some("[1, 2]"))
+    assert(value_type_oid(constant[0].value) == 114)
+    let bad_insert = try execute_statement(mut db, "INSERT INTO docs VALUES (7, '{\"a\":}')", empty_params())
+    assert(bad_insert is .Err(.Runtime { code: "22P02", .. }))
+    let bad_literal = try eval_select("SELECT JSON '{bad}'")
+    assert(bad_literal is .Err(.Runtime { code: "22P02", .. }))
+    let bad_escape = try eval_select("SELECT JSON '\"\\q\"'")
+    assert(bad_escape is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

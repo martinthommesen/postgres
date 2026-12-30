@@ -326,6 +326,11 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                     out.push_byte(8)
                     out.push_u64_be(std.i64.cast_unsigned(micros))
                 },
+                .Json(text) => {
+                    out.push_byte(9)
+                    out.push_u32_be(text.len().to_u32())
+                    out.push_str(text)
+                },
             },
         }
     }
@@ -426,6 +431,18 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
             at += 8
             params.push(.Some(.Time(micros)))
+        } else if tag == 9 {
+            if at + 4 > payload.len() {
+                return .None
+            }
+            let length = std.bytes.load_u32_be(payload, at).to_u64()
+            at += 4
+            if at + length > payload.len() {
+                return .None
+            }
+            let text = postgres.protocol.own_utf8(payload[at..at + length])?
+            at += length
+            params.push(.Some(.Json(text)))
         } else {
             return .None
         }
@@ -695,6 +712,12 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(format_time(micros))
             out.push("'")
         },
+        .Json(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("JSON '")
+            out.push(escaped)
+            out.push("'")
+        },
     }
 }
 
@@ -731,6 +754,8 @@ fn type_name_for(type_oid: u32) -> str {
         "bytea"
     } else if type_oid == 1083 {
         "time"
+    } else if type_oid == 114 {
+        "json"
     } else {
         "text"
     }
