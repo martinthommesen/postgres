@@ -458,6 +458,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
         }
         return .Some(.Json(text))
     }
+    if oid == 1700 {
+        let canonical = match postgres.sql.canonicalize_numeric_text(text) {
+            .Some(parsed_numeric) => parsed_numeric,
+            .None => {
+                let message = "invalid input syntax for type numeric: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Numeric(canonical))
+    }
     .Some(.Text(text))
 }
 

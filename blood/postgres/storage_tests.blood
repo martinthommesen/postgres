@@ -247,6 +247,25 @@ test "WAL and checkpoint snapshots preserve json values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve numeric values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE amounts (id int PRIMARY KEY, n numeric)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Numeric("123.450"))]
+        let _ = pdb.execute("INSERT INTO amounts VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (2, NUMERIC '-0.0010')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, n FROM amounts ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("123.450"))
+        assert(value_text(rows.rows[1][1]) == .Some("-0.0010"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

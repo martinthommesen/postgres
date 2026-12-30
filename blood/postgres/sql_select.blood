@@ -11,6 +11,7 @@ pub enum Value {
     Bytea(Vec<u8>)
     Time(i64)
     Json(str)
+    Numeric(str)
 }
 
 pub struct ResultColumn {
@@ -98,6 +99,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Bytea(_) => 17,
         .Time(_) => 1083,
         .Json(_) => 114,
+        .Numeric(_) => 1700,
     }
 }
 
@@ -119,6 +121,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Bytea(_) => -1,
         .Time(_) => 8,
         .Json(_) => -1,
+        .Numeric(_) => -1,
     }
 }
 
@@ -134,6 +137,135 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Bytea(data) => .Some(format_bytea(data)),
         .Time(micros) => .Some(format_time(micros)),
         .Json(text) => .Some(text.clone()),
+        .Numeric(text) => .Some(text.clone()),
+    }
+}
+
+pub fn canonicalize_numeric_text(text: str) -> Option<str> {
+    if text.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let negative = text.byte(0) == 45
+    if negative || text.byte(0) == 43 {
+        i = 1
+    }
+    let int_start = i
+    while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+        i += 1
+    }
+    let int_end = i
+    let frac_start = i
+    let frac_end = i
+    if i < text.len() && text.byte(i) == 46 {
+        i += 1
+        frac_start = i
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+            i += 1
+        }
+        frac_end = i
+    }
+    if i != text.len() || (int_end == int_start && frac_end == frac_start) {
+        return .None
+    }
+    let any_nonzero = for k in int_start..int_end {
+        if text.byte(k) != 48 {
+            break true
+        }
+    } else {
+        for k in frac_start..frac_end {
+            if text.byte(k) != 48 {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    let out = ""
+    if negative && any_nonzero {
+        out.push("-")
+    }
+    let first_nonzero = int_start
+    while first_nonzero < int_end && text.byte(first_nonzero) == 48 {
+        first_nonzero += 1
+    }
+    if first_nonzero == int_end {
+        out.push("0")
+    } else {
+        out.push(text[first_nonzero..int_end])
+    }
+    if frac_end > frac_start {
+        out.push(".")
+        out.push(text[frac_start..frac_end])
+    }
+    .Some(out)
+}
+
+fn numeric_dot_position(text: str, from: u64) -> u64 {
+    for i in from..text.len() {
+        if text.byte(i) == 46 {
+            return i
+        }
+    }
+    text.len()
+}
+
+pub fn compare_numeric_text(left: str, right: str) -> i64 {
+    let left_negative = left.len() > 0 && left.byte(0) == 45
+    let right_negative = right.len() > 0 && right.byte(0) == 45
+    if left_negative != right_negative {
+        return if left_negative { -1 } else { 1 }
+    }
+    let left_start = if left_negative { 1 } else { 0 }
+    let right_start = if right_negative { 1 } else { 0 }
+    let left_dot = numeric_dot_position(left, left_start)
+    let right_dot = numeric_dot_position(right, right_start)
+    let left_int_end = if left_dot == left.len() { left.len() } else { left_dot }
+    let right_int_end = if right_dot == right.len() { right.len() } else { right_dot }
+    let left_frac_start = if left_dot == left.len() { left.len() } else { left_dot + 1 }
+    let right_frac_start = if right_dot == right.len() { right.len() } else { right_dot + 1 }
+    let left_int_len = left_int_end - left_start
+    let right_int_len = right_int_end - right_start
+    let ordering: i64 = 0
+    if left_int_len < right_int_len {
+        ordering = -1
+    } else if left_int_len > right_int_len {
+        ordering = 1
+    } else {
+        for k in 0..left_int_len {
+            let lb = left.byte(left_start + k)
+            let rb = right.byte(right_start + k)
+            if lb < rb {
+                ordering = -1
+                break
+            }
+            if lb > rb {
+                ordering = 1
+                break
+            }
+        }
+    }
+    if ordering == 0 {
+        let left_frac_len = left.len() - left_frac_start
+        let right_frac_len = right.len() - right_frac_start
+        let limit = if left_frac_len > right_frac_len { left_frac_len } else { right_frac_len }
+        for k in 0..limit {
+            let lb = if k < left_frac_len { left.byte(left_frac_start + k) } else { 48 }
+            let rb = if k < right_frac_len { right.byte(right_frac_start + k) } else { 48 }
+            if lb < rb {
+                ordering = -1
+                break
+            }
+            if lb > rb {
+                ordering = 1
+                break
+            }
+        }
+    }
+    if left_negative {
+        -ordering
+    } else {
+        ordering
     }
 }
 
@@ -849,6 +981,15 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     fail .Runtime { code: "22P02", message }
                 }
                 (.Json(literal.clone()), at + 2)
+            } else if (name == "numeric" || name == "decimal") && tokens[at + 1].kind is .String(literal) {
+                let canonical = match canonicalize_numeric_text(literal) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "invalid input syntax for type numeric: \"${literal}\""
+                        fail .Runtime { code: "22P02", message }
+                    },
+                }
+                (.Numeric(canonical), at + 2)
             } else if name == "null" {
                 (.Null, at + 1)
             } else if name == "true" {
@@ -892,6 +1033,7 @@ pub fn clone_value(value: view Value) -> Value {
         },
         .Time(micros) => .Time(micros),
         .Json(text) => .Json(text.clone()),
+        .Numeric(text) => .Numeric(text.clone()),
     }
 }
 

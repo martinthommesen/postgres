@@ -10,10 +10,11 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   data row, error fields, ready-for-query, and completion payloads.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
 - `postgres.sql`: SQL lexer with byte positions and nested comments, integer,
-  `double precision`/`float8`, `date`, `time`, `timestamp`, `bytea`, and `json`
-  values (including typed literals, hex/escape input, microsecond precision,
-  JSON validation, ordering, indexes, COPY, extended-query parameters, and
-  WAL/checkpoint persistence) with mixed numeric arithmetic, constant
+  `double precision`/`float8`, `numeric`/`decimal`, `date`, `time`, `timestamp`,
+  `bytea`, and `json` values (including typed literals, arbitrary-precision
+  decimal comparison, hex/escape input, microsecond precision, JSON validation,
+  ordering, indexes, COPY, extended-query parameters, and WAL/checkpoint
+  persistence) with mixed numeric arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
@@ -59,8 +60,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, remaining types (numeric/decimal, interval, jsonb, arrays) and
-JSON operators/casts, broader SQL features, TLS 1.2, PostgreSQL physical
+expressions, remaining types (interval, jsonb, arrays), numeric arithmetic and
+typmods, JSON operators/casts, binary numeric parameters, broader SQL features,
+TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.
 

@@ -2043,6 +2043,16 @@ pub fn copy_convert_value(move field: Option<str>, type_oid: u32) -> Value fails
         }
         return .Json(text)
     }
+    if type_oid == 1700 {
+        let canonical = match canonicalize_numeric_text(text) {
+            .Some(value) => value,
+            .None => {
+                let message = "invalid input syntax for type numeric: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Numeric(canonical)
+    }
     .Text(text)
 }
 
@@ -3575,6 +3585,7 @@ fn compare_same_type(left: view Value, right: view Value) -> Option<i64> {
                 .Some(0)
             }
         },
+        (.Numeric(a), .Numeric(b)) => .Some(compare_numeric_text(a, b)),
         _ => .None,
     }
 }
@@ -3600,6 +3611,7 @@ fn values_equal(left: view Value, right: view Value) -> bool {
         (.Bytea(a), .Bytea(b)) => compare_bytea_data(a, b) == 0,
         (.Time(a), .Time(b)) => a == b,
         (.Json(a), .Json(b)) => a == b,
+        (.Numeric(a), .Numeric(b)) => compare_numeric_text(a, b) == 0,
         _ => false,
     }
 }
@@ -4220,6 +4232,15 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
                     fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
                 }
                 .Json(text)
+            } else if type_oid == 1700 {
+                let canonical = match canonicalize_numeric_text(text) {
+                    .Some(parsed_numeric) => parsed_numeric,
+                    .None => {
+                        let message = "invalid input syntax for type numeric: \"${text}\""
+                        fail .Runtime { code: "22P02", message }
+                    },
+                }
+                .Numeric(canonical)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4255,6 +4276,13 @@ fn coerce_value(move value: Value, type_oid: u32) -> Value fails { SqlError } {
         .Json(text) => {
             if type_oid == 114 {
                 .Json(text)
+            } else {
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+        },
+        .Numeric(text) => {
+            if type_oid == 1700 {
+                .Numeric(text)
             } else {
                 fail .Runtime { code: "42804", message: "column type mismatch" }
             }
@@ -4328,6 +4356,8 @@ fn type_oid_for(name: str, _position: u64) -> u32 fails { SqlError } {
         1083
     } else if name == "json" {
         114
+    } else if name == "numeric" || name == "decimal" {
+        1700
     } else {
         let message = "type \"${name}\" does not exist"
         fail .Runtime { code: "42704", message }
