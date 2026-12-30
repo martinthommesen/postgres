@@ -266,6 +266,25 @@ test "WAL and checkpoint snapshots preserve numeric values" {
     }
 }
 
+test "WAL and checkpoint snapshots preserve jsonb values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE docs (id int PRIMARY KEY, doc jsonb)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Jsonb("[1, 2]"))]
+        let _ = pdb.execute("INSERT INTO docs VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO docs VALUES (2, JSONB '{\"b\": 2, \"a\": 1}')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, doc FROM docs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("[1, 2]"))
+        assert(value_text(rows.rows[1][1]) == .Some("{\"a\": 1, \"b\": 2}"))
+    }
+}
+
 test "checkpoint snapshots preserve ON UPDATE CASCADE" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

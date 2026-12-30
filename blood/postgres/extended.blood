@@ -462,6 +462,20 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             }
             return .Some(.Numeric(canonical))
         }
+        if oid == 3802 {
+            if bytes.len() < 1 || bytes[0] != 1 {
+                fail .Runtime { code: "22P03", message: "unsupported jsonb binary version" }
+            }
+            let text = decode_param_text(bytes[1..bytes.len()])?
+            let canonical = match postgres.sql.parse_jsonb_text(text) {
+                .Some(parsed_jsonb) => parsed_jsonb,
+                .None => {
+                    let message = "invalid input syntax for type jsonb"
+                    fail .Runtime { code: "22P02", message }
+                },
+            }
+            return .Some(.Jsonb(canonical))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -542,6 +556,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Numeric(canonical))
+    }
+    if oid == 3802 {
+        let canonical = match postgres.sql.parse_jsonb_text(text) {
+            .Some(parsed_jsonb) => parsed_jsonb,
+            .None => {
+                let message = "invalid input syntax for type jsonb"
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Jsonb(canonical))
     }
     .Some(.Text(text))
 }

@@ -62,7 +62,7 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, remaining types (interval, jsonb, arrays), numeric typmods, JSON
+expressions, remaining types (interval, arrays), numeric typmods, JSON/JSONB
 operators/casts, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.

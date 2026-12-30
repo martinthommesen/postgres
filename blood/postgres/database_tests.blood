@@ -309,6 +309,34 @@ test "numeric literals, canonicalization, ordering, indexes, and validation" {
     assert(div_by_zero is .Err(.DivisionByZero))
 }
 
+test "jsonb canonicalization, equality, and validation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO docs VALUES (1, '{\"b\": 2, \"a\": 1}'), (2, JSONB '{\"aa\": 1, \"b\": 2, \"c\": 3, \"A\": 4}'), (3, '{\"a\": 1, \"a\": 2}'), (4, ' { \"a\" : [1, 2, true, null] } '), (5, '\"\\u0041\\n\"'), (6, '1e2'), (7, '-0'), (8, 'true'), (9, '{\"a\": \"x\", \"a\": \"y\"}'), (10, '[3, 1, 2]')", empty_params())?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id, doc FROM docs ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 10)
+    assert(value_text(rows.rows[0][1]) == .Some("{\"a\": 1, \"b\": 2}"))
+    assert(value_text(rows.rows[1][1]) == .Some("{\"A\": 4, \"b\": 2, \"c\": 3, \"aa\": 1}"))
+    assert(value_text(rows.rows[2][1]) == .Some("{\"a\": 2}"))
+    assert(value_text(rows.rows[3][1]) == .Some("{\"a\": [1, 2, true, null]}"))
+    assert(value_text(rows.rows[4][1]) == .Some("\"A\\n\""))
+    assert(value_text(rows.rows[5][1]) == .Some("100"))
+    assert(value_text(rows.rows[6][1]) == .Some("0"))
+    assert(value_text(rows.rows[7][1]) == .Some("true"))
+    assert(value_text(rows.rows[8][1]) == .Some("{\"a\": \"y\"}"))
+    assert(value_text(rows.rows[9][1]) == .Some("[3, 1, 2]"))
+    assert(rows.columns[1].type_oid == 3802)
+    assert(rows.columns[1].type_size == -1)
+    let equal = require_rows(move execute_statement(mut db, "SELECT id FROM docs WHERE doc = JSONB '{\"b\":2,\"a\":1}' ORDER BY id", empty_params())?)
+    assert(equal.rows.len() == 1)
+    assert(value_text(equal.rows[0][0]) == .Some("1"))
+    let constant = eval_select("SELECT JSONB '{\"b\":2,\"a\":1}'")?
+    assert(value_text(constant[0].value) == .Some("{\"a\": 1, \"b\": 2}"))
+    assert(value_type_oid(constant[0].value) == 3802)
+    let bad_literal = try eval_select("SELECT JSONB '{bad}'")
+    assert(bad_literal is .Err(.Runtime { code: "22P02", .. }))
+}
+
 test "select distinct and all across simple, join, aggregate, and grouped queries" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?

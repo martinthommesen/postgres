@@ -12,6 +12,7 @@ pub enum Value {
     Time(i64)
     Json(str)
     Numeric(str)
+    Jsonb(str)
 }
 
 pub struct ResultColumn {
@@ -100,6 +101,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Time(_) => 1083,
         .Json(_) => 114,
         .Numeric(_) => 1700,
+        .Jsonb(_) => 3802,
     }
 }
 
@@ -122,6 +124,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Time(_) => 8,
         .Json(_) => -1,
         .Numeric(_) => -1,
+        .Jsonb(_) => -1,
     }
 }
 
@@ -138,6 +141,7 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Time(micros) => .Some(format_time(micros)),
         .Json(text) => .Some(text.clone()),
         .Numeric(text) => .Some(text.clone()),
+        .Jsonb(text) => .Some(text.clone()),
     }
 }
 
@@ -165,40 +169,55 @@ pub fn canonicalize_numeric_text(text: str) -> Option<str> {
         }
         frac_end = i
     }
-    if i != text.len() || (int_end == int_start && frac_end == frac_start) {
+    if int_end == int_start && frac_end == frac_start {
         return .None
     }
-    let any_nonzero = for k in int_start..int_end {
-        if text.byte(k) != 48 {
-            break true
+    let exponent: i64 = 0
+    if i < text.len() && (text.byte(i) == 101 || text.byte(i) == 69) {
+        i += 1
+        let exponent_negative = false
+        if i < text.len() && (text.byte(i) == 43 || text.byte(i) == 45) {
+            exponent_negative = text.byte(i) == 45
+            i += 1
         }
-    } else {
-        for k in frac_start..frac_end {
-            if text.byte(k) != 48 {
-                break true
+        if i >= text.len() || text.byte(i) < 48 || text.byte(i) > 57 {
+            return .None
+        }
+        let magnitude: i64 = 0
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 {
+            magnitude = magnitude * 10 + (text.byte(i) - 48).to_i64()
+            if magnitude > 10000 {
+                return .None
             }
-        } else {
-            false
+            i += 1
+        }
+        exponent = if exponent_negative { -magnitude } else { magnitude }
+    }
+    if i != text.len() {
+        return .None
+    }
+    let raw = ""
+    raw.push(text[int_start..int_end])
+    raw.push(text[frac_start..frac_end])
+    let scale_in = (frac_end - frac_start).to_i64()
+    let scale_signed = scale_in - exponent
+    if scale_signed < 0 {
+        let zeros = (-scale_signed).to_u64()
+        if zeros > 10000 {
+            return .None
+        }
+        for _ in 0..zeros {
+            raw.push("0")
         }
     }
-    let out = ""
-    if negative && any_nonzero {
-        out.push("-")
+    let first: u64 = 0
+    while first + 1 < raw.len() && raw.byte(first) == 48 {
+        first += 1
     }
-    let first_nonzero = int_start
-    while first_nonzero < int_end && text.byte(first_nonzero) == 48 {
-        first_nonzero += 1
-    }
-    if first_nonzero == int_end {
-        out.push("0")
-    } else {
-        out.push(text[first_nonzero..int_end])
-    }
-    if frac_end > frac_start {
-        out.push(".")
-        out.push(text[frac_start..frac_end])
-    }
-    .Some(out)
+    let digits = ""
+    digits.push(raw[first..raw.len()])
+    let scale_out = if scale_signed < 0 { 0 } else { scale_signed.to_u64() }
+    .Some(format_numeric_result(negative, digits, scale_out))
 }
 
 fn push_numeric_digit(mut out: str, digit: u8) {
@@ -813,6 +832,338 @@ pub fn validate_json_text(text: str) -> bool {
     json_skip_ws(text, end) == text.len()
 }
 
+fn json_hex4(text: str, at: u64) -> Option<u32> {
+    if at + 4 > text.len() {
+        return .None
+    }
+    let value: u32 = 0
+    for i in 0..4 {
+        let nibble = match bytea_hex_nibble(text.byte(at + i)) {
+            .Some(n) => n.to_u32(),
+            .None => return .None,
+        }
+        value = value * 16 + nibble
+    }
+    .Some(value)
+}
+
+fn jsonb_parse_string_raw(text: str, at: u64) -> Option<(str, u64)> {
+    let out = ""
+    let chunk = at
+    let i = at
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            out.push(text[chunk..i])
+            return .Some((out, i + 1))
+        }
+        if byte < 32 {
+            return .None
+        }
+        if byte == 92 {
+            out.push(text[chunk..i])
+            if i + 1 >= text.len() {
+                return .None
+            }
+            let escape = text.byte(i + 1)
+            if escape == 34 {
+                out.push_byte(34)
+                i += 2
+            } else if escape == 92 {
+                out.push_byte(92)
+                i += 2
+            } else if escape == 47 {
+                out.push_byte(47)
+                i += 2
+            } else if escape == 98 {
+                out.push_byte(8)
+                i += 2
+            } else if escape == 102 {
+                out.push_byte(12)
+                i += 2
+            } else if escape == 110 {
+                out.push_byte(10)
+                i += 2
+            } else if escape == 114 {
+                out.push_byte(13)
+                i += 2
+            } else if escape == 116 {
+                out.push_byte(9)
+                i += 2
+            } else if escape == 117 {
+                let code = match json_hex4(text, i + 2) {
+                    .Some(value) => value,
+                    .None => return .None,
+                }
+                i += 6
+                let scalar: u32 = code
+                if code >= 0xD800 && code <= 0xDBFF {
+                    if i + 6 > text.len() || text.byte(i) != 92 || text.byte(i + 1) != 117 {
+                        return .None
+                    }
+                    let low = match json_hex4(text, i + 2) {
+                        .Some(value) => value,
+                        .None => return .None,
+                    }
+                    if low < 0xDC00 || low > 0xDFFF {
+                        return .None
+                    }
+                    scalar = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    i += 6
+                } else if code >= 0xDC00 && code <= 0xDFFF {
+                    return .None
+                }
+                out.push_scalar(scalar)
+            } else {
+                return .None
+            }
+            chunk = i
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+fn format_jsonb_string(mut out: str, text: str) {
+    out.push("\"")
+    let chunk: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 || byte == 92 || byte < 32 {
+            out.push(text[chunk..i])
+            if byte == 34 {
+                out.push("\\\"")
+            } else if byte == 92 {
+                out.push("\\\\")
+            } else if byte == 8 {
+                out.push("\\b")
+            } else if byte == 12 {
+                out.push("\\f")
+            } else if byte == 10 {
+                out.push("\\n")
+            } else if byte == 13 {
+                out.push("\\r")
+            } else if byte == 9 {
+                out.push("\\t")
+            } else {
+                let hex = "0123456789abcdef"
+                let hi = (byte / 16).to_u64()
+                let lo = (byte % 16).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            chunk = i + 1
+        }
+    }
+    out.push(text[chunk..text.len()])
+    out.push("\"")
+}
+
+fn compare_jsonb_keys(left: str, right: str) -> i64 {
+    if left.len() < right.len() {
+        return -1
+    }
+    if left.len() > right.len() {
+        return 1
+    }
+    for i in 0..left.len() {
+        let lb = left.byte(i)
+        let rb = right.byte(i)
+        if lb < rb {
+            return -1
+        }
+        if lb > rb {
+            return 1
+        }
+    }
+    0
+}
+
+fn jsonb_parse_array(text: str, at: u64, depth: u64) -> Option<(str, u64)> {
+    let out = "["
+    let i = json_skip_ws(text, at)
+    if i < text.len() && text.byte(i) == 93 {
+        out.push("]")
+        return .Some((out, i + 1))
+    }
+    let first = true
+    let cursor = i
+    loop {
+        let parsed = match jsonb_parse_value(text, cursor, depth) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let (value, after_value) = parsed
+        if !first {
+            out.push(", ")
+        }
+        out.push(value)
+        first = false
+        cursor = json_skip_ws(text, after_value)
+        if cursor >= text.len() {
+            return .None
+        }
+        let byte = text.byte(cursor)
+        if byte == 44 {
+            cursor = json_skip_ws(text, cursor + 1)
+            continue
+        }
+        if byte == 93 {
+            out.push("]")
+            return .Some((out, cursor + 1))
+        }
+        return .None
+    }
+}
+
+fn jsonb_parse_object(text: str, at: u64, depth: u64) -> Option<(str, u64)> {
+    let keys = Vec.new<str>()
+    let values = Vec.new<str>()
+    let cursor = json_skip_ws(text, at)
+    if cursor < text.len() && text.byte(cursor) == 125 {
+        return .Some(("{}", cursor + 1))
+    }
+    let i = cursor
+    loop {
+        if i >= text.len() || text.byte(i) != 34 {
+            return .None
+        }
+        let key_parsed = match jsonb_parse_string_raw(text, i + 1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let (key, after_key) = key_parsed
+        let colon = json_skip_ws(text, after_key)
+        if colon >= text.len() || text.byte(colon) != 58 {
+            return .None
+        }
+        let value_parsed = match jsonb_parse_value(text, colon + 1, depth) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let (value, after_value) = value_parsed
+        let found: Option<u64> = .None
+        for k in 0..keys.len() {
+            if keys[k] == key {
+                found = .Some(k)
+                break
+            }
+        }
+        if found is .Some(index) {
+            values[index] = value
+        } else {
+            keys.push(key)
+            values.push(value)
+        }
+        i = json_skip_ws(text, after_value)
+        if i >= text.len() {
+            return .None
+        }
+        let byte = text.byte(i)
+        if byte == 44 {
+            i = json_skip_ws(text, i + 1)
+            continue
+        }
+        if byte == 125 {
+            i += 1
+            break
+        }
+        return .None
+    }
+    for k in 1..keys.len() {
+        let cursor = k
+        while cursor > 0 && compare_jsonb_keys(keys[cursor - 1], keys[cursor]) > 0 {
+            std.Vec.swap(mut keys, cursor - 1, cursor)
+            std.Vec.swap(mut values, cursor - 1, cursor)
+            cursor -= 1
+        }
+    }
+    let out = "{"
+    for k in 0..keys.len() {
+        if k > 0 {
+            out.push(", ")
+        }
+        format_jsonb_string(mut out, keys[k])
+        out.push(": ")
+        out.push(values[k])
+    }
+    out.push("}")
+    .Some((out, i))
+}
+
+fn jsonb_parse_value(text: str, at: u64, depth: u64) -> Option<(str, u64)> {
+    if depth > 128 {
+        return .None
+    }
+    let i = json_skip_ws(text, at)
+    if i >= text.len() {
+        return .None
+    }
+    let byte = text.byte(i)
+    if byte == 123 {
+        return jsonb_parse_object(text, i + 1, depth + 1)
+    }
+    if byte == 91 {
+        return jsonb_parse_array(text, i + 1, depth + 1)
+    }
+    if byte == 34 {
+        let parsed = match jsonb_parse_string_raw(text, i + 1) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let (raw, next) = parsed
+        let out = ""
+        format_jsonb_string(mut out, raw)
+        return .Some((out, next))
+    }
+    if byte == 116 {
+        if i + 4 <= text.len() && text.byte(i + 1) == 114 && text.byte(i + 2) == 117 && text.byte(i + 3) == 101 {
+            return .Some(("true", i + 4))
+        }
+        return .None
+    }
+    if byte == 102 {
+        if i + 5 <= text.len() && text.byte(i + 1) == 97 && text.byte(i + 2) == 108 && text.byte(i + 3) == 115 && text.byte(i + 4) == 101 {
+            return .Some(("false", i + 5))
+        }
+        return .None
+    }
+    if byte == 110 {
+        if i + 4 <= text.len() && text.byte(i + 1) == 117 && text.byte(i + 2) == 108 && text.byte(i + 3) == 108 {
+            return .Some(("null", i + 4))
+        }
+        return .None
+    }
+    if byte == 45 || (byte >= 48 && byte <= 57) {
+        let end = match json_parse_number(text, i) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let token = text[i..end]
+        let canonical = match canonicalize_numeric_text(token) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        return .Some((canonical, end))
+    }
+    .None
+}
+
+pub fn parse_jsonb_text(text: str) -> Option<str> {
+    let parsed = match jsonb_parse_value(text, 0, 0) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let (canonical, end) = parsed
+    if json_skip_ws(text, end) == text.len() {
+        .Some(canonical)
+    } else {
+        .None
+    }
+}
+
 pub fn format_time(micros: i64) -> str {
     let total_seconds = micros / 1_000_000
     let fraction = micros % 1_000_000
@@ -1305,6 +1656,15 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     fail .Runtime { code: "22P02", message }
                 }
                 (.Json(literal.clone()), at + 2)
+            } else if name == "jsonb" && tokens[at + 1].kind is .String(literal) {
+                let canonical = match parse_jsonb_text(literal) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "invalid input syntax for type jsonb"
+                        fail .Runtime { code: "22P02", message }
+                    },
+                }
+                (.Jsonb(canonical), at + 2)
             } else if (name == "numeric" || name == "decimal") && tokens[at + 1].kind is .String(literal) {
                 let canonical = match canonicalize_numeric_text(literal) {
                     .Some(value) => value,
@@ -1358,6 +1718,7 @@ pub fn clone_value(value: view Value) -> Value {
         .Time(micros) => .Time(micros),
         .Json(text) => .Json(text.clone()),
         .Numeric(text) => .Numeric(text.clone()),
+        .Jsonb(text) => .Jsonb(text.clone()),
     }
 }
 
