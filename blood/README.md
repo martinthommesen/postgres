@@ -20,9 +20,11 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   (`array_dims`, `array_lower`, `array_upper`, `array_length`, `array_ndims`,
   `cardinality`, `array_append`, `array_prepend`, `array_cat`,
   `array_to_string`, `array_position`, `array_remove`, `array_replace`,
-  `array_fill`, `string_to_array`), set-returning `unnest` in constant selects
-  and simple table projections (array expansion, multi-column zipping,
-  multidimensional flattening), element coercion,
+  `array_fill`, `string_to_array`), set-returning `unnest` and `generate_series`
+  in constant selects, simple table projections, and simple `FROM` table
+  functions with aliases, column aliases, `WHERE`, `ORDER BY`, `LIMIT`, and
+  `OFFSET` (array expansion, multi-column zipping, multidimensional
+  flattening), element coercion,
   arbitrary-precision decimal comparison/arithmetic with exponent input and
   `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
   hex/escape input, microsecond
@@ -83,9 +85,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, set-returning functions in FROM clauses and `generate_series`,
-full JSONPath filter/method language, additional built-in scalar/string/date
-functions and
+expressions, joins against table functions, `LATERAL`/`WITH ORDINALITY`, and
+broader set-returning functions, full JSONPath filter/method language,
+additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance
 benchmarking against the C server are still pending.

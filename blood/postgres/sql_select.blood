@@ -144,6 +144,32 @@ pub fn unnest_array_values(value: view Value) -> Vec<Value> {
     out
 }
 
+pub fn generate_series_values(start: i64, stop: i64, step: i64) -> Vec<Value> fails { SqlError } {
+    if step == 0 {
+        fail .Runtime { code: "22023", message: "step size cannot equal zero" }
+    }
+    let out = Vec.new<Value>()
+    let current = start
+    if step > 0 {
+        while current <= stop {
+            out.push(Value.Int(current))
+            let next = std.i64.checked_add(current, step) catch {
+                std.Overflow => fail .NumericOverflow,
+            }
+            current = next
+        }
+    } else {
+        while current >= stop {
+            out.push(Value.Int(current))
+            let next = std.i64.checked_add(current, step) catch {
+                std.Overflow => fail .NumericOverflow,
+            }
+            current = next
+        }
+    }
+    out
+}
+
 pub fn eval_select_set_tokens(tokens: [Token], params: [Option<Value>]) -> SelectSetResult fails { SqlError } {
     if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
         fail .Unsupported { feature: "only SELECT is implemented", position: 0 }
@@ -160,12 +186,48 @@ pub fn eval_select_set_tokens(tokens: [Token], params: [Option<Value>]) -> Selec
             fail .Syntax { message: "SELECT requires an expression", position: tokens[at].start }
         }
         let is_unnest = tokens[at].kind is .Ident("unnest") && tokens[at + 1].kind == .Symbol(40)
+        let is_generate = tokens[at].kind is .Ident("generate_series") && tokens[at + 1].kind == .Symbol(40)
         let name = "?column?"
         let type_oid: u32 = 25
         let type_size: i16 = -1
         let scalar_value = Value.Null
         let expanded: Option<Vec<Value>> = .None
-        if is_unnest {
+        if is_generate {
+            let args = Vec.new<i64>()
+            let cursor = at + 2
+            if tokens[cursor].kind != .Symbol(41) {
+                loop {
+                    let (arg_value, after) = eval_expression(tokens, cursor, params)?
+                    match arg_value {
+                        .Int(number) => args.push(number),
+                        _ => fail .Runtime { code: "42804", message: "generate_series arguments must be integers" },
+                    }
+                    cursor = after
+                    if tokens[cursor].kind == .Symbol(44) {
+                        cursor += 1
+                        continue
+                    }
+                    if tokens[cursor].kind == .Symbol(41) {
+                        break
+                    }
+                    fail .Syntax { message: "expected comma or ) in generate_series", position: tokens[cursor].start }
+                }
+            }
+            if tokens[cursor].kind != .Symbol(41) {
+                fail .Syntax { message: "expected ) after generate_series arguments", position: tokens[cursor].start }
+            }
+            at = cursor + 1
+            if args.len() < 2 || args.len() > 3 {
+                fail .Runtime { code: "42883", message: "function generate_series does not exist" }
+            }
+            let start = args[0]
+            let stop = args[1]
+            let step = if args.len() == 3 { args[2] } else { 1 }
+            name = "generate_series"
+            expanded = .Some(generate_series_values(start, stop, step)?)
+            type_oid = 23
+            type_size = 4
+        } else if is_unnest {
             let (argument, after_argument) = eval_expression(tokens, at + 2, params)?
             if tokens[after_argument].kind != .Symbol(41) {
                 fail .Syntax { message: "expected ) after unnest argument", position: tokens[after_argument].start }
