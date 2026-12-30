@@ -9,3 +9,6 @@ SELECT id, jsonb_path_query_first(doc, '$.a'), jsonb_path_query_array(doc, '$.it
 SELECT jsonb_path_query_array(doc, '$.items[*] ? (@.price > 10).price') FROM diff_jp WHERE id = 1;
 SELECT id, jsonb_path_query(doc, '$.items[*].price') AS price FROM diff_jp ORDER BY id;
 SELECT jsonb_path_query(doc, '$.items[*] ? (@.price > 10).price') FROM diff_jp WHERE id = 1;
+SELECT * FROM jsonb_path_query('{"a":[1,2,3]}'::jsonb, '$.a[*]');
+SELECT q.value FROM jsonb_path_query('{"a":[1,2,3]}'::jsonb, '$.a[*]') AS q(value);
+SELECT * FROM jsonb_path_query('{"items":[{"p":5},{"p":15}]}'::jsonb, '$.items[*] ? (@.p > 10).p');
