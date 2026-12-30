@@ -1339,6 +1339,19 @@ struct ScalarSubqueryFilter {
     pub tokens: Vec<Token>
 }
 
+struct InSubqueryFilter {
+    pub column: u64
+    pub negated: bool
+    pub tokens: Vec<Token>
+}
+
+struct QuantifiedSubqueryFilter {
+    pub column: u64
+    pub op: u8
+    pub all: bool
+    pub tokens: Vec<Token>
+}
+
 fn clone_token(token: view Token) -> Token {
     Token {
         kind: match token.kind {
@@ -1560,6 +1573,22 @@ fn evaluate_scalar_subquery(db: Database, inner_tokens: Vec<Token>, params: [Opt
         return Value.Null
     }
     clone_value(row[0])
+}
+
+fn evaluate_subquery_values(db: Database, inner_tokens: Vec<Token>, params: [Option<Value>], xid: u64, snapshot: Snapshot, outer_table: str, outer_alias: str, outer_columns: [ColumnDef], outer_row: [Value]) -> Vec<Value> fails { SqlError } {
+    let rewritten = rewrite_correlated_tokens(inner_tokens, db, outer_table, outer_alias, outer_columns, outer_row)
+    let result = execute_subquery_tokens(db, rewritten, params, xid, snapshot)?
+    let rows = match result {
+        .Rows(set) => set.rows,
+        _ => Vec.new<Vec<Value>>(),
+    }
+    let values = Vec.with_capacity<Value>(rows.len())
+    for i in 0..rows.len() {
+        if rows[i].len() > 0 {
+            values.push(clone_value(rows[i][0]))
+        }
+    }
+    values
 }
 
 fn condition_has_subquery(tokens: [Token], at: u64) -> bool {
@@ -1973,6 +2002,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     let item_subscripts = Vec.new<Vec<ArraySubscript>>()
     let item_functions = Vec.new<u8>()
     let item_function_args = Vec.new<Vec<Value>>()
+    let item_subqueries = Vec.new<Option<Vec<Token>>>()
     if star {
         at += 1
     } else {
@@ -1982,7 +2012,14 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let column_name: str = ""
             let subscripts = Vec.new<ArraySubscript>()
             let function_args = Vec.new<Value>()
-            if tokens[at].kind is .Ident(candidate) && tokens[at + 1].kind == .Symbol(40) {
+            let subquery_tokens: Option<Vec<Token>> = .None
+            if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
+                function_code = 36
+                function_name = "?column?"
+                let close_index = find_matching_paren(tokens, at)?
+                subquery_tokens = .Some(copy_subquery_tokens(tokens, at, close_index))
+                at = close_index + 1
+            } else if tokens[at].kind is .Ident(candidate) && tokens[at + 1].kind == .Symbol(40) {
                 if candidate == "unnest" {
                     function_code = 34
                     function_name = candidate.clone()
@@ -2044,6 +2081,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             item_subscripts.push(subscripts)
             item_functions.push(function_code)
             item_function_args.push(function_args)
+            item_subqueries.push(subquery_tokens)
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -2069,6 +2107,8 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     let conditions = Vec.new<Condition>()
     let exists_filters = Vec.new<SubqueryFilter>()
     let scalar_filters = Vec.new<ScalarSubqueryFilter>()
+    let in_filters = Vec.new<InSubqueryFilter>()
+    let quantified_filters = Vec.new<QuantifiedSubqueryFilter>()
     if tokens[at].kind == .Ident("where") {
         at += 1
         loop {
@@ -2092,14 +2132,42 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                         fail .Runtime { code: "42703", message }
                     },
                 }
-                let (op, after_op) = parse_comparison(tokens, after_column)?
-                if tokens[after_op].kind != .Symbol(40) || tokens[after_op + 1].kind != .Ident("select") {
-                    fail .Syntax { message: "expected scalar subquery after comparison", position: tokens[after_op].start }
+                let negated_in = tokens[after_column].kind == .Ident("not") && tokens[after_column + 1].kind == .Ident("in")
+                if tokens[after_column].kind == .Ident("in") || negated_in {
+                    let cursor = if negated_in { after_column + 2 } else { after_column + 1 }
+                    if tokens[cursor].kind != .Symbol(40) || tokens[cursor + 1].kind != .Ident("select") {
+                        fail .Syntax { message: "expected subquery after IN", position: tokens[cursor].start }
+                    }
+                    let close_index = find_matching_paren(tokens, cursor)?
+                    let inner_tokens = copy_subquery_tokens(tokens, cursor, close_index)
+                    in_filters.push(InSubqueryFilter { column: column_index, negated: negated_in, tokens: inner_tokens })
+                    at = close_index + 1
+                } else {
+                    let (op, after_op) = parse_comparison(tokens, after_column)?
+                    let is_quantifier = tokens[after_op].kind is .Ident(word) && (word == "any" || word == "all")
+                    if is_quantifier {
+                        let quantifier_word = match tokens[after_op].kind {
+                            .Ident(word) => word.clone(),
+                            _ => "",
+                        }
+                        let cursor = after_op + 1
+                        if tokens[cursor].kind != .Symbol(40) || tokens[cursor + 1].kind != .Ident("select") {
+                            fail .Syntax { message: "expected subquery after ANY/ALL", position: tokens[cursor].start }
+                        }
+                        let close_index = find_matching_paren(tokens, cursor)?
+                        let inner_tokens = copy_subquery_tokens(tokens, cursor, close_index)
+                        quantified_filters.push(QuantifiedSubqueryFilter { column: column_index, op, all: quantifier_word == "all", tokens: inner_tokens })
+                        at = close_index + 1
+                    } else {
+                        if tokens[after_op].kind != .Symbol(40) || tokens[after_op + 1].kind != .Ident("select") {
+                            fail .Syntax { message: "expected scalar subquery after comparison", position: tokens[after_op].start }
+                        }
+                        let close_index = find_matching_paren(tokens, after_op)?
+                        let inner_tokens = copy_subquery_tokens(tokens, after_op, close_index)
+                        scalar_filters.push(ScalarSubqueryFilter { column: column_index, op, tokens: inner_tokens })
+                        at = close_index + 1
+                    }
                 }
-                let close_index = find_matching_paren(tokens, after_op)?
-                let inner_tokens = copy_subquery_tokens(tokens, after_op, close_index)
-                scalar_filters.push(ScalarSubqueryFilter { column: column_index, op, tokens: inner_tokens })
-                at = close_index + 1
             } else {
                 let (condition, next) = parse_condition(tokens, at, params, table.columns)?
                 conditions.push(condition)
@@ -2179,6 +2247,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     let projection_subscripts = Vec.new<Vec<ArraySubscript>>()
     let projection_functions = Vec.new<u8>()
     let projection_function_args = Vec.new<Vec<Value>>()
+    let projection_subqueries = Vec.new<Option<Vec<Token>>>()
     if star {
         for i in 0..table.columns.len() {
             let column = table.columns[i]
@@ -2192,11 +2261,12 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             projection_subscripts.push(Vec.new<ArraySubscript>())
             projection_functions.push(0)
             projection_function_args.push(Vec.new<Value>())
+            projection_subqueries.push(.None)
         }
     } else {
         for i in 0..requested.len() {
             let function_code = item_functions[i]
-            let column_index: u64 = if function_code == 35 {
+            let column_index: u64 = if function_code == 35 || function_code == 36 {
                 0
             } else {
                 let found_column = find_column(table.columns, requested[i])
@@ -2243,6 +2313,10 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                     },
                     _ => (),
                 }
+            } else if function_code == 36 {
+                out_oid = 25
+                out_size = -1
+                out_typmod = -1
             } else if function_code == 8 || function_code == 11 || function_code == 20 || function_code == 28 || function_code == 43 || function_code == 44 || function_code == 47 {
                 out_oid = 25
                 out_size = -1
@@ -2312,11 +2386,20 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             projection_subscripts.push(clone_subscripts(subscripts))
             projection_functions.push(function_code)
             projection_function_args.push(clone_row_values(item_function_args[i]))
+            let subquery_copy: Option<Vec<Token>> = .None
+            if item_subqueries[i] is .Some(sub_tokens) {
+                let copied = Vec.with_capacity<Token>(sub_tokens.len())
+                for j in 0..sub_tokens.len() {
+                    copied.push(clone_token(sub_tokens[j]))
+                }
+                subquery_copy = .Some(copied)
+            }
+            projection_subqueries.push(subquery_copy)
         }
     }
 
     let filtered = collect_matching_rows(db, table, conditions, snapshot, xid)
-    if exists_filters.len() > 0 || scalar_filters.len() > 0 {
+    if exists_filters.len() > 0 || scalar_filters.len() > 0 || in_filters.len() > 0 || quantified_filters.len() > 0 {
         let kept = Vec.new<Vec<Value>>()
         for row_index in 0..filtered.len() {
             let row = filtered[row_index]
@@ -2340,7 +2423,75 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                     true
                 }
                 if keep_scalar {
-                    kept.push(clone_row_values(row))
+                    let keep_in = for filter in in_filters {
+                        let values = evaluate_subquery_values(db, filter.tokens, params, xid, snapshot, table.name, "", table.columns, row)?
+                        let left = row[filter.column]
+                        let found = false
+                        let has_null = false
+                        for i in 0..values.len() {
+                            let item = values[i]
+                            if item is .Null {
+                                has_null = true
+                            } else if !(left is .Null) {
+                                match compare_same_type(left, item) {
+                                    .Some(0) => found = true,
+                                    _ => (),
+                                }
+                            }
+                        }
+                        let ok = if filter.negated {
+                            if left is .Null || has_null {
+                                false
+                            } else {
+                                !found
+                            }
+                        } else {
+                            found
+                        }
+                        if !ok {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if keep_in {
+                        let keep_quantified = for filter in quantified_filters {
+                            let values = evaluate_subquery_values(db, filter.tokens, params, xid, snapshot, table.name, "", table.columns, row)?
+                            let left = row[filter.column]
+                            let ok = if values.len() == 0 {
+                                true
+                            } else if left is .Null {
+                                false
+                            } else {
+                                let saw_true = false
+                                let saw_false = false
+                                let saw_null = false
+                                for i in 0..values.len() {
+                                    let item = values[i]
+                                    if item is .Null {
+                                        saw_null = true
+                                    } else if compare_values(left, filter.op, item) {
+                                        saw_true = true
+                                    } else {
+                                        saw_false = true
+                                    }
+                                }
+                                if filter.all {
+                                    !saw_false && !saw_null
+                                } else {
+                                    saw_true
+                                }
+                            }
+                            if !ok {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if keep_quantified {
+                            kept.push(clone_row_values(row))
+                        }
+                    }
                 }
             }
         }
@@ -2364,7 +2515,19 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             let column_index = projection[item_index]
             let subscripts = projection_subscripts[item_index]
             let function_code = projection_functions[item_index]
-            if function_code == 34 {
+            if projection_subqueries[item_index] is .Some(inner_tokens) {
+                expanded_lists.push(.None)
+                let value = evaluate_scalar_subquery(db, inner_tokens, params, xid, snapshot, table.name, "", table.columns, filtered[row_index])?
+                if !(value is .Null) {
+                    let inferred_oid = value_type_oid(value)
+                    let inferred_size = value_type_size(value)
+                    if columns[item_index].type_oid == 25 && columns[item_index].type_size == -1 {
+                        columns[item_index].type_oid = inferred_oid
+                        columns[item_index].type_size = inferred_size
+                    }
+                }
+                base_values.push(value)
+            } else if function_code == 34 {
                 any_unnest = true
                 base_values.push(Value.Null)
                 expanded_lists.push(.Some(unnest_array_values(filtered[row_index][column_index])))
@@ -2470,7 +2633,7 @@ fn is_aggregate_query(tokens: [Token]) -> bool {
                 if depth == 0 && name == "from" {
                     return false
                 }
-                if (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") && tokens[i + 1].kind == .Symbol(40) {
+                if depth == 0 && (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") && tokens[i + 1].kind == .Symbol(40) {
                     return true
                 }
             },
