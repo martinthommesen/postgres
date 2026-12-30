@@ -26,8 +26,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `OFFSET` (array expansion, multi-column zipping, multidimensional
   flattening), `WITH ORDINALITY`, inner/outer/`CROSS`/comma joins against table
   functions, multi-source comma joins with qualified columns, multi-key
-  ordering, table functions, and `LATERAL` table functions with correlated
-  column/arithmetic arguments, element coercion,
+  ordering, table functions, `LATERAL` table functions with correlated
+  column/arithmetic arguments, and correlated `EXISTS`/`NOT EXISTS` and scalar
+  subqueries in `WHERE`, element coercion,
   arbitrary-precision decimal comparison/arithmetic with exponent input and
   `numeric(p,s)` typmods (rounding, scale, overflow, protocol type modifiers),
   hex/escape input, microsecond
@@ -92,9 +93,9 @@ This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column check expressions, self joins and joins combined with
 grouping, wider HAVING
-expressions, correlated scalar/EXISTS subqueries, mixed explicit-JOIN and
-comma join trees, broader set-returning functions, full JSONPath filter/method
-language,
+expressions, scalar subqueries in select lists and `IN`/`ANY`/`ALL` subqueries,
+derived tables, mixed explicit-JOIN and comma join trees, broader set-returning
+functions, full JSONPath filter/method language,
 additional built-in scalar/string/date functions and
 expression coverage, broader SQL features, TLS 1.2, PostgreSQL physical
 WAL-format compatibility and logical decoding plugins, and broader performance

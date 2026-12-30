@@ -1226,6 +1226,40 @@ test "WITH ORDINALITY and joins against table functions" {
     assert(value_text(func_func.rows[1][1]) == .Some("2"))
 }
 
+test "correlated EXISTS and scalar subqueries in WHERE" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE cust (id int PRIMARY KEY, name text, tier int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO cust VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 1), (4, 'd', 3)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE orders (id int PRIMARY KEY, cust_id int, amount int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO orders VALUES (10, 1, 100), (11, 1, 250), (12, 2, 50), (13, 4, 300)", empty_params())?
+    let exists = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE EXISTS (SELECT 1 FROM orders WHERE cust_id = cust.id) ORDER BY id", empty_params())?)
+    assert(exists.rows.len() == 3)
+    assert(value_text(exists.rows[0][0]) == .Some("1"))
+    assert(value_text(exists.rows[1][0]) == .Some("2"))
+    assert(value_text(exists.rows[2][0]) == .Some("4"))
+    let not_exists = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE NOT EXISTS (SELECT 1 FROM orders WHERE cust_id = cust.id) ORDER BY id", empty_params())?)
+    assert(not_exists.rows.len() == 1)
+    assert(value_text(not_exists.rows[0][0]) == .Some("3"))
+    let scalar_corr = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE id = (SELECT max(cust_id) FROM orders WHERE cust_id = cust.id) ORDER BY id", empty_params())?)
+    assert(scalar_corr.rows.len() == 3)
+    assert(value_text(scalar_corr.rows[2][0]) == .Some("4"))
+    let scalar_const = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE id = (SELECT min(cust_id) FROM orders) ORDER BY id", empty_params())?)
+    assert(scalar_const.rows.len() == 1)
+    assert(value_text(scalar_const.rows[0][0]) == .Some("1"))
+    let scalar_empty = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE id = (SELECT cust_id FROM orders WHERE id = 999) ORDER BY id", empty_params())?)
+    assert(scalar_empty.rows.len() == 0)
+    let scalar_many = try execute_statement(mut db, "SELECT id FROM cust WHERE id = (SELECT cust_id FROM orders) ORDER BY id", empty_params())
+    assert(scalar_many is .Err(.Runtime { code: "21000", .. }))
+    let filtered_exists = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE EXISTS (SELECT 1 FROM orders WHERE amount > 200 AND cust_id = cust.id) ORDER BY id", empty_params())?)
+    assert(filtered_exists.rows.len() == 2)
+    assert(value_text(filtered_exists.rows[0][0]) == .Some("1"))
+    assert(value_text(filtered_exists.rows[1][0]) == .Some("4"))
+    let unqualified_outer = require_rows(execute_statement(mut db, "SELECT id FROM cust WHERE EXISTS (SELECT 1 FROM orders WHERE amount >= tier * 100 AND cust_id = cust.id) ORDER BY id", empty_params())?)
+    assert(unqualified_outer.rows.len() == 2)
+    assert(value_text(unqualified_outer.rows[0][0]) == .Some("1"))
+    assert(value_text(unqualified_outer.rows[1][0]) == .Some("4"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

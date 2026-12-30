@@ -1,0 +1,11 @@
+CREATE TABLE diff_cust (id integer PRIMARY KEY, name text, tier integer);
+INSERT INTO diff_cust VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 1), (4, 'd', 3);
+CREATE TABLE diff_orders (id integer PRIMARY KEY, cust_id integer, amount integer);
+INSERT INTO diff_orders VALUES (10, 1, 100), (11, 1, 250), (12, 2, 50), (13, 4, 300);
+SELECT id FROM diff_cust WHERE EXISTS (SELECT 1 FROM diff_orders WHERE cust_id = diff_cust.id) ORDER BY id;
+SELECT id FROM diff_cust WHERE NOT EXISTS (SELECT 1 FROM diff_orders WHERE cust_id = diff_cust.id) ORDER BY id;
+SELECT id FROM diff_cust WHERE id = (SELECT max(cust_id) FROM diff_orders WHERE cust_id = diff_cust.id) ORDER BY id;
+SELECT id FROM diff_cust WHERE id = (SELECT min(cust_id) FROM diff_orders) ORDER BY id;
+SELECT id FROM diff_cust WHERE id = (SELECT cust_id FROM diff_orders WHERE id = 999) ORDER BY id;
+SELECT id FROM diff_cust WHERE EXISTS (SELECT 1 FROM diff_orders WHERE amount > 200 AND cust_id = diff_cust.id) ORDER BY id;
+SELECT id FROM diff_cust WHERE EXISTS (SELECT 1 FROM diff_orders WHERE amount >= tier * 100 AND cust_id = diff_cust.id) ORDER BY id;

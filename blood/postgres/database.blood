@@ -1328,6 +1328,269 @@ fn function_column(name: str, type_oid: u32, type_size: i16) -> ColumnDef {
     }
 }
 
+struct SubqueryFilter {
+    pub negated: bool
+    pub tokens: Vec<Token>
+}
+
+struct ScalarSubqueryFilter {
+    pub column: u64
+    pub op: u8
+    pub tokens: Vec<Token>
+}
+
+fn clone_token(token: view Token) -> Token {
+    Token {
+        kind: match token.kind {
+            .Ident(name) => .Ident(name.clone()),
+            .QuotedIdent(name) => .QuotedIdent(name.clone()),
+            .Int(number) => .Int(number),
+            .Float(number) => .Float(number),
+            .Param(index) => .Param(index),
+            .String(text) => .String(text.clone()),
+            .Symbol(byte) => .Symbol(byte),
+            .End => .End,
+        },
+        start: token.start,
+        end: token.end,
+    }
+}
+
+fn find_matching_paren(tokens: [Token], open_index: u64) -> u64 fails { SqlError } {
+    if tokens[open_index].kind != .Symbol(40) {
+        fail .Syntax { message: "expected (", position: tokens[open_index].start }
+    }
+    let depth: u64 = 1
+    let cursor = open_index + 1
+    while cursor < tokens.len() && depth > 0 {
+        match tokens[cursor].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => depth -= 1,
+            _ => {},
+        }
+        if depth == 0 {
+            return cursor
+        }
+        cursor += 1
+    }
+    fail .Syntax { message: "unterminated subquery", position: tokens[open_index].start }
+}
+
+fn copy_subquery_tokens(tokens: [Token], open_index: u64, close_index: u64) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(close_index - open_index)
+    for i in open_index + 1..close_index {
+        out.push(clone_token(tokens[i]))
+    }
+    let end_position = tokens[close_index].end
+    out.push(Token { kind: .End, start: end_position, end: end_position })
+    out
+}
+
+fn outer_value_token(value: view Value, start: u64, end: u64) -> Token {
+    match value {
+        .Null => Token { kind: .Ident("null"), start, end },
+        .Bool(flag) => Token { kind: .Ident(if flag { "true" } else { "false" }), start, end },
+        .Int(number) => Token { kind: .Int(number), start, end },
+        .Float(number) => Token { kind: .Float(number), start, end },
+        .Text(text) => Token { kind: .String(text.clone()), start, end },
+        _ => match value_text(value) {
+            .Some(text) => Token { kind: .String(text), start, end },
+            .None => Token { kind: .Ident("null"), start, end },
+        },
+    }
+}
+
+fn subquery_inner_column_names(tokens: [Token], db: view Database) -> Vec<str> {
+    let names = Vec.new<str>()
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "from" && i + 1 < tokens.len() {
+                    if tokens[i + 1].kind is .Ident(table_name) {
+                        let found = find_table(db.tables, table_name)
+                        if found is .Some(index) {
+                            for column in db.tables[index].columns {
+                                names.push(column.name.clone())
+                            }
+                        }
+                    }
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    names
+}
+
+fn rewrite_correlated_tokens(inner: [Token], db: view Database, outer_table: str, outer_alias: str, outer_columns: [ColumnDef], outer_row: [Value]) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let inner_names = subquery_inner_column_names(inner, db)
+    let i: u64 = 0
+    while i < inner.len() {
+        let token = inner[i]
+        if token.kind == .End {
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(prefix) && i + 2 < inner.len() && inner[i + 1].kind == .Symbol(46) {
+            let column_name = match inner[i + 2].kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "",
+            }
+            if column_name != "" {
+                if prefix == outer_table || (outer_alias != "" && prefix == outer_alias) {
+                    let found = find_column(outer_columns, column_name)
+                    if found is .Some(index) {
+                        out.push(outer_value_token(outer_row[index], token.start, inner[i + 2].end))
+                        i += 3
+                        continue
+                    }
+                }
+                out.push(clone_token(inner[i]))
+                out.push(clone_token(inner[i + 1]))
+                out.push(clone_token(inner[i + 2]))
+                i += 3
+                continue
+            }
+        }
+        if token.kind is .Ident(name) {
+            if !inner_names.contains(name) {
+                let found = find_column(outer_columns, name)
+                if found is .Some(index) {
+                    out.push(outer_value_token(outer_row[index], token.start, token.end))
+                    i += 1
+                    continue
+                }
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+fn execute_subquery_tokens(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if has_top_level_multi_comma_join(tokens) {
+        return execute_multi_comma_join_query(db, tokens, params, xid, snapshot)?
+    }
+    if has_top_level_join(tokens) {
+        return execute_join_query(db, tokens, params, xid, snapshot)?
+    }
+    if has_top_level_table_function(tokens) {
+        return execute_select_table_function(tokens, params)?
+    }
+    if has_top_level_from(tokens) {
+        return execute_select_table(db, tokens, params, xid, snapshot)?
+    }
+    return execute_constant_select(tokens, params)?
+}
+
+fn exists_select_tokens(tokens: [Token]) -> Vec<Token> {
+    let depth: u64 = 0
+    let from_index: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "from" {
+                    from_index = i
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    if from_index == 0 {
+        let unchanged = Vec.with_capacity<Token>(tokens.len())
+        for i in 0..tokens.len() {
+            unchanged.push(clone_token(tokens[i]))
+        }
+        return unchanged
+    }
+    let out = Vec.with_capacity<Token>(tokens.len())
+    out.push(clone_token(tokens[0]))
+    let star_start = if tokens.len() > 1 { tokens[1].start } else { tokens[0].end }
+    out.push(Token { kind: .Symbol(42), start: star_start, end: star_start })
+    for i in from_index..tokens.len() {
+        out.push(clone_token(tokens[i]))
+    }
+    out
+}
+
+fn evaluate_exists_subquery(db: Database, inner_tokens: Vec<Token>, params: [Option<Value>], xid: u64, snapshot: Snapshot, outer_table: str, outer_alias: str, outer_columns: [ColumnDef], outer_row: [Value]) -> bool fails { SqlError } {
+    let rewritten = rewrite_correlated_tokens(inner_tokens, db, outer_table, outer_alias, outer_columns, outer_row)
+    let query_tokens = exists_select_tokens(rewritten)
+    let result = execute_subquery_tokens(db, query_tokens, params, xid, snapshot)?
+    match result {
+        .Rows(set) => set.rows.len() > 0,
+        _ => false,
+    }
+}
+
+fn evaluate_scalar_subquery(db: Database, inner_tokens: Vec<Token>, params: [Option<Value>], xid: u64, snapshot: Snapshot, outer_table: str, outer_alias: str, outer_columns: [ColumnDef], outer_row: [Value]) -> Value fails { SqlError } {
+    let rewritten = rewrite_correlated_tokens(inner_tokens, db, outer_table, outer_alias, outer_columns, outer_row)
+    let result = execute_subquery_tokens(db, rewritten, params, xid, snapshot)?
+    let rows = match result {
+        .Rows(set) => set.rows,
+        _ => Vec.new<Vec<Value>>(),
+    }
+    if rows.len() == 0 {
+        return Value.Null
+    }
+    if rows.len() > 1 {
+        fail .Runtime { code: "21000", message: "more than one row returned by a subquery used as an expression" }
+    }
+    let row = rows[0]
+    if row.len() == 0 {
+        return Value.Null
+    }
+    clone_value(row[0])
+}
+
+fn condition_has_subquery(tokens: [Token], at: u64) -> bool {
+    let depth: u64 = 0
+    let cursor = at
+    while cursor < tokens.len() {
+        match tokens[cursor].kind {
+            .Symbol(40) => {
+                if depth == 0 && cursor + 1 < tokens.len() && tokens[cursor + 1].kind == .Ident("select") {
+                    return true
+                }
+                depth += 1
+            },
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && (name == "and" || name == "order" || name == "limit" || name == "offset" || name == "group" || name == "having") {
+                    return false
+                }
+            },
+            .End => return false,
+            _ => {},
+        }
+        cursor += 1
+    }
+    false
+}
+
 struct TableFunctionSource {
     pub function_name: str
     pub alias: str
@@ -1804,12 +2067,44 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     }
     let table = db.tables[table_index]
     let conditions = Vec.new<Condition>()
+    let exists_filters = Vec.new<SubqueryFilter>()
+    let scalar_filters = Vec.new<ScalarSubqueryFilter>()
     if tokens[at].kind == .Ident("where") {
         at += 1
         loop {
-            let (condition, next) = parse_condition(tokens, at, params, table.columns)?
-            conditions.push(condition)
-            at = next
+            let negated_exists = tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("exists")
+            if tokens[at].kind == .Ident("exists") || negated_exists {
+                let cursor = if negated_exists { at + 2 } else { at + 1 }
+                if tokens[cursor].kind != .Symbol(40) {
+                    fail .Syntax { message: "expected ( after EXISTS", position: tokens[cursor].start }
+                }
+                let close_index = find_matching_paren(tokens, cursor)?
+                let inner_tokens = copy_subquery_tokens(tokens, cursor, close_index)
+                exists_filters.push(SubqueryFilter { negated: negated_exists, tokens: inner_tokens })
+                at = close_index + 1
+            } else if condition_has_subquery(tokens, at) {
+                let (column_name, after_column) = read_name(tokens, at)?
+                let found_column = find_column(table.columns, column_name)
+                let column_index = match found_column {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${column_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+                let (op, after_op) = parse_comparison(tokens, after_column)?
+                if tokens[after_op].kind != .Symbol(40) || tokens[after_op + 1].kind != .Ident("select") {
+                    fail .Syntax { message: "expected scalar subquery after comparison", position: tokens[after_op].start }
+                }
+                let close_index = find_matching_paren(tokens, after_op)?
+                let inner_tokens = copy_subquery_tokens(tokens, after_op, close_index)
+                scalar_filters.push(ScalarSubqueryFilter { column: column_index, op, tokens: inner_tokens })
+                at = close_index + 1
+            } else {
+                let (condition, next) = parse_condition(tokens, at, params, table.columns)?
+                conditions.push(condition)
+                at = next
+            }
             if tokens[at].kind == .Ident("and") {
                 at += 1
                 continue
@@ -2021,6 +2316,36 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
     }
 
     let filtered = collect_matching_rows(db, table, conditions, snapshot, xid)
+    if exists_filters.len() > 0 || scalar_filters.len() > 0 {
+        let kept = Vec.new<Vec<Value>>()
+        for row_index in 0..filtered.len() {
+            let row = filtered[row_index]
+            let keep_exists = for filter in exists_filters {
+                let exists = evaluate_exists_subquery(db, filter.tokens, params, xid, snapshot, table.name, "", table.columns, row)?
+                let ok = if filter.negated { !exists } else { exists }
+                if !ok {
+                    break false
+                }
+            } else {
+                true
+            }
+            if keep_exists {
+                let keep_scalar = for filter in scalar_filters {
+                    let value = evaluate_scalar_subquery(db, filter.tokens, params, xid, snapshot, table.name, "", table.columns, row)?
+                    let left = row[filter.column]
+                    if left is .Null || value is .Null || !compare_values(left, filter.op, value) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if keep_scalar {
+                    kept.push(clone_row_values(row))
+                }
+            }
+        }
+        filtered = kept
+    }
     if order_column is .Some(order_col) {
         for i in 1..filtered.len() {
             let cursor = i
