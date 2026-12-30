@@ -467,6 +467,13 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 append_sql_literal(mut create, limit)
                 create.push(")")
             }
+            if column.references is .Some(reference) {
+                create.push(" REFERENCES ")
+                create.push(quote_ident(reference.table))
+                create.push(" (")
+                create.push(quote_ident(reference.column))
+                create.push(")")
+            }
         }
         create.push(");")
         statements.push(create)

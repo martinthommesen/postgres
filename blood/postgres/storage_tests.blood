@@ -133,6 +133,27 @@ test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
     }
 }
 
+test "checkpoint snapshots preserve foreign keys" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (id int PRIMARY KEY)", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id))", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let invalid = try reopened.execute("INSERT INTO c VALUES (1, 9)", no_params())
+        assert(invalid is .Err(.Runtime { code: "23503", .. }))
+        let _ = reopened.execute("INSERT INTO c VALUES (1, 1)", no_params())?
+        let restricted = try reopened.execute("DELETE FROM p WHERE id = 1", no_params())
+        assert(restricted is .Err(.Runtime { code: "23503", .. }))
+        let rows = storage_require_rows(reopened.execute("SELECT id FROM c", no_params())?)
+        assert(rows.rows.len() == 1)
+    }
+}
+
 test "checkpoint snapshots preserve defaults and check constraints" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?

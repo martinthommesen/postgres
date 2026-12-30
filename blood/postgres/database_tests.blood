@@ -304,6 +304,93 @@ test "GROUP BY and HAVING group rows and filter aggregate results" {
     assert(bad_group is .Err(.Runtime { code: "42803", .. }))
 }
 
+test "foreign keys enforce references on child and parent changes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE parents (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE children (id int PRIMARY KEY, parent_id int REFERENCES parents(id), label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO parents VALUES (1, 'one'), (2, 'two')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO children VALUES (10, 1, 'a'), (11, NULL, 'orphan')", empty_params())?
+
+    let missing_parent = try execute_statement(mut db, "INSERT INTO children VALUES (12, 9, 'bad')", empty_params())
+    assert(missing_parent is .Err(.Runtime { code: "23503", .. }))
+    let bad_child_update = try execute_statement(mut db, "UPDATE children SET parent_id = 9 WHERE id = 10", empty_params())
+    assert(bad_child_update is .Err(.Runtime { code: "23503", .. }))
+    let delete_referenced = try execute_statement(mut db, "DELETE FROM parents WHERE id = 1", empty_params())
+    assert(delete_referenced is .Err(.Runtime { code: "23503", .. }))
+    let change_referenced = try execute_statement(mut db, "UPDATE parents SET id = 3 WHERE id = 1", empty_params())
+    assert(change_referenced is .Err(.Runtime { code: "23503", .. }))
+
+    let _ = execute_statement(mut db, "DELETE FROM children WHERE id = 10", empty_params())?
+    let _ = execute_statement(mut db, "DELETE FROM parents WHERE id = 1", empty_params())?
+    let still_there = require_rows(move execute_statement(mut db, "SELECT id FROM parents ORDER BY id", empty_params())?)
+    assert(still_there.rows.len() == 1)
+    assert(value_text(still_there.rows[0][0]) == .Some("2"))
+    let drop_referenced = try execute_statement(mut db, "DROP TABLE parents", empty_params())
+    assert(drop_referenced is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = execute_statement(mut db, "DROP TABLE children", empty_params())?
+    let _ = execute_statement(mut db, "DROP TABLE parents", empty_params())?
+}
+
+test "foreign key definition validates parent table, column, type, and uniqueness" {
+    let db = Database.new()
+    let missing = try execute_statement(mut db, "CREATE TABLE c (p int REFERENCES nope(id))", empty_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "CREATE TABLE p (id int, code text)", empty_params())?
+    let not_unique = try execute_statement(mut db, "CREATE TABLE c (p int REFERENCES p(id))", empty_params())
+    assert(not_unique is .Err(.Runtime { code: "42830", .. }))
+    let _ = execute_statement(mut db, "CREATE TABLE pu (id int PRIMARY KEY)", empty_params())?
+    let wrong_type = try execute_statement(mut db, "CREATE TABLE c (p text REFERENCES pu(id))", empty_params())
+    assert(wrong_type is .Err(.Runtime { code: "42804", .. }))
+}
+
+test "foreign keys reject references to concurrently inserted uncommitted parents" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE p (id int PRIMARY KEY)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id))", empty_params())?
+    let tx_a = begin_transaction(mut db)
+    let tx_b = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx_a, "INSERT INTO p VALUES (5)", empty_params())?
+    let conflict = try execute_in_transaction(mut db, tx_b, "INSERT INTO c VALUES (1, 5)", empty_params())
+    assert(conflict is .Err(.Runtime { code: "40001", .. }))
+    commit_transaction(mut db, tx_a)?
+    let _ = execute_in_transaction(mut db, tx_b, "INSERT INTO c VALUES (1, 5)", empty_params())?
+    commit_transaction(mut db, tx_b)?
+    let rows = require_rows(move execute_statement(mut db, "SELECT id FROM c", empty_params())?)
+    assert(rows.rows.len() == 1)
+}
+
+test "inner joins resolve qualified columns with WHERE, ORDER BY, and LIMIT" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE departments (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE employees (id int PRIMARY KEY, dept_id int REFERENCES departments(id), name text, salary int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO departments VALUES (1, 'eng'), (2, 'sales'), (3, 'empty')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO employees VALUES (1, 1, 'alice', 100), (2, 1, 'bob', 120), (3, 2, 'carol', 90)", empty_params())?
+
+    let joined = require_rows(move execute_statement(mut db, "SELECT d.name AS dept, e.name AS employee FROM departments AS d JOIN employees AS e ON d.id = e.dept_id ORDER BY employee", empty_params())?)
+    assert(joined.rows.len() == 3)
+    assert(value_text(joined.rows[0][0]) == .Some("eng"))
+    assert(value_text(joined.rows[0][1]) == .Some("alice"))
+    assert(value_text(joined.rows[1][1]) == .Some("bob"))
+    assert(value_text(joined.rows[2][0]) == .Some("sales"))
+
+    let filtered = require_rows(move execute_statement(mut db, "SELECT e.name FROM departments d INNER JOIN employees e ON d.id = e.dept_id WHERE e.salary >= 100 ORDER BY e.name", empty_params())?)
+    assert(filtered.rows.len() == 2)
+    assert(value_text(filtered.rows[0][0]) == .Some("alice"))
+    assert(value_text(filtered.rows[1][0]) == .Some("bob"))
+
+    let limited = require_rows(move execute_statement(mut db, "SELECT e.name AS employee FROM departments AS d JOIN employees AS e ON d.id = e.dept_id ORDER BY employee LIMIT 1 OFFSET 1", empty_params())?)
+    assert(limited.rows.len() == 1)
+    assert(value_text(limited.rows[0][0]) == .Some("bob"))
+
+    let all_columns = require_rows(move execute_statement(mut db, "SELECT * FROM departments AS d JOIN employees AS e ON d.id = e.dept_id ORDER BY e.name", empty_params())?)
+    assert(all_columns.columns.len() == 6)
+    assert(all_columns.rows.len() == 3)
+    assert(value_text(all_columns.rows[0][4]) == .Some("alice"))
+
+    let ambiguous = try execute_statement(mut db, "SELECT name FROM departments AS d JOIN employees AS e ON d.id = e.dept_id", empty_params())
+    assert(ambiguous is .Err(.Runtime { code: "42703", .. }))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

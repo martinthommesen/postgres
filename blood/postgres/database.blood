@@ -1,5 +1,10 @@
 namespace postgres.sql
 
+pub struct ForeignKeyRef {
+    pub table: str
+    pub column: str
+}
+
 pub struct ColumnDef {
     pub name: str
     pub type_oid: u32
@@ -10,6 +15,7 @@ pub struct ColumnDef {
     pub default_value: Option<Value>
     pub check_op: Option<u8>
     pub check_value: Option<Value>
+    pub references: Option<ForeignKeyRef>
 }
 
 pub struct RowVersion {
@@ -355,6 +361,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         let default_value: Option<Value> = .None
         let check_op: Option<u8> = .None
         let check_value: Option<Value> = .None
+        let references: Option<ForeignKeyRef> = .None
         loop {
             if tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("null") {
                 nullable = false
@@ -396,6 +403,21 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
                 at += 1
                 check_op = .Some(op)
                 check_value = .Some(coerce_value(limit_value, type_oid)?)
+            } else if tokens[at].kind == .Ident("references") {
+                at += 1
+                let (parent_table, after_parent) = read_name(tokens, at)?
+                at = after_parent
+                if tokens[at].kind != .Symbol(40) {
+                    fail .Syntax { message: "expected referenced column", position: tokens[at].start }
+                }
+                at += 1
+                let (parent_column, after_column) = read_name(tokens, at)?
+                at = after_column
+                if tokens[at].kind != .Symbol(41) {
+                    fail .Syntax { message: "expected closing parenthesis after REFERENCES", position: tokens[at].start }
+                }
+                at += 1
+                references = .Some(ForeignKeyRef { table: parent_table, column: parent_column })
             } else {
                 break
             }
@@ -410,6 +432,7 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
             default_value
             check_op
             check_value
+            references
         })
         if tokens[at].kind == .Symbol(44) {
             at += 1
@@ -429,6 +452,34 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         }
         let message = "relation \"${name}\" already exists"
         fail .Runtime { code: "42P07", message }
+    }
+    for i in 0..columns.len() {
+        let column = columns[i]
+        if column.references is .Some(reference) {
+            let found_parent = find_table(db.tables, reference.table)
+            let parent_index = match found_parent {
+                .Some(index) => index,
+                .None => {
+                    let message = "relation \"${reference.table}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+            let found_parent_column = find_column(db.tables[parent_index].columns, reference.column)
+            let parent_column = match found_parent_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${reference.column}\" referenced in foreign key constraint does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            if db.tables[parent_index].columns[parent_column].type_oid != column.type_oid {
+                fail .Runtime { code: "42804", message: "foreign key column type mismatch" }
+            }
+            let unique_index = find_index_for_column(db.tables[parent_index], parent_column)
+            if unique_index is .None {
+                fail .Runtime { code: "42830", message: "there is no unique constraint matching given keys for referenced table" }
+            }
+        }
     }
     let indexes = Vec.new<Index>()
     for i in 0..columns.len() {
@@ -577,6 +628,19 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
     finish_statement(tokens, after_name)?
     let existing = find_table(db.tables, name)
     if existing is .Some(index) {
+        for other_index in 0..db.tables.len() {
+            if other_index == index {
+                continue
+            }
+            let other = db.tables[other_index]
+            for column_index in 0..other.columns.len() {
+                let column = other.columns[column_index]
+                if column.references is .Some(reference) && reference.table == name {
+                    let message = "cannot drop table \"${name}\" because other objects depend on it"
+                    fail .Runtime { code: "2BP01", message }
+                }
+            }
+        }
         let _ = Vec.try_remove(mut db.tables, index)
         return .Command("DROP TABLE")
     }
@@ -811,6 +875,7 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
         validate_constraints(db, table_index, row, .Some(row_index), xid, snapshot)?
         validate_batch_unique(db, table_index, row, new_rows, new_rows.len())?
+        check_parent_update(db, table_index, db.tables[table_index].rows[row_index].values, row, snapshot, xid)?
         old_indices.push(row_index)
         new_rows.push(row)
     }
@@ -870,7 +935,7 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             },
         }
     }
-    let removed: u64 = 0
+    let targets = Vec.new<u64>()
     let version_count = db.tables[table_index].rows.len()
     for row_index in 0..version_count {
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
@@ -883,8 +948,14 @@ fn execute_delete(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         if db.tables[table_index].rows[row_index].xmax != 0 && db.tables[table_index].rows[row_index].xmax != xid {
             fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
         }
+        targets.push(row_index)
+    }
+    for row_index in targets {
+        check_parent_delete(db, table_index, db.tables[table_index].rows[row_index].values, snapshot, xid)?
+    }
+    let removed = targets.len()
+    for row_index in targets {
         db.tables[table_index].rows[row_index].xmax = xid
-        removed += 1
     }
     .Command("DELETE ${removed}")
 }
@@ -896,6 +967,9 @@ pub struct Condition {
 }
 
 fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if has_top_level_join(tokens) {
+        return execute_join_query(db, tokens, params, xid, snapshot)?
+    }
     if has_group_by(tokens) {
         return execute_group_query(db, tokens, params, xid, snapshot)?
     }
@@ -1369,6 +1443,409 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
         }
     }
     .Rows(ResultSet { columns, rows: result_rows })
+}
+
+fn has_top_level_join(tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "join" {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+struct JoinSelectItem {
+    pub prefix: str
+    pub column_name: str
+    pub label: str
+}
+
+struct JoinTableInfo {
+    pub table: str
+    pub alias: str
+}
+
+fn read_column_ref(tokens: [Token], at: u64) -> (str, str, u64) fails { SqlError } {
+    let (first, after_first) = read_name(tokens, at)?
+    if tokens[after_first].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, after_first + 1)?
+        (first, second, after_second)
+    } else {
+        ("", first, after_first)
+    }
+}
+
+fn parse_optional_alias(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("as") {
+        let (alias, after) = read_name(tokens, at + 1)?
+        return (alias, after)
+    }
+    if tokens[at].kind is .Ident(name) {
+        if name == "join" || name == "inner" || name == "left" || name == "right" || name == "on" || name == "where" || name == "order" || name == "limit" || name == "offset" || name == "group" || name == "having" {
+            return ("", at)
+        }
+        return (name.clone(), at + 1)
+    }
+    if tokens[at].kind is .QuotedIdent(name) {
+        return (name.clone(), at + 1)
+    }
+    ("", at)
+}
+
+fn find_join_column(prefix: str, column_name: str, left: view JoinTableInfo, right: view JoinTableInfo, left_columns: [ColumnDef], right_columns: [ColumnDef]) -> Option<u64> {
+    let left_qualifier = if left.alias.is_empty() { left.table } else { left.alias }
+    let right_qualifier = if right.alias.is_empty() { right.table } else { right.alias }
+    if prefix.is_empty() {
+        let in_left = find_column(left_columns, column_name)
+        let in_right = find_column(right_columns, column_name)
+        if in_left is .Some(index) && in_right is .Some(_) {
+            return .None
+        }
+        if in_left is .Some(index) {
+            return .Some(index)
+        }
+        if in_right is .Some(index) {
+            return .Some(left_columns.len() + index)
+        }
+        return .None
+    }
+    if prefix == left_qualifier || prefix == left.table {
+        if find_column(left_columns, column_name) is .Some(index) {
+            return .Some(index)
+        }
+        return .None
+    }
+    if prefix == right_qualifier || prefix == right.table {
+        if find_column(right_columns, column_name) is .Some(index) {
+            return .Some(left_columns.len() + index)
+        }
+        return .None
+    }
+    .None
+}
+
+fn resolve_join_column(tokens: [Token], at: u64, left: view JoinTableInfo, right: view JoinTableInfo, left_columns: [ColumnDef], right_columns: [ColumnDef]) -> (u64, u64) fails { SqlError } {
+    let (prefix, column_name, after) = read_column_ref(tokens, at)?
+    let found = find_join_column(prefix, column_name, left, right, left_columns, right_columns)
+    let index = match found {
+        .Some(value) => value,
+        .None => {
+            let message = "column reference \"${column_name}\" is ambiguous or does not exist"
+            fail .Runtime { code: "42703", message }
+        },
+    }
+    (index, after)
+}
+
+fn clone_column_def(column: view ColumnDef) -> ColumnDef {
+    let default_value: Option<Value> = .None
+    if column.default_value is .Some(value) {
+        default_value = .Some(clone_value(value))
+    }
+    let check_value: Option<Value> = .None
+    if column.check_value is .Some(value) {
+        check_value = .Some(clone_value(value))
+    }
+    let references: Option<ForeignKeyRef> = .None
+    if column.references is .Some(reference) {
+        references = .Some(ForeignKeyRef { table: reference.table.clone(), column: reference.column.clone() })
+    }
+    ColumnDef {
+        name: column.name.clone()
+        type_oid: column.type_oid
+        type_size: column.type_size
+        nullable: column.nullable
+        unique: column.unique
+        primary_key: column.primary_key
+        default_value
+        check_op: column.check_op
+        check_value
+        references
+    }
+}
+
+fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let star = tokens[at].kind == .Symbol(42)
+    let raw_items = Vec.new<JoinSelectItem>()
+    if star {
+        at += 1
+    } else {
+        loop {
+            let (prefix, column_name, after) = read_column_ref(tokens, at)?
+            at = after
+            let label = column_name.clone()
+            if tokens[at].kind == .Ident("as") {
+                let (alias, after_alias) = read_name(tokens, at + 1)?
+                label = alias
+                at = after_alias
+            }
+            raw_items.push(JoinSelectItem { prefix, column_name, label })
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let (left_table, after_left) = read_name(tokens, at)?
+    at = after_left
+    let (left_alias, after_left_alias) = parse_optional_alias(tokens, at)?
+    at = after_left_alias
+    if tokens[at].kind == .Ident("inner") {
+        at += 1
+    }
+    if tokens[at].kind != .Ident("join") {
+        fail .Syntax { message: "expected JOIN", position: tokens[at].start }
+    }
+    at += 1
+    let (right_table, after_right) = read_name(tokens, at)?
+    at = after_right
+    let (right_alias, after_right_alias) = parse_optional_alias(tokens, at)?
+    at = after_right_alias
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON", position: tokens[at].start }
+    }
+    at += 1
+    let found_left = find_table(db.tables, left_table)
+    let left_index = match found_left {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${left_table}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let found_right = find_table(db.tables, right_table)
+    let right_index = match found_right {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${right_table}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let left = db.tables[left_index]
+    let right = db.tables[right_index]
+    let left_info = JoinTableInfo { table: left_table.clone(), alias: left_alias.clone() }
+    let right_info = JoinTableInfo { table: right_table.clone(), alias: right_alias.clone() }
+    let (on_left, after_on_left) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+    at = after_on_left
+    if tokens[at].kind != .Symbol(61) {
+        fail .Syntax { message: "expected = in JOIN ON", position: tokens[at].start }
+    }
+    at += 1
+    let (on_right, after_on_right) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+    at = after_on_right
+    let left_column_index: u64 = 0
+    let right_column_index: u64 = 0
+    if on_left < left.columns.len() && on_right >= left.columns.len() {
+        left_column_index = on_left
+        right_column_index = on_right - left.columns.len()
+    } else if on_right < left.columns.len() && on_left >= left.columns.len() {
+        left_column_index = on_right
+        right_column_index = on_left - left.columns.len()
+    } else {
+        fail .Runtime { code: "42601", message: "JOIN ON must compare left and right columns" }
+    }
+
+    let combined_columns = Vec.new<ColumnDef>()
+    for column in left.columns {
+        combined_columns.push(clone_column_def(column))
+    }
+    for column in right.columns {
+        combined_columns.push(clone_column_def(column))
+    }
+    let output_columns = Vec.new<ResultColumnInfo>()
+    let projection = Vec.new<u64>()
+    if star {
+        for i in 0..combined_columns.len() {
+            let column = combined_columns[i]
+            output_columns.push(ResultColumnInfo { name: column.name.clone(), type_oid: column.type_oid, type_size: column.type_size })
+            projection.push(i)
+        }
+    } else {
+        for i in 0..raw_items.len() {
+            let item = raw_items[i]
+            let found = find_join_column(item.prefix, item.column_name, left_info, right_info, left.columns, right.columns)
+            let combined_index = match found {
+                .Some(value) => value,
+                .None => {
+                    let message = "column reference \"${item.column_name}\" is ambiguous or does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let column = combined_columns[combined_index]
+            output_columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size })
+            projection.push(combined_index)
+        }
+    }
+
+    let conditions = Vec.new<Condition>()
+    if tokens[at].kind == .Ident("where") {
+        at += 1
+        loop {
+            let (column_index, after_where_column) = resolve_join_column(tokens, at, left_info, right_info, left.columns, right.columns)?
+            at = after_where_column
+            let (op, after_op) = parse_comparison(tokens, at)?
+            at = after_op
+            let (value, after_value) = eval_expression(tokens, at, params)?
+            at = after_value
+            conditions.push(Condition { column: column_index, op, value })
+            if tokens[at].kind == .Ident("and") {
+                at += 1
+                continue
+            }
+            break
+        }
+    }
+    let order_output: Option<u64> = .None
+    let order_desc = false
+    if tokens[at].kind == .Ident("order") {
+        at += 1
+        if tokens[at].kind != .Ident("by") {
+            fail .Syntax { message: "expected BY", position: tokens[at].start }
+        }
+        at += 1
+        let (order_prefix, order_name, after_order) = read_column_ref(tokens, at)?
+        at = after_order
+        let found_output = find_output_info(output_columns, order_name)
+        order_output = match found_output {
+            .Some(index) => .Some(index),
+            .None => {
+                let message = "column \"${order_prefix}${order_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if tokens[at].kind == .Ident("desc") {
+            order_desc = true
+            at += 1
+        } else if tokens[at].kind == .Ident("asc") {
+            at += 1
+        }
+    }
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    loop {
+        if tokens[at].kind == .Ident("limit") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201W", message: "LIMIT must not be negative" }
+                    }
+                    limit = .Some(number.to_u64())
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of LIMIT must be type bigint" },
+            }
+        } else if tokens[at].kind == .Ident("offset") {
+            at += 1
+            let (value, next) = eval_expression(tokens, at, params)?
+            at = next
+            match value {
+                .Int(number) => {
+                    if number < 0 {
+                        fail .Runtime { code: "2201X", message: "OFFSET must not be negative" }
+                    }
+                    offset = number.to_u64()
+                },
+                _ => fail .Runtime { code: "42804", message: "argument of OFFSET must be type bigint" },
+            }
+        } else {
+            break
+        }
+    }
+    finish_statement(tokens, at)?
+
+    let result_rows = Vec.new<Vec<Value>>()
+    for left_row in left.rows {
+        if !row_visible(db, left_row, snapshot, xid) {
+            continue
+        }
+        for right_row in right.rows {
+            if !row_visible(db, right_row, snapshot, xid) {
+                continue
+            }
+            let left_key = left_row.values[left_column_index]
+            let right_key = right_row.values[right_column_index]
+            if left_key is .Null || right_key is .Null || !compare_values(left_key, 0, right_key) {
+                continue
+            }
+            let combined = Vec.with_capacity<Value>(left_row.values.len() + right_row.values.len())
+            for value in left_row.values {
+                combined.push(clone_value(value))
+            }
+            for value in right_row.values {
+                combined.push(clone_value(value))
+            }
+            let keep = for condition in conditions {
+                if !compare_values(combined[condition.column], condition.op, condition.value) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !keep {
+                continue
+            }
+            let output = Vec.with_capacity<Value>(projection.len())
+            for column_index in projection {
+                output.push(clone_value(combined[column_index]))
+            }
+            result_rows.push(output)
+        }
+    }
+    if order_output is .Some(column_index) {
+        for i in 1..result_rows.len() {
+            let cursor = i
+            while cursor > 0 && compare_order(result_rows[cursor - 1][column_index], result_rows[cursor][column_index], order_desc) > 0 {
+                std.Vec.swap(mut result_rows, cursor - 1, cursor)
+                cursor -= 1
+            }
+        }
+    }
+    let start = if offset > result_rows.len() { result_rows.len() } else { offset }
+    let end = match limit {
+        .Some(maximum) => {
+            let remaining = result_rows.len() - start
+            if maximum > remaining { result_rows.len() } else { start + maximum }
+        },
+        .None => result_rows.len(),
+    }
+    let rows = Vec.new<Vec<Value>>()
+    for i in start..end {
+        let row = Vec.with_capacity<Value>(result_rows[i].len())
+        for value in result_rows[i] {
+            row.push(clone_value(value))
+        }
+        rows.push(row)
+    }
+    .Rows(ResultSet { columns: output_columns, rows })
+}
+
+fn find_output_info(columns: [ResultColumnInfo], name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
 }
 
 fn has_group_by(tokens: [Token]) -> bool {
@@ -2020,6 +2497,75 @@ fn values_equal(left: view Value, right: view Value) -> bool {
     }
 }
 
+fn check_parent_delete(db: view Database, table_index: u64, old_values: [Value], snapshot: view Snapshot, xid: u64) -> () fails { SqlError } {
+    let parent = db.tables[table_index]
+    for child_index in 0..db.tables.len() {
+        if child_index == table_index {
+            continue
+        }
+        let child = db.tables[child_index]
+        for column_index in 0..child.columns.len() {
+            let column = child.columns[column_index]
+            if column.references is .Some(reference) && reference.table == parent.name {
+                let found_parent_column = find_column(parent.columns, reference.column)
+                let parent_column = match found_parent_column {
+                    .Some(index) => index,
+                    .None => continue,
+                }
+                let old_key = old_values[parent_column]
+                if old_key is .Null {
+                    continue
+                }
+                for row in child.rows {
+                    if !row_visible(db, row, snapshot, xid) {
+                        continue
+                    }
+                    let cell = row.values[column_index]
+                    if !(cell is .Null) && compare_values(cell, 0, old_key) {
+                        let message = "update or delete on table \"${parent.name}\" violates foreign key constraint \"${child.name}_${column.name}_fkey\" on table \"${child.name}\""
+                        fail .Runtime { code: "23503", message }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_parent_update(db: view Database, table_index: u64, old_values: [Value], new_values: [Value], snapshot: view Snapshot, xid: u64) -> () fails { SqlError } {
+    let parent = db.tables[table_index]
+    for child_index in 0..db.tables.len() {
+        if child_index == table_index {
+            continue
+        }
+        let child = db.tables[child_index]
+        for column_index in 0..child.columns.len() {
+            let column = child.columns[column_index]
+            if column.references is .Some(reference) && reference.table == parent.name {
+                let found_parent_column = find_column(parent.columns, reference.column)
+                let parent_column = match found_parent_column {
+                    .Some(index) => index,
+                    .None => continue,
+                }
+                let old_key = old_values[parent_column]
+                let new_key = new_values[parent_column]
+                if old_key is .Null || compare_order(old_key, new_key, false) == 0 {
+                    continue
+                }
+                for row in child.rows {
+                    if !row_visible(db, row, snapshot, xid) {
+                        continue
+                    }
+                    let cell = row.values[column_index]
+                    if !(cell is .Null) && compare_values(cell, 0, old_key) {
+                        let message = "update or delete on table \"${parent.name}\" violates foreign key constraint \"${child.name}_${column.name}_fkey\" on table \"${child.name}\""
+                        fail .Runtime { code: "23503", message }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn validate_constraints(db: view Database, table_index: u64, values: [Value], exclude: Option<u64>, xid: u64, snapshot: view Snapshot) -> () fails { SqlError } {
     let table = db.tables[table_index]
     for i in 0..table.columns.len() {
@@ -2035,6 +2581,45 @@ fn validate_constraints(db: view Database, table_index: u64, values: [Value], ex
             if !compare_values(values[i], op, limit) {
                 let message = "new row for relation \"${table.name}\" violates check constraint \"${table.name}_${column.name}_check\""
                 fail .Runtime { code: "23514", message }
+            }
+        }
+        if column.references is .Some(reference) {
+            let found_parent = find_table(db.tables, reference.table)
+            let parent_index = match found_parent {
+                .Some(index) => index,
+                .None => {
+                    let message = "relation \"${reference.table}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+            let found_parent_column = find_column(db.tables[parent_index].columns, reference.column)
+            let parent_column = match found_parent_column {
+                .Some(index) => index,
+                .None => {
+                    let message = "referenced column \"${reference.column}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let unique_index = find_index_for_column(db.tables[parent_index], parent_column)
+            let index_index = match unique_index {
+                .Some(index) => index,
+                .None => fail .Runtime { code: "42830", message: "referenced column has no unique constraint" },
+            }
+            let candidates = index_equal_rows(db.tables[parent_index].indexes[index_index], values[i])
+            let found_parent_row = for row_index in candidates {
+                let existing = db.tables[parent_index].rows[row_index]
+                if existing.xmin != 0 && existing.xmin != xid && status_of(db, existing.xmin) == TX_ACTIVE {
+                    fail .Runtime { code: "40001", message: "could not serialize access due to concurrent foreign key" }
+                }
+                if row_visible(db, existing, snapshot, xid) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_parent_row {
+                let message = "insert or update on table \"${table.name}\" violates foreign key constraint \"${table.name}_${column.name}_fkey\""
+                fail .Runtime { code: "23503", message }
             }
         }
     }
