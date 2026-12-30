@@ -56,8 +56,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `initcap`, `lpad`, `rpad`, `starts_with`, `btrim`, `ltrim`, `rtrim`,
   `ascii`, `chr`, `nullif`, `greatest`, `least`, `round`, `ceil`/`ceiling`,
   `floor`, `trunc`, `sqrt`, `power`, `mod`, `sign`, `ln`, `log10`, `exp`,
-  `extract`/`date_part` for date/time/timestamp/interval fields and
-  `date_trunc` for timestamps) on arbitrary expressions, mixed
+  `extract`/`date_part` for date/time/timestamp/interval fields,
+  `date_trunc` for timestamps, `regexp_like`) on arbitrary expressions, mixed
   int/float/numeric comparisons,
   projections, predicates, and INSERT expressions, ordering,
   indexes, COPY, extended-query parameters including binary
@@ -79,8 +79,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   boolean `WHERE` expressions (`AND`/`OR`/`NOT`, parentheses, arbitrary
   left-hand expressions, `IN`, `BETWEEN`/`BETWEEN SYMMETRIC`,
   `= ANY (array)`/`<> ALL (array)` quantified predicates,
-  `LIKE`/`ILIKE`, `IS DISTINCT FROM`, `IS TRUE`/`FALSE`/`UNKNOWN`,
-  `ISNULL`/`NOTNULL`),
+  `LIKE`/`ILIKE`, POSIX-style regex predicates `~`/`~*`/`!~`/`!~*`,
+  `IS DISTINCT FROM`, `IS TRUE`/`FALSE`/`UNKNOWN`, `ISNULL`/`NOTNULL`),
   `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `ON CONFLICT DO NOTHING`/
   `DO UPDATE` with row-referencing `SET` expressions, `EXCLUDED` references,
   and a boolean `WHERE` filter, and `INSERT ... SELECT` (including

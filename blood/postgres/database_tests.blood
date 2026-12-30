@@ -2524,6 +2524,36 @@ test "top-N ordering with DISTINCT and unnest projections" {
     assert(all_empty.rows.len() == 2)
 }
 
+test "regex predicates and regexp_like" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE rx (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO rx VALUES (1,'Alpha'),(2,'beta'),(3,'gamma123'),(4,'foo bar'),(5,NULL),(6,'ABC')", empty_params())?
+    let anchored = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name ~ '^A' ORDER BY id", empty_params())?)
+    assert(anchored.rows.len() == 2)
+    assert(value_text(anchored.rows[0][0]) == .Some("1"))
+    assert(value_text(anchored.rows[1][0]) == .Some("6"))
+    let insensitive = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name ~* '^a' ORDER BY id", empty_params())?)
+    assert(insensitive.rows.len() == 2)
+    let negated = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name !~ 'a' ORDER BY id", empty_params())?)
+    assert(negated.rows.len() == 1)
+    assert(value_text(negated.rows[0][0]) == .Some("6"))
+    let combined = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name ~* '^a' AND name !~* 'alpha' ORDER BY id", empty_params())?)
+    assert(combined.rows.len() == 1)
+    assert(value_text(combined.rows[0][0]) == .Some("6"))
+    let alternation = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name ~ 'cat|bar' ORDER BY id", empty_params())?)
+    assert(alternation.rows.len() == 1)
+    assert(value_text(alternation.rows[0][0]) == .Some("4"))
+    let digits = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE name ~ '\\d+' ORDER BY id", empty_params())?)
+    assert(digits.rows.len() == 1)
+    assert(value_text(digits.rows[0][0]) == .Some("3"))
+    let like = require_rows(execute_statement(mut db, "SELECT id FROM rx WHERE regexp_like(name, '^a', 'i') ORDER BY id", empty_params())?)
+    assert(like.rows.len() == 2)
+    let constants = eval_select("SELECT regexp_like('abc123', '\\d+'), regexp_like('ABC', '^abc$', 'i'), regexp_like('ABC', '^abc$')")?
+    assert(value_text(constants[0].value) == .Some("t"))
+    assert(value_text(constants[1].value) == .Some("t"))
+    assert(value_text(constants[2].value) == .Some("f"))
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?

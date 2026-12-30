@@ -1,0 +1,12 @@
+CREATE TABLE diff_rx (id integer PRIMARY KEY, name text);
+INSERT INTO diff_rx VALUES (1,'Alpha'),(2,'beta'),(3,'gamma123'),(4,'foo bar'),(5,NULL),(6,'ABC');
+SELECT id FROM diff_rx WHERE name ~ '^A' ORDER BY id;
+SELECT id FROM diff_rx WHERE name ~* '^a' ORDER BY id;
+SELECT id FROM diff_rx WHERE name ~ 'a' ORDER BY id;
+SELECT id FROM diff_rx WHERE name !~ 'a' ORDER BY id;
+SELECT id FROM diff_rx WHERE name !~* 'alpha' ORDER BY id;
+SELECT id FROM diff_rx WHERE name ~* '^a' AND name !~* 'alpha' ORDER BY id;
+SELECT id FROM diff_rx WHERE name ~ 'cat|bar' ORDER BY id;
+SELECT id FROM diff_rx WHERE name ~ '\d+' ORDER BY id;
+SELECT id FROM diff_rx WHERE regexp_like(name, '^a', 'i') ORDER BY id;
+SELECT regexp_like('abc123', '\d+'), regexp_like('ABC', '^abc$', 'i'), regexp_like('ABC', '^abc$');

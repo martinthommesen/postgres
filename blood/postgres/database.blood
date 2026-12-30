@@ -3035,7 +3035,7 @@ fn eval_row_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>], so
         return (if negated_word { sql_not(mut_result) } else { mut_result }, after_high)
     }
     let comparison_symbol = match tokens[cursor].kind {
-        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,
+        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) | .Symbol(126) => true,
         _ => false,
     }
     if comparison_symbol {
@@ -3339,7 +3339,7 @@ fn eval_having_predicate_leaf(tokens: [Token], at: u64, params: [Option<Value>],
         return (.Some(!(left is .Null)), cursor + 1)
     }
     let comparison_symbol = match tokens[cursor].kind {
-        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) => true,
+        .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(33) | .Symbol(126) => true,
         _ => false,
     }
     if comparison_symbol {
@@ -5094,7 +5094,7 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
                 .Ident(name) => {
                     if name == "unnest" {
                         false
-                    } else if name == "date_part" || name == "date_trunc" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "to_jsonb" {
+                    } else if name == "date_part" || name == "date_trunc" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "to_jsonb" || name == "regexp_like" {
                         true
                     } else if name == "array" && tokens[at + 1].kind == .Symbol(91) {
                         true
@@ -9832,8 +9832,21 @@ fn parse_comparison(tokens: [Token], at: u64) -> (u8, u64) fails { SqlError } {
         .Symbol(33) => {
             if tokens[at + 1].kind == .Symbol(61) {
                 (1, at + 2)
+            } else if tokens[at + 1].kind == .Symbol(126) {
+                if tokens[at + 2].kind == .Symbol(42) {
+                    (30, at + 3)
+                } else {
+                    (29, at + 2)
+                }
             } else {
                 fail .Syntax { message: "expected comparison operator", position: tokens[at].start }
+            }
+        },
+        .Symbol(126) => {
+            if tokens[at + 1].kind == .Symbol(42) {
+                (28, at + 2)
+            } else {
+                (27, at + 1)
             }
         },
         _ => fail .Syntax { message: "expected comparison operator", position: tokens[at].start },
@@ -10173,6 +10186,21 @@ pub fn compare_values(left: view Value, op: u8, right: view Value) -> bool {
         }
         let matched = like_match(text, pattern, op == 10 || op == 11)
         if op == 9 || op == 11 {
+            return !matched
+        }
+        return matched
+    }
+    if op >= 27 && op <= 30 {
+        let text = match left {
+            .Text(value) => value,
+            _ => return false,
+        }
+        let pattern = match right {
+            .Text(value) => value,
+            _ => return false,
+        }
+        let matched = regex_search(pattern, text, op == 28 || op == 30)
+        if op == 29 || op == 30 {
             return !matched
         }
         return matched
