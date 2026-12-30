@@ -1796,6 +1796,38 @@ test "NULLIF GREATEST and LEAST scalar functions" {
     assert(by_greatest.rows.len() == 1)
 }
 
+test "ALTER TABLE ADD COLUMN adds columns with defaults to existing rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE alt (id int PRIMARY KEY, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO alt VALUES (1,'a'),(2,'b')", empty_params())?
+    let altered = execute_statement(mut db, "ALTER TABLE alt ADD COLUMN n int DEFAULT 7", empty_params())?
+    match altered {
+        .Command(tag) => assert(tag == "ALTER TABLE"),
+        _ => assert(false),
+    }
+    let rows = require_rows(execute_statement(mut db, "SELECT * FROM alt ORDER BY id", empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][2]) == .Some("7"))
+    assert(value_text(rows.rows[1][2]) == .Some("7"))
+    assert(rows.columns[2].name == "n")
+    assert(rows.columns[2].type_oid == 23)
+    let _ = execute_statement(mut db, "ALTER TABLE alt ADD COLUMN extra text", empty_params())?
+    let with_null = require_rows(execute_statement(mut db, "SELECT * FROM alt ORDER BY id", empty_params())?)
+    assert(value_text(with_null.rows[0][3]) is .None)
+    let _ = execute_statement(mut db, "INSERT INTO alt (id, v) VALUES (3, 'c')", empty_params())?
+    let inserted = require_rows(execute_statement(mut db, "SELECT * FROM alt ORDER BY id", empty_params())?)
+    assert(inserted.rows.len() == 3)
+    assert(value_text(inserted.rows[2][2]) == .Some("7"))
+    assert(value_text(inserted.rows[2][3]) is .None)
+    let duplicate = try execute_statement(mut db, "ALTER TABLE alt ADD COLUMN n int", empty_params())
+    assert(duplicate is .Err(.Runtime { code: "42701", .. }))
+    let if_not_exists = execute_statement(mut db, "ALTER TABLE alt ADD COLUMN IF NOT EXISTS n int", empty_params())?
+    match if_not_exists {
+        .Command(tag) => assert(tag == "ALTER TABLE"),
+        _ => assert(false),
+    }
+}
+
 test "multi-source comma joins with qualified columns and filters" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE ma (id int PRIMARY KEY, v int)", empty_params())?
