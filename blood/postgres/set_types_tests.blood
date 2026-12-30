@@ -1,0 +1,135 @@
+namespace postgres.sql
+
+fn set_types_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn set_types_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "set operations resolve common scalar types and coerce rows" {
+    let db = Database.new()
+    let params = set_types_params()
+    assert(set_common_type(23, 20) == 20 && set_common_type(20, 23) == 20)
+    assert(set_common_type(23, 1700) == 1700 && set_common_type(1700, 701) == 701)
+    assert(set_common_type(705, 16) == 16 && set_common_type(705, 705) == 25)
+    assert(set_common_type(16, 23) == 0 && set_common_type(1082, 1114) == 1114)
+
+    let big = set_types_rows(execute_statement(mut db, "SELECT 1 UNION ALL SELECT 2147483648", params)?)
+    assert(big.columns[0].type_oid == 20 && big.columns[0].type_size == 8)
+    assert(big.rows.len() == 2 && big.rows[0][0] is .Int(1) && big.rows[1][0] is .Int(2147483648))
+
+    let literal_int = set_types_rows(execute_statement(mut db, "SELECT '2' UNION ALL SELECT 3::bigint", params)?)
+    assert(literal_int.columns[0].type_oid == 20)
+    assert(literal_int.rows[0][0] is .Int(2) && literal_int.rows[1][0] is .Int(3))
+
+    let numeric = set_types_rows(execute_statement(mut db, "SELECT 1 UNION ALL SELECT NUMERIC '2.5'", params)?)
+    assert(numeric.columns[0].type_oid == 1700)
+    assert(numeric.rows[0][0] is .Numeric("1") && numeric.rows[1][0] is .Numeric("2.5"))
+
+    let float = set_types_rows(execute_statement(mut db, "SELECT NUMERIC '1.50' UNION ALL SELECT 3.5::double precision", params)?)
+    assert(float.columns[0].type_oid == 701)
+    assert(float.rows[0][0] is .Float(_) && float.rows[1][0] is .Float(_))
+    assert(value_text(float.rows[0][0]) == .Some("1.5") && value_text(float.rows[1][0]) == .Some("3.5"))
+
+    let null_int = set_types_rows(execute_statement(mut db, "SELECT NULL UNION ALL SELECT 1", params)?)
+    assert(null_int.columns[0].type_oid == 23)
+    assert(null_int.rows[0][0] is .Null && null_int.rows[1][0] is .Int(1))
+
+    let null_text = set_types_rows(execute_statement(mut db, "SELECT NULL UNION ALL SELECT 'abc'", params)?)
+    assert(null_text.columns[0].type_oid == 25)
+    assert(null_text.rows[0][0] is .Null && null_text.rows[1][0] is .Text("abc"))
+
+    let bool_rows = set_types_rows(execute_statement(mut db, "SELECT 'true' UNION ALL SELECT false", params)?)
+    assert(bool_rows.columns[0].type_oid == 16)
+    assert(bool_rows.rows[0][0] is .Bool(true) && bool_rows.rows[1][0] is .Bool(false))
+
+    let text_rows = set_types_rows(execute_statement(mut db, "SELECT 'a' UNION ALL SELECT 'b'", params)?)
+    assert(text_rows.columns[0].type_oid == 25)
+    assert(text_rows.rows[0][0] is .Text("a") && text_rows.rows[1][0] is .Text("b"))
+
+    let deduped = set_types_rows(execute_statement(mut db, "SELECT 1 UNION SELECT 1::bigint", params)?)
+    assert(deduped.columns[0].type_oid == 20 && deduped.rows.len() == 1 && deduped.rows[0][0] is .Int(1))
+    let excepted = set_types_rows(execute_statement(mut db, "SELECT 1::int EXCEPT SELECT 1::bigint", params)?)
+    assert(excepted.columns[0].type_oid == 20 && excepted.rows.len() == 0)
+    let intersected = set_types_rows(execute_statement(mut db, "SELECT 1::int INTERSECT SELECT 1::bigint", params)?)
+    assert(intersected.columns[0].type_oid == 20 && intersected.rows.len() == 1 && intersected.rows[0][0] is .Int(1))
+}
+
+test "set operations reject incompatible common types and invalid literals" {
+    let db = Database.new()
+    let params = set_types_params()
+    assert((try execute_statement(mut db, "SELECT true UNION SELECT 1", params)) is .Err(.Runtime { code: "42804", .. }))
+    assert((try execute_statement(mut db, "SELECT 1::text UNION SELECT 1", params)) is .Err(.Runtime { code: "42804", .. }))
+    assert((try execute_statement(mut db, "SELECT true WHERE false UNION SELECT 1", params)) is .Err(.Runtime { code: "42804", .. }))
+    assert((try execute_statement(mut db, "SELECT 1::json UNION SELECT '{}'::jsonb", params)) is .Err(.Runtime { code: "42804", .. }))
+    assert((try execute_statement(mut db, "SELECT 'x' UNION SELECT 1", params)) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try execute_statement(mut db, "SELECT 'x' WHERE false UNION SELECT 1", params)) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try describe_query(db, 0, "SELECT 1 UNION SELECT ('x')", [])) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try describe_query(db, 0, "SELECT true UNION SELECT 1", [])) is .Err(.Runtime { code: "42804", .. }))
+}
+
+test "set operations preserve matching typmods and clear mismatched ones" {
+    let db = Database.new()
+    let params = set_types_params()
+    let _ = execute_statement(mut db, "CREATE TABLE st1 (n numeric(5,2), i int)", params)?
+    let _ = execute_statement(mut db, "CREATE TABLE st2 (n numeric(5,2), i bigint)", params)?
+    let _ = execute_statement(mut db, "INSERT INTO st1 VALUES (1.25, 1)", params)?
+    let _ = execute_statement(mut db, "INSERT INTO st2 VALUES (2.50, 2)", params)?
+    let typmod = encode_numeric_typmod(5, 2)
+
+    let table_union = set_types_rows(execute_statement(mut db, "SELECT n FROM st1 UNION ALL SELECT n FROM st2", params)?)
+    assert(table_union.columns[0].type_oid == 1700 && table_union.columns[0].type_modifier == typmod)
+    assert(table_union.rows[0][0] is .Numeric("1.25") && table_union.rows[1][0] is .Numeric("2.50"))
+
+    let table_ints = set_types_rows(execute_statement(mut db, "SELECT i FROM st1 UNION ALL SELECT i FROM st2", params)?)
+    assert(table_ints.columns[0].type_oid == 20 && table_ints.columns[0].type_modifier == -1)
+
+    let casts = set_types_rows(execute_statement(mut db, "SELECT 1::numeric(5,2) UNION ALL SELECT 2::numeric(5,2)", params)?)
+    assert(casts.columns[0].type_oid == 1700 && casts.columns[0].type_modifier == typmod)
+    assert(casts.rows[0][0] is .Numeric("1.00") && casts.rows[1][0] is .Numeric("2.00"))
+
+    let mismatch = set_types_rows(execute_statement(mut db, "SELECT 1::numeric(5,2) UNION ALL SELECT 2::numeric(7,3)", params)?)
+    assert(mismatch.columns[0].type_oid == 1700 && mismatch.columns[0].type_modifier == -1)
+    assert(mismatch.rows[0][0] is .Numeric("1.00") && mismatch.rows[1][0] is .Numeric("2.000"))
+
+    let mixed = set_types_rows(execute_statement(mut db, "SELECT 1::numeric(5,2) UNION ALL SELECT 2", params)?)
+    assert(mixed.columns[0].type_oid == 1700 && mixed.columns[0].type_modifier == -1)
+    assert(mixed.rows[0][0] is .Numeric("1.00") && mixed.rows[1][0] is .Numeric("2"))
+
+    let described = describe_query(db, 0, "SELECT 1::numeric(5,2) UNION SELECT 2::numeric(5,2)", [])?
+    assert(described[0].type_oid == 1700 && described[0].type_modifier == typmod)
+    let described_mismatch = describe_query(db, 0, "SELECT 1::numeric(5,2) UNION SELECT 2::numeric(7,3)", [])?
+    assert(described_mismatch[0].type_oid == 1700 && described_mismatch[0].type_modifier == -1)
+    let described_table = describe_query(db, 0, "SELECT n FROM st1 UNION SELECT n FROM st2", [])?
+    assert(described_table[0].type_oid == 1700 && described_table[0].type_modifier == typmod)
+}
+
+test "set operations resolve types over empty inputs and describe literals" {
+    let db = Database.new()
+    let params = set_types_params()
+    let numeric = set_types_rows(execute_statement(mut db, "SELECT 1 WHERE false UNION ALL SELECT NUMERIC '2.5'", params)?)
+    assert(numeric.columns[0].type_oid == 1700 && numeric.rows.len() == 1 && numeric.rows[0][0] is .Numeric("2.5"))
+    let big = set_types_rows(execute_statement(mut db, "SELECT NULL::int WHERE false UNION ALL SELECT 1::bigint", params)?)
+    assert(big.columns[0].type_oid == 20 && big.rows.len() == 1 && big.rows[0][0] is .Int(1))
+    let empty_intersect = set_types_rows(execute_statement(mut db, "SELECT 1 WHERE false INTERSECT SELECT 1::bigint", params)?)
+    assert(empty_intersect.columns[0].type_oid == 20 && empty_intersect.rows.len() == 0)
+    let empty_except = set_types_rows(execute_statement(mut db, "SELECT 1::int WHERE false EXCEPT SELECT 1::bigint", params)?)
+    assert(empty_except.columns[0].type_oid == 20 && empty_except.rows.len() == 0)
+
+    let described_null = describe_query(db, 0, "SELECT NULL UNION SELECT 1", [])?
+    assert(described_null[0].type_oid == 23)
+    let described_literal = describe_query(db, 0, "SELECT '1' UNION SELECT 2", [])?
+    assert(described_literal[0].type_oid == 23)
+    let described_text = describe_query(db, 0, "SELECT 'a' UNION SELECT 'b'", [])?
+    assert(described_text[0].type_oid == 25)
+    let described_empty = describe_query(db, 0, "SELECT NULL::int WHERE false UNION SELECT 1::bigint", [])?
+    assert(described_empty[0].type_oid == 20)
+}

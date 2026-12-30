@@ -48,20 +48,13 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
             let left = Vec.new<Token>()
             for i in 0..op.index { left.push(clone_token(tokens[i])) }
             left.push(Token { kind: .End, start: tokens[op.index].start, end: tokens[op.index].start })
+            let right_tokens = tokens[op.right_start..tokens.len()]
             let columns = describe_tokens(left, tables, views, depth + 1)?
-            let other = describe_tokens(tokens[op.right_start..tokens.len()], tables, views, depth + 1)?
+            let other = describe_tokens(right_tokens, tables, views, depth + 1)?
             if columns.len() != other.len() {
                 fail .Syntax { message: "each query must have the same number of columns", position: tokens[op.index].start }
             }
-            for i in 0..columns.len() {
-                let common = group_type_common(columns[i].type_oid, other[i].type_oid)
-                if common != 0 && (common != columns[i].type_oid || columns[i].type_modifier != other[i].type_modifier) {
-                    columns[i].type_oid = common
-                    columns[i].type_size = type_size_for_oid(common)
-                    columns[i].type_modifier = -1
-                }
-            }
-            return columns
+            return resolve_set_operation_columns(columns, other, left, right_tokens, op.kind)?
         }
         let (items, at) = parse_group_items(tokens)?
         let source = empty_group_source()

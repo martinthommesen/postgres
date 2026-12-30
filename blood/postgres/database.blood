@@ -5053,32 +5053,31 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
     if left_set.columns.len() != right_set.columns.len() {
         fail .Runtime { code: "42601", message: "each UNION query must have the same number of columns" }
     }
+    let columns = resolve_set_operation_columns(left_set.columns, right_set.columns, left_tokens, right_tokens, info.kind)?
+    let left_rows = coerce_set_rows(move left_set.rows, columns)?
+    let right_rows = coerce_set_rows(move right_set.rows, columns)?
     let rows = Vec.new<Vec<Value>>()
     if info.kind == 0 {
-        for i in 0..left_set.rows.len() {
-            rows.push(clone_row_values(left_set.rows[i]))
-        }
-        for i in 0..right_set.rows.len() {
-            rows.push(clone_row_values(right_set.rows[i]))
-        }
+        rows = move left_rows
+        for row in move right_rows { rows.push(row) }
         if !info.all {
             rows = deduplicate_rows(rows)
         }
     } else if info.kind == 1 {
         if info.all {
-            let right_used = Vec.filled<bool>(right_set.rows.len(), false)
-            for i in 0..left_set.rows.len() {
-                for j in 0..right_set.rows.len() {
-                    if !right_used[j] && set_rows_equal(left_set.rows[i], right_set.rows[j]) {
+            let right_used = Vec.filled<bool>(right_rows.len(), false)
+            for i in 0..left_rows.len() {
+                for j in 0..right_rows.len() {
+                    if !right_used[j] && set_rows_equal(left_rows[i], right_rows[j]) {
                         right_used[j] = true
-                        rows.push(clone_row_values(left_set.rows[i]))
+                        rows.push(clone_row_values(left_rows[i]))
                         break
                     }
                 }
             }
         } else {
-            for i in 0..left_set.rows.len() {
-                let row = left_set.rows[i]
+            for i in 0..left_rows.len() {
+                let row = left_rows[i]
                 let seen = for k in 0..rows.len() {
                     if set_rows_equal(rows[k], row) {
                         break true
@@ -5089,8 +5088,8 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
                 if seen {
                     continue
                 }
-                let found = for j in 0..right_set.rows.len() {
-                    if set_rows_equal(row, right_set.rows[j]) {
+                let found = for j in 0..right_rows.len() {
+                    if set_rows_equal(row, right_rows[j]) {
                         break true
                     }
                 } else {
@@ -5103,11 +5102,11 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
         }
     } else {
         if info.all {
-            let right_used = Vec.filled<bool>(right_set.rows.len(), false)
-            for i in 0..left_set.rows.len() {
-                let row = left_set.rows[i]
-                let matched = for j in 0..right_set.rows.len() {
-                    if !right_used[j] && set_rows_equal(row, right_set.rows[j]) {
+            let right_used = Vec.filled<bool>(right_rows.len(), false)
+            for i in 0..left_rows.len() {
+                let row = left_rows[i]
+                let matched = for j in 0..right_rows.len() {
+                    if !right_used[j] && set_rows_equal(row, right_rows[j]) {
                         right_used[j] = true
                         break true
                     }
@@ -5119,8 +5118,8 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
                 }
             }
         } else {
-            for i in 0..left_set.rows.len() {
-                let row = left_set.rows[i]
+            for i in 0..left_rows.len() {
+                let row = left_rows[i]
                 let seen = for k in 0..rows.len() {
                     if set_rows_equal(rows[k], row) {
                         break true
@@ -5131,8 +5130,8 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
                 if seen {
                     continue
                 }
-                let found = for j in 0..right_set.rows.len() {
-                    if set_rows_equal(row, right_set.rows[j]) {
+                let found = for j in 0..right_rows.len() {
+                    if set_rows_equal(row, right_rows[j]) {
                         break true
                     }
                 } else {
@@ -5144,7 +5143,7 @@ fn execute_set_operation(db: Database, tokens: [Token], params: [Option<Value>],
             }
         }
     }
-    let result_set = ResultSet { columns: left_set.columns, rows }
+    let result_set = ResultSet { columns, rows }
     if clause_start < tokens.len() {
         let final_set = apply_set_trailing_clause(tokens, clause_start, params, move result_set)?
         return .Rows(final_set)
