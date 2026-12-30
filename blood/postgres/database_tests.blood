@@ -443,6 +443,22 @@ test "double precision columns support storage, indexing, checks, and sums" {
     assert(value_text(summed.rows[0][2]) == .Some("3"))
 }
 
+test "AVG works over float and grouped integer columns" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (region text, amount double precision)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES ('east', 1.5), ('east', 2.25), ('west', 3), ('west', NULL)", empty_params())?
+    let overall = require_rows(move execute_statement(mut db, "SELECT avg(amount) FROM t", empty_params())?)
+    assert(value_text(overall.rows[0][0]) == .Some("2.25"))
+    let grouped = require_rows(move execute_statement(mut db, "SELECT region, avg(amount) AS a FROM t GROUP BY region HAVING avg(amount) > 1.0 ORDER BY region", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][0]) == .Some("east"))
+    assert(value_text(grouped.rows[0][1]) == .Some("1.875"))
+    assert(value_text(grouped.rows[1][0]) == .Some("west"))
+    assert(value_text(grouped.rows[1][1]) == .Some("3"))
+    let empty = require_rows(move execute_statement(mut db, "SELECT avg(amount) FROM t WHERE amount > 99", empty_params())?)
+    assert(value_text(empty.rows[0][0]) is .None)
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

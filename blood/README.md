@@ -19,8 +19,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   foreign-key constraints, inner/`LEFT`/`RIGHT`/`FULL` `JOIN ... ON` with
   qualified columns,
   `CREATE [UNIQUE] INDEX`,
-  `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`MIN`/
-  `MAX` aggregates, single-column `GROUP BY` and aggregate `HAVING`,
+  `DROP INDEX`, index-backed equality/range predicates, `COUNT`/`SUM`/`AVG`/
+  `MIN`/`MAX` aggregates, single-column `GROUP BY` and aggregate `HAVING`,
   `COPY ... TO STDOUT` and `COPY ... FROM STDIN` text protocol, `BEGIN`,
   `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and

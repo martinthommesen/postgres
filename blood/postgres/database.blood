@@ -1194,7 +1194,7 @@ fn is_aggregate_query(tokens: [Token]) -> bool {
                 if depth == 0 && name == "from" {
                     return false
                 }
-                if (name == "count" || name == "sum" || name == "min" || name == "max") && tokens[i + 1].kind == .Symbol(40) {
+                if (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") && tokens[i + 1].kind == .Symbol(40) {
                     return true
                 }
             },
@@ -1243,6 +1243,8 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
                 kind = 3
             } else if function_name == "max" {
                 kind = 4
+            } else if function_name == "avg" {
+                kind = 5
             } else {
                 fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
             }
@@ -1308,12 +1310,12 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
                 },
             }
             spec.column = column_index
-            if spec.kind == 2 {
+            if spec.kind == 2 || spec.kind == 5 {
                 let type_oid = table.columns[column_index].type_oid
                 if type_oid != 23 && type_oid != 20 && type_oid != 701 {
-                    fail .Runtime { code: "42883", message: "function sum does not accept this column type" }
+                    fail .Runtime { code: "42883", message: "aggregate does not accept this column type" }
                 }
-                if type_oid == 701 {
+                if type_oid == 701 || spec.kind == 5 {
                     spec.type_oid = 701
                 } else {
                     spec.type_oid = 20
@@ -1397,6 +1399,8 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
             computed = .Int(count.to_i64())
         } else if spec.kind == 2 {
             computed = compute_sum(spec.column, rows)?
+        } else if spec.kind == 5 {
+            computed = compute_average(spec.column, rows)?
         } else {
             let best: Value = Value.Null
             let seen = false
@@ -2245,6 +2249,26 @@ fn compute_sum(column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
     }
 }
 
+fn compute_average(column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    let count: u64 = 0
+    for row in rows {
+        if !(row[column] is .Null) {
+            count += 1
+        }
+    }
+    if count == 0 {
+        return .Null
+    }
+    let sum = compute_sum(column, rows)?
+    let total = match sum {
+        .Int(value) => value.to_f64(),
+        .Float(value) => value,
+        .Null => return .Null,
+        _ => return .Null,
+    }
+    .Float(total / count.to_f64())
+}
+
 fn compute_group_aggregate(kind: u8, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
     if kind == 0 {
         return .Int(rows.len().to_i64())
@@ -2260,6 +2284,9 @@ fn compute_group_aggregate(kind: u8, column: u64, rows: [Vec<Value>]) -> Value f
     }
     if kind == 2 {
         return compute_sum(column, rows)?
+    }
+    if kind == 5 {
+        return compute_average(column, rows)?
     }
     let best: Value = Value.Null
     let seen = false
@@ -2317,6 +2344,8 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                     agg_kind = 3
                 } else if name == "max" {
                     agg_kind = 4
+                } else if name == "avg" {
+                    agg_kind = 5
                 } else {
                     fail .Unsupported { feature: "aggregate ${name}", position: tokens[at].start }
                 }
@@ -2417,12 +2446,12 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                     fail .Runtime { code: "42703", message }
                 },
             }
-            if item.agg_kind == 2 {
+            if item.agg_kind == 2 || item.agg_kind == 5 {
                 let type_oid = table.columns[item.column].type_oid
                 if type_oid != 23 && type_oid != 20 && type_oid != 701 {
-                    fail .Runtime { code: "42883", message: "function sum does not accept this column type" }
+                    fail .Runtime { code: "42883", message: "aggregate does not accept this column type" }
                 }
-                if type_oid == 701 {
+                if type_oid == 701 || item.agg_kind == 5 {
                     item.type_oid = 701
                 } else {
                     item.type_oid = 20
@@ -2503,6 +2532,8 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                     agg_kind = 3
                 } else if function_name == "max" {
                     agg_kind = 4
+                } else if function_name == "avg" {
+                    agg_kind = 5
                 } else {
                     fail .Unsupported { feature: "aggregate ${function_name}", position: tokens[at].start }
                 }
