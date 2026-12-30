@@ -58,6 +58,41 @@ test "select projects columns, aliases, and filters with where" {
     assert(value_text(result.rows[1][1]) == .Some("3"))
 }
 
+test "select distinct and all across simple, join, aggregate, and grouped queries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (a int, b int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10), (1, 10), (1, 20), (2, 20), (NULL, 10), (NULL, 10)", empty_params())?
+    let distinct_a = require_rows(move execute_statement(mut db, "SELECT DISTINCT a FROM t ORDER BY a", empty_params())?)
+    assert(distinct_a.rows.len() == 3)
+    assert(value_text(distinct_a.rows[0][0]) == .Some("1"))
+    assert(value_text(distinct_a.rows[1][0]) == .Some("2"))
+    assert(value_text(distinct_a.rows[2][0]) is .None)
+    let distinct_ab = require_rows(move execute_statement(mut db, "SELECT DISTINCT a, b FROM t ORDER BY a", empty_params())?)
+    assert(distinct_ab.rows.len() == 4)
+    let limited = require_rows(move execute_statement(mut db, "SELECT DISTINCT a FROM t ORDER BY a LIMIT 1 OFFSET 1", empty_params())?)
+    assert(limited.rows.len() == 1)
+    assert(value_text(limited.rows[0][0]) == .Some("2"))
+    let all_rows = require_rows(move execute_statement(mut db, "SELECT ALL a FROM t", empty_params())?)
+    assert(all_rows.rows.len() == 6)
+    let grouped = require_rows(move execute_statement(mut db, "SELECT DISTINCT count(*) FROM t GROUP BY a ORDER BY count", empty_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(value_text(grouped.rows[0][0]) == .Some("1"))
+    assert(value_text(grouped.rows[1][0]) == .Some("2"))
+    assert(value_text(grouped.rows[2][0]) == .Some("3"))
+    let aggregate = require_rows(move execute_statement(mut db, "SELECT DISTINCT count(*) FROM t", empty_params())?)
+    assert(aggregate.rows.len() == 1)
+    assert(value_text(aggregate.rows[0][0]) == .Some("6"))
+    let constant = eval_select("SELECT DISTINCT 1")?
+    assert(constant.len() == 1)
+    assert(value_text(constant[0].value) == .Some("1"))
+    let _ = execute_statement(mut db, "CREATE TABLE u (x int, y int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO u VALUES (1, 10), (1, 10), (2, 20)", empty_params())?
+    let joined = require_rows(move execute_statement(mut db, "SELECT DISTINCT u.x FROM u JOIN t ON u.y = t.b WHERE t.a = 1 ORDER BY u.x", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[0][0]) == .Some("1"))
+    assert(value_text(joined.rows[1][0]) == .Some("2"))
+}
+
 test "where supports in, between, and is distinct from predicates" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", empty_params())?

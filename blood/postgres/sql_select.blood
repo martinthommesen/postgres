@@ -28,6 +28,9 @@ pub fn eval_select_tokens(tokens: [Token], params: [Option<Value>]) -> Vec<Resul
     }
     let results = Vec.new<ResultColumn>()
     let at: u64 = 1
+    if tokens[at].kind == .Ident("distinct") || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
     loop {
         if tokens[at].kind == .End {
             fail .Syntax { message: "SELECT requires an expression", position: tokens[at].start }

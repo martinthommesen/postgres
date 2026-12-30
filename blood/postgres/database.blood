@@ -1258,6 +1258,10 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
         return execute_select_aggregate(db, tokens, params, xid, snapshot)?
     }
     let at: u64 = 1
+    let distinct = tokens[at].kind == .Ident("distinct")
+    if distinct || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
     let star = tokens[at].kind == .Symbol(42)
     let requested = Vec.new<str>()
     let aliases = Vec.new<str>()
@@ -1415,21 +1419,28 @@ fn execute_select_table(db: Database, tokens: [Token], params: [Option<Value>], 
             }
         }
     }
-    let start = if offset > filtered.len() { filtered.len() } else { offset }
-    let end = match limit {
-        .Some(maximum) => {
-            let remaining = filtered.len() - start
-            if maximum > remaining { filtered.len() } else { start + maximum }
-        },
-        .None => filtered.len(),
-    }
-    let rows = Vec.new<Vec<Value>>()
-    for row_index in start..end {
+    let projected = Vec.new<Vec<Value>>()
+    for row_index in 0..filtered.len() {
         let output = Vec.with_capacity<Value>(projection.len())
         for column_index in projection {
             output.push(clone_value(filtered[row_index][column_index]))
         }
-        rows.push(output)
+        projected.push(output)
+    }
+    if distinct {
+        projected = deduplicate_rows(projected)
+    }
+    let start = if offset > projected.len() { projected.len() } else { offset }
+    let end = match limit {
+        .Some(maximum) => {
+            let remaining = projected.len() - start
+            if maximum > remaining { projected.len() } else { start + maximum }
+        },
+        .None => projected.len(),
+    }
+    let rows = Vec.new<Vec<Value>>()
+    for i in start..end {
+        rows.push(clone_row_values(projected[i]))
     }
     .Rows(ResultSet { columns, rows })
 }
@@ -1491,6 +1502,9 @@ struct AggregateSpec {
 
 fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
+    if tokens[at].kind == .Ident("distinct") || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
     let raw_specs = Vec.new<AggregateSpec>()
     loop {
         let (function_name, after_name) = read_name(tokens, at)?
@@ -2119,6 +2133,10 @@ fn clone_column_def(column: view ColumnDef) -> ColumnDef {
 
 fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
+    let distinct = tokens[at].kind == .Ident("distinct")
+    if distinct || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
     let star = tokens[at].kind == .Symbol(42)
     let raw_items = Vec.new<JoinSelectItem>()
     if star {
@@ -2426,6 +2444,9 @@ fn execute_join_query(db: Database, tokens: [Token], params: [Option<Value>], xi
             }
         }
     }
+    if distinct {
+        result_rows = deduplicate_rows(result_rows)
+    }
     if order_output is .Some(column_index) {
         for i in 1..result_rows.len() {
             let cursor = i
@@ -2612,6 +2633,11 @@ fn compute_group_aggregate(kind: u8, column: u64, rows: [Vec<Value>]) -> Value f
 
 fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
+    let distinct = tokens[at].kind == .Ident("distinct")
+    if distinct || tokens[at].kind == .Ident("all") {
+        at += 1
+    }
+    let item_start = at
     let raw_items = Vec.new<GroupItem>()
     loop {
         let (name, after_name) = read_name(tokens, at)?
@@ -2671,7 +2697,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
     }
     // Re-parse select items to resolve source column names without changing the public AST.
     let source_names = Vec.new<str>()
-    let cursor: u64 = 1
+    let cursor: u64 = item_start
     for _ in 0..raw_items.len() {
         let (name, after_name) = read_name(tokens, cursor)?
         cursor = after_name
@@ -2987,6 +3013,9 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             }
         }
         result_rows.push(output)
+    }
+    if distinct {
+        result_rows = deduplicate_rows(result_rows)
     }
     if order_specs.len() > 0 {
         for i in 1..result_rows.len() {
@@ -3461,6 +3490,35 @@ fn clone_row_values(values: [Value]) -> Vec<Value> {
         out.push(clone_value(value))
     }
     out
+}
+
+fn rows_equal(left: [Value], right: [Value]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if compare_order(left[i], right[i], false) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn deduplicate_rows(rows: [Vec<Value>]) -> Vec<Vec<Value>> {
+    let unique = Vec.new<Vec<Value>>()
+    for i in 0..rows.len() {
+        let duplicate = for j in 0..unique.len() {
+            if rows_equal(unique[j], rows[i]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !duplicate {
+            unique.push(clone_row_values(rows[i]))
+        }
+    }
+    unique
 }
 
 fn apply_parent_delete(mut db: Database, table_index: u64, old_values: [Value], snapshot: view Snapshot, xid: u64, depth: u64) -> () fails { SqlError } {
