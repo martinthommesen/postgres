@@ -311,6 +311,10 @@ fn encode_record(sql: str, params: [Option<Value>]) -> Vec<u8> {
                     out.push_byte(5)
                     out.push_u64_be(std.i64.cast_unsigned(days))
                 },
+                .Timestamp(micros) => {
+                    out.push_byte(6)
+                    out.push_u64_be(std.i64.cast_unsigned(micros))
+                },
             },
         }
     }
@@ -385,6 +389,13 @@ fn decode_record(payload: [u8]) -> Option<WalRecord> {
             let days = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
             at += 8
             params.push(.Some(.Date(days)))
+        } else if tag == 6 {
+            if at + 8 > payload.len() {
+                return .None
+            }
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, at))
+            at += 8
+            params.push(.Some(.Timestamp(micros)))
         } else {
             return .None
         }
@@ -639,6 +650,11 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push(format_date(days))
             out.push("'")
         },
+        .Timestamp(micros) => {
+            out.push("TIMESTAMP '")
+            out.push(format_timestamp(micros))
+            out.push("'")
+        },
     }
 }
 
@@ -669,6 +685,8 @@ fn type_name_for(type_oid: u32) -> str {
         "double precision"
     } else if type_oid == 1082 {
         "date"
+    } else if type_oid == 1114 {
+        "timestamp"
     } else {
         "text"
     }

@@ -7,6 +7,7 @@ pub enum Value {
     Float(f64)
     Text(str)
     Date(i64)
+    Timestamp(i64)
 }
 
 pub struct ResultColumn {
@@ -90,6 +91,7 @@ pub fn value_type_oid(value: view Value) -> u32 {
         .Float(_) => 701,
         .Text(_) => 25,
         .Date(_) => 1082,
+        .Timestamp(_) => 1114,
     }
 }
 
@@ -107,6 +109,7 @@ pub fn value_type_size(value: view Value) -> i16 {
         .Float(_) => 8,
         .Text(_) => -1,
         .Date(_) => 4,
+        .Timestamp(_) => 8,
     }
 }
 
@@ -118,7 +121,101 @@ pub fn value_text(value: view Value) -> Option<str> {
         .Float(number) => .Some(format_float(number)),
         .Text(text) => .Some(text.clone()),
         .Date(days) => .Some(format_date(days)),
+        .Timestamp(micros) => .Some(format_timestamp(micros)),
     }
+}
+
+pub fn format_timestamp(micros: i64) -> str {
+    let day_micros: i64 = 86_400_000_000
+    let q = micros / day_micros
+    let r = micros % day_micros
+    let days = if r != 0 && micros < 0 { q - 1 } else { q }
+    let rem = micros - days * day_micros
+    let total_seconds = rem / 1_000_000
+    let fraction = rem % 1_000_000
+    let hour = total_seconds / 3600
+    let minute = (total_seconds % 3600) / 60
+    let second = total_seconds % 60
+    let out = format_date(days)
+    out.push(" ")
+    append_padded_date_part(mut out, hour, 2)
+    out.push(":")
+    append_padded_date_part(mut out, minute, 2)
+    out.push(":")
+    append_padded_date_part(mut out, second, 2)
+    if fraction != 0 {
+        let digits = ""
+        append_padded_date_part(mut digits, fraction, 6)
+        let end = digits.len()
+        while end > 0 && digits.byte(end - 1) == 48 {
+            end -= 1
+        }
+        out.push(".")
+        out.push(digits[0..end])
+    }
+    out
+}
+
+pub fn parse_timestamp_text(text: str) -> Option<i64> {
+    if text.len() < 19 {
+        return .None
+    }
+    let separator = text.byte(10)
+    if separator != 32 && separator != 84 && separator != 116 {
+        return .None
+    }
+    let date_part = text[0..10]
+    let days = match parse_date_text(date_part) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if text.byte(13) != 58 || text.byte(16) != 58 {
+        return .None
+    }
+    let hour = match parse_date_digits(text, 11, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let minute = match parse_date_digits(text, 14, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let second = match parse_date_digits(text, 17, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return .None
+    }
+    let fraction: i64 = 0
+    if text.len() > 19 {
+        if text.byte(19) != 46 {
+            return .None
+        }
+        if text.len() == 20 {
+            return .None
+        }
+        let digits = text.len() - 20
+        let used = if digits > 6 { 6 } else { digits }
+        let parsed = match parse_date_digits(text, 20, used) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        fraction = parsed
+        if used < 6 {
+            for _ in 0..6 - used {
+                fraction *= 10
+            }
+        }
+        for i in 20 + used..text.len() {
+            let byte = text.byte(i)
+            if byte < 48 || byte > 57 {
+                return .None
+            }
+        }
+    }
+    let seconds = days * 86400 + hour * 3600 + minute * 60 + second
+    .Some(seconds * 1_000_000 + fraction)
 }
 
 pub fn format_date(days: i64) -> str {
@@ -302,6 +399,15 @@ fn parse_primary(tokens: [Token], at: u64, params: [Option<Value>]) -> (Value, u
                     },
                 }
                 (.Date(days), at + 2)
+            } else if name == "timestamp" && tokens[at + 1].kind is .String(literal) {
+                let micros = match parse_timestamp_text(literal) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "invalid input syntax for type timestamp: \"${literal}\""
+                        fail .Runtime { code: "22007", message }
+                    },
+                }
+                (.Timestamp(micros), at + 2)
             } else if name == "null" {
                 (.Null, at + 1)
             } else if name == "true" {
@@ -335,6 +441,7 @@ pub fn clone_value(value: view Value) -> Value {
         .Float(number) => .Float(number),
         .Text(text) => .Text(text.clone()),
         .Date(days) => .Date(days),
+        .Timestamp(micros) => .Timestamp(micros),
     }
 }
 

@@ -359,6 +359,13 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             let pg_days = std.bytes.load_i32_be(bytes, 0).to_i64()
             return .Some(.Date(pg_days + 10957))
         }
+        if oid == 1114 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for timestamp" }
+            }
+            let pg_micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Timestamp(pg_micros + 946_684_800_000_000))
+        }
         if oid == 25 || oid == 0 || oid == 705 {
             let text = decode_param_text(bytes)?
             return .Some(.Text(text))
@@ -393,6 +400,16 @@ fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<po
             },
         }
         return .Some(.Date(days))
+    }
+    if oid == 1114 {
+        let micros = match postgres.sql.parse_timestamp_text(text) {
+            .Some(parsed_micros) => parsed_micros,
+            .None => {
+                let message = "invalid input syntax for type timestamp: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Timestamp(micros))
     }
     .Some(.Text(text))
 }
