@@ -6383,11 +6383,35 @@ fn is_aggregate_query(tokens: [Token]) -> bool {
 
 struct AggregateSpec {
     pub kind: u8
+    pub distinct: bool
     pub column_name: str
     pub column: u64
     pub name: str
     pub type_oid: u32
     pub type_size: i16
+}
+
+fn distinct_rows_by_column(column: u64, rows: [Vec<Value>]) -> Vec<Vec<Value>> {
+    let seen = Vec.new<Value>()
+    let out = Vec.new<Vec<Value>>()
+    for row in rows {
+        let value = row[column]
+        if value is .Null {
+            continue
+        }
+        let duplicate = for j in 0..seen.len() {
+            if compare_order(value, seen[j], false) == 0 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !duplicate {
+            seen.push(clone_value(value))
+            out.push(clone_row_values(row))
+        }
+    }
+    out
 }
 
 fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
@@ -6404,8 +6428,16 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
         }
         at += 1
         let kind: u8 = 0
+        let distinct = false
         let column_name = ""
+        if tokens[at].kind == .Ident("distinct") {
+            distinct = true
+            at += 1
+        }
         if tokens[at].kind == .Symbol(42) {
+            if distinct {
+                fail .Runtime { code: "42601", message: "DISTINCT is not allowed with *" }
+            }
             if function_name != "count" {
                 fail .Runtime { code: "42809", message: "aggregate does not accept *" }
             }
@@ -6441,6 +6473,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
         }
         raw_specs.push(AggregateSpec {
             kind
+            distinct
             column_name
             column: 0
             name: label
@@ -6493,6 +6526,7 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
         let source = raw_specs[i]
         let spec = AggregateSpec {
             kind: source.kind
+            distinct: source.distinct
             column_name: source.column_name.clone()
             column: 0
             name: source.name.clone()
@@ -6676,20 +6710,37 @@ fn execute_select_aggregate(db: Database, tokens: [Token], params: [Option<Value
     for i in 0..specs.len() {
         let spec = specs[i]
         let computed: Value = Value.Null
+        let distinct_rows = if spec.distinct {
+            distinct_rows_by_column(spec.column, rows)
+        } else {
+            Vec.new<Vec<Value>>()
+        }
         if spec.kind == 0 {
             computed = .Int(rows.len().to_i64())
         } else if spec.kind == 1 {
-            let count: u64 = 0
-            for row in rows {
-                if !(row[spec.column] is .Null) {
-                    count += 1
+            if spec.distinct {
+                computed = .Int(distinct_rows.len().to_i64())
+            } else {
+                let count: u64 = 0
+                for row in rows {
+                    if !(row[spec.column] is .Null) {
+                        count += 1
+                    }
                 }
+                computed = .Int(count.to_i64())
             }
-            computed = .Int(count.to_i64())
         } else if spec.kind == 2 {
-            computed = compute_sum(spec.column, rows)?
+            if spec.distinct {
+                computed = compute_sum(spec.column, distinct_rows)?
+            } else {
+                computed = compute_sum(spec.column, rows)?
+            }
         } else if spec.kind == 5 {
-            computed = compute_average(spec.column, rows)?
+            if spec.distinct {
+                computed = compute_average(spec.column, distinct_rows)?
+            } else {
+                computed = compute_average(spec.column, rows)?
+            }
         } else {
             let best: Value = Value.Null
             let seen = false
@@ -9425,6 +9476,7 @@ struct GroupItem {
     pub type_size: i16
     pub typmod: i32
     pub agg_kind: u8
+    pub distinct: bool
     pub subscripts: Vec<ArraySubscript>
 }
 
@@ -9551,11 +9603,19 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         let label = name.clone()
         let kind: u8 = 0
         let agg_kind: u8 = 0
+        let distinct = false
         let subscripts = Vec.new<ArraySubscript>()
         if tokens[at].kind == .Symbol(40) {
             kind = 1
             at += 1
+            if tokens[at].kind == .Ident("distinct") {
+                distinct = true
+                at += 1
+            }
             if tokens[at].kind == .Symbol(42) {
+                if distinct {
+                    fail .Runtime { code: "42601", message: "DISTINCT is not allowed with *" }
+                }
                 if name != "count" {
                     fail .Runtime { code: "42809", message: "aggregate does not accept *" }
                 }
@@ -9600,6 +9660,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             type_size: 8
             typmod: -1
             agg_kind
+            distinct
             subscripts
         })
         if tokens[at].kind == .Symbol(44) {
@@ -9616,6 +9677,9 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
         cursor = after_name
         if tokens[cursor].kind == .Symbol(40) {
             cursor += 1
+            if tokens[cursor].kind == .Ident("distinct") {
+                cursor += 1
+            }
             if tokens[cursor].kind == .Symbol(42) {
                 source_names.push("")
                 cursor += 2
@@ -9681,6 +9745,7 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
             type_size: source.type_size
             typmod: -1
             agg_kind: source.agg_kind
+            distinct: source.distinct
             subscripts: clone_subscripts(source.subscripts)
         }
         if item.kind == 0 {
@@ -10017,6 +10082,9 @@ fn execute_group_query(db: Database, tokens: [Token], params: [Option<Value>], x
                 } else {
                     output.push(clone_value(base_value))
                 }
+            } else if item.distinct {
+                let distinct_rows = distinct_rows_by_column(item.column, group.rows)
+                output.push(compute_group_aggregate(item.agg_kind, item.column, distinct_rows)?)
             } else {
                 output.push(compute_group_aggregate(item.agg_kind, item.column, group.rows)?)
             }
