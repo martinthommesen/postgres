@@ -13,7 +13,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
-  comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), `BEGIN`, `COMMIT`, and `ROLLBACK`.
+  comparisons (`=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`), column `NOT NULL`,
+  `UNIQUE`, and `PRIMARY KEY` constraints, `BEGIN`, `COMMIT`, and `ROLLBACK`.
 - `postgres.protocol` session: startup handshake, simple-query responses, and
   extended-query `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`/`Flush`
   with text and basic binary parameters.
@@ -33,9 +34,9 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
-and indexes, constraints, joins/aggregates, most SQL and types, authentication,
-TLS, COPY, replication, and performance benchmarking against the C server are
-still pending.
+and explicit index structures, foreign keys/checks/defaults, joins/aggregates,
+most SQL and types, authentication, TLS, COPY, replication, and performance
+benchmarking against the C server are still pending.
 
 ## Verify
 

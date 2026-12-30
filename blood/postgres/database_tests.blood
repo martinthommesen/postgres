@@ -136,6 +136,31 @@ test "select supports comparisons, AND, ORDER BY, LIMIT, and OFFSET" {
     assert(negative is .Err(.Runtime { code: "2201W", .. }))
 }
 
+test "not-null, unique, and primary-key constraints are enforced" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE users (id int PRIMARY KEY, email text UNIQUE, name text NOT NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO users VALUES (1, 'a@example.com', 'alice'), (2, NULL, 'bob'), (3, NULL, 'carol')", empty_params())?
+
+    let duplicate_pk = try execute_statement(mut db, "INSERT INTO users VALUES (1, 'x@example.com', 'x')", empty_params())
+    assert(duplicate_pk is .Err(.Runtime { code: "23505", .. }))
+    let duplicate_unique = try execute_statement(mut db, "INSERT INTO users VALUES (4, 'a@example.com', 'x')", empty_params())
+    assert(duplicate_unique is .Err(.Runtime { code: "23505", .. }))
+    let missing_name = try execute_statement(mut db, "INSERT INTO users VALUES (5, 'e@example.com', NULL)", empty_params())
+    assert(missing_name is .Err(.Runtime { code: "23502", .. }))
+    let batch_duplicate = try execute_statement(mut db, "INSERT INTO users VALUES (6, 'b@example.com', 'x'), (7, 'b@example.com', 'y')", empty_params())
+    assert(batch_duplicate is .Err(.Runtime { code: "23505", .. }))
+
+    let count = require_rows(move execute_statement(mut db, "SELECT id FROM users ORDER BY id", empty_params())?)
+    assert(count.rows.len() == 3)
+    let bad_update = try execute_statement(mut db, "UPDATE users SET email = 'a@example.com' WHERE id = 2", empty_params())
+    assert(bad_update is .Err(.Runtime { code: "23505", .. }))
+    let bad_null = try execute_statement(mut db, "UPDATE users SET name = NULL WHERE id = 2", empty_params())
+    assert(bad_null is .Err(.Runtime { code: "23502", .. }))
+    let unchanged = require_rows(move execute_statement(mut db, "SELECT email, name FROM users WHERE id = 2", empty_params())?)
+    assert(value_text(unchanged.rows[0][0]) is .None)
+    assert(value_text(unchanged.rows[0][1]) == .Some("bob"))
+}
+
 test "drop table, if exists, and relation errors" {
     let db = Database.new()
     let _ = execute_statement(mut db, "CREATE TABLE t (a int)", empty_params())?

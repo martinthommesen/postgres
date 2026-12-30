@@ -4,6 +4,9 @@ pub struct ColumnDef {
     pub name: str
     pub type_oid: u32
     pub type_size: i16
+    pub nullable: bool
+    pub unique: bool
+    pub primary_key: bool
 }
 
 pub struct RowVersion {
@@ -190,7 +193,7 @@ fn execute_with_xid(mut db: Database, tokens: [Token], sql: str, params: [Option
         return execute_drop_table(mut db, tokens)?
     }
     if keyword == "insert" {
-        return execute_insert(mut db, tokens, params, xid)?
+        return execute_insert(mut db, tokens, params, xid, snapshot)?
     }
     if keyword == "update" {
         return execute_update(mut db, tokens, params, xid, snapshot)?
@@ -315,7 +318,29 @@ fn execute_create_table(mut db: Database, tokens: [Token]) -> StatementResult fa
         at = next
         let type_oid = type_oid_for(type_name, tokens[at - 1].start)?
         let type_size: i16 = if type_oid == 16 { 1 } else if type_oid == 20 { 8 } else if type_oid == 23 { 4 } else { -1 }
-        columns.push(ColumnDef { name: column_name, type_oid, type_size })
+        let nullable = true
+        let unique = false
+        let primary_key = false
+        loop {
+            if tokens[at].kind == .Ident("not") && tokens[at + 1].kind == .Ident("null") {
+                nullable = false
+                at += 2
+            } else if tokens[at].kind == .Ident("null") {
+                nullable = true
+                at += 1
+            } else if tokens[at].kind == .Ident("unique") {
+                unique = true
+                at += 1
+            } else if tokens[at].kind == .Ident("primary") && tokens[at + 1].kind == .Ident("key") {
+                primary_key = true
+                unique = true
+                nullable = false
+                at += 2
+            } else {
+                break
+            }
+        }
+        columns.push(ColumnDef { name: column_name, type_oid, type_size, nullable, unique, primary_key })
         if tokens[at].kind == .Symbol(44) {
             at += 1
             continue
@@ -365,7 +390,7 @@ fn execute_drop_table(mut db: Database, tokens: [Token]) -> StatementResult fail
     fail .Runtime { code: "42P01", message }
 }
 
-fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64) -> StatementResult fails { SqlError } {
+fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     if tokens[at].kind != .Ident("into") {
         fail .Syntax { message: "expected INTO", position: tokens[at].start }
@@ -467,6 +492,10 @@ fn execute_insert(mut db: Database, tokens: [Token], params: [Option<Value>], xi
         }
         mapped.push(row)
     }
+    for i in 0..mapped.len() {
+        validate_constraints(db, table_index, mapped[i], .None, xid, snapshot)?
+        validate_batch_unique(db, table_index, mapped[i], mapped, i)?
+    }
     let count = mapped.len()
     for row in move mapped {
         db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
@@ -553,7 +582,8 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             },
         }
     }
-    let updated: u64 = 0
+    let old_indices = Vec.new<u64>()
+    let new_rows = Vec.new<Vec<Value>>()
     let version_count = db.tables[table_index].rows.len()
     for row_index in 0..version_count {
         if !row_visible(db, db.tables[table_index].rows[row_index], snapshot, xid) {
@@ -575,9 +605,17 @@ fn execute_update(mut db: Database, tokens: [Token], params: [Option<Value>], xi
             let replacement = clone_value(converted_values[i])
             let _ = std.mem.replace(mut row[column_index], replacement)
         }
-        db.tables[table_index].rows[row_index].xmax = xid
+        validate_constraints(db, table_index, row, .Some(row_index), xid, snapshot)?
+        validate_batch_unique(db, table_index, row, new_rows, new_rows.len())?
+        old_indices.push(row_index)
+        new_rows.push(row)
+    }
+    for old_index in old_indices {
+        db.tables[table_index].rows[old_index].xmax = xid
+    }
+    let updated = new_rows.len()
+    for row in move new_rows {
         db.tables[table_index].rows.push(RowVersion { xmin: xid, xmax: 0, values: row })
-        updated += 1
     }
     .Command("UPDATE ${updated}")
 }
@@ -969,6 +1007,51 @@ fn values_equal(left: view Value, right: view Value) -> bool {
         (.Bool(a), .Bool(b)) => a == b,
         (.Text(a), .Text(b)) => a == b,
         _ => false,
+    }
+}
+
+fn validate_constraints(db: view Database, table_index: u64, values: [Value], exclude: Option<u64>, xid: u64, snapshot: view Snapshot) -> () fails { SqlError } {
+    let table = db.tables[table_index]
+    for i in 0..table.columns.len() {
+        let column = table.columns[i]
+        if values[i] is .Null {
+            if !column.nullable {
+                let message = "null value in column \"${column.name}\" of relation \"${table.name}\" violates not-null constraint"
+                fail .Runtime { code: "23502", message }
+            }
+            continue
+        }
+        if column.unique {
+            for row_index in 0..table.rows.len() {
+                if exclude is .Some(excluded) && excluded == row_index {
+                    continue
+                }
+                let existing = table.rows[row_index]
+                if !row_visible(db, existing, snapshot, xid) {
+                    continue
+                }
+                if compare_values(existing.values[i], 0, values[i]) {
+                    let message = "duplicate key value violates unique constraint \"${table.name}_${column.name}_key\""
+                    fail .Runtime { code: "23505", message }
+                }
+            }
+        }
+    }
+}
+
+fn validate_batch_unique(db: view Database, table_index: u64, values: [Value], prior: [Vec<Value>], prior_count: u64) -> () fails { SqlError } {
+    let table = db.tables[table_index]
+    for column_index in 0..table.columns.len() {
+        let column = table.columns[column_index]
+        if !column.unique || values[column_index] is .Null {
+            continue
+        }
+        for i in 0..prior_count {
+            if compare_values(prior[i][column_index], 0, values[column_index]) {
+                let message = "duplicate key value violates unique constraint \"${table.name}_${column.name}_key\""
+                fail .Runtime { code: "23505", message }
+            }
+        }
     }
 }
 

@@ -444,6 +444,16 @@ fn dump_statements(db: view Database) -> Vec<str> {
             create.push(quote_ident(column.name))
             create.push(" ")
             create.push(type_name_for(column.type_oid))
+            if column.primary_key {
+                create.push(" PRIMARY KEY")
+            } else {
+                if !column.nullable {
+                    create.push(" NOT NULL")
+                }
+                if column.unique {
+                    create.push(" UNIQUE")
+                }
+            }
         }
         create.push(");")
         statements.push(create)

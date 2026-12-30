@@ -133,6 +133,25 @@ test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
     }
 }
 
+test "checkpoint snapshots preserve table constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, label text NOT NULL UNIQUE)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'one')", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let duplicate = try reopened.execute("INSERT INTO t VALUES (1, 'two')", no_params())
+        assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+        let missing = try reopened.execute("INSERT INTO t VALUES (2, NULL)", no_params())
+        assert(missing is .Err(.Runtime { code: "23502", .. }))
+        let result = storage_require_rows(reopened.execute("SELECT id, label FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+    }
+}
+
 test "checkpoint recovery ignores WAL records already covered by base LSN" {
     provide { std.sys.Host } {
         let temp = std.test.TempDir.new()?
