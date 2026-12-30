@@ -250,7 +250,7 @@ pub fn PersistentDb.open_with_sync(dir: str, sync_ordered: bool) -> PersistentDb
         let _ = execute_statement(mut db, statement, Vec.new<Option<Value>>())?
     }
     let path = "${dir}/wal.log"
-    let (next_lsn, records) = load_wal(path, base_lsn + 1)?
+    let (next_lsn, records) = scan_wal(path, base_lsn + 1, true)?
     for record in move records {
         let _ = execute_statement(mut db, record.sql, record.params)?
     }
@@ -372,9 +372,11 @@ fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { st
     lsn
 }
 
-fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+fn scan_wal(path: str, start_lsn: u64, recover_transactions: bool) -> (u64, Vec<WalRecord>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     if !std.sys.Fs.exists(path)? {
-        std.sys.Fs.write_durable(path, WAL_MAGIC, std.os.SyncMode.Stable)?
+        if recover_transactions {
+            std.sys.Fs.write_durable(path, WAL_MAGIC, std.os.SyncMode.Stable)?
+        }
         return (start_lsn, Vec.new<WalRecord>())
     }
     let bytes = std.sys.Fs.read(path)?
@@ -385,6 +387,8 @@ fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.
     let at: u64 = 8
     let valid_end: u64 = 8
     let expected_lsn: u64 = start_lsn
+    // Only startup may repair the file. A replication read can begin inside a transaction.
+    let transaction_start: Option<(u64, u64)> = .None
     while at + WAL_RECORD_HEADER <= bytes.len() {
         let payload_len = std.bytes.load_u32_be(bytes, at).to_u64()
         let lsn = std.bytes.load_u64_be(bytes, at + 4)
@@ -411,12 +415,27 @@ fn load_wal(path: str, start_lsn: u64) -> (u64, Vec<WalRecord>) needs { std.sys.
         if lsn != expected_lsn {
             break
         }
+        if recover_transactions {
+            if record.sql == "BEGIN" {
+                if transaction_start is .Some(_) {
+                    break
+                }
+                transaction_start = .Some((at, records.len()))
+            } else if record.sql == "COMMIT" {
+                transaction_start = .None
+            }
+        }
         records.push(record)
         at = payload_start + payload_len
         valid_end = at
         expected_lsn += 1
     }
-    if valid_end < bytes.len() {
+    if transaction_start is .Some(begin) {
+        valid_end = begin.0
+        std.Vec.truncate(mut records, begin.1)
+        expected_lsn = start_lsn + records.len()
+    }
+    if recover_transactions && valid_end < bytes.len() {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.truncate(fd, valid_end)?
@@ -432,7 +451,7 @@ pub struct WalRecord {
 }
 
 pub fn PersistentDb.replication_records(db: view PersistentDb, from_lsn: u64) -> Vec<WalRecord> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
-    let loaded = load_wal(db.wal.path, from_lsn)?
+    let loaded = scan_wal(db.wal.path, from_lsn, false)?
     let (_, records) = loaded
     records
 }

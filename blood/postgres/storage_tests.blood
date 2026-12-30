@@ -31,6 +31,17 @@ fn append_torn_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoEr
     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
 }
 
+fn truncate_wal_to(path: str, length: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, length)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+fn wal_marker_size(marker: str) -> u64 {
+    WAL_RECORD_HEADER + encode_record(marker, no_params()).len()
+}
+
 fn opens_bad_header(dir: str) -> bool needs { std.sys.Fs } {
     let opened = PersistentDb.open(dir) catch {
         StorageError.BadHeader => return true,
@@ -107,6 +118,168 @@ test "WAL recovery truncates a torn trailing record and keeps prior commits" {
         let again = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
         assert(again.rows.len() == 1)
         assert(value_text(again.rows[0][0]) == .Some("7"))
+    }
+}
+
+test "WAL recovery discards incomplete explicit transaction and truncates to committed prefix" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let committed_len = std.sys.Fs.read(wal_path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - wal_marker_size("COMMIT"))?
+        assert(std.sys.Fs.read(wal_path)?.len() > committed_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        assert(std.sys.Fs.read(wal_path)?.len() == committed_len)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+
+        let reopened_again = PersistentDb.open(dir)?
+        assert(reopened_again.wal.next_lsn == 3)
+        let again = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(again.rows.len() == 1)
+        assert(value_text(again.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "WAL recovery allows appending after discarded transaction and survives reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - wal_marker_size("COMMIT"))?
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        let _ = reopened.execute("INSERT INTO t VALUES (3)", no_params())?
+        assert(reopened.wal.next_lsn == 4)
+        let _ = reopened.execute("BEGIN", no_params())?
+        let _ = reopened.execute("INSERT INTO t VALUES (4)", no_params())?
+        let _ = reopened.execute("COMMIT", no_params())?
+        assert(reopened.wal.next_lsn == 7)
+
+        let reopened_again = PersistentDb.open(dir)?
+        assert(reopened_again.wal.next_lsn == 7)
+        let result = storage_require_rows(reopened_again.execute("SELECT a FROM t ORDER BY a", no_params())?)
+        assert(result.rows.len() == 3)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+        assert(value_text(result.rows[1][0]) == .Some("3"))
+        assert(value_text(result.rows[2][0]) == .Some("4"))
+        let records = reopened_again.replication_records(1)?
+        assert(records.len() == 6)
+        assert(records[2].lsn == 3)
+        assert(records[5].lsn == 6)
+    }
+}
+
+test "WAL recovery discards explicit transaction with torn COMMIT" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let committed_len = std.sys.Fs.read(wal_path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - 10)?
+        assert(std.sys.Fs.read(wal_path)?.len() > committed_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        assert(std.sys.Fs.read(wal_path)?.len() == committed_len)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+
+        let _ = reopened.execute("INSERT INTO t VALUES (3)", no_params())?
+        let reopened_again = PersistentDb.open(dir)?
+        let final_result = storage_require_rows(reopened_again.execute("SELECT a FROM t ORDER BY a", no_params())?)
+        assert(final_result.rows.len() == 2)
+        assert(value_text(final_result.rows[0][0]) == .Some("1"))
+        assert(value_text(final_result.rows[1][0]) == .Some("3"))
+    }
+}
+
+test "replication_records starting midtransaction reads without startup recovery" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let wal_len = std.sys.Fs.read(wal_path)?.len()
+
+        let mid_records = pdb.replication_records(4)?
+        assert(mid_records.len() == 2)
+        assert(mid_records[0].lsn == 4)
+        assert(mid_records[0].sql == "INSERT INTO t VALUES (2)")
+        assert(mid_records[1].lsn == 5)
+        assert(std.sys.Fs.read(wal_path)?.len() == wal_len)
+
+        truncate_wal_to(wal_path, wal_len - wal_marker_size("COMMIT"))?
+        let incomplete_len = std.sys.Fs.read(wal_path)?.len()
+        let raw_records = pdb.replication_records(3)?
+        assert(raw_records.len() == 2)
+        assert(raw_records[0].lsn == 3)
+        assert(raw_records[1].lsn == 4)
+        assert(std.sys.Fs.read(wal_path)?.len() == incomplete_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "WAL recovery discards a lone BEGIN following a checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let next_lsn = pdb.wal.next_lsn
+        let path = "${dir}/wal.log"
+        let prefix = std.sys.Fs.read(path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        truncate_wal_to(path, prefix + wal_marker_size("BEGIN"))?
+        let db = PersistentDb.open(dir)?
+        assert(db.wal.next_lsn == next_lsn)
+        assert(!db.db.in_transaction)
+        assert(std.sys.Fs.read(path)?.len() == prefix)
     }
 }
 
