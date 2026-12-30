@@ -16,6 +16,8 @@ struct ConnectionArg {
     fd: std.os.Fd
     password: str
     auth_mode: u8
+    ssl_cert: str
+    ssl_key: str
 }
 
 fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random } {
@@ -28,6 +30,14 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
         .None => "blood-pgdata",
     }
     let password = match std.sys.Env.var("BLOOD_PG_PASSWORD") {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let ssl_cert = match std.sys.Env.var("BLOOD_PG_SSL_CERT") {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let ssl_key = match std.sys.Env.var("BLOOD_PG_SSL_KEY") {
         .Some(text) => text.clone(),
         .None => "",
     }
@@ -63,7 +73,18 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
         }
         let password_copy = ""
         password_copy.push(password)
-        let arg = ConnectionArg { shared: shared.share(), fd, password: password_copy, auth_mode }
+        let cert_copy = ""
+        cert_copy.push(ssl_cert)
+        let key_copy = ""
+        key_copy.push(ssl_key)
+        let arg = ConnectionArg {
+            shared: shared.share()
+            fd
+            password: password_copy
+            auth_mode
+            ssl_cert: cert_copy
+            ssl_key: key_copy
+        }
         let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, connection_thread)
         match spawned {
             .Ok(thread) => threads.push(thread),
@@ -97,30 +118,40 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, 
 }
 
 fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
-    serve_connection(move arg.shared, move arg.fd, arg.password, arg.auth_mode) catch {
+    serve_connection(move arg.shared, move arg.fd, arg.password, arg.auth_mode, arg.ssl_cert, arg.ssl_key) catch {
         std.sys.IoError { .. } => false,
         postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
     }
 }
 
-fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
-    defer std.sys.Net.close_quiet(move fd)
+fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+    let transport = Transport.Plain(fd)
+    defer transport_close(move transport)
     defer std.sync.Shared.release_mutex(move shared)
     let started = false
+    let tls_active = false
     let auth_stage: u8 = 0
     let username = ""
     let md5_salt = Vec.new<u8>()
     let scram = postgres.protocol.ScramServer.new(password)
     while !started {
-        let raw = read_startup_packet(fd)?
+        let raw = read_startup_packet(mut transport)?
         let packet = postgres.protocol.decode_startup_packet(raw)?
         if packet is .SslRequest {
-            std.sys.Net.send(fd, [78])?
+            if !tls_active && !ssl_cert.is_empty() && !ssl_key.is_empty() {
+                transport_send(mut transport, [83])?
+                if !transport_upgrade_tls(mut transport, ssl_cert, ssl_key) {
+                    return false
+                }
+                tls_active = true
+            } else {
+                transport_send(mut transport, [78])?
+            }
             continue
         }
         if packet is .GssRequest {
-            std.sys.Net.send(fd, [78])?
+            transport_send(mut transport, [78])?
             continue
         }
         if packet is .Cancel(_) {
@@ -142,21 +173,21 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
         }
         if auth_mode == 0 {
             let frames = postgres.protocol.startup_responses(startup.version, options, 4242, 0x12345678)?
-            send_frames(fd, frames)?
+            send_frames(mut transport, frames)?
         } else if auth_mode == 1 {
             let frames = postgres.protocol.startup_password_challenge(startup.version, options)?
-            send_frames(fd, frames)?
+            send_frames(mut transport, frames)?
             auth_stage = 1
         } else if auth_mode == 2 {
             let frames = postgres.protocol.startup_scram_challenge(startup.version, options)?
-            send_frames(fd, frames)?
+            send_frames(mut transport, frames)?
             auth_stage = 2
         } else {
             md5_salt = std.sys.Random.bytes(4) catch {
                 std.os.Errno { .. } => return false,
             }
             let frames = postgres.protocol.startup_md5_challenge(startup.version, options, md5_salt.view_of())?
-            send_frames(fd, frames)?
+            send_frames(mut transport, frames)?
             auth_stage = 4
         }
         started = true
@@ -165,19 +196,19 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
     let extended = postgres.protocol.ExtendedSession.new()
     let dbs = postgres.sql.DbSession.new()
     loop {
-        let tag = read_tag(fd) catch {
+        let tag = transport_read_tag(mut transport) catch {
             std.sys.IoError { .. } => return false,
         }
         let tag_byte = match tag {
             .Some(value) => value,
             .None => return true,
         }
-        let length_bytes = read_exact(fd, 4)?
+        let length_bytes = transport_read_exact(mut transport, 4)?
         let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
         if declared < 4 || declared > MAX_MESSAGE_LENGTH {
             fail postgres.protocol.ProtocolError.InvalidLength
         }
-        let payload = read_exact(fd, declared - 4)?
+        let payload = transport_read_exact(mut transport, declared - 4)?
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }
         let message = postgres.protocol.decode_frontend(move frame)?
         if auth_stage != 0 {
@@ -185,23 +216,23 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 if auth_stage == 1 {
                     if postgres.protocol.password_matches(payload, password) {
                         let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
-                        send_frames(fd, frames)?
+                        send_frames(mut transport, frames)?
                         auth_stage = 0
                         continue
                     }
                     let error = postgres.protocol.error_response("28P01", "password authentication failed for user", 0)?
-                    std.sys.Net.send(fd, error)?
+                    transport_send(mut transport, error)?
                     return true
                 }
                 if auth_stage == 4 {
                     if postgres.protocol.md5_password_matches(payload, username, password, md5_salt.view_of()) {
                         let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
-                        send_frames(fd, frames)?
+                        send_frames(mut transport, frames)?
                         auth_stage = 0
                         continue
                     }
                     let error = postgres.protocol.error_response("28P01", "password authentication failed for user", 0)?
-                    std.sys.Net.send(fd, error)?
+                    transport_send(mut transport, error)?
                     return true
                 }
                 if auth_stage == 2 {
@@ -215,33 +246,33 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let server_first = scram.client_first(payload, salt.view_of(), nonce_suffix) catch {
                         _ => {
                             let error = postgres.protocol.error_response("28P01", "SCRAM authentication failed", 0)?
-                            std.sys.Net.send(fd, error)?
+                            transport_send(mut transport, error)?
                             return true
                         },
                     }
                     let auth_payload = postgres.protocol.encode_authentication_sasl_continue(std.bytes.of_str(server_first).view_of())
                     let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
-                    std.sys.Net.send(fd, frame)?
+                    transport_send(mut transport, frame)?
                     auth_stage = 3
                     continue
                 }
                 let server_final = scram.client_final(payload) catch {
                     _ => {
                         let error = postgres.protocol.error_response("28P01", "SCRAM authentication failed", 0)?
-                        std.sys.Net.send(fd, error)?
+                        transport_send(mut transport, error)?
                         return true
                     },
                 }
                 let auth_payload = postgres.protocol.encode_authentication_sasl_final(std.bytes.of_str(server_final).view_of())
                 let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
-                std.sys.Net.send(fd, frame)?
+                transport_send(mut transport, frame)?
                 let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
-                send_frames(fd, frames)?
+                send_frames(mut transport, frames)?
                 auth_stage = 0
                 continue
             }
             let error = postgres.protocol.error_response("08P01", "expected password response", 0)?
-            std.sys.Net.send(fd, error)?
+            transport_send(mut transport, error)?
             return false
         }
         if message is .Terminate {
@@ -254,29 +285,29 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                     let frames = shared.with_mutex { mut db =>
                         postgres.protocol.copy_out_responses(mut db, mut dbs, spec)?
                     }
-                    send_frames(fd, frames)?
+                    send_frames(mut transport, frames)?
                     continue
                 }
                 let start = shared.with_mutex { mut db =>
                     postgres.protocol.copy_in_start_frame(db, spec)?
                 }
-                std.sys.Net.send(fd, start)?
+                transport_send(mut transport, start)?
                 let copy_data = std.bytes.Bytes.with_capacity(1024)
                 let copy_done = false
                 while !copy_done {
-                    let copy_tag = read_tag(fd) catch {
+                    let copy_tag = transport_read_tag(mut transport) catch {
                         std.sys.IoError { .. } => return false,
                     }
                     let tag_value = match copy_tag {
                         .Some(value) => value,
                         .None => return true,
                     }
-                    let copy_length_bytes = read_exact(fd, 4)?
+                    let copy_length_bytes = transport_read_exact(mut transport, 4)?
                     let copy_length = std.bytes.load_u32_be(copy_length_bytes, 0).to_u64()
                     if copy_length < 4 || copy_length > MAX_MESSAGE_LENGTH {
                         fail postgres.protocol.ProtocolError.InvalidLength
                     }
-                    let copy_payload = read_exact(fd, copy_length - 4)?
+                    let copy_payload = transport_read_exact(mut transport, copy_length - 4)?
                     let copy_message = postgres.protocol.decode_frontend(postgres.protocol.Frame { tag: tag_value, payload: copy_payload })?
                     if copy_message is .CopyData(chunk) {
                         copy_data.push_bytes(chunk)
@@ -286,16 +317,16 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                         let frames = shared.with_mutex { mut db =>
                             postgres.protocol.copy_in_responses(mut db, mut dbs, spec, copy_data.view_of())?
                         }
-                        send_frames(fd, frames)?
+                        send_frames(mut transport, frames)?
                         copy_done = true
                         continue
                     }
                     if copy_message is .CopyFail(reason) {
                         let error = postgres.protocol.error_response("57014", "COPY from stdin failed: ${reason}", 0)?
-                        std.sys.Net.send(fd, error)?
+                        transport_send(mut transport, error)?
                         let ready = postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?
                         let ready_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, ready)
-                        std.sys.Net.send(fd, ready_frame)?
+                        transport_send(mut transport, ready_frame)?
                         copy_done = true
                         continue
                     }
@@ -309,51 +340,31 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
             let frames = shared.with_mutex { mut db =>
                 postgres.protocol.persistent_statement_responses(mut db, mut dbs, sql, Vec.new<Option<postgres.sql.Value>>())?
             }
-            send_frames(fd, frames)?
+            send_frames(mut transport, frames)?
             continue
         }
         let frames = shared.with_mutex { mut db =>
             postgres.protocol.handle_extended_persistent(mut extended, mut db, mut dbs, move message)?
         }
-        send_frames(fd, frames)?
+        send_frames(mut transport, frames)?
     }
 }
 
-fn send_frames(fd: std.os.Fd, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
     for frame in frames {
-        std.sys.Net.send(fd, frame)?
+        transport_send(mut transport, frame)?
     }
 }
 
-fn read_startup_packet(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
-    let length_bytes = read_exact(fd, 4)?
+fn read_startup_packet(mut transport: Transport) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let length_bytes = transport_read_exact(mut transport, 4)?
     let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
     if declared < 8 || declared > postgres.protocol.MAX_STARTUP_PACKET_LENGTH {
         fail postgres.protocol.ProtocolError.InvalidLength
     }
-    let body = read_exact(fd, declared - 4)?
+    let body = transport_read_exact(mut transport, declared - 4)?
     let raw = std.bytes.Bytes.with_capacity(declared)
     raw.push_bytes(length_bytes)
     raw.push_bytes(body)
     raw.into_vec()
-}
-
-fn read_tag(fd: std.os.Fd) -> Option<u8> needs { std.sys.Net } fails { std.sys.IoError } {
-    let buffer = std.bytes.Bytes.with_capacity(1)
-    let got = std.sys.Net.recv_upto(fd, mut buffer, 1)?
-    if got == 0 {
-        return .None
-    }
-    .Some(buffer.byte(0))
-}
-
-fn read_exact(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
-    let buffer = std.bytes.Bytes.with_capacity(count)
-    while buffer.len() < count {
-        let got = std.sys.Net.recv_upto(fd, mut buffer, count - buffer.len())?
-        if got == 0 {
-            fail postgres.protocol.ProtocolError.Truncated
-        }
-    }
-    buffer.into_vec()
 }

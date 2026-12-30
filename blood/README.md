@@ -42,16 +42,17 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   `blood-pgdata`) as `wal.log`. Setting `BLOOD_PG_PASSWORD` enables
   `SCRAM-SHA-256` authentication by default; `BLOOD_PG_AUTH=md5` selects MD5
   challenge-response authentication and `BLOOD_PG_AUTH=password` selects
-  `AuthenticationCleartextPassword` (use only on trusted links; TLS is not yet
-  implemented).
+  `AuthenticationCleartextPassword` instead. Setting `BLOOD_PG_SSL_CERT` and
+  `BLOOD_PG_SSL_KEY` to PEM files enables `SSLRequest` → `'S'` upgrade over
+  Blood's TLS 1.3 implementation.
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
 expressions, self joins and joins combined with grouping, multi-column grouping
 and wider HAVING expressions, remaining types (numeric/decimal, date/time,
-JSON, arrays, bytea) and SQL features, TLS authentication, replication, and
-broader performance benchmarking against the C server are still pending.
+JSON, arrays, bytea) and SQL features, TLS 1.2, replication, and broader
+performance benchmarking against the C server are still pending.
 
 ## Verify
 
