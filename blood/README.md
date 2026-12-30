@@ -11,12 +11,12 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
 - `postgres.protocol` commands: frontend simple and extended command decoding.
 - `postgres.sql`: SQL lexer with byte positions and nested comments, integer,
   `double precision`/`float8`, `numeric`/`decimal`, `date`, `time`, `timestamp`,
-  `bytea`, and `json` values (including typed literals, arbitrary-precision
-  decimal comparison/addition/subtraction/multiplication/division/modulo,
-  hex/escape input,
-  microsecond precision, JSON validation, ordering, indexes, COPY,
-  extended-query parameters including binary numeric, and WAL/checkpoint
-  persistence) with mixed numeric arithmetic, constant
+  `bytea`, `json`, and `jsonb` values (including typed literals, arbitrary-
+  precision decimal comparison/arithmetic with exponent input, hex/escape
+  input, microsecond precision, JSON validation, jsonb canonical key ordering
+  and duplicate-key handling, ordering, indexes, COPY, extended-query
+  parameters including binary numeric/jsonb, and WAL/checkpoint persistence)
+  with mixed numeric arithmetic, constant
   `SELECT` expressions, positional parameters, and an in-memory database with
   `CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`,
   `SELECT [DISTINCT|ALL] ... FROM ... [WHERE ... AND ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`,
