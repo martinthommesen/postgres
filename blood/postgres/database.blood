@@ -5789,6 +5789,14 @@ fn parse_table_function_source(tokens: [Token], at: u64, params: [Option<Value>]
     (TableFunctionSource { function_name, alias, columns, rows }, cursor)
 }
 
+fn select_item_starts_expression(tokens: [Token], at: u64) -> bool {
+    match tokens[at].kind {
+        .Symbol(45) | .Int(_) | .Float(_) | .String(_) => true,
+        .Symbol(40) => tokens[at + 1].kind != .Ident("select"),
+        _ => false,
+    }
+}
+
 fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
     let at: u64 = 1
     let distinct = tokens[at].kind == .Ident("distinct")
@@ -5798,10 +5806,35 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
     let star = tokens[at].kind == .Symbol(42)
     let requested = Vec.new<str>()
     let aliases = Vec.new<str>()
+    let item_expr_is = Vec.new<bool>()
+    let item_expr_starts = Vec.new<u64>()
+    let item_expr_ends = Vec.new<u64>()
     if star {
         at += 1
     } else {
         loop {
+            let item_start = at
+            if select_item_starts_expression(tokens, at) {
+                let expr_end = find_select_item_end(tokens, item_start)
+                let alias = "?column?"
+                let after_item = expr_end
+                if tokens[after_item].kind == .Ident("as") {
+                    let (label, after) = read_name(tokens, after_item + 1)?
+                    alias = label
+                    after_item = after
+                }
+                requested.push("")
+                aliases.push(alias)
+                item_expr_is.push(true)
+                item_expr_starts.push(item_start)
+                item_expr_ends.push(expr_end)
+                at = after_item
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                break
+            }
             let (name, after) = if tokens[at].kind is .Ident(_) && tokens[at + 1].kind == .Symbol(46) {
                 let (_prefix, column, after_column) = read_column_ref(tokens, at)?
                 (column, after_column)
@@ -5815,8 +5848,28 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
                 alias = label
                 at = after_alias
             }
-            requested.push(name)
+            let is_expression = false
+            let expr_start: u64 = 0
+            let expr_end: u64 = 0
+            if tokens[at].kind != .Symbol(44) && tokens[at].kind != .Ident("from") && tokens[at].kind != .End && tokens[at].kind != .Symbol(59) {
+                is_expression = true
+                expr_start = item_start
+                expr_end = find_select_item_end(tokens, item_start)
+                alias = "?column?"
+                at = expr_end
+                if tokens[at].kind == .Ident("as") {
+                    let (label, after_alias) = read_name(tokens, at + 1)?
+                    alias = label
+                    at = after_alias
+                }
+                requested.push("")
+            } else {
+                requested.push(name)
+            }
             aliases.push(alias)
+            item_expr_is.push(is_expression)
+            item_expr_starts.push(expr_start)
+            item_expr_ends.push(expr_end)
             if tokens[at].kind == .Symbol(44) {
                 at += 1
                 continue
@@ -5830,18 +5883,24 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
     at += 1
     let columns = Vec.new<ColumnDef>()
     let rows = Vec.new<Vec<Value>>()
+    let source_table = ""
+    let source_alias = ""
     if tokens[at].kind == .Symbol(40) && tokens[at + 1].kind == .Ident("select") {
         let parsed_source = parse_join_source(db, tokens, at, params, xid, snapshot)?
         let source = parsed_source.0
         at = parsed_source.1
         columns = source.columns
         rows = source.rows
+        source_table = source.table
+        source_alias = source.alias
     } else {
         let parsed_source = parse_table_function_source(tokens, at, params)?
         let source = parsed_source.0
         at = parsed_source.1
         columns = source.columns
         rows = source.rows
+        source_table = source.function_name
+        source_alias = source.alias
     }
     let conditions = Vec.new<Condition>()
     if tokens[at].kind == .Ident("where") {
@@ -5947,6 +6006,19 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
         }
     }
     finish_statement(tokens, at)?
+    let projection_source_columns = Vec.new<ColumnDef>()
+    for column in columns {
+        projection_source_columns.push(clone_column_def(column))
+    }
+    let projection_source = JoinSourceData {
+        table: source_table
+        alias: source_alias
+        columns: projection_source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+    }
     let out_columns = Vec.new<ResultColumnInfo>()
     let projection = Vec.new<u64>()
     if star {
@@ -5962,6 +6034,21 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
         }
     } else {
         for i in 0..requested.len() {
+            if item_expr_is[i] {
+                let sample_row = make_lateral_sample_row(columns)
+                let evaluated = eval_correlated_expr(tokens, item_expr_starts[i], params, projection_source, sample_row)?
+                if evaluated.1 != item_expr_ends[i] {
+                    fail .Unsupported { feature: "select expression", position: tokens[evaluated.1].start }
+                }
+                out_columns.push(ResultColumnInfo {
+                    name: aliases[i].clone()
+                    type_oid: value_type_oid(evaluated.0)
+                    type_size: value_type_size(evaluated.0)
+                    type_modifier: -1
+                })
+                projection.push(0)
+                continue
+            }
             let found_column = find_column(columns, requested[i])
             let column_index = match found_column {
                 .Some(index) => index,
@@ -5984,7 +6071,15 @@ fn execute_select_table_function(db: Database, tokens: [Token], params: [Option<
     for row_index in 0..filtered.len() {
         let output = Vec.with_capacity<Value>(projection.len())
         for i in 0..projection.len() {
-            output.push(clone_value(filtered[row_index][projection[i]]))
+            if !star && item_expr_is[i] {
+                let evaluated = eval_correlated_expr(tokens, item_expr_starts[i], params, projection_source, filtered[row_index])?
+                if evaluated.1 != item_expr_ends[i] {
+                    fail .Unsupported { feature: "select expression", position: tokens[evaluated.1].start }
+                }
+                output.push(evaluated.0)
+            } else {
+                output.push(clone_value(filtered[row_index][projection[i]]))
+            }
         }
         projected.push(output)
     }

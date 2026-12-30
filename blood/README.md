@@ -30,7 +30,8 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   column/arithmetic arguments, correlated `EXISTS`/`NOT EXISTS`, scalar
   subqueries in `WHERE` and simple select lists, `IN`/`NOT IN`/`ANY`/`ALL`
   subqueries, derived tables in `FROM` and joins with aliases and column
-  aliases, aggregates/grouping/HAVING over derived tables, `LATERAL` derived
+  aliases, aggregates/grouping/HAVING over derived tables, select-list
+  expressions over derived tables and views, `LATERAL` derived
   tables in `CROSS`/`LEFT`/comma joins, `UNION`/`UNION ALL`/`INTERSECT`/
   `EXCEPT` set operations with precedence and trailing `ORDER BY`/`LIMIT`/
   `OFFSET`, and numeric `avg(integer)` output, element coercion,
