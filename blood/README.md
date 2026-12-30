@@ -39,17 +39,17 @@ tree remains alongside it as the compatibility oracle while the rewrite grows.
   per-session transaction handle, while shared `PersistentDb` access is
   serialized by a mutex. Data is stored in `BLOOD_PG_DATA` (default
   `blood-pgdata`) as `wal.log`. Setting `BLOOD_PG_PASSWORD` enables
-  `AuthenticationCleartextPassword` (use only on trusted links; TLS is not yet
-  implemented).
+  `SCRAM-SHA-256` authentication by default; `BLOOD_PG_AUTH=password` selects
+  `AuthenticationCleartextPassword` instead (use only on trusted links; TLS is
+  not yet implemented).
 
 This is not yet 1:1 PostgreSQL parity. Parallel MVCC sessions are implemented,
 but database access is serialized by one engine mutex (no row-level locking),
 and multi-column/table foreign keys, cascading actions, multi-column check
 expressions, self joins and joins combined with grouping, multi-column grouping
 and wider HAVING expressions, remaining types (numeric/decimal, date/time,
-JSON, arrays, bytea) and SQL features, SCRAM/MD5/TLS authentication,
-replication, and broader performance benchmarking against the C server are
-still pending.
+JSON, arrays, bytea) and SQL features, MD5/TLS authentication, replication,
+and broader performance benchmarking against the C server are still pending.
 
 ## Verify
 

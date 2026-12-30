@@ -49,6 +49,23 @@ pub fn startup_password_challenge(requested_version: u32, unrecognized_options: 
     frames
 }
 
+pub fn startup_scram_challenge(requested_version: u32, unrecognized_options: [str]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 || minor == 1 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    let mechanisms = ["SCRAM-SHA-256"]
+    let auth_payload = encode_authentication_sasl(mechanisms)?
+    frames.push(encode_frame(MSG_AUTHENTICATION, auth_payload))
+    frames
+}
+
 pub fn startup_success_responses(backend_pid: u32, secret: u32) -> Vec<Vec<u8>> fails { ProtocolError } {
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_ok()))

@@ -1,0 +1,50 @@
+namespace postgres.protocol
+
+test "SCRAM-SHA-256 matches RFC 7677 test vector" {
+    let client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let initial = std.bytes.Bytes.with_capacity(64)
+    initial.push_str("SCRAM-SHA-256")
+    initial.push_byte(0)
+    initial.push_u32_be(client_first.len().to_u32())
+    initial.push_str(client_first)
+    let salt_text = std.bytes.of_str("W22ZaJ0SNY7soEsUEjb6gQ==")
+    let salt = std.enc.base64_decode_vec(salt_text.view_of(), std.enc.Base64.Standard) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    let scram = ScramServer.new("pencil")
+    let server_first = scram.client_first(initial.view_of(), salt, "%hvYDpYxrzrUEllWaj9cdZm0GlbDrhbAC") catch {
+        _ => {
+            assert(false)
+            ""
+        }
+    }
+    let expected_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpYxrzrUEllWaj9cdZm0GlbDrhbAC,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    assert(server_first == expected_first)
+    let client_final = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpYxrzrUEllWaj9cdZm0GlbDrhbAC,p=Aajvf8U0vTJSAgh2czLj1cHEPa1+Lm9VaGKH89zH/Bs="
+    let server_final = scram.client_final(std.bytes.of_str(client_final).view_of()) catch {
+        _ => {
+            assert(false)
+            ""
+        }
+    }
+    assert(server_final == "v=HMK1AB/O7U87Vp0UJFAjfR/JS/l4nlE/Se8CZFM4Jx8=")
+}
+
+test "SCRAM-SHA-256 rejects an invalid client proof" {
+    let client_first = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let initial = std.bytes.Bytes.with_capacity(64)
+    initial.push_str("SCRAM-SHA-256")
+    initial.push_byte(0)
+    initial.push_u32_be(client_first.len().to_u32())
+    initial.push_str(client_first)
+    let salt_text = std.bytes.of_str("W22ZaJ0SNY7soEsUEjb6gQ==")
+    let salt = std.enc.base64_decode_vec(salt_text.view_of(), std.enc.Base64.Standard)?
+    let scram = ScramServer.new("wrong-password")
+    let _ = scram.client_first(initial.view_of(), salt, "%hvYDpYxrzrUEllWaj9cdZm0GlbDrhbAC")?
+    let client_final = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpYxrzrUEllWaj9cdZm0GlbDrhbAC,p=Aajvf8U0vTJSAgh2czLj1cHEPa1+Lm9VaGKH89zH/Bs="
+    let result = try scram.client_final(std.bytes.of_str(client_final).view_of())
+    assert(result is .Err(.InvalidProof))
+}

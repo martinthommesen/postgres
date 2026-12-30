@@ -15,9 +15,10 @@ struct ConnectionArg {
     shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>
     fd: std.os.Fd
     password: str
+    auth_mode: u8
 }
 
-fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random } {
     let port = match std.sys.Env.var("BLOOD_PG_PORT") {
         .Some(text) => std.num.parse_u16(text) ?? DEFAULT_PORT,
         .None => DEFAULT_PORT,
@@ -29,6 +30,14 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
     let password = match std.sys.Env.var("BLOOD_PG_PASSWORD") {
         .Some(text) => text.clone(),
         .None => "",
+    }
+    let auth_mode: u8 = if password.is_empty() {
+        0
+    } else {
+        match std.sys.Env.var("BLOOD_PG_AUTH") {
+            .Some(text) => if text == "password" { 1 } else { 2 },
+            .None => 2,
+        }
     }
     let address = std.sys.SocketAddr.unspecified(port)
     let options = std.sys.ListenOptions {
@@ -54,7 +63,7 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
         }
         let password_copy = ""
         password_copy.push(password)
-        let arg = ConnectionArg { shared: shared.share(), fd, password: password_copy }
+        let arg = ConnectionArg { shared: shared.share(), fd, password: password_copy, auth_mode }
         let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, connection_thread)
         match spawned {
             .Ok(thread) => threads.push(thread),
@@ -87,19 +96,20 @@ fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads }
     0
 }
 
-fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs } {
-    serve_connection(move arg.shared, move arg.fd, arg.password) catch {
+fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    serve_connection(move arg.shared, move arg.fd, arg.password, arg.auth_mode) catch {
         std.sys.IoError { .. } => false,
         postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
         postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
     }
 }
 
-fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, move fd: std.os.Fd, password: str, auth_mode: u8) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
     defer std.sys.Net.close_quiet(move fd)
     defer std.sync.Shared.release_mutex(move shared)
     let started = false
-    let awaiting_password = false
+    let auth_stage: u8 = 0
+    let scram = postgres.protocol.ScramServer.new(password)
     while !started {
         let raw = read_startup_packet(fd)?
         let packet = postgres.protocol.decode_startup_packet(raw)?
@@ -125,13 +135,17 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
                 options.push(name.clone())
             }
         }
-        if password.is_empty() {
+        if auth_mode == 0 {
             let frames = postgres.protocol.startup_responses(startup.version, options, 4242, 0x12345678)?
             send_frames(fd, frames)?
-        } else {
+        } else if auth_mode == 1 {
             let frames = postgres.protocol.startup_password_challenge(startup.version, options)?
             send_frames(fd, frames)?
-            awaiting_password = true
+            auth_stage = 1
+        } else {
+            let frames = postgres.protocol.startup_scram_challenge(startup.version, options)?
+            send_frames(fd, frames)?
+            auth_stage = 2
         }
         started = true
     }
@@ -154,17 +168,54 @@ fn serve_connection(move shared: std.sync.Shared<std.sync.Mutex<postgres.sql.Per
         let payload = read_exact(fd, declared - 4)?
         let frame = postgres.protocol.Frame { tag: tag_byte, payload }
         let message = postgres.protocol.decode_frontend(move frame)?
-        if awaiting_password {
+        if auth_stage != 0 {
             if message is .Password(payload) {
-                if postgres.protocol.password_matches(payload, password) {
-                    let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
-                    send_frames(fd, frames)?
-                    awaiting_password = false
+                if auth_stage == 1 {
+                    if postgres.protocol.password_matches(payload, password) {
+                        let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
+                        send_frames(fd, frames)?
+                        auth_stage = 0
+                        continue
+                    }
+                    let error = postgres.protocol.error_response("28P01", "password authentication failed for user", 0)?
+                    std.sys.Net.send(fd, error)?
+                    return true
+                }
+                if auth_stage == 2 {
+                    let salt = std.sys.Random.bytes(16) catch {
+                        std.os.Errno { .. } => return false,
+                    }
+                    let nonce_bytes = std.sys.Random.bytes(18) catch {
+                        std.os.Errno { .. } => return false,
+                    }
+                    let nonce_suffix = std.enc.base64_str(nonce_bytes.view_of(), std.enc.Base64.StandardNoPad)
+                    let server_first = scram.client_first(payload, salt.view_of(), nonce_suffix) catch {
+                        _ => {
+                            let error = postgres.protocol.error_response("28P01", "SCRAM authentication failed", 0)?
+                            std.sys.Net.send(fd, error)?
+                            return true
+                        },
+                    }
+                    let auth_payload = postgres.protocol.encode_authentication_sasl_continue(std.bytes.of_str(server_first).view_of())
+                    let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
+                    std.sys.Net.send(fd, frame)?
+                    auth_stage = 3
                     continue
                 }
-                let error = postgres.protocol.error_response("28P01", "password authentication failed for user", 0)?
-                std.sys.Net.send(fd, error)?
-                return true
+                let server_final = scram.client_final(payload) catch {
+                    _ => {
+                        let error = postgres.protocol.error_response("28P01", "SCRAM authentication failed", 0)?
+                        std.sys.Net.send(fd, error)?
+                        return true
+                    },
+                }
+                let auth_payload = postgres.protocol.encode_authentication_sasl_final(std.bytes.of_str(server_final).view_of())
+                let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
+                std.sys.Net.send(fd, frame)?
+                let frames = postgres.protocol.startup_success_responses(4242, 0x12345678)?
+                send_frames(fd, frames)?
+                auth_stage = 0
+                continue
             }
             let error = postgres.protocol.error_response("08P01", "expected password response", 0)?
             std.sys.Net.send(fd, error)?

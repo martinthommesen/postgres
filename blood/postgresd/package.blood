@@ -2,7 +2,7 @@ Package {
     name: "postgresd"
     version: "0.1.0"
     entry: "postgresd.main"
-    caps: [.Net, .Env, .Fs, .Scheduler]
+    caps: [.Net, .Env, .Fs, .Scheduler, .Random]
     deps: [
         Dep { name: "postgres" }
     ]
