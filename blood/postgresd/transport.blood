@@ -1,0 +1,479 @@
+namespace postgresd
+
+pub enum Transport {
+    Plain(std.os.Fd, std.bytes.Bytes)
+    Tls(tls.io.Stream, std.bytes.Bytes)
+    Closed
+}
+
+pub fn transport_close(move transport: Transport) needs { std.sys.Net } {
+    match move transport {
+        .Plain(fd, pending) => {
+            pending.zeroize()
+            std.sys.Net.close_quiet(move fd)
+        },
+        .Tls(stream, pending) => {
+            pending.zeroize()
+            stream.close()
+        },
+        .Closed => (),
+    }
+}
+
+
+fn transport_set(mut transport: Transport, move next: Transport) needs { std.sys.Net } {
+    let old = std.mem.replace(mut transport, next)
+    transport_close(move old)
+}
+
+pub fn transport_send(mut transport: Transport, bytes: [u8]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            let sent = try std.sys.Net.send(fd, bytes)
+            match sent {
+                .Ok(_) => transport_set(mut transport, .Plain(fd, pending)),
+                .Err(error) => {
+                    pending.zeroize()
+                    std.sys.Net.close_quiet(move fd)
+                    fail error
+                },
+            }
+        },
+        .Tls(stream, pending) => {
+            let active = stream
+            loop {
+                let (next, flow) = active.write(bytes)
+                match flow {
+                    .Moved { .. } => {
+                        transport_set(mut transport, .Tls(next, pending))
+                        break
+                    },
+                    .Blocked => active = next,
+                    .Ended => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+        },
+        .Closed => fail std.sys.io(.BrokenPipe, "closed transport"),
+    }
+}
+
+pub fn transport_read_tag(mut transport: Transport) -> Option<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            if pending.len() == 0 {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                match received {
+                    .Ok(got) => {
+                        if got == 0 {
+                            transport_set(mut transport, .Plain(fd, pending))
+                            return .None
+                        }
+                    },
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+            }
+            let byte = pending.byte(0)
+            pending.consume(1)
+            transport_set(mut transport, .Plain(fd, pending))
+            .Some(byte)
+        },
+        .Tls(stream, pending) => {
+            if pending.len() > 0 {
+                let byte = pending.byte(0)
+                pending.consume(1)
+                transport_set(mut transport, .Tls(stream, pending))
+                return .Some(byte)
+            }
+            let active = stream
+            loop {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => {
+                        if pending.len() > 0 {
+                            let byte = pending.byte(0)
+                            pending.consume(1)
+                            transport_set(mut transport, .Tls(next, pending))
+                            return .Some(byte)
+                        }
+                        active = next
+                    },
+                    .Blocked => active = next,
+                    .Ended => {
+                        transport_set(mut transport, .Tls(next, pending))
+                        return .None
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+        },
+        .Closed => .None,
+    }
+}
+
+pub fn transport_read_exact(mut transport: Transport, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            while pending.len() < count {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                let got = match received {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+                if got == 0 {
+                    pending.zeroize()
+                    std.sys.Net.close_quiet(move fd)
+                    fail postgres.protocol.ProtocolError.Truncated
+                }
+            }
+            let result = pending.view_range(0, count).to_vec()
+            pending.consume(count)
+            transport_set(mut transport, .Plain(fd, pending))
+            result
+        },
+        .Tls(stream, pending) => {
+            let active = stream
+            while pending.len() < count {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => active = next,
+                    .Blocked => active = next,
+                    .Ended => {
+                        next.close()
+                        fail postgres.protocol.ProtocolError.Truncated
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+            let result = pending.view_range(0, count).to_vec()
+            pending.consume(count)
+            transport_set(mut transport, .Tls(active, pending))
+            result
+        },
+        .Closed => fail postgres.protocol.ProtocolError.Truncated,
+    }
+}
+
+pub fn transport_read_u32_be(mut transport: Transport) -> u32 needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            while pending.len() < 4 {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                let got = match received {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+                if got == 0 {
+                    pending.zeroize()
+                    std.sys.Net.close_quiet(move fd)
+                    fail postgres.protocol.ProtocolError.Truncated
+                }
+            }
+            let view = pending.view_range(0, 4)
+            let value = std.bytes.load_u32_be(view, 0)
+            pending.consume(4)
+            transport_set(mut transport, .Plain(fd, pending))
+            value
+        },
+        .Tls(stream, pending) => {
+            let active = stream
+            while pending.len() < 4 {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => active = next,
+                    .Blocked => active = next,
+                    .Ended => {
+                        next.close()
+                        fail postgres.protocol.ProtocolError.Truncated
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+            let view = pending.view_range(0, 4)
+            let value = std.bytes.load_u32_be(view, 0)
+            pending.consume(4)
+            transport_set(mut transport, .Tls(active, pending))
+            value
+        },
+        .Closed => fail postgres.protocol.ProtocolError.Truncated,
+    }
+}
+
+pub fn transport_serve_cached_query(mut transport: Transport, cached_query: [u8], cached_output: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            while pending.len() < 5 {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                let got = match received {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+                if got == 0 {
+                    transport_set(mut transport, .Plain(fd, pending))
+                    return false
+                }
+            }
+            if pending.byte(0) != postgres.protocol.MSG_QUERY {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
+            }
+            let length_view = pending.view_range(1, 5)
+            let declared = std.bytes.load_u32_be(length_view, 0).to_u64()
+            if declared < 4 || declared - 4 != cached_query.len() {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
+            }
+            let total = 1 + declared
+            while pending.len() < total {
+                let received = try std.sys.Net.recv_upto(fd, mut pending, 4096)
+                let got = match received {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        pending.zeroize()
+                        std.sys.Net.close_quiet(move fd)
+                        fail error
+                    },
+                }
+                if got == 0 {
+                    transport_set(mut transport, .Plain(fd, pending))
+                    return false
+                }
+            }
+            let matched = for i in 0..cached_query.len() {
+                if pending.byte(5 + i) != cached_query[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !matched {
+                transport_set(mut transport, .Plain(fd, pending))
+                return false
+            }
+            pending.consume(total)
+            let sent = try std.sys.Net.send(fd, cached_output)
+            match sent {
+                .Ok(_) => {
+                    transport_set(mut transport, .Plain(fd, pending))
+                    true
+                },
+                .Err(error) => {
+                    pending.zeroize()
+                    std.sys.Net.close_quiet(move fd)
+                    fail error
+                },
+            }
+        },
+        .Tls(stream, pending) => {
+            let active = stream
+            while pending.len() < 5 {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => active = next,
+                    .Blocked => active = next,
+                    .Ended => {
+                        transport_set(mut transport, .Tls(next, pending))
+                        return false
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+            if pending.byte(0) != postgres.protocol.MSG_QUERY {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
+            }
+            let length_view = pending.view_range(1, 5)
+            let declared = std.bytes.load_u32_be(length_view, 0).to_u64()
+            if declared < 4 || declared - 4 != cached_query.len() {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
+            }
+            let total = 1 + declared
+            while pending.len() < total {
+                let (next, flow) = active.read(mut pending)
+                match flow {
+                    .Moved { .. } => active = next,
+                    .Blocked => active = next,
+                    .Ended => {
+                        transport_set(mut transport, .Tls(next, pending))
+                        return false
+                    },
+                    .Failed { .. } => {
+                        next.close()
+                        fail std.sys.io(.BrokenPipe, "TLS transport")
+                    },
+                }
+            }
+            let matched = for i in 0..cached_query.len() {
+                if pending.byte(5 + i) != cached_query[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !matched {
+                transport_set(mut transport, .Tls(active, pending))
+                return false
+            }
+            pending.consume(total)
+            transport_set(mut transport, .Tls(active, pending))
+            transport_send(mut transport, cached_output)?
+            true
+        },
+        .Closed => false,
+    }
+}
+
+pub fn transport_wait_readable(transport: view Transport, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let has_pending = match transport {
+        .Plain(_, pending) => pending.len() > 0,
+        .Tls(_, pending) => pending.len() > 0,
+        .Closed => false,
+    }
+    if has_pending {
+        return true
+    }
+    let borrowed = match transport {
+        .Plain(fd, pending) => fd.borrow(),
+        .Tls(stream) => stream.borrow_fd(),
+        .Closed => return false,
+    }
+    let poller = std.sys.Poll.open()?
+    let token = std.sys.Token { raw: 1 }
+    let registered = try std.sys.Poll.register_fd(mut poller, borrowed, token, std.sys.Interest.of(.Readable))
+    match registered {
+        .Err(error) => {
+            let closed = try std.sys.Poll.close(mut poller)
+            if closed is .Err(_) {
+                fail error
+            }
+            fail error
+        },
+        .Ok(_) => (),
+    }
+    let events = Vec.new<std.sys.PollEvent>()
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+    let closed = try std.sys.Poll.close(mut poller)
+    if closed is .Err(error) {
+        fail error
+    }
+    match waited {
+        .Ok(count) => count > 0,
+        .Err(error) => fail error,
+    }
+}
+
+pub fn transport_upgrade_tls(mut transport: Transport, cert_path: str, key_path: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let current = std.mem.replace(mut transport, Transport.Closed)
+    match move current {
+        .Plain(fd, pending) => {
+            if pending.len() > 0 {
+                pending.zeroize()
+                std.sys.Net.close_quiet(move fd)
+                return false
+            }
+            let cert = std.sys.Fs.read(cert_path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            let key = std.sys.Fs.read(key_path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            let names = Vec.new<str>()
+            names.push("localhost")
+            let identity = tls.ServerIdentity.from_pem(cert.view_of(), key.view_of(), names) catch {
+                tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            let identities = Vec.new<tls.ServerIdentity>()
+            identities.push(identity)
+            let server = tls.TlsServer.from_config(tls.ServerConfig {
+                identities
+                fallback: .Some(0)
+                alpn: Vec.new<str>()
+            }) catch {
+                tls.ServerConfigError.EmptyChain | tls.ServerConfigError.ChainTooLarge | tls.ServerConfigError.BadPem | tls.ServerConfigError.EncryptedKey | tls.ServerConfigError.UnsupportedKey | tls.ServerConfigError.KeyMismatch | tls.ServerConfigError.BadChain { .. } | tls.ServerConfigError.BadFallback | tls.ServerConfigError.BadName => {
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            let seed_bytes = std.sys.Random.bytes(32) catch {
+                std.os.Errno { .. } => {
+                    tls.TlsServer.close(move server)
+                    std.sys.Net.close_quiet(move fd)
+                    return false
+                },
+            }
+            let seed = tls.array32(seed_bytes.view_of())
+            let initial = tls.io.Handshake.server(server, move fd, seed, 0, 30000)
+            tls.TlsServer.close(move server)
+            let active = initial
+            loop {
+                let drive_result = try active.drive(0)
+                match drive_result {
+                    .Ok(drive) => match move drive {
+                        .Open { stream } => {
+                            transport_set(mut transport, .Tls(stream, std.bytes.Bytes.new()))
+                            return true
+                        },
+                        .Waiting { hs } => active = hs,
+                    },
+                    .Err(_) => {
+                        return false
+                    },
+                }
+            }
+        },
+        .Tls(stream) => {
+            stream.close()
+            false
+        },
+        .Closed => false,
+    }
+}

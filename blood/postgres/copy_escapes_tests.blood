@@ -1,0 +1,140 @@
+namespace postgres.sql
+
+fn copy_escape_text_spec() -> CopySpec {
+    CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 0, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
+}
+
+fn copy_escape_text_from_bytes(bytes: [u8]) -> str {
+    match postgres.protocol.own_utf8(bytes) {
+        .Some(text) => text,
+        .None => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "COPY text parser decodes octal and hex escapes" {
+    let spec = copy_escape_text_spec()
+    let data = "\\101\\102\\103\n\\10\\1\n\\x41\\x4\\x\n\\x4Z\n\\x414\n\\x4a\\x4A\n\\xG\n"
+    let rows = copy_parse_rows(std.bytes.of_str(data), 1, spec)?
+    assert(rows.len() == 7)
+    assert(rows[0][0] == .Some("ABC"))
+    let octal = copy_escape_text_from_bytes([8, 1])
+    assert(rows[1][0] == .Some(octal))
+    let short_hex = copy_escape_text_from_bytes([65, 4, 120])
+    assert(rows[2][0] == .Some(short_hex))
+    let hex_then_text = copy_escape_text_from_bytes([4, 90])
+    assert(rows[3][0] == .Some(hex_then_text))
+    assert(rows[4][0] == .Some("A4"))
+    assert(rows[5][0] == .Some("JJ"))
+    assert(rows[6][0] == .Some("xG"))
+    let utf8 = copy_parse_rows(std.bytes.of_str("\\303\\251\\xc3\\xa9\n"), 1, spec)?
+    assert(utf8.len() == 1)
+    assert(utf8[0][0] == .Some("éé"))
+}
+
+test "COPY text parser rejects invalid escaped bytes" {
+    let spec = copy_escape_text_spec()
+    let overflow = try copy_parse_rows(std.bytes.of_str("\\777\n"), 1, spec)
+    assert(overflow is .Err(.Runtime { code: "22021", .. }))
+    let high_nul = try copy_parse_rows(std.bytes.of_str("\\400\n"), 1, spec)
+    assert(high_nul is .Err(.Runtime { code: "22021", .. }))
+    let nul = try copy_parse_rows(std.bytes.of_str("\\000\n"), 1, spec)
+    assert(nul is .Err(.Runtime { code: "22021", .. }))
+    let bad_hex = try copy_parse_rows(std.bytes.of_str("\\xff\n"), 1, spec)
+    assert(bad_hex is .Err(.Runtime { code: "22021", .. }))
+}
+
+test "COPY text distinguishes CR LF and CRLF record boundaries" {
+    let spec = copy_escape_text_spec()
+    for data in ["a\nb\n", "a\rb\r", "a\r\nb\r\n", "a\r\nb"] {
+        let rows = copy_parse_rows(std.bytes.of_str(data), 1, spec)?
+        assert(rows.len() == 2 && rows[0][0] == .Some("a") && rows[1][0] == .Some("b"))
+    }
+    for data in ["a\rb\n", "a\nb\r\n", "a\r\nb\r"] {
+        assert((try copy_parse_rows(std.bytes.of_str(data), 1, spec)) is .Err(.Runtime { code: "22P04", .. }))
+    }
+}
+
+test "COPY text parser honors escaped delimiters and backslashes" {
+    let spec = copy_escape_text_spec()
+    let rows = copy_parse_rows(std.bytes.of_str("a\\\tb\tc\na\\\\\tb\n"), 2, spec)?
+    assert(rows.len() == 2)
+    assert(rows[0][0] == .Some("a\tb"))
+    assert(rows[0][1] == .Some("c"))
+    assert(rows[1][0] == .Some("a\\"))
+    assert(rows[1][1] == .Some("b"))
+
+    let parsed = parse_copy("COPY t FROM STDIN WITH (DELIMITER '|')")?
+    let pipe_spec = match parsed {
+        .Some(value) => value,
+        .None => {
+            assert(false)
+            spec
+        },
+    }
+    let piped = copy_parse_rows(std.bytes.of_str("1|a\\|b\n2|a\\\\\n3|a\\\\\\|b\n"), 2, pipe_spec)?
+    assert(piped.len() == 3)
+    assert(piped[0][0] == .Some("1"))
+    assert(piped[0][1] == .Some("a|b"))
+    assert(piped[1][0] == .Some("2"))
+    assert(piped[1][1] == .Some("a\\"))
+    assert(piped[2][0] == .Some("3"))
+    assert(piped[2][1] == .Some("a\\|b"))
+}
+
+test "COPY text parser compares NULL marker against raw field" {
+    let spec = copy_escape_text_spec()
+    let rows = copy_parse_rows(std.bytes.of_str("\\N\n\\\\N\n\\116\nNULL\n"), 1, spec)?
+    assert(rows.len() == 4)
+    assert(rows[0][0] is .None)
+    assert(rows[1][0] == .Some("\\N"))
+    assert(rows[2][0] == .Some("N"))
+    assert(rows[3][0] == .Some("NULL"))
+
+    let parsed = parse_copy("COPY t FROM STDIN WITH (NULL 'NULL')")?
+    let custom_spec = match parsed {
+        .Some(value) => value,
+        .None => {
+            assert(false)
+            spec
+        },
+    }
+    let custom = copy_parse_rows(std.bytes.of_str("NULL\n\\116ULL\n\\N\n"), 1, custom_spec)?
+    assert(custom.len() == 3)
+    assert(custom[0][0] is .None)
+    assert(custom[1][0] == .Some("NULL"))
+    assert(custom[2][0] == .Some("N"))
+}
+
+test "COPY text parser handles escaped newlines, trailing backslashes, and end marker" {
+    let spec = copy_escape_text_spec()
+    let continued = copy_parse_rows(std.bytes.of_str("1\\\n2\n"), 1, spec)?
+    assert(continued.len() == 1)
+    assert(continued[0][0] == .Some("1\n2"))
+    let trailing_newline = copy_parse_rows(std.bytes.of_str("trail\\\n"), 1, spec)?
+    assert(trailing_newline.len() == 1)
+    assert(trailing_newline[0][0] == .Some("trail\n"))
+    let trailing_eof = copy_parse_rows(std.bytes.of_str("trail\\"), 1, spec)?
+    assert(trailing_eof.len() == 1)
+    assert(trailing_eof[0][0] == .Some("trail"))
+    let escaped = copy_parse_rows(std.bytes.of_str("a\\\\b\na\\qb\n"), 1, spec)?
+    assert(escaped.len() == 2)
+    assert(escaped[0][0] == .Some("a\\b"))
+    assert(escaped[1][0] == .Some("aqb"))
+    let marker = copy_parse_rows(std.bytes.of_str("a\n\\.\nb\n"), 1, spec)?
+    assert(marker.len() == 1)
+    assert(marker[0][0] == .Some("a"))
+    let literal_marker = copy_parse_rows(std.bytes.of_str("\\\\.\n"), 1, spec)?
+    assert(literal_marker.len() == 1)
+    assert(literal_marker[0][0] == .Some("\\."))
+}
+
+test "COPY CSV parser keeps text backslash escapes literal" {
+    let spec = CopySpec { direction: 1, table: "t", columns: Vec.new<str>(), format: 1, header: false, delimiter: 44, null_text: "", quote: 34, escape: 34 }
+    let rows = copy_parse_rows(std.bytes.of_str("\\101,\\N\n"), 2, spec)?
+    assert(rows.len() == 1)
+    assert(rows[0][0] == .Some("\\101"))
+    assert(rows[0][1] == .Some("\\N"))
+}

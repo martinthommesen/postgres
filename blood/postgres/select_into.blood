@@ -1,0 +1,155 @@
+namespace postgres.sql
+
+fn find_top_level_into(tokens: [Token]) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && name == "into" {
+                    return .Some(i)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn has_top_level_into(tokens: [Token]) -> bool {
+    find_top_level_into(tokens) is .Some(_)
+}
+
+fn execute_select_into(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let into_pos = match find_top_level_into(tokens) {
+        .Some(value) => value,
+        .None => fail .Syntax { message: "missing INTO", position: tokens[0].start },
+    }
+    let mut_at = into_pos + 1
+    let persistence: u8 = 0
+    if tokens[mut_at].kind == .Ident("temp") || tokens[mut_at].kind == .Ident("temporary") {
+        persistence = 1
+        mut_at += 1
+    } else if tokens[mut_at].kind == .Ident("unlogged") {
+        persistence = 2
+        mut_at += 1
+    }
+    if tokens[mut_at].kind == .Ident("table") {
+        mut_at += 1
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, mut_at)?
+    let is_temp = persistence == 1
+    if is_temp && schema_raw != "" {
+        let resolved_schema = resolve_schema_alias(db, schema_raw)
+        if !is_temp_schema_name(resolved_schema) {
+            fail .Runtime { code: "42P16", message: "cannot create temporary relation in non-temporary schema" }
+        }
+    }
+    let target_name = resolve_relation_for_create(mut db, schema_raw, raw_name, is_temp)?
+    if relation_exists(db, target_name) {
+        let message = "relation \"${raw_name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    let query_tokens = Vec.new<Token>()
+    for i in 0..into_pos {
+        query_tokens.push(clone_token(tokens[i]))
+    }
+    for i in after_name..tokens.len() {
+        query_tokens.push(clone_token(tokens[i]))
+    }
+    let result = execute_with_xid(mut db, query_tokens, "", params, xid, snapshot)?
+    let result_set = match result {
+        .Rows(set) => set,
+        .Command(_) => fail .Unsupported { feature: "SELECT INTO result", position: tokens[0].start },
+    }
+    let columns = Vec.with_capacity<ColumnDef>(result_set.columns.len())
+    for i in 0..result_set.columns.len() {
+        let info = result_set.columns[i]
+        columns.push(ColumnDef {
+            name: info.name.clone()
+            type_oid: info.type_oid
+            type_size: info.type_size
+            typmod: info.type_modifier
+            collation_oid: 0
+            nullable: true
+            unique: false
+            primary_key: false
+            default_value: .None
+            default_tokens: .None
+            references: .None
+            identity: 0
+            identity_next: 1
+            generated_tokens: .None
+            system: false
+        })
+    }
+    let rows = Vec.with_capacity<RowVersion>(result_set.rows.len())
+    for i in 0..result_set.rows.len() {
+        let row_id = allocate_row_id(mut db)
+        rows.push(RowVersion { xmin: xid, xmax: 0, row_id, values: clone_row_values(result_set.rows[i]) })
+    }
+    let row_count = rows.len()
+    db.tables.push(Table {
+        name: target_name.clone()
+        columns
+        rows
+        indexes: Vec.new<Index>()
+        composite_uniques: Vec.new<CompositeUnique>()
+        foreign_keys: Vec.new<TableForeignKey>()
+        checks: Vec.new<CheckConstraint>()
+        exclusion_constraints: Vec.new<ExclusionConstraint>()
+        persistence: persistence
+        on_commit: 0
+        relkind: 0
+        matview_sql: ""
+        matview_tokens: Vec.new<Token>()
+        populated: true
+        replica_identity: 0
+        replica_identity_index: ""
+        owner: current_user_oid(db)
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<Policy>()
+        stats: .None
+        parents: Vec.new<str>()
+        partition_strategy: 0
+        partition_columns: Vec.new<u64>()
+        partition_bound: .None
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = is_temp
+    .Command("SELECT ${row_count}")
+}
+
+fn rewrite_table_shorthand_option(tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } {
+    if tokens.len() == 0 || tokens[0].kind != .Ident("table") {
+        return .None
+    }
+    let at: u64 = 1
+    let cursor = at
+    if tokens[cursor].kind == .Ident("only") {
+        cursor += 1
+    }
+    let (_, _, after_name) = read_qualified_name_parts(tokens, cursor)?
+    let mut_after = after_name
+    if tokens[mut_after].kind == .Symbol(42) {
+        mut_after += 1
+    }
+    let out = Vec.with_capacity<Token>(tokens.len() + 3)
+    let pos = tokens[0].start
+    out.push(Token { kind: .Ident("select"), start: pos, end: pos })
+    out.push(Token { kind: .Symbol(42), start: pos, end: pos })
+    out.push(Token { kind: .Ident("from"), start: pos, end: pos })
+    for i in cursor..after_name {
+        out.push(clone_token(tokens[i]))
+    }
+    for i in mut_after..tokens.len() {
+        out.push(clone_token(tokens[i]))
+    }
+    .Some(out)
+}

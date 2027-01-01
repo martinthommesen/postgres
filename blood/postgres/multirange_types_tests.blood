@@ -1,0 +1,123 @@
+namespace postgres.sql
+
+fn mt_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn mt_select(sql: str) -> Vec<ResultColumn> {
+    eval_select(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+}
+
+fn mt_text(sql: str, index: u64) -> Option<str> {
+    let columns = mt_select(sql)
+    if index >= columns.len() {
+        return .None
+    }
+    value_text(columns[index].value)
+}
+
+fn mt_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "multirange constructors canonicalization functions and casts" {
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL)", 0) == .Some("{[1,3),[5,7)}"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL)", 1) == .Some("{}"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL)", 2) == .Some("{[1,3),[5,7)}"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL)", 3) == .Some("{}"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL)", 4) == .None)
+    assert(mt_text("SELECT '{[1,3),[3,5)}'::int4multirange, '{[1,3),[2,5)}'::int4multirange, '{empty,[1,3)}'::int4multirange, '{(,5]}'::int4multirange", 0) == .Some("{[1,5)}"))
+    assert(mt_text("SELECT '{[1,3),[3,5)}'::int4multirange, '{[1,3),[2,5)}'::int4multirange, '{empty,[1,3)}'::int4multirange, '{(,5]}'::int4multirange", 1) == .Some("{[1,5)}"))
+    assert(mt_text("SELECT '{[1,3),[3,5)}'::int4multirange, '{[1,3),[2,5)}'::int4multirange, '{empty,[1,3)}'::int4multirange, '{(,5]}'::int4multirange", 2) == .Some("{[1,3)}"))
+    assert(mt_text("SELECT '{[1,3),[3,5)}'::int4multirange, '{[1,3),[2,5)}'::int4multirange, '{empty,[1,3)}'::int4multirange, '{(,5]}'::int4multirange", 3) == .Some("{(,6)}"))
+    assert(mt_text("SELECT int4range(1,3)::int4multirange, multirange(int4range(1,3)), multirange('empty'::int4range)", 0) == .Some("{[1,3)}"))
+    assert(mt_text("SELECT int4range(1,3)::int4multirange, multirange(int4range(1,3)), multirange('empty'::int4range)", 2) == .Some("{}"))
+    assert(mt_text("SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange)", 0) == .Some("1"))
+    assert(mt_text("SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange)", 1) == .Some("7"))
+    assert(mt_text("SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange)", 2) == .Some("t"))
+    assert(mt_text("SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange)", 3) == .Some("t"))
+    assert(mt_text("SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange)", 4) == .Some("f"))
+    assert(mt_text("SELECT range_merge('{[1,3),[5,7)}'::int4multirange), range_merge('{[1,3)}'::int4multirange), range_merge('{}'::int4multirange), range_merge('[1,3)'::int4range, '[7,9)'::int4range)", 0) == .Some("[1,7)"))
+    assert(mt_text("SELECT range_merge('{[1,3),[5,7)}'::int4multirange), range_merge('{[1,3)}'::int4multirange), range_merge('{}'::int4multirange), range_merge('[1,3)'::int4range, '[7,9)'::int4range)", 1) == .Some("[1,3)"))
+    assert(mt_text("SELECT range_merge('{[1,3),[5,7)}'::int4multirange), range_merge('{[1,3)}'::int4multirange), range_merge('{}'::int4multirange), range_merge('[1,3)'::int4range, '[7,9)'::int4range)", 2) == .Some("empty"))
+    assert(mt_text("SELECT range_merge('{[1,3),[5,7)}'::int4multirange), range_merge('{[1,3)}'::int4multirange), range_merge('{}'::int4multirange), range_merge('[1,3)'::int4range, '[7,9)'::int4range)", 3) == .Some("[1,9)"))
+    assert((try eval_select("SELECT 'bad'::int4multirange")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "multirange operators comparisons grouping arrays and catalog" {
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> 2, '{[1,3),[5,7)}'::int4multirange @> '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange <@ '{[0,10)}'::int4multirange, '{[1,3)}'::int4multirange && '{[2,5)}'::int4multirange", 0) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> 2, '{[1,3),[5,7)}'::int4multirange @> '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange <@ '{[0,10)}'::int4multirange, '{[1,3)}'::int4multirange && '{[2,5)}'::int4multirange", 1) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> 2, '{[1,3),[5,7)}'::int4multirange @> '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange <@ '{[0,10)}'::int4multirange, '{[1,3)}'::int4multirange && '{[2,5)}'::int4multirange", 2) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> 2, '{[1,3),[5,7)}'::int4multirange @> '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange <@ '{[0,10)}'::int4multirange, '{[1,3)}'::int4multirange && '{[2,5)}'::int4multirange", 3) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange << '{[5,7)}'::int4multirange, '{[5,7)}'::int4multirange >> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange &< '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange &> '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange -|- '{[3,5)}'::int4multirange", 0) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange << '{[5,7)}'::int4multirange, '{[5,7)}'::int4multirange >> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange &< '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange &> '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange -|- '{[3,5)}'::int4multirange", 4) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange + '{[5,7)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange - '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange * '{[2,6)}'::int4multirange", 0) == .Some("{[1,3),[5,7)}"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange + '{[5,7)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange - '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange * '{[2,6)}'::int4multirange", 1) == .Some("{[1,2),[5,7)}"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange + '{[5,7)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange - '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange * '{[2,6)}'::int4multirange", 2) == .Some("{[2,3),[5,6)}"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> '[2,3)'::int4range, '[2,3)'::int4range <@ '{[1,3),[5,7)}'::int4multirange, '{[1,3)}'::int4multirange <@ '[0,10)'::int4range, '[0,10)'::int4range @> '{[1,3)}'::int4multirange", 0) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> '[2,3)'::int4range, '[2,3)'::int4range <@ '{[1,3),[5,7)}'::int4multirange, '{[1,3)}'::int4multirange <@ '[0,10)'::int4range, '[0,10)'::int4range @> '{[1,3)}'::int4multirange", 1) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3),[5,7)}'::int4multirange @> '[2,3)'::int4range, '[2,3)'::int4range <@ '{[1,3),[5,7)}'::int4multirange, '{[1,3)}'::int4multirange <@ '[0,10)'::int4range, '[0,10)'::int4range @> '{[1,3)}'::int4multirange", 2) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange @> 'empty'::int4range, 'empty'::int4range <@ '{[1,3)}'::int4multirange, '{}'::int4multirange <@ '[1,3)'::int4range, '{}'::int4multirange @> '[1,3)'::int4range", 1) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange @> 'empty'::int4range, 'empty'::int4range <@ '{[1,3)}'::int4multirange, '{}'::int4multirange <@ '[1,3)'::int4range, '{}'::int4multirange @> '[1,3)'::int4range", 2) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange = '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange <> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange < '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange >= '{[1,3)}'::int4multirange", 0) == .Some("t"))
+    assert(mt_text("SELECT '{[1,3)}'::int4multirange = '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange <> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange < '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange >= '{[1,3)}'::int4multirange", 2) == .Some("t"))
+    assert(mt_text("SELECT ARRAY['{[1,3)}'::int4multirange, '{}'::int4multirange]", 0) == .Some("{\"{[1,3)}\",\"{}\"}"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE mr_items (id int PRIMARY KEY, m int4multirange, arr int4multirange[])", mt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mr_items VALUES (1, '{[1,3),[5,7)}', ARRAY['{[1,3)}'::int4multirange, '{}'::int4multirange]), (2, '{}', NULL), (3, NULL, NULL)", mt_params())?
+    let filtered = mt_rows(execute_statement(mut db, "SELECT id FROM mr_items WHERE m @> 2 ORDER BY id", mt_params())?)
+    assert(filtered.rows.len() == 1 && value_text(filtered.rows[0][0]) == .Some("1"))
+    let overlapped = mt_rows(execute_statement(mut db, "SELECT id FROM mr_items WHERE m && '{[6,9)}'::int4multirange ORDER BY id", mt_params())?)
+    assert(overlapped.rows.len() == 1 && value_text(overlapped.rows[0][0]) == .Some("1"))
+    let grouped = mt_rows(execute_statement(mut db, "SELECT m, count(*) FROM mr_items GROUP BY m ORDER BY m", mt_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(value_text(grouped.rows[0][0]) == .Some("{}"))
+    assert(value_text(grouped.rows[1][0]) == .Some("{[1,3),[5,7)}"))
+    assert(value_text(grouped.rows[2][0]) == .None)
+    let types = mt_rows(execute_statement(mut db, "SELECT typname, typtype, typcategory FROM pg_type WHERE typname IN ('int4multirange','_int4multirange') ORDER BY typname", mt_params())?)
+    assert(types.rows.len() == 2)
+    assert(value_text(types.rows[0][0]) == .Some("_int4multirange"))
+    assert(value_text(types.rows[1][0]) == .Some("int4multirange"))
+    assert(value_text(types.rows[1][1]) == .Some("m"))
+    let ranges = mt_rows(execute_statement(mut db, "SELECT rngsubtype, rngmultitypid FROM pg_range WHERE rngtypid = 3904", mt_params())?)
+    assert(value_text(ranges.rows[0][0]) == .Some("23"))
+    assert(value_text(ranges.rows[0][1]) == .Some("4451"))
+    let _ = execute_statement(mut db, "DROP TABLE mr_items", mt_params())?
+}
+
+test "user range types create multirange types and constructors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TYPE probe_range AS RANGE (subtype = int4)", mt_params())?
+    let rows = mt_rows(execute_statement(mut db, "SELECT probe_range(1,3), probe_range(1,3,'[]'), probe_range(NULL,5), '{[1,3)}'::probe_multirange, probe_multirange(probe_range(1,3)), probe_multirange()", mt_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("[1,3)"))
+    assert(value_text(rows.rows[0][1]) == .Some("[1,3]"))
+    assert(value_text(rows.rows[0][2]) == .Some("(,5)"))
+    assert(value_text(rows.rows[0][3]) == .Some("{[1,3)}"))
+    assert(value_text(rows.rows[0][4]) == .Some("{[1,3)}"))
+    assert(value_text(rows.rows[0][5]) == .Some("{}"))
+    let types = mt_rows(execute_statement(mut db, "SELECT typname, typtype, typcategory FROM pg_type WHERE typname IN ('probe_range','probe_multirange','_probe_range','_probe_multirange') ORDER BY typname", mt_params())?)
+    assert(types.rows.len() == 4)
+    assert(value_text(types.rows[0][0]) == .Some("_probe_multirange"))
+    assert(value_text(types.rows[1][0]) == .Some("_probe_range"))
+    assert(value_text(types.rows[2][0]) == .Some("probe_multirange"))
+    assert(value_text(types.rows[2][1]) == .Some("m"))
+    assert(value_text(types.rows[3][0]) == .Some("probe_range"))
+    assert(value_text(types.rows[3][1]) == .Some("r"))
+    let ranges = mt_rows(execute_statement(mut db, "SELECT rngsubtype, rngmultitypid FROM pg_range WHERE rngtypid IN (SELECT oid FROM pg_type WHERE typname = 'probe_range')", mt_params())?)
+    assert(ranges.rows.len() == 1)
+    assert(value_text(ranges.rows[0][0]) == .Some("23"))
+    let _ = execute_statement(mut db, "DROP TYPE probe_range", mt_params())?
+    let remaining = mt_rows(execute_statement(mut db, "SELECT count(*) FROM pg_type WHERE typname LIKE 'probe_%'", mt_params())?)
+    assert(value_text(remaining.rows[0][0]) == .Some("0"))
+}

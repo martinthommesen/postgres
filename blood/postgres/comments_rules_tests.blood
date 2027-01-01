@@ -1,0 +1,146 @@
+namespace postgres.sql
+
+fn cr_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn cr_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn cr_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "COMMENT ON stores and retrieves descriptions for major object kinds" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE cm_t (id int PRIMARY KEY, v text)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX cm_t_v_idx ON cm_t (v)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW cm_v AS SELECT id, v FROM cm_t", cr_params())?
+    let _ = execute_statement(mut db, "CREATE SEQUENCE cm_seq", cr_params())?
+    let _ = execute_statement(mut db, "CREATE SCHEMA cm_s", cr_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION cm_f(a int) RETURNS int LANGUAGE SQL AS $$SELECT a$$"#, cr_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER cm_trg BEFORE INSERT ON cm_t FOR EACH ROW EXECUTE FUNCTION cm_f()", cr_params())?
+    let _ = execute_statement(mut db, "CREATE POLICY cm_pol ON cm_t USING (true)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE RULE cm_r AS ON DELETE TO cm_t DO INSTEAD NOTHING", cr_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE cm_u (a int)", cr_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE cm_u ADD CONSTRAINT cm_u_chk CHECK (a > 0)", cr_params())?
+
+    assert(cr_command(execute_statement(mut db, "COMMENT ON TABLE cm_t IS 'table doc'", cr_params())?) == "COMMENT")
+    let _ = execute_statement(mut db, "COMMENT ON COLUMN cm_t.id IS 'id doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON VIEW cm_v IS 'view doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON INDEX cm_t_v_idx IS 'index doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON SEQUENCE cm_seq IS 'seq doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON SCHEMA cm_s IS 'schema doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON FUNCTION cm_f(int) IS 'func doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON TRIGGER cm_trg ON cm_t IS 'trigger doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON POLICY cm_pol ON cm_t IS 'policy doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON RULE cm_r ON cm_t IS 'rule doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON CONSTRAINT cm_u_chk ON cm_u IS 'constraint doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON EXTENSION plpgsql IS 'extension doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON DATABASE postgres IS 'database doc'", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON ROLE postgres IS 'role doc'", cr_params())?
+
+    let table_desc = cr_rows(execute_statement(mut db, "SELECT obj_description(oid) FROM pg_class WHERE relname = 'cm_t'", cr_params())?)
+    assert(table_desc.rows.len() == 1)
+    assert(value_text(table_desc.rows[0][0]) == .Some("table doc"))
+    let col_desc = cr_rows(execute_statement(mut db, "SELECT col_description(oid, 1) FROM pg_class WHERE relname = 'cm_t'", cr_params())?)
+    assert(value_text(col_desc.rows[0][0]) == .Some("id doc"))
+    let view_desc = cr_rows(execute_statement(mut db, "SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'cm_v'", cr_params())?)
+    assert(value_text(view_desc.rows[0][0]) == .Some("view doc"))
+    let index_desc = cr_rows(execute_statement(mut db, "SELECT obj_description(oid) FROM pg_class WHERE relname = 'cm_t_v_idx'", cr_params())?)
+    assert(value_text(index_desc.rows[0][0]) == .Some("index doc"))
+    let seq_desc = cr_rows(execute_statement(mut db, "SELECT obj_description(oid) FROM pg_class WHERE relname = 'cm_seq'", cr_params())?)
+    assert(value_text(seq_desc.rows[0][0]) == .Some("seq doc"))
+    let db_desc = cr_rows(execute_statement(mut db, "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'postgres'", cr_params())?)
+    assert(value_text(db_desc.rows[0][0]) == .Some("database doc"))
+    let role_desc = cr_rows(execute_statement(mut db, "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = 'postgres'", cr_params())?)
+    assert(value_text(role_desc.rows[0][0]) == .Some("role doc"))
+    let desc_rows = cr_rows(execute_statement(mut db, "SELECT count(*) FROM pg_description WHERE objsubid = 0 AND description <> 'system catalog'", cr_params())?)
+    assert(value_text(desc_rows.rows[0][0]) == .Some("11"))
+    let shared_rows = cr_rows(execute_statement(mut db, "SELECT count(*) FROM pg_shdescription WHERE description IN ('database doc', 'role doc')", cr_params())?)
+    assert(value_text(shared_rows.rows[0][0]) == .Some("2"))
+
+    let _ = execute_statement(mut db, "COMMENT ON TABLE cm_t IS NULL", cr_params())?
+    let cleared = cr_rows(execute_statement(mut db, "SELECT obj_description(oid) FROM pg_class WHERE relname = 'cm_t'", cr_params())?)
+    assert(cleared.rows[0][0] is .Null)
+
+    let _ = execute_statement(mut db, "BEGIN", cr_params())?
+    let _ = execute_statement(mut db, "COMMENT ON TABLE cm_t IS 'rolled back'", cr_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", cr_params())?
+    let after_rollback = cr_rows(execute_statement(mut db, "SELECT obj_description(oid) FROM pg_class WHERE relname = 'cm_t'", cr_params())?)
+    assert(after_rollback.rows[0][0] is .Null)
+}
+
+test "rules DO INSTEAD, DO ALSO, NEW/OLD, RETURNING and catalogs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ru_t (id int, v int)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ru_u (id int, v int)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ru_log (x text)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE RULE ru_ins AS ON INSERT TO ru_t DO INSTEAD INSERT INTO ru_u VALUES (NEW.id, NEW.v)", cr_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ru_t VALUES (1, 10)", cr_params())?
+    let u_rows = cr_rows(execute_statement(mut db, "SELECT id, v FROM ru_u", cr_params())?)
+    assert(u_rows.rows.len() == 1)
+    assert(value_text(u_rows.rows[0][1]) == .Some("10"))
+    let t_rows = cr_rows(execute_statement(mut db, "SELECT count(*) FROM ru_t", cr_params())?)
+    assert(value_text(t_rows.rows[0][0]) == .Some("0"))
+
+    let _ = execute_statement(mut db, "CREATE RULE ru_also AS ON INSERT TO ru_t WHERE NEW.v > 5 DO ALSO INSERT INTO ru_log VALUES ('ins ' || NEW.id::text)", cr_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ru_t VALUES (2, 3)", cr_params())?
+    let log_rows = cr_rows(execute_statement(mut db, "SELECT x FROM ru_log", cr_params())?)
+    assert(log_rows.rows.len() == 0)
+    let _ = execute_statement(mut db, "INSERT INTO ru_t VALUES (3, 30)", cr_params())?
+    let log_rows2 = cr_rows(execute_statement(mut db, "SELECT x FROM ru_log", cr_params())?)
+    assert(log_rows2.rows.len() == 1)
+    assert(value_text(log_rows2.rows[0][0]) == .Some("ins 3"))
+
+    let catalog = cr_rows(execute_statement(mut db, "SELECT rulename, ev_type, is_instead FROM pg_rewrite WHERE ev_class = (SELECT oid FROM pg_class WHERE relname = 'ru_t') ORDER BY rulename", cr_params())?)
+    assert(catalog.rows.len() == 2)
+    assert(value_text(catalog.rows[0][0]) == .Some("ru_also"))
+    assert(value_text(catalog.rows[1][0]) == .Some("ru_ins"))
+    assert(value_text(catalog.rows[1][2]) == .Some("t"))
+    let rules_view = cr_rows(execute_statement(mut db, "SELECT tablename, rulename FROM pg_rules WHERE schemaname = 'public' AND tablename = 'ru_t' ORDER BY rulename", cr_params())?)
+    assert(rules_view.rows.len() == 2)
+
+    let _ = execute_statement(mut db, "CREATE RULE ru_nothing AS ON DELETE TO ru_t DO INSTEAD NOTHING", cr_params())?
+    let _ = execute_statement(mut db, "DELETE FROM ru_t", cr_params())?
+    let after_delete = cr_rows(execute_statement(mut db, "SELECT count(*) FROM ru_t", cr_params())?)
+    assert(value_text(after_delete.rows[0][0]) == .Some("0"))
+
+    let _ = execute_statement(mut db, "DROP RULE ru_nothing ON ru_t", cr_params())?
+    let _ = execute_statement(mut db, "ALTER RULE ru_ins ON ru_t RENAME TO ru_ins2", cr_params())?
+    let renamed = cr_rows(execute_statement(mut db, "SELECT rulename FROM pg_rules WHERE schemaname = 'public' AND tablename = 'ru_t' ORDER BY rulename", cr_params())?)
+    assert(renamed.rows.len() == 2)
+
+    let recursive = try execute_statement(mut db, "CREATE RULE ru_rec AS ON INSERT TO ru_t DO ALSO INSERT INTO ru_t VALUES (NEW.id, NEW.v)", cr_params())
+    assert(recursive is .Err(.Runtime { code: "42P17", .. }))
+}
+
+test "rule actions with RETURNING and DO INSTEAD NOTHING returning error" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE rr_t (id int, v int)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE rr_u (id int, v int)", cr_params())?
+    let _ = execute_statement(mut db, "CREATE RULE rr_ins AS ON INSERT TO rr_t DO INSTEAD INSERT INTO rr_u VALUES (NEW.id, NEW.v * 10) RETURNING id, v", cr_params())?
+    let returned = cr_rows(execute_statement(mut db, "INSERT INTO rr_t VALUES (1, 2) RETURNING id, v", cr_params())?)
+    assert(returned.rows.len() == 1)
+    assert(value_text(returned.rows[0][0]) == .Some("1"))
+    assert(value_text(returned.rows[0][1]) == .Some("20"))
+    let star = cr_rows(execute_statement(mut db, "INSERT INTO rr_t VALUES (2, 3) RETURNING *", cr_params())?)
+    assert(star.rows.len() == 1)
+    assert(value_text(star.rows[0][1]) == .Some("30"))
+    let _ = execute_statement(mut db, "CREATE RULE rr_del AS ON DELETE TO rr_t DO INSTEAD NOTHING", cr_params())?
+    let del_returning = try execute_statement(mut db, "DELETE FROM rr_t RETURNING *", cr_params())
+    assert(del_returning is .Err(.Runtime { code: "0A000", .. }))
+}

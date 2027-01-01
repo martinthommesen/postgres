@@ -1,0 +1,13 @@
+CREATE TABLE diff_ac (id integer PRIMARY KEY, v text, n integer);
+INSERT INTO diff_ac VALUES (1,'a',1);
+ALTER TABLE diff_ac ALTER COLUMN n SET DEFAULT 9;
+INSERT INTO diff_ac (id, v) VALUES (2, 'b');
+SELECT * FROM diff_ac ORDER BY id;
+ALTER TABLE diff_ac ALTER COLUMN v SET NOT NULL;
+ALTER TABLE diff_ac ALTER COLUMN n DROP DEFAULT;
+INSERT INTO diff_ac (id, v) VALUES (3, 'c');
+SELECT * FROM diff_ac ORDER BY id;
+ALTER TABLE diff_ac ALTER COLUMN v DROP NOT NULL;
+INSERT INTO diff_ac (id, v) VALUES (4, NULL);
+ALTER TABLE diff_ac RENAME COLUMN v TO label;
+SELECT id, label, n FROM diff_ac ORDER BY id;

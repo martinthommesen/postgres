@@ -1,0 +1,4642 @@
+namespace postgres.sql
+
+pub struct PlanNode {
+    pub node_type: str
+    pub relation: str
+    pub alias: str
+    pub index_name: str
+    pub join_type: str
+    pub strategy: str
+    pub partial_mode: str
+    pub parent_rel: str
+    pub subplan_name: str
+    pub setop_command: str
+    pub startup_cost: f64
+    pub total_cost: f64
+    pub plan_rows: f64
+    pub plan_width: u64
+    pub disabled: bool
+    pub scan_direction: str
+    pub sort_keys: Vec<str>
+    pub group_keys: Vec<str>
+    pub hash_cond: str
+    pub merge_cond: str
+    pub index_cond: str
+    pub filter: str
+    pub join_filter: str
+    pub cte_name: str
+    pub window_desc: str
+    pub output: str
+    pub provided_order: Vec<str>
+    pub children: Vec<PlanNode>
+    pub has_actual: bool
+    pub actual_rows: f64
+    pub actual_loops: f64
+    pub actual_time_first: f64
+    pub actual_time_last: f64
+    pub rows_removed: Option<u64>
+    pub index_searches: Option<u64>
+    pub batches: Option<u64>
+    pub memory_usage: Option<u64>
+    pub buffers_hit: u64
+    pub total_table_rows: f64
+    pub cache_key: str
+    pub cache_mode: str
+    pub recheck_cond: str
+}
+
+pub fn new_plan(node_type: str) -> PlanNode {
+    PlanNode {
+        node_type: node_type.clone()
+        relation: ""
+        alias: ""
+        index_name: ""
+        join_type: ""
+        strategy: ""
+        partial_mode: ""
+        parent_rel: ""
+        subplan_name: ""
+        setop_command: ""
+        startup_cost: 0.0
+        total_cost: 0.0
+        plan_rows: 0.0
+        plan_width: 0
+        disabled: false
+        scan_direction: ""
+        sort_keys: Vec.new<str>()
+        group_keys: Vec.new<str>()
+        hash_cond: ""
+        merge_cond: ""
+        index_cond: ""
+        filter: ""
+        join_filter: ""
+        cte_name: ""
+        window_desc: ""
+        output: ""
+        provided_order: Vec.new<str>()
+        children: Vec.new<PlanNode>()
+        has_actual: false
+        actual_rows: 0.0
+        actual_loops: 1.0
+        actual_time_first: 0.0
+        actual_time_last: 0.0
+        rows_removed: .None
+        index_searches: .None
+        batches: .None
+        memory_usage: .None
+        buffers_hit: 0
+        total_table_rows: 0.0
+        cache_key: ""
+        cache_mode: ""
+        recheck_cond: ""
+    }
+}
+
+pub struct PlColumn {
+    pub name: str
+    pub type_oid: u32
+    pub width: u64
+    pub qualifier: str
+}
+
+pub struct PlSource {
+    pub plan: PlanNode
+    pub columns: Vec<PlColumn>
+    pub alias: str
+    pub table: str
+    pub rows: f64
+    pub width: u64
+    pub base_table_index: Option<u64>
+    pub is_base: bool
+}
+
+pub struct PlCte {
+    pub name: str
+    pub tokens: Vec<Token>
+    pub materialized: bool
+    pub recursive: bool
+    pub columns: Vec<str>
+}
+
+pub struct PlClause {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+struct PlSelectItem {
+    pub start: u64
+    pub end: u64
+    pub alias: str
+    pub is_star: bool
+}
+
+struct PlPredInfo {
+    pub column: Option<u64>
+    pub op: u8
+    pub literal: Option<Value>
+    pub literal_is_string: bool
+    pub is_null_test: bool
+    pub is_not_null: bool
+    pub is_between: bool
+    pub between_low: Option<Value>
+    pub between_high: Option<Value>
+    pub is_in: bool
+    pub in_values: Vec<Value>
+}
+
+struct PlFromItem {
+    pub kind: u8 // 0 base table, 1 subquery, 2 values, 3 table function, 4 cte
+    pub table_name: str
+    pub alias: str
+    pub table_index: u64
+    pub body: Vec<Token>
+    pub func_name: str
+    pub columns: Vec<PlColumn>
+    pub width: u64
+    pub rows: f64
+    pub cte_index: Option<u64>
+    pub where_conjuncts: Vec<Vec<Token>>
+}
+
+struct PlJoinSpec {
+    pub join_type: str
+    pub is_comma: bool
+    pub on_tokens: Vec<Token>
+    pub has_on: bool
+}
+
+fn pl_matching_paren(tokens: [Token], open: u64) -> Option<u64> {
+    let close = find_matching_paren(tokens, open) catch {
+        _ => return .None,
+    }
+    .Some(close)
+}
+
+pub fn pl_fixed(value: f64, decimals: u64) -> str {
+    let scale: u64 = if decimals == 0 { 1 } else if decimals == 1 { 10 } else if decimals == 2 { 100 } else { 1000 }
+    let negative = value < 0.0
+    let magnitude_value = if negative { 0.0 - value } else { value }
+    let bits = std.f64.to_bits(magnitude_value)
+    let exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let fraction_bits = bits & 0x000f_ffff_ffff_ffff
+    let scaled: u64 = if exponent == 0 || exponent == 0x7ff {
+        std.f64.round(magnitude_value * scale.to_f64()).to_i64().to_u64()
+    } else if exponent >= 1075 {
+        std.f64.round(magnitude_value * scale.to_f64()).to_i64().to_u64()
+    } else {
+        let mantissa = fraction_bits | 0x0010_0000_0000_0000
+        let shift = (1075 - exponent).to_u64()
+        let numerator = mantissa * scale
+        if shift >= 65 {
+            0u64
+        } else if shift == 64 {
+            let half = 0x8000_0000_0000_0000
+            if numerator > half { 1u64 } else { 0u64 }
+        } else {
+            let divisor = 1u64 << shift
+            let mut_quotient = numerator >> shift
+            let remainder = numerator & (divisor - 1)
+            let half = divisor >> 1
+            if remainder > half || (remainder == half && mut_quotient % 2 == 1) {
+                mut_quotient += 1
+            }
+            mut_quotient
+        }
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out = ""
+    if negative && scaled != 0 { out.push("-") }
+    out.push(std.text.show(whole))
+    if decimals > 0 {
+        out.push(".")
+        let frac_str = std.text.show(frac)
+        let pad = decimals - frac_str.len()
+        for _ in 0..pad { out.push("0") }
+        out.push(frac_str)
+    }
+    out
+}
+
+pub fn pl_effective_end(tokens: [Token]) -> u64 {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .End => return i,
+            .Symbol(59) => if depth == 0 { return i },
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            _ => (),
+        }
+    }
+    tokens.len()
+}
+
+fn pl_is_clause_starter(tokens: [Token], i: u64, end: u64) -> Option<(str, u64)> {
+    match tokens[i].kind {
+        .Ident(name) => {
+            if name == "from" && !is_distinct_from_keyword(tokens, i) { return .Some(("from", i + 1)) }
+            if name == "where" { return .Some(("where", i + 1)) }
+            if name == "group" && i + 1 < end && tokens[i + 1].kind == .Ident("by") { return .Some(("group", i + 2)) }
+            if name == "having" { return .Some(("having", i + 1)) }
+            if name == "window" { return .Some(("window", i + 1)) }
+            if name == "order" && i + 1 < end && tokens[i + 1].kind == .Ident("by") { return .Some(("order", i + 2)) }
+            if name == "limit" { return .Some(("limit", i + 1)) }
+            if name == "offset" { return .Some(("offset", i + 1)) }
+            if name == "fetch" { return .Some(("fetch", i + 1)) }
+            if name == "for" { return .Some(("for", i + 1)) }
+        },
+        _ => (),
+    }
+    .None
+}
+
+fn pl_scan_clauses(tokens: [Token], start: u64, end: u64) -> (u64, Vec<PlClause>) {
+    let clauses = Vec.new<PlClause>()
+    let boundaries = Vec.new<(u64, str, u64)>()
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .End => break,
+            .Symbol(59) => if depth == 0 { break },
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(_) => {
+                if depth == 0 {
+                    match pl_is_clause_starter(tokens, i, end) {
+                        .Some(found) => boundaries.push((i, found.0.clone(), found.1)),
+                        .None => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if boundaries.len() == 0 {
+        return (end, clauses)
+    }
+    let first = boundaries[0].0
+    for b in 0..boundaries.len() {
+        let next = if b + 1 < boundaries.len() { boundaries[b + 1].0 } else { end }
+        clauses.push(PlClause { name: boundaries[b].1.clone(), start: boundaries[b].2, end: next })
+    }
+    (first, clauses)
+}
+
+fn pl_clause_range(clauses: [PlClause], name: str) -> Option<(u64, u64)> {
+    for clause in clauses {
+        if clause.name == name {
+            return .Some((clause.start, clause.end))
+        }
+    }
+    .None
+}
+
+fn pl_trim_parens(tokens: [Token], start: u64, end: u64) -> (u64, u64) fails { SqlError } {
+    let mut_start = start
+    let mut_end = end
+    while mut_end > mut_start + 1 && tokens[mut_start].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_start)?
+        if close + 1 == mut_end {
+            mut_start += 1
+            mut_end -= 1
+        } else {
+            break
+        }
+    }
+    (mut_start, mut_end)
+}
+
+fn pl_split_top_commas(tokens: [Token], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let parts = Vec.new<(u64, u64)>()
+    let depth: u64 = 0
+    let segment = start
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(44) => if depth == 0 {
+                parts.push((segment, i))
+                segment = i + 1
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    if segment < end {
+        parts.push((segment, end))
+    }
+    parts
+}
+
+fn pl_split_top_and(tokens: [Token], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let parts = Vec.new<(u64, u64)>()
+    let depth: u64 = 0
+    let segment = start
+    let between_pending = false
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 {
+                if name == "between" {
+                    between_pending = true
+                } else if name == "and" {
+                    if between_pending {
+                        between_pending = false
+                    } else {
+                        parts.push((segment, i))
+                        segment = i + 1
+                    }
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    if segment < end {
+        parts.push((segment, end))
+    }
+    parts
+}
+
+fn pl_find_top_keyword(tokens: [Token], start: u64, end: u64, keyword: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == keyword { return .Some(i) },
+            .End => break,
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn pl_read_ident(tokens: [Token], at: u64) -> (str, bool, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .Ident(name) => (name.clone(), false, at + 1),
+        .QuotedIdent(name) => (name.clone(), true, at + 1),
+        _ => fail .Syntax { message: "expected identifier", position: tokens[at].start },
+    }
+}
+
+fn pl_ident_at(tokens: [Token], at: u64) -> Option<(str, bool, u64)> {
+    match tokens[at].kind {
+        .Ident(name) => .Some((name.clone(), false, at + 1)),
+        .QuotedIdent(name) => .Some((name.clone(), true, at + 1)),
+        _ => .None,
+    }
+}
+
+fn pl_read_qualified_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (first, _, after_first) = pl_read_ident(tokens, at)?
+    if tokens[after_first].kind == .Symbol(46) {
+        let (second, _, after_second) = pl_read_ident(tokens, after_first + 1)?
+        return (second, after_second)
+    }
+    (first, after_first)
+}
+
+fn pl_alias_keyword(name: str) -> bool {
+    name == "where" || name == "order" || name == "limit" || name == "offset" || name == "group" || name == "having"
+        || name == "join" || name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross"
+        || name == "on" || name == "with" || name == "using" || name == "natural" || name == "union" || name == "intersect"
+        || name == "except" || name == "fetch" || name == "window" || name == "for" || name == "returning" || name == "from" || name == "as"
+        || name == "values" || name == "set" || name == "select"
+}
+
+fn pl_parse_optional_alias(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("as") {
+        let (alias, _, after) = pl_read_ident(tokens, at + 1)?
+        return (alias, after)
+    }
+    match tokens[at].kind {
+        .Ident(name) => {
+            if pl_alias_keyword(name) {
+                return ("", at)
+            }
+            (name.clone(), at + 1)
+        },
+        .QuotedIdent(name) => (name.clone(), at + 1),
+        _ => ("", at),
+    }
+}
+
+fn pl_table_stat(db: view Database, table_index: u64, snapshot: view Snapshot, xid: u64) -> TableStat {
+    match db.tables[table_index].stats {
+        .Some(stat) => stat.clone(),
+        .None => compute_table_stat(db, table_index, snapshot, xid),
+    }
+}
+
+fn pl_column_width_from_stat(stat: view TableStat, column: u64) -> u64 {
+    if column < stat.columns.len() {
+        let width = stat.columns[column].avg_width
+        if width > 0 {
+            return width
+        }
+    }
+    32
+}
+
+fn pl_type_default_width(type_oid: u32) -> u64 {
+    if type_oid == 16 { 1 }
+    else if type_oid == 23 || type_oid == 1082 { 4 }
+    else if type_oid == 20 || type_oid == 701 || type_oid == 1114 || type_oid == 1083 { 8 }
+    else if type_oid == 1186 { 16 }
+    else { 32 }
+}
+
+fn pl_source_columns(table: view Table, stat: view TableStat, qualifier: str) -> Vec<PlColumn> {
+    let columns = Vec.with_capacity<PlColumn>(table.columns.len())
+    for i in 0..table.columns.len() {
+        let width = if i < stat.columns.len() && stat.columns[i].avg_width > 0 {
+            stat.columns[i].avg_width
+        } else {
+            pl_type_default_width(table.columns[i].type_oid)
+        }
+        columns.push(PlColumn {
+            name: table.columns[i].name.clone()
+            type_oid: table.columns[i].type_oid
+            width
+            qualifier: qualifier.clone()
+        })
+    }
+    columns
+}
+
+fn pl_source_width(columns: [PlColumn]) -> u64 {
+    let width: u64 = 0
+    for column in columns {
+        width += column.width
+    }
+    width
+}
+
+fn pl_log2(value: f64) -> f64 {
+    if value <= 1.0 { return 0.0 }
+    std.f64.ln(value) / std.f64.ln(2.0)
+}
+
+fn pl_sort_costs(child_total: f64, rows: f64, cpu_operator_cost: f64) -> (f64, f64) {
+    let startup = child_total + 2.0 * cpu_operator_cost * rows * pl_log2(rows)
+    let total = startup + cpu_operator_cost * rows
+    (startup, total)
+}
+
+fn pl_count_aggregates(tokens: [Token], start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) => {
+                if i + 1 < end && starts_row_query(tokens[i + 1]) {
+                    if pl_matching_paren(tokens, i) is .Some(close) {
+                        i = close + 1
+                        continue
+                    }
+                }
+                depth += 1
+            },
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && i + 1 < end && tokens[i + 1].kind == .Symbol(40) && pl_is_aggregate_name(name) {
+                    let close_opt = pl_matching_paren(tokens, i + 1)
+                    let window = false
+                    if close_opt is .Some(close) {
+                        window = close + 1 < end && tokens[close + 1].kind == .Ident("over")
+                    }
+                    if !window { count += 1 }
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    count
+}
+
+fn pl_scan_width(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> u64 {
+    let items = pl_parse_select_items(tokens, start, end)
+    if items.len() == 0 {
+        return 0
+    }
+    for item in items {
+        if item.is_star {
+            return pl_source_width(columns)
+        }
+    }
+    let seen = Vec.new<u64>()
+    let width: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                    i += 1
+                    continue
+                }
+                if pl_lookup_source_column(columns, "", name) is .Some(found) {
+                    let exists = false
+                    for existing in seen {
+                        if existing == found { exists = true; break }
+                    }
+                    if !exists {
+                        seen.push(found)
+                        width += columns[found].width
+                    }
+                }
+                i += 1
+            },
+            .QuotedIdent(name) => {
+                if pl_lookup_source_column(columns, "", name) is .Some(found) {
+                    let exists = false
+                    for existing in seen {
+                        if existing == found { exists = true; break }
+                    }
+                    if !exists {
+                        seen.push(found)
+                        width += columns[found].width
+                    }
+                }
+                i += 1
+            },
+            .End => break,
+            _ => i += 1,
+        }
+    }
+    width
+}
+
+fn pl_find_source_column(columns: [PlColumn], qualifier: str, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i].name == name {
+            if qualifier.is_empty() || columns[i].qualifier == qualifier {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn pl_parse_select_items(tokens: [Token], start: u64, end: u64) -> Vec<PlSelectItem> {
+    let items = Vec.new<PlSelectItem>()
+    let parts = pl_split_top_commas(tokens, start, end)
+    for part in parts {
+        let mut_start = part.0
+        let mut_end = part.1
+        while mut_end > mut_start && tokens[mut_end - 1].kind == .End {
+            mut_end -= 1
+        }
+        if mut_start >= mut_end {
+            continue
+        }
+        let is_star = mut_end == mut_start + 1 && tokens[mut_start].kind == .Symbol(42)
+        let alias = ""
+        let expr_end = mut_end
+        if mut_end >= mut_start + 2 && tokens[mut_end - 2].kind == .Ident("as") {
+            match tokens[mut_end - 1].kind {
+                .Ident(name) => {
+                    alias = name.clone()
+                    expr_end = mut_end - 2
+                },
+                .QuotedIdent(name) => {
+                    alias = name.clone()
+                    expr_end = mut_end - 2
+                },
+                _ => (),
+            }
+        } else if mut_end >= mut_start + 2 && !is_star {
+            match tokens[mut_end - 1].kind {
+                .Ident(name) => {
+                    if !pl_alias_keyword(name) && tokens[mut_end - 2].kind != .Symbol(46) && tokens[mut_end - 2].kind != .Ident("distinct") && tokens[mut_end - 2].kind != .Ident("all") && tokens[mut_end - 2].kind != .Symbol(43) && tokens[mut_end - 2].kind != .Symbol(45) && tokens[mut_end - 2].kind != .Symbol(42) && tokens[mut_end - 2].kind != .Symbol(47) {
+                        alias = name.clone()
+                        expr_end = mut_end - 1
+                    }
+                },
+                .QuotedIdent(name) => {
+                    alias = name.clone()
+                    expr_end = mut_end - 1
+                },
+                _ => (),
+            }
+        }
+        items.push(PlSelectItem { start: mut_start, end: expr_end, alias, is_star })
+    }
+    items
+}
+
+fn pl_is_aggregate_name(name: str) -> bool {
+    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max"
+        || name == "bool_and" || name == "bool_or" || name == "every" || name == "array_agg"
+        || name == "json_agg" || name == "jsonb_agg" || name == "string_agg" || name == "bit_and"
+        || name == "bit_or" || name == "bit_xor" || name == "stddev" || name == "stddev_pop"
+        || name == "stddev_samp" || name == "variance" || name == "var_pop" || name == "var_samp"
+        || name == "json_object_agg" || name == "jsonb_object_agg" || name == "json_agg_strict"
+        || name == "jsonb_agg_strict" || name == "mode" || name == "percentile_cont"
+        || name == "percentile_disc"
+}
+
+fn pl_has_aggregate(tokens: [Token], start: u64, end: u64) -> bool {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) => {
+                if i + 1 < end && starts_row_query(tokens[i + 1]) {
+                    let close_opt = pl_matching_paren(tokens, i)
+                    if close_opt is .Some(close) {
+                        i = close + 1
+                        continue
+                    }
+                }
+                depth += 1
+            },
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && i + 1 < end && tokens[i + 1].kind == .Symbol(40) && pl_is_aggregate_name(name) {
+                    let close_opt = pl_matching_paren(tokens, i + 1)
+                    let window = false
+                    if close_opt is .Some(close) {
+                        window = close + 1 < end && tokens[close + 1].kind == .Ident("over")
+                    }
+                    if !window {
+                        return true
+                    }
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn pl_has_window(tokens: [Token], start: u64, end: u64) -> bool {
+    let depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == "over" && i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                return true
+            },
+            .End => break,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn pl_lookup_column(table: view Table, name: str) -> Option<u64> {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn pl_lookup_source_column(columns: [PlColumn], qualifier: str, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i].name == name {
+            if qualifier.is_empty() || columns[i].qualifier == qualifier {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn pl_parse_column_ref(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> Option<(u64, str, str)> {
+    if end == start + 1 {
+        match tokens[start].kind {
+            .Ident(name) => {
+                if pl_lookup_source_column(columns, "", name) is .Some(index) {
+                    return .Some((index, columns[index].qualifier.clone(), name.clone()))
+                }
+            },
+            .QuotedIdent(name) => {
+                if pl_lookup_source_column(columns, "", name) is .Some(index) {
+                    return .Some((index, columns[index].qualifier.clone(), name.clone()))
+                }
+            },
+            _ => (),
+        }
+    } else if end == start + 3 && tokens[start + 1].kind == .Symbol(46) {
+        let qualifier = match tokens[start].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => return .None,
+        }
+        let name = match tokens[start + 2].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => return .None,
+        }
+        if pl_lookup_source_column(columns, qualifier, name) is .Some(index) {
+            return .Some((index, qualifier, name))
+        }
+    }
+    .None
+}
+
+fn pl_const_expression_value(tokens: [Token], start: u64, end: u64) -> Option<Value> {
+    if start >= end {
+        return .None
+    }
+    let slice = Vec.with_capacity<Token>(end - start + 1)
+    for i in start..end {
+        let token = tokens[i]
+        match token.kind {
+            .Symbol(40) | .Symbol(41) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Int(_) | .Float(_) | .String(_) => (),
+            .Ident(name) => if name != "null" && name != "true" && name != "false" && name != "date" && name != "timestamp" && name != "time" && name != "interval" && name != "numeric" && name != "decimal" && name != "double" && name != "precision" && name != "timestamptz" && name != "timetz" && name != "uuid" && name != "inet" && name != "cidr" && name != "macaddr" && name != "macaddr8" && name != "bit" && name != "varbit" && name != "money" && name != "xml" && name != "json" && name != "jsonb" && name != "text" && name != "varying" && name != "character" && name != "int" && name != "integer" && name != "bigint" && name != "boolean" && name != "float" {
+                return .None
+            },
+            _ => return .None,
+        }
+        slice.push(clone_token(token))
+    }
+    let end_pos = tokens[end - 1].end
+    slice.push(Token { kind: .End, start: end_pos, end: end_pos })
+    let empty_db = Database.new()
+    let parsed = eval_expression_db(empty_db, slice, 0, []) catch {
+        _ => return .None,
+    }
+    if parsed.1 != slice.len() - 1 {
+        return .None
+    }
+    .Some(parsed.0)
+}
+
+fn pl_value_literal_text(value: view Value) -> str {
+    match value {
+        .Null => "NULL".clone(),
+        .Bool(flag) => if flag { "true".clone() } else { "false".clone() },
+        .Int(number) => std.text.show(number),
+        .Float(number) => format_float(number),
+        .Text(text) => pl_render_string_literal(text),
+        _ => match value_text(value) {
+            .Some(text) => text,
+            .None => "NULL".clone(),
+        },
+    }
+}
+
+fn pl_array_type_name(oid: u32) -> str {
+    if oid == 23 { "integer".clone() }
+    else if oid == 20 { "bigint".clone() }
+    else if oid == 25 { "text".clone() }
+    else if oid == 701 { "double precision".clone() }
+    else if oid == 16 { "boolean".clone() }
+    else if oid == 1082 { "date".clone() }
+    else if oid == 1114 { "timestamp without time zone".clone() }
+    else if oid == 1184 { "timestamp with time zone".clone() }
+    else if oid == 1083 { "time without time zone".clone() }
+    else if oid == 1700 { "numeric".clone() }
+    else { "text".clone() }
+}
+
+fn pl_array_element_needs_quotes(text: str) -> bool {
+    if text.len() == 0 {
+        return true
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 44 || b == 123 || b == 125 || b == 34 || b == 92 || b == 32 || b == 9 || b == 10 || b == 13 {
+            return true
+        }
+    }
+    false
+}
+
+fn pl_array_literal_text(values: [Value], column_oid: u32) -> str {
+    let out = "'{"
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let value = values[i]
+        if value is .Null {
+            out.push("NULL")
+            continue
+        }
+        let text = match value_text(value) {
+            .Some(raw) => raw,
+            .None => "NULL".clone(),
+        }
+        if pl_array_element_needs_quotes(text) {
+            out.push("\"")
+            for j in 0..text.len() {
+                let b = text.byte(j)
+                if b == 34 || b == 92 {
+                    out.push("\\")
+                }
+                out.push(text[j..j + 1])
+            }
+            out.push("\"")
+        } else {
+            out.push(text)
+        }
+    }
+    out.push("}'")
+    out.push("::")
+    out.push(pl_array_type_name(column_oid))
+    out.push("[]")
+    out
+}
+
+fn pl_predicate_uses_index(pred: view PlPredInfo) -> bool {
+    if pred.column is .None {
+        return false
+    }
+    if pred.op == 61 || pred.op == 60 || pred.op == 101 || pred.op == 62 || pred.op == 102 {
+        return true
+    }
+    if pred.is_between && pred.op == 12 {
+        return true
+    }
+    pred.is_in && pred.op == 14 && pred.in_values.len() > 0
+}
+
+fn pl_parse_predicate(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> Option<PlPredInfo> {
+    let (mut_start, mut_end) = pl_trim_parens(tokens, start, end) catch { _ => return .None }
+    if mut_start >= mut_end {
+        return .None
+    }
+    // IS NULL / IS NOT NULL
+    if mut_end >= mut_start + 3 && tokens[mut_end - 2].kind == .Ident("is") && tokens[mut_end - 1].kind == .Ident("null") {
+        if pl_parse_column_ref(tokens, mut_start, mut_end - 2, columns) is .Some(found) {
+            return .Some(PlPredInfo { column: .Some(found.0), op: 0, literal: .None, literal_is_string: false, is_null_test: true, is_not_null: false, is_between: false, between_low: .None, between_high: .None, is_in: false, in_values: Vec.new<Value>() })
+        }
+    }
+    if mut_end >= mut_start + 4 && tokens[mut_end - 3].kind == .Ident("is") && tokens[mut_end - 2].kind == .Ident("not") && tokens[mut_end - 1].kind == .Ident("null") {
+        if pl_parse_column_ref(tokens, mut_start, mut_end - 3, columns) is .Some(found) {
+            return .Some(PlPredInfo { column: .Some(found.0), op: 0, literal: .None, literal_is_string: false, is_null_test: false, is_not_null: true, is_between: false, between_low: .None, between_high: .None, is_in: false, in_values: Vec.new<Value>() })
+        }
+    }
+    // IN list and BETWEEN predicates.
+    let scan_depth: u64 = 0
+    let in_index: Option<u64> = .None
+    let between_index: Option<u64> = .None
+    for i in mut_start..mut_end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => scan_depth += 1,
+            .Symbol(41) | .Symbol(93) => if scan_depth > 0 { scan_depth -= 1 },
+            .Ident(name) => if scan_depth == 0 {
+                if name == "in" && in_index is .None && between_index is .None {
+                    in_index = .Some(i)
+                } else if name == "between" && in_index is .None && between_index is .None {
+                    between_index = .Some(i)
+                }
+            },
+            _ => (),
+        }
+    }
+    if in_index is .Some(found_in) {
+        let left_end = found_in
+        let negated_in = left_end > mut_start && tokens[left_end - 1].kind == .Ident("not")
+        let col_end = if negated_in { left_end - 1 } else { left_end }
+        if col_end > mut_start && pl_parse_column_ref(tokens, mut_start, col_end, columns) is .Some(found) {
+            if found_in + 1 < mut_end && tokens[found_in + 1].kind == .Symbol(40) {
+                let close = find_matching_paren(tokens, found_in + 1) catch { _ => mut_end }
+                if close + 1 == mut_end {
+                    let parts = pl_split_top_commas(tokens, found_in + 2, close)
+                    if parts.len() > 0 {
+                        let values = Vec.with_capacity<Value>(parts.len())
+                        let all_const = true
+                        for part in parts {
+                            match pl_const_expression_value(tokens, part.0, part.1) {
+                                .Some(value) => values.push(value),
+                                .None => { all_const = false; break },
+                            }
+                        }
+                        if all_const {
+                            return .Some(PlPredInfo {
+                                column: .Some(found.0), op: if negated_in { 15 } else { 14 }, literal: .None,
+                                literal_is_string: false, is_null_test: false, is_not_null: false,
+                                is_between: false, between_low: .None, between_high: .None, is_in: true, in_values: values
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if between_index is .Some(found_between) {
+        let left_end = found_between
+        let negated_between = left_end > mut_start && tokens[left_end - 1].kind == .Ident("not")
+        let col_end = if negated_between { left_end - 1 } else { left_end }
+        if col_end > mut_start && pl_parse_column_ref(tokens, mut_start, col_end, columns) is .Some(found) {
+            let low_start = found_between + 1
+            let and_index: Option<u64> = .None
+            let d: u64 = 0
+            for i in low_start..mut_end {
+                match tokens[i].kind {
+                    .Symbol(40) | .Symbol(91) => d += 1,
+                    .Symbol(41) | .Symbol(93) => if d > 0 { d -= 1 },
+                    .Ident(name) => if d == 0 && name == "and" && and_index is .None {
+                        and_index = .Some(i)
+                    },
+                    _ => (),
+                }
+            }
+            if and_index is .Some(and_at) {
+                let low_value = pl_const_expression_value(tokens, low_start, and_at)
+                let high_value = pl_const_expression_value(tokens, and_at + 1, mut_end)
+                if low_value is .Some(low_bound) && high_value is .Some(high_bound) {
+                    return .Some(PlPredInfo {
+                        column: .Some(found.0), op: if negated_between { 13 } else { 12 }, literal: .None,
+                        literal_is_string: false, is_null_test: false, is_not_null: false,
+                        is_between: true, between_low: .Some(low_bound), between_high: .Some(high_bound),
+                        is_in: false, in_values: Vec.new<Value>()
+                    })
+                }
+            }
+        }
+    }
+    // Find comparison operator at top level.
+    let depth: u64 = 0
+    let op_index: u64 = 0
+    let op_code: u8 = 0
+    let op_len: u64 = 0
+    let i = mut_start
+    while i < mut_end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(61) | .Symbol(60) | .Symbol(62) => {
+                if depth == 0 {
+                    op_index = i
+                    op_code = match tokens[i].kind { .Symbol(b) => b, _ => 0 }
+                    op_len = 1
+                    break
+                }
+            },
+            .Symbol(33) => {
+                if depth == 0 && i + 1 < mut_end && tokens[i + 1].kind == .Symbol(61) {
+                    op_index = i
+                    op_code = 121 // <>
+                    op_len = 2
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if op_code == 0 {
+        return .None
+    }
+    // Two-character <= or >=
+    let left_end = op_index
+    let right_start = op_index + op_len
+    if op_len == 1 && right_start < mut_end && tokens[right_start].kind == .Symbol(61) {
+        // <= or >=
+        let merged: u8 = if op_code == 60 { 101 } else { 102 }
+        op_code = merged
+        right_start += 1
+    }
+    if left_end <= mut_start || right_start >= mut_end {
+        return .None
+    }
+    let column_index: Option<u64> = .None
+    let literal: Option<Value> = .None
+    let literal_is_string = false
+    let literal_tokens_start = right_start
+    let literal_tokens_end = mut_end
+    if pl_parse_column_ref(tokens, mut_start, left_end, columns) is .Some(found) {
+        column_index = .Some(found.0)
+    } else if pl_parse_column_ref(tokens, right_start, mut_end, columns) is .Some(found) {
+        column_index = .Some(found.0)
+        literal_tokens_start = mut_start
+        literal_tokens_end = left_end
+        // Flip operator.
+        if op_code == 60 { op_code = 62 }
+        else if op_code == 62 { op_code = 60 }
+        else if op_code == 101 { op_code = 102 }
+        else if op_code == 102 { op_code = 101 }
+    }
+    if column_index is .None {
+        return .None
+    }
+    if literal_tokens_end == literal_tokens_start + 1 {
+        match tokens[literal_tokens_start].kind {
+            .Int(number) => literal = .Some(Value.Int(number))
+            .Float(number) => literal = .Some(Value.Float(number))
+            .String(text) => {
+                literal = .Some(Value.Text(text.clone()))
+                literal_is_string = true
+            },
+            .Ident(name) => {
+                if name == "true" { literal = .Some(Value.Bool(true)) }
+                else if name == "false" { literal = .Some(Value.Bool(false)) }
+                else if name == "null" { literal = .Some(Value.Null) }
+            },
+            _ => (),
+        }
+    } else if literal_tokens_end == literal_tokens_start + 2 && tokens[literal_tokens_start].kind == .Symbol(45) {
+        match tokens[literal_tokens_start + 1].kind {
+            .Int(number) => literal = .Some(Value.Int(-number)),
+            .Float(number) => literal = .Some(Value.Float(-number)),
+            _ => (),
+        }
+    }
+    if literal is .None {
+        match pl_const_expression_value(tokens, literal_tokens_start, literal_tokens_end) {
+            .Some(folded) => {
+                let folded_is_text = folded is .Text(_)
+                literal = .Some(folded)
+                literal_is_string = folded_is_text
+            },
+            .None => (),
+        }
+    }
+    .Some(PlPredInfo { column: column_index, op: op_code, literal, literal_is_string, is_null_test: false, is_not_null: false, is_between: false, between_low: .None, between_high: .None, is_in: false, in_values: Vec.new<Value>() })
+}
+
+fn pl_parse_f64_opt(text: str) -> Option<f64> {
+    let value = std.num.parse_f64(text) catch {
+        _ => return .None,
+    }
+    .Some(value)
+}
+
+fn pl_literal_as_f64(value: view Value) -> Option<f64> {
+    match value {
+        .Int(number) => .Some(number.to_f64()),
+        .Float(number) => .Some(number),
+        .Numeric(text) => pl_parse_f64_opt(text),
+        _ => .None,
+    }
+}
+
+fn pl_predicate_selectivity(pred: view PlPredInfo, stat: view TableStat) -> f64 {
+    let column = match pred.column {
+        .Some(index) => index,
+        .None => return 0.333,
+    }
+    if column >= stat.columns.len() {
+        return 0.333
+    }
+    let col_stat = stat.columns[column]
+    let total = stat.rows.to_f64()
+    if total <= 0.0 {
+        return 0.0
+    }
+    let non_null = if col_stat.null_count >= stat.rows { 0.0 } else { (stat.rows - col_stat.null_count).to_f64() }
+    if pred.is_null_test {
+        return col_stat.null_count.to_f64() / total
+    }
+    if pred.is_not_null {
+        return non_null / total
+    }
+    if pred.is_between {
+        let low = match pred.between_low { .Some(value) => value, .None => return 0.333 }
+        let high = match pred.between_high { .Some(value) => value, .None => return 0.333 }
+        let min_f: Option<f64> = match col_stat.min_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+        let max_f: Option<f64> = match col_stat.max_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+        let low_f: Option<f64> = pl_literal_as_f64(low)
+        let high_f: Option<f64> = pl_literal_as_f64(high)
+        if min_f is .Some(min_value) && max_f is .Some(max_value) && low_f is .Some(low_value) && high_f is .Some(high_value) {
+            let span = max_value - min_value
+            if span <= 0.0 {
+                return non_null / total
+            }
+            let fraction = (high_value - low_value) / span
+            let clamped = if fraction < 0.0 { 0.0 } else if fraction > 1.0 { 1.0 } else { fraction }
+            if clamped <= 0.0 { return 0.0 }
+            return clamped * (non_null / total)
+        }
+        return 0.1
+    }
+    if pred.is_in {
+        if col_stat.distinct_count > 0 {
+            let fraction = pred.in_values.len().to_f64() / col_stat.distinct_count.to_f64()
+            let clamped = if fraction > 1.0 { 1.0 } else { fraction }
+            return clamped * (non_null / total)
+        }
+        return 0.005 * pred.in_values.len().to_f64()
+    }
+    let literal = match pred.literal {
+        .Some(value) => value,
+        .None => return 0.333,
+    }
+    if pred.op == 61 {
+        let min_eq: Option<f64> = match col_stat.min_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+        let max_eq: Option<f64> = match col_stat.max_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+        let lit_eq: Option<f64> = pl_literal_as_f64(literal)
+        if min_eq is .Some(min_v) && max_eq is .Some(max_v) && lit_eq is .Some(lit_v) {
+            if lit_v < min_v || lit_v > max_v {
+                return 0.0
+            }
+        }
+        if col_stat.distinct_count > 0 {
+            let rows = non_null / col_stat.distinct_count.to_f64()
+            if rows < 1.0 && non_null > 0.0 { return 1.0 / total }
+            return rows / total
+        }
+        return 0.005
+    }
+    // Range predicate: linear interpolation between min and max when numeric.
+    let min_f: Option<f64> = match col_stat.min_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+    let max_f: Option<f64> = match col_stat.max_value { .Some(v) => pl_literal_as_f64(v), .None => .None }
+    let lit_f: Option<f64> = pl_literal_as_f64(literal)
+    if min_f is .Some(min_value) && max_f is .Some(max_value) && lit_f is .Some(lit_value) {
+        let span = max_value - min_value
+        if span <= 0.0 {
+            return if pred.op == 60 || pred.op == 101 { 1.0 } else { 0.0 }
+        }
+        let fraction = if pred.op == 60 || pred.op == 101 {
+            (lit_value - min_value) / span
+        } else if pred.op == 62 || pred.op == 102 {
+            (max_value - lit_value) / span
+        } else {
+            0.005
+        }
+        let clamped = if fraction < 0.0 { 0.0 } else if fraction > 1.0 { 1.0 } else { fraction }
+        return clamped * (non_null / total)
+    }
+    if pred.literal_is_string {
+        0.005
+    } else {
+        0.333
+    }
+}
+
+fn pl_render_string_literal(text: str) -> str {
+    let out = "'"
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 39 {
+            out.push("''")
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.push("'")
+    out
+}
+
+fn pl_render_operand(tokens: [Token], start: u64, end: u64, columns: [PlColumn], qualify: bool) -> str {
+    let (mut_start, mut_end) = pl_trim_parens(tokens, start, end) catch { _ => (start, end) }
+    if mut_start >= mut_end {
+        return ""
+    }
+    if pl_parse_column_ref(tokens, mut_start, mut_end, columns) is .Some(found) {
+        if qualify {
+            let qualifier = found.1
+            if !qualifier.is_empty() {
+                let out = ""
+                out.push(qualifier)
+                out.push(".")
+                out.push(found.2)
+                return out
+            }
+        }
+        return found.2
+    }
+    if mut_end == mut_start + 1 {
+        let token = tokens[mut_start]
+        match token.kind {
+            .Ident(name) => {
+                if name == "null" { return "NULL" }
+                if name == "true" { return "true" }
+                if name == "false" { return "false" }
+                return name.clone()
+            },
+            .QuotedIdent(name) => return name.clone(),
+            .Int(number) => return std.text.show(number),
+            .Float(number) => return format_float(number),
+            .String(text) => return pl_render_string_literal(text),
+            .Param(index) => {
+                let out = "$"
+                out.push(std.text.show(index))
+                return out
+            },
+            .Symbol(42) => return "*",
+            _ => return "",
+        }
+    }
+    // Cast suffix: expr::type
+    let depth: u64 = 0
+    for i in mut_start..mut_end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(58) => if depth == 0 && i + 1 < mut_end && tokens[i + 1].kind == .Symbol(58) {
+                let left = pl_render_operand(tokens, mut_start, i, columns, qualify)
+                let out = ""
+                out.push(left)
+                out.push("::")
+                for j in i + 2..mut_end {
+                    match tokens[j].kind {
+                        .Ident(name) => out.push(name.clone()),
+                        .Symbol(40) => out.push("("),
+                        .Symbol(41) => out.push(")"),
+                        .Symbol(44) => out.push(", "),
+                        .Int(number) => out.push(std.text.show(number)),
+                        _ => (),
+                    }
+                }
+                return out
+            },
+            _ => (),
+        }
+    }
+    // Function call: name(args)
+    if mut_end >= mut_start + 3 && tokens[mut_start + 1].kind == .Symbol(40) && tokens[mut_end - 1].kind == .Symbol(41) {
+        let function_name = match tokens[mut_start].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => "",
+        }
+        let close_opt = pl_matching_paren(tokens, mut_start + 1)
+        if !function_name.is_empty() && close_opt is .Some(close) && close == mut_end - 1 {
+            let out = ""
+            out.push(function_name.clone())
+            out.push("(")
+            if mut_start + 2 == mut_end - 1 {
+                // no args
+            } else if mut_end - (mut_start + 2) == 1 && tokens[mut_start + 2].kind == .Symbol(42) {
+                out.push("*")
+            } else {
+                let args = pl_split_top_commas(tokens, mut_start + 2, mut_end - 1)
+                for a in 0..args.len() {
+                    if a > 0 { out.push(", ") }
+                    out.push(pl_render_operand(tokens, args[a].0, args[a].1, columns, qualify))
+                }
+            }
+            out.push(")")
+            return out
+        }
+    }
+    // Fallback: join tokens with spacing.
+    let out = ""
+    let i = mut_start
+    let mut_prev: u8 = 0
+    while i < mut_end {
+        match tokens[i].kind {
+            .Symbol(40) => {
+                out.push("(")
+                mut_prev = 40
+            },
+            .Symbol(41) => {
+                out.push(")")
+                mut_prev = 41
+            },
+            .Symbol(44) => {
+                out.push(", ")
+                mut_prev = 44
+            },
+            .Symbol(46) => {
+                out.push(".")
+                mut_prev = 46
+            },
+            .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(124) | .Symbol(38) => {
+                let text = ""
+                match tokens[i].kind { .Symbol(b) => text.push_byte(b), _ => () }
+                if mut_prev != 40 && mut_prev != 46 {
+                    out.push(" ")
+                }
+                out.push(text)
+                out.push(" ")
+                mut_prev = 1
+            },
+            .Ident(name) => {
+                if mut_prev != 0 && mut_prev != 40 && mut_prev != 46 && mut_prev != 1 {
+                    out.push(" ")
+                }
+                out.push(name.clone())
+                mut_prev = 2
+            },
+            .QuotedIdent(name) => {
+                if mut_prev != 0 && mut_prev != 40 && mut_prev != 46 && mut_prev != 1 {
+                    out.push(" ")
+                }
+                out.push(name.clone())
+                mut_prev = 2
+            },
+            .Int(number) => {
+                if mut_prev != 0 && mut_prev != 40 && mut_prev != 46 && mut_prev != 1 {
+                    out.push(" ")
+                }
+                out.push(std.text.show(number))
+                mut_prev = 3
+            },
+            .Float(number) => {
+                if mut_prev != 0 && mut_prev != 40 && mut_prev != 46 && mut_prev != 1 {
+                    out.push(" ")
+                }
+                out.push(format_float(number))
+                mut_prev = 3
+            },
+            .String(text) => {
+                if mut_prev != 0 && mut_prev != 40 && mut_prev != 46 && mut_prev != 1 {
+                    out.push(" ")
+                }
+                out.push(pl_render_string_literal(text))
+                mut_prev = 4
+            },
+            .Param(index) => {
+                out.push("$")
+                out.push(std.text.show(index))
+                mut_prev = 4
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    out
+}
+
+fn pl_column_type(columns: [PlColumn], tokens: [Token], start: u64, end: u64) -> u32 {
+    if pl_parse_column_ref(tokens, start, end, columns) is .Some(found) {
+        if found.0 < columns.len() {
+            return columns[found.0].type_oid
+        }
+    }
+    0
+}
+
+fn pl_render_typed_value(value: view Value, column_oid: u32) -> str {
+    let text = pl_value_literal_text(value)
+    if column_oid == 25 && value is .Text(_) {
+        text.push("::text")
+    }
+    text
+}
+
+fn pl_render_cond(tokens: [Token], start: u64, end: u64, columns: [PlColumn], qualify: bool) -> str {
+    let (mut_start, mut_end) = pl_trim_parens(tokens, start, end) catch { _ => (start, end) }
+    if mut_start >= mut_end {
+        return ""
+    }
+    // Top-level OR.
+    let depth: u64 = 0
+    let or_index: u64 = 0
+    let or_found = false
+    let i = mut_start
+    while i < mut_end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == "or" && !or_found {
+                or_index = i
+                or_found = true
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if or_found {
+        // Split all OR parts.
+        let out = "("
+        let segment = mut_start
+        let d: u64 = 0
+        let first = true
+        for j in mut_start..mut_end {
+            match tokens[j].kind {
+                .Symbol(40) | .Symbol(91) => d += 1,
+                .Symbol(41) | .Symbol(93) => if d > 0 { d -= 1 },
+                .Ident(name) => if d == 0 && name == "or" {
+                    if !first { out.push(" OR ") }
+                    out.push(pl_render_cond(tokens, segment, j, columns, qualify))
+                    first = false
+                    segment = j + 1
+                },
+                _ => (),
+            }
+        }
+        if !first { out.push(" OR ") }
+        out.push(pl_render_cond(tokens, segment, mut_end, columns, qualify))
+        out.push(")")
+        return out
+    }
+    // Top-level AND.
+    let and_parts = pl_split_top_and(tokens, mut_start, mut_end)
+    if and_parts.len() > 1 {
+        let out = "("
+        for a in 0..and_parts.len() {
+            if a > 0 { out.push(" AND ") }
+            out.push(pl_render_cond(tokens, and_parts[a].0, and_parts[a].1, columns, qualify))
+        }
+        out.push(")")
+        return out
+    }
+    // NOT prefix.
+    if tokens[mut_start].kind == .Ident("not") {
+        let out = "NOT "
+        out.push(pl_render_cond(tokens, mut_start + 1, mut_end, columns, qualify))
+        return out
+    }
+    // IS NULL / IS NOT NULL
+    if mut_end >= mut_start + 3 && tokens[mut_end - 2].kind == .Ident("is") && tokens[mut_end - 1].kind == .Ident("null") {
+        let out = "("
+        out.push(pl_render_operand(tokens, mut_start, mut_end - 2, columns, qualify))
+        out.push(" IS NULL)")
+        return out
+    }
+    if mut_end >= mut_start + 4 && tokens[mut_end - 3].kind == .Ident("is") && tokens[mut_end - 2].kind == .Ident("not") && tokens[mut_end - 1].kind == .Ident("null") {
+        let out = "("
+        out.push(pl_render_operand(tokens, mut_start, mut_end - 3, columns, qualify))
+        out.push(" IS NOT NULL)")
+        return out
+    }
+    // IN and BETWEEN predicates.
+    let pdepth: u64 = 0
+    let pin_index: Option<u64> = .None
+    let pbetween_index: Option<u64> = .None
+    for i in mut_start..mut_end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => pdepth += 1,
+            .Symbol(41) | .Symbol(93) => if pdepth > 0 { pdepth -= 1 },
+            .Ident(name) => if pdepth == 0 {
+                if name == "in" && pin_index is .None && pbetween_index is .None {
+                    pin_index = .Some(i)
+                } else if name == "between" && pin_index is .None && pbetween_index is .None {
+                    pbetween_index = .Some(i)
+                }
+            },
+            _ => (),
+        }
+    }
+    if pin_index is .Some(found_in) {
+        let negated_in = found_in > mut_start && tokens[found_in - 1].kind == .Ident("not")
+        let col_end = if negated_in { found_in - 1 } else { found_in }
+        if found_in + 1 < mut_end && tokens[found_in + 1].kind == .Symbol(40) {
+            let close = find_matching_paren(tokens, found_in + 1) catch { _ => mut_end }
+            if close + 1 == mut_end {
+                let parts = pl_split_top_commas(tokens, found_in + 2, close)
+                if parts.len() > 0 {
+                    let values = Vec.with_capacity<Value>(parts.len())
+                    let all_const = true
+                    for part in parts {
+                        match pl_const_expression_value(tokens, part.0, part.1) {
+                            .Some(value) => values.push(value),
+                            .None => { all_const = false; break },
+                        }
+                    }
+                    if all_const {
+                        let left_render = pl_render_operand(tokens, mut_start, col_end, columns, qualify)
+                        let col_oid = pl_column_type(columns, tokens, mut_start, col_end)
+                        let array_text = pl_array_literal_text(values, col_oid)
+                        let out = "("
+                        out.push(left_render)
+                        if negated_in { out.push(" <> ALL (") } else { out.push(" = ANY (") }
+                        out.push(array_text)
+                        out.push("))")
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    if pbetween_index is .Some(found_between) {
+        let negated_between = found_between > mut_start && tokens[found_between - 1].kind == .Ident("not")
+        let col_end = if negated_between { found_between - 1 } else { found_between }
+        let low_start = found_between + 1
+        let and_index: Option<u64> = .None
+        let d: u64 = 0
+        for i in low_start..mut_end {
+            match tokens[i].kind {
+                .Symbol(40) | .Symbol(91) => d += 1,
+                .Symbol(41) | .Symbol(93) => if d > 0 { d -= 1 },
+                .Ident(name) => if d == 0 && name == "and" && and_index is .None {
+                    and_index = .Some(i)
+                },
+                _ => (),
+            }
+        }
+        if and_index is .Some(and_at) {
+            let low_value = pl_const_expression_value(tokens, low_start, and_at)
+            let high_value = pl_const_expression_value(tokens, and_at + 1, mut_end)
+            if low_value is .Some(low_bound) && high_value is .Some(high_bound) {
+                let left_render = pl_render_operand(tokens, mut_start, col_end, columns, qualify)
+                let col_oid = pl_column_type(columns, tokens, mut_start, col_end)
+                let low_render = pl_render_typed_value(low_bound, col_oid)
+                let high_render = pl_render_typed_value(high_bound, col_oid)
+                let out = "(("
+                out.push(left_render.clone())
+                if negated_between { out.push(" < ") } else { out.push(" >= ") }
+                out.push(low_render)
+                if negated_between { out.push(") OR (") } else { out.push(") AND (") }
+                out.push(left_render)
+                if negated_between { out.push(" > ") } else { out.push(" <= ") }
+                out.push(high_render)
+                out.push("))")
+                return out
+            }
+        }
+    }
+    // Comparison operator at top level.
+    let depth2: u64 = 0
+    let op_index: u64 = 0
+    let op_code: u8 = 0
+    let op_len: u64 = 0
+    let op_keyword: str = ""
+    let j = mut_start
+    while j < mut_end {
+        match tokens[j].kind {
+            .Symbol(40) | .Symbol(91) => depth2 += 1,
+            .Symbol(41) | .Symbol(93) => if depth2 > 0 { depth2 -= 1 },
+            .Symbol(61) | .Symbol(60) | .Symbol(62) | .Symbol(126) => {
+                if depth2 == 0 {
+                    op_index = j
+                    op_code = match tokens[j].kind { .Symbol(b) => b, _ => 0 }
+                    op_len = 1
+                    break
+                }
+            },
+            .Symbol(33) => {
+                if depth2 == 0 && j + 1 < mut_end && tokens[j + 1].kind == .Symbol(126) {
+                    op_index = j
+                    op_code = 126
+                    op_len = 2
+                    break
+                }
+                if depth2 == 0 && j + 1 < mut_end && tokens[j + 1].kind == .Symbol(61) {
+                    op_index = j
+                    op_code = 121
+                    op_len = 2
+                    break
+                }
+            },
+            .Ident(name) => {
+                if depth2 == 0 && (name == "like" || name == "ilike") {
+                    op_index = j
+                    op_code = 126
+                    op_len = 1
+                    op_keyword = name.clone()
+                    break
+                }
+            },
+            _ => (),
+        }
+        j += 1
+    }
+    if op_code != 0 {
+        let left_end = op_index
+        let mut_right_start = op_index + op_len
+        let mut_merged: u8 = op_code
+        if op_len == 1 && op_code != 126 && mut_right_start < mut_end && tokens[mut_right_start].kind == .Symbol(61) {
+            mut_merged = if op_code == 60 { 101 } else if op_code == 62 { 102 } else { op_code }
+            mut_right_start += 1
+        }
+        let mut_op_text = ""
+        if op_keyword == "like" { mut_op_text = "~~" }
+        else if op_keyword == "ilike" { mut_op_text = "~~*" }
+        else if op_keyword == "not" { mut_op_text = "!~~" }
+        else if mut_merged == 61 { mut_op_text = "=" }
+        else if mut_merged == 60 { mut_op_text = "<" }
+        else if mut_merged == 62 { mut_op_text = ">" }
+        else if mut_merged == 101 { mut_op_text = "<=" }
+        else if mut_merged == 102 { mut_op_text = ">=" }
+        else if mut_merged == 121 { mut_op_text = "<>" }
+        else if op_code == 126 {
+            if op_len == 2 { mut_op_text = "!~" } else { mut_op_text = "~" }
+        }
+        let left_render = pl_render_operand(tokens, mut_start, left_end, columns, qualify)
+        let mut_right_render = pl_render_operand(tokens, mut_right_start, mut_end, columns, qualify)
+        // Add ::text casts for text column vs string literal comparisons.
+        let left_type = pl_column_type(columns, tokens, mut_start, left_end)
+        let right_type = pl_column_type(columns, tokens, mut_right_start, mut_end)
+        let has_arith = false
+        for i in mut_right_start..mut_end {
+            match tokens[i].kind {
+                .Symbol(43) | .Symbol(42) | .Symbol(47) | .Symbol(37) => has_arith = true,
+                .Symbol(45) => if i > mut_right_start { has_arith = true },
+                _ => (),
+            }
+        }
+        if has_arith {
+            match pl_const_expression_value(tokens, mut_right_start, mut_end) {
+                .Some(folded) => mut_right_render = pl_render_typed_value(folded, left_type),
+                .None => (),
+            }
+        }
+        if left_type == 25 && right_type == 0 && mut_right_start + 1 == mut_end && tokens[mut_right_start].kind is .String(_) && !has_arith {
+            mut_right_render.push("::text")
+        }
+        if right_type == 25 && left_type == 0 && left_end == mut_start + 1 && tokens[mut_start].kind is .String(_) {
+            // literal on left; keep as is for now
+        }
+        let out = "("
+        out.push(left_render)
+        out.push(" ")
+        out.push(mut_op_text)
+        out.push(" ")
+        out.push(mut_right_render)
+        out.push(")")
+        return out
+    }
+    // Fallback: wrap operand rendering in parentheses if it looks like a column/expression.
+    let out = "("
+    out.push(pl_render_operand(tokens, mut_start, mut_end, columns, qualify))
+    out.push(")")
+    out
+}
+
+fn pl_render_conjuncts(conjuncts: [Vec<Token>], columns: [PlColumn], qualify: bool) -> str {
+    let rendered = Vec.new<str>()
+    for conjunct in conjuncts {
+        let end = pl_effective_end(conjunct)
+        let text = pl_render_cond(conjunct, 0, end, columns, qualify)
+        if !text.is_empty() {
+            rendered.push(text)
+        }
+    }
+    if rendered.len() == 0 {
+        return ""
+    }
+    if rendered.len() == 1 {
+        return rendered[0].clone()
+    }
+    let out = "("
+    for i in 0..rendered.len() {
+        if i > 0 { out.push(" AND ") }
+        out.push(rendered[i].clone())
+    }
+    out.push(")")
+    out
+}
+
+fn pl_conjuncts_from_range(tokens: [Token], start: u64, end: u64) -> Vec<Vec<Token>> {
+    let out = Vec.new<Vec<Token>>()
+    if start >= end {
+        return out
+    }
+    let parts = pl_split_top_and(tokens, start, end)
+    for part in parts {
+        let mut_s = part.0
+        let mut_e = part.1
+        let trimmed = pl_trim_parens(tokens, mut_s, mut_e) catch { _ => (mut_s, mut_e) }
+        mut_s = trimmed.0
+        mut_e = trimmed.1
+        if mut_s < mut_e {
+            out.push(pt_clone_range(tokens, mut_s, mut_e))
+        }
+    }
+    out
+}
+
+fn pl_select_needed_columns(tokens: [Token], start: u64, end: u64, table: view Table) -> (Vec<u64>, bool) {
+    let needed = Vec.new<u64>()
+    let star = false
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(42) => {
+                if i == start || tokens[i - 1].kind == .Symbol(44) || tokens[i - 1].kind == .Ident("select") || tokens[i - 1].kind == .Ident("distinct") || tokens[i - 1].kind == .Ident("all") {
+                    star = true
+                }
+            },
+            .Ident(name) => {
+                if pl_lookup_column(table, name) is .Some(index) {
+                    // Ignore function names followed by '('.
+                    if i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                        continue
+                    }
+                    let exists = false
+                    for existing in needed {
+                        if existing == index { exists = true; break }
+                    }
+                    if !exists { needed.push(index) }
+                }
+            },
+            _ => (),
+        }
+    }
+    (needed, star)
+}
+
+fn pl_order_keys(tokens: [Token], start: u64, end: u64, columns: [PlColumn], qualify: bool) -> Vec<str> {
+    let keys = Vec.new<str>()
+    if start >= end {
+        return keys
+    }
+    let parts = pl_split_top_commas(tokens, start, end)
+    for part in parts {
+        let mut_s = part.0
+        let mut_e = part.1
+        let desc = false
+        let nulls_first = false
+        let nulls_last = false
+        if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("first") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+            nulls_first = true
+            mut_e -= 2
+        } else if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("last") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+            nulls_last = true
+            mut_e -= 2
+        }
+        if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("desc") {
+            desc = true
+            mut_e -= 1
+        } else if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("asc") {
+            mut_e -= 1
+        } else if mut_e >= mut_s + 2 && tokens[mut_e - 1].kind == .Symbol(62) && tokens[mut_e - 2].kind == .Ident("using") {
+            desc = true
+            mut_e -= 2
+        } else if mut_e >= mut_s + 2 && tokens[mut_e - 1].kind == .Symbol(60) && tokens[mut_e - 2].kind == .Ident("using") {
+            mut_e -= 2
+        }
+        let text = pl_render_operand(tokens, mut_s, mut_e, columns, qualify)
+        let key = ""
+        key.push(text)
+        if desc { key.push(" DESC") }
+        if nulls_first { key.push(" NULLS FIRST") }
+        if nulls_last { key.push(" NULLS LAST") }
+        keys.push(key)
+    }
+    keys
+}
+
+fn pl_simple_order_column(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> Option<(u64, bool, bool)> {
+    if start >= end {
+        return .None
+    }
+    let parts = pl_split_top_commas(tokens, start, end)
+    if parts.len() != 1 {
+        return .None
+    }
+    let mut_s = parts[0].0
+    let mut_e = parts[0].1
+    let desc = false
+    let explicit_nulls = false
+    let nulls_first = false
+    if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("desc") {
+        desc = true
+        mut_e -= 1
+    } else if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("asc") {
+        mut_e -= 1
+    } else if mut_e >= mut_s + 2 && tokens[mut_e - 1].kind == .Symbol(62) && tokens[mut_e - 2].kind == .Ident("using") {
+        desc = true
+        mut_e -= 2
+    } else if mut_e >= mut_s + 2 && tokens[mut_e - 1].kind == .Symbol(60) && tokens[mut_e - 2].kind == .Ident("using") {
+        mut_e -= 2
+    }
+    if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("first") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+        explicit_nulls = true
+        nulls_first = true
+        mut_e -= 2
+    } else if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("last") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+        explicit_nulls = true
+        nulls_first = false
+        mut_e -= 2
+    } else {
+        nulls_first = desc
+    }
+    let _ = explicit_nulls
+    if pl_parse_column_ref(tokens, mut_s, mut_e, columns) is .Some(found) {
+        return .Some((found.0, desc, nulls_first))
+    }
+    .None
+}
+
+fn pl_literal_u64(tokens: [Token], start: u64, end: u64) -> Option<u64> {
+    let mut_s = start
+    let mut_e = end
+    while mut_s < mut_e && (tokens[mut_s].kind == .Symbol(40)) {
+        let trimmed = pl_trim_parens(tokens, mut_s, mut_e) catch { _ => (mut_s, mut_e) }
+        if trimmed.0 == mut_s && trimmed.1 == mut_e { break }
+        mut_s = trimmed.0
+        mut_e = trimmed.1
+    }
+    if mut_s + 1 == mut_e {
+        match tokens[mut_s].kind {
+            .Int(number) => if number >= 0 { return .Some(number.to_u64()) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn pl_parse_limit_value(tokens: [Token], start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return .None
+    }
+    match tokens[start].kind {
+        .Ident(name) => if name == "all" || name == "null" { return .None },
+        _ => (),
+    }
+    pl_literal_u64(tokens, start, end)
+}
+
+fn pl_scan_rows_estimate(stat: view TableStat, conjuncts: [Vec<Token>], columns: [PlColumn]) -> f64 {
+    if stat.rows == 0 {
+        return 0.0
+    }
+    let selectivity = 1.0
+    for conjunct in conjuncts {
+        let end = pl_effective_end(conjunct)
+        match pl_parse_predicate(conjunct, 0, end, columns) {
+            .Some(pred) => selectivity *= pl_predicate_selectivity(pred, stat),
+            .None => selectivity *= 0.333,
+        }
+    }
+    let rows = stat.rows.to_f64() * selectivity
+    if rows <= 0.0 {
+        return 0.0
+    }
+    let rounded = std.f64.round(rows)
+    if rounded < 1.0 { 1.0 } else { rounded }
+}
+
+fn pl_visible_row_count(db: view Database, table_index: u64, snapshot: view Snapshot, xid: u64) -> u64 {
+    let table = db.tables[table_index]
+    let count: u64 = 0
+    for row in table.rows {
+        if row_visible(db, row, snapshot, xid) {
+            count += 1
+        }
+    }
+    count
+}
+
+fn pl_plan_base_scan(
+    db: view Database,
+    table_index: u64,
+    alias: str,
+    conjuncts: [Vec<Token>],
+    order_start: u64,
+    order_end: u64,
+    order_tokens: [Token],
+    has_order: bool,
+    limit_value: Option<u64>,
+    select_tokens: [Token],
+    select_start: u64,
+    select_end: u64,
+    verbose: bool,
+    snapshot: view Snapshot,
+    xid: u64,
+) -> PlSource fails { SqlError } {
+    let table = db.tables[table_index]
+    let stat = pl_table_stat(db, table_index, snapshot, xid)
+    let qualifier = if alias.is_empty() { table.name.clone() } else { alias.clone() }
+    let columns = pl_source_columns(table, stat, qualifier)
+    let rows_est = pl_scan_rows_estimate(stat, conjuncts, columns)
+    let (needed, star) = pl_select_needed_columns(select_tokens, select_start, select_end, table)
+    let seq_page_cost = guc_f64(db, "seq_page_cost", 1.0)
+    let random_page_cost = guc_f64(db, "random_page_cost", 4.0)
+    let cpu_tuple_cost = guc_f64(db, "cpu_tuple_cost", 0.01)
+    let cpu_index_tuple_cost = guc_f64(db, "cpu_index_tuple_cost", 0.005)
+    let cpu_operator_cost = guc_f64(db, "cpu_operator_cost", 0.0025)
+    let enable_seqscan = guc_bool(db, "enable_seqscan", true)
+    let enable_indexscan = guc_bool(db, "enable_indexscan", true)
+    let enable_sort = guc_bool(db, "enable_sort", true)
+    let enable_bitmapscan = guc_bool(db, "enable_bitmapscan", true)
+    let enable_indexonlyscan = guc_bool_safe(db, "enable_indexonlyscan")
+    let qual_count = if conjuncts.len() > 0 { conjuncts.len().to_f64() } else { 0.0 }
+    let mut_seq_cost = stat.pages.to_f64() * seq_page_cost + stat.rows.to_f64() * cpu_tuple_cost + stat.rows.to_f64() * cpu_operator_cost * qual_count
+    if !enable_seqscan { mut_seq_cost += 10000000000.0 }
+
+    // Order-by index path.
+    let order_column: Option<u64> = .None
+    let order_desc = false
+    let order_nulls_first = false
+    if has_order {
+        if pl_simple_order_column(order_tokens, order_start, order_end, columns) is .Some(found) {
+            order_column = .Some(found.0)
+            order_desc = found.1
+            order_nulls_first = found.2
+        }
+    }
+
+    // Choose the best usable index for the conjunct predicates.
+    let best_index: Option<u64> = .None
+    let mut_best_index_cost: f64 = 1.0e30
+    let mut_best_index_rows: f64 = rows_est
+    let mut_best_index_cond_count: u64 = 0
+    let mut_best_index_order_match = false
+    for index_index in 0..table.indexes.len() {
+        let index = table.indexes[index_index]
+        if index.has_where { continue }
+        let matched_count: u64 = 0
+        let matched_rows = stat.rows.to_f64()
+        let matched_selectivity = 1.0
+        for conjunct in conjuncts {
+            let end = pl_effective_end(conjunct)
+            if pl_parse_predicate(conjunct, 0, end, columns) is .Some(pred) {
+                if pred.column is .Some(col) && col == index.column && pl_predicate_uses_index(pred) {
+                    matched_count += 1
+                    matched_selectivity *= pl_predicate_selectivity(pred, stat)
+                }
+            }
+        }
+        let order_match = order_column is .Some(col) && col == index.column && ((!order_desc && !order_nulls_first) || (order_desc && order_nulls_first))
+        if matched_count == 0 && !order_match { continue }
+        if !enable_indexscan && !(enable_bitmapscan && !enable_seqscan && matched_count > 0) { continue }
+        let index_rows = if matched_count > 0 {
+            let raw = stat.rows.to_f64() * matched_selectivity
+            if raw <= 0.0 { 0.0 } else { let r = std.f64.round(raw); if r < 1.0 { 1.0 } else { r } }
+        } else {
+            stat.rows.to_f64()
+        }
+        let startup = if stat.rows > 100 { 0.28 } else { 0.14 }
+        let total = startup + random_page_cost * 2.0 + index_rows * (cpu_index_tuple_cost + cpu_tuple_cost)
+        let mut_order_priority: f64 = 0.0
+        if order_match && (limit_value is .Some(_) || !enable_sort) { mut_order_priority = -1000000.0 }
+        let candidate_cost = total + mut_order_priority
+        if best_index is .None || candidate_cost < mut_best_index_cost {
+            best_index = .Some(index_index)
+            mut_best_index_cost = candidate_cost
+            mut_best_index_rows = index_rows
+            mut_best_index_cond_count = matched_count
+            mut_best_index_order_match = order_match
+        }
+    }
+
+    let use_index = false
+    if best_index is .Some(_) && enable_indexscan {
+        if mut_best_index_order_match && (limit_value is .Some(_) || !enable_sort) {
+            use_index = true
+        } else if mut_best_index_cost < mut_seq_cost {
+            use_index = true
+        } else if !enable_seqscan {
+            use_index = true
+        }
+    }
+    let use_bitmap = !use_index && best_index is .Some(_) && enable_bitmapscan && !enable_indexscan && !enable_seqscan && mut_best_index_cond_count > 0
+    // If seqscan disabled and no index, keep seq scan with disabled cost.
+    let plan = new_plan("Seq Scan")
+    plan.relation = table.name.clone()
+    plan.alias = qualifier.clone()
+    plan.plan_rows = rows_est
+    let scan_width = if select_tokens.len() > 0 { pl_scan_width(select_tokens, select_start, select_end, columns) } else { pl_source_width(columns) }
+    plan.plan_width = scan_width
+    plan.scan_direction = "Forward"
+    plan.disabled = !enable_seqscan && !use_index && !use_bitmap
+    plan.startup_cost = 0.0
+    plan.total_cost = mut_seq_cost
+    plan.total_table_rows = pl_visible_row_count(db, table_index, snapshot, xid).to_f64()
+    plan.buffers_hit = if stat.pages > 0 { stat.pages } else { 1 }
+    if verbose {
+        let out = ""
+        for i in 0..columns.len() {
+            if i > 0 { out.push(", ") }
+            out.push(columns[i].name.clone())
+        }
+        plan.output = out
+    }
+    if use_index {
+        let index_index = match best_index { .Some(value) => value, .None => 0 }
+        let index = table.indexes[index_index]
+        let covering = !star && (needed.len() == 0 || (needed.len() == 1 && needed[0] == index.column)) && enable_indexonlyscan
+        if covering {
+            if order_desc { plan.node_type = "Index Only Scan Backward" } else { plan.node_type = "Index Only Scan" }
+        } else {
+            if order_desc { plan.node_type = "Index Scan Backward" } else { plan.node_type = "Index Scan" }
+        }
+        if order_desc {
+            plan.scan_direction = "Backward"
+        }
+        plan.index_name = index.name.clone()
+        plan.plan_rows = mut_best_index_rows
+        if mut_best_index_order_match && has_order {
+            let rendered_order = pl_order_keys(order_tokens, order_start, order_end, columns, false)
+            if rendered_order.len() == 1 {
+                plan.provided_order = rendered_order
+            }
+        }
+        let startup = if stat.rows > 100 { 0.28 } else { 0.14 }
+        plan.startup_cost = startup
+        plan.total_cost = startup + random_page_cost * 2.0 + mut_best_index_rows * (cpu_index_tuple_cost + cpu_tuple_cost)
+        let index_col = index.column
+        let index_conjuncts = Vec.new<Vec<Token>>()
+        let filter_conjuncts = Vec.new<Vec<Token>>()
+        for conjunct in conjuncts {
+            let end = pl_effective_end(conjunct)
+            let is_index_pred = match pl_parse_predicate(conjunct, 0, end, columns) {
+                .Some(pred) => pred.column is .Some(col) && col == index_col && pl_predicate_uses_index(pred),
+                .None => false,
+            }
+            if is_index_pred {
+                index_conjuncts.push(conjunct.clone())
+            } else {
+                filter_conjuncts.push(conjunct.clone())
+            }
+        }
+        plan.index_cond = pl_render_conjuncts(index_conjuncts, columns, verbose)
+        plan.filter = pl_render_conjuncts(filter_conjuncts, columns, verbose)
+    } else if use_bitmap {
+        let index_index = match best_index { .Some(value) => value, .None => 0 }
+        let index = table.indexes[index_index]
+        plan.node_type = "Bitmap Heap Scan"
+        plan.index_name = index.name.clone()
+        plan.plan_rows = mut_best_index_rows
+        let startup = if stat.rows > 100 { 0.28 } else { 0.14 }
+        let index_conjuncts = Vec.new<Vec<Token>>()
+        let filter_conjuncts = Vec.new<Vec<Token>>()
+        let index_col = index.column
+        for conjunct in conjuncts {
+            let end = pl_effective_end(conjunct)
+            let is_index_pred = match pl_parse_predicate(conjunct, 0, end, columns) {
+                .Some(pred) => pred.column is .Some(col) && col == index_col && pl_predicate_uses_index(pred),
+                .None => false,
+            }
+            if is_index_pred {
+                index_conjuncts.push(conjunct.clone())
+            } else {
+                filter_conjuncts.push(conjunct.clone())
+            }
+        }
+        let rendered_index = pl_render_conjuncts(index_conjuncts, columns, verbose)
+        plan.recheck_cond = rendered_index.clone()
+        plan.filter = pl_render_conjuncts(filter_conjuncts, columns, verbose)
+        let child = new_plan("Bitmap Index Scan")
+        child.parent_rel = "Outer"
+        child.index_name = index.name.clone()
+        child.plan_rows = mut_best_index_rows
+        child.plan_width = 0
+        child.startup_cost = 0.0
+        child.total_cost = startup + random_page_cost + mut_best_index_rows * cpu_tuple_cost
+        child.index_cond = rendered_index
+        plan.startup_cost = child.total_cost
+        plan.total_cost = child.total_cost + random_page_cost + mut_best_index_rows * cpu_tuple_cost
+        plan.children.push(child)
+    } else {
+        plan.filter = pl_render_conjuncts(conjuncts, columns, verbose)
+    }
+    PlSource {
+        plan
+        columns
+        alias: qualifier
+        table: table.name.clone()
+        rows: rows_est
+        width: pl_source_width(columns)
+        base_table_index: .Some(table_index)
+        is_base: true
+    }
+}
+
+fn guc_bool_safe(db: view Database, name: str) -> bool {
+    guc_bool(db, name, true)
+}
+
+fn pl_table_columns_metadata(db: view Database, table_index: u64, alias: str, snapshot: view Snapshot, xid: u64) -> (Vec<PlColumn>, u64, f64) {
+    let table = db.tables[table_index]
+    let stat = pl_table_stat(db, table_index, snapshot, xid)
+    let qualifier = if alias.is_empty() { table.name.clone() } else { alias.clone() }
+    let columns = pl_source_columns(table, stat, qualifier)
+    let width = pl_source_width(columns)
+    (columns, width, stat.rows.to_f64())
+}
+
+fn pl_parse_ctes(tokens: [Token], end: u64) -> (Vec<PlCte>, u64) fails { SqlError } {
+    let ctes = Vec.new<PlCte>()
+    let recursive = tokens[1].kind == .Ident("recursive")
+    let at: u64 = if recursive { 2 } else { 1 }
+    let cursor = at
+    loop {
+        let (name, _, after_name) = pl_read_ident(tokens, cursor)?
+        let mut_after = after_name
+        let columns = Vec.new<str>()
+        if tokens[mut_after].kind == .Symbol(40) {
+            let close = find_matching_paren(tokens, mut_after)?
+            let parts = pl_split_top_commas(tokens, mut_after + 1, close)
+            for part in parts {
+                let (column_name, _, _) = pl_read_ident(tokens, part.0)?
+                columns.push(column_name)
+            }
+            mut_after = close + 1
+        }
+        if tokens[mut_after].kind != .Ident("as") {
+            fail .Syntax { message: "expected AS in WITH clause", position: tokens[mut_after].start }
+        }
+        mut_after += 1
+        let materialized = false
+        if tokens[mut_after].kind == .Ident("not") && tokens[mut_after + 1].kind == .Ident("materialized") {
+            mut_after += 2
+        } else if tokens[mut_after].kind == .Ident("materialized") {
+            materialized = true
+            mut_after += 1
+        }
+        if tokens[mut_after].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( in WITH clause", position: tokens[mut_after].start }
+        }
+        let close = find_matching_paren(tokens, mut_after)?
+        let body = pt_clone_range(tokens, mut_after + 1, close)
+        ctes.push(PlCte {
+            name
+            tokens: body
+            materialized: materialized || recursive
+            recursive
+            columns
+        })
+        mut_after = close + 1
+        if tokens[mut_after].kind == .Symbol(44) {
+            mut_after += 1
+            continue
+        }
+        return (ctes, mut_after)
+    }
+    (ctes, at)
+}
+
+fn pl_estimate_item_width(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> u64 {
+    let (mut_start, mut_end) = pl_trim_parens(tokens, start, end) catch { _ => (start, end) }
+    if mut_start >= mut_end {
+        return 4
+    }
+    if mut_end == mut_start + 1 && tokens[mut_start].kind == .Symbol(42) {
+        return pl_source_width(columns)
+    }
+    if pl_parse_column_ref(tokens, mut_start, mut_end, columns) is .Some(found) {
+        if found.0 < columns.len() {
+            return columns[found.0].width
+        }
+    }
+    // Function call width by name.
+    if mut_end >= mut_start + 3 && tokens[mut_start + 1].kind == .Symbol(40) {
+        let name = match tokens[mut_start].kind {
+            .Ident(value) => value.clone(),
+            _ => "",
+        }
+        if name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg" || name == "row_number" || name == "rank" || name == "dense_rank" {
+            return 8
+        }
+        if name == "bool_and" || name == "bool_or" || name == "every" {
+            return 1
+        }
+        if name == "length" || name == "char_length" {
+            return 4
+        }
+    }
+    if mut_end == mut_start + 1 {
+        match tokens[mut_start].kind {
+            .Int(_) => return 4,
+            .Float(_) => return 8,
+            .String(_) => return 32,
+            .Ident(name) => {
+                if name == "true" || name == "false" { return 1 }
+                if name == "null" { return 4 }
+            },
+            _ => (),
+        }
+    }
+    if mut_end == mut_start + 2 && tokens[mut_start].kind == .Symbol(45) {
+        match tokens[mut_start + 1].kind {
+            .Int(_) => return 4,
+            .Float(_) => return 8,
+            _ => (),
+        }
+    }
+    32
+}
+
+fn pl_estimate_select_width(tokens: [Token], items: [PlSelectItem], columns: [PlColumn]) -> u64 {
+    let width: u64 = 0
+    for item in items {
+        if item.is_star {
+            width += pl_source_width(columns)
+        } else {
+            width += pl_estimate_item_width(tokens, item.start, item.end, columns)
+        }
+    }
+    width
+}
+
+fn pl_output_list(tokens: [Token], items: [PlSelectItem], columns: [PlColumn]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        let item = items[i]
+        if item.is_star {
+            for c in 0..columns.len() {
+                if c > 0 { out.push(", ") }
+                out.push(columns[c].name.clone())
+            }
+        } else {
+            out.push(pl_render_operand(tokens, item.start, item.end, columns, false))
+        }
+    }
+    out
+}
+
+fn pl_wrap_order_and_limit(
+    move mut_plan: PlanNode,
+    tokens: [Token],
+    clauses: [PlClause],
+    columns: [PlColumn],
+    verbose: bool,
+) -> PlanNode {
+    let mut_plan = mut_plan
+    let order_range = pl_clause_range(clauses, "order")
+    if order_range is .Some(range) {
+        let keys = pl_order_keys(tokens, range.0, range.1, columns, false)
+        if keys.len() > 0 {
+            // Skip a Sort when the child already provides the requested order.
+            let satisfied = false
+            if mut_plan.provided_order.len() == keys.len() && mut_plan.provided_order.len() > 0 {
+                satisfied = true
+                for k in 0..keys.len() {
+                    if mut_plan.provided_order[k] != keys[k] {
+                        satisfied = false
+                        break
+                    }
+                }
+            }
+            if !satisfied {
+                let sort = new_plan("Sort")
+                sort.sort_keys = keys
+                sort.plan_rows = mut_plan.plan_rows
+                sort.plan_width = mut_plan.plan_width
+                let sort_costs = pl_sort_costs(mut_plan.total_cost, mut_plan.plan_rows, 0.0025)
+                sort.startup_cost = sort_costs.0
+                sort.total_cost = sort_costs.1
+                mut_plan.parent_rel = "Outer"
+                sort.children.push(mut_plan)
+                mut_plan = sort
+            }
+        }
+    }
+    let limit_range = pl_clause_range(clauses, "limit")
+    let offset_range = pl_clause_range(clauses, "offset")
+    let fetch_range = pl_clause_range(clauses, "fetch")
+    let limit_value: Option<u64> = .None
+    let has_limit = false
+    if limit_range is .Some(range) {
+        if range.0 < range.1 {
+            let first_is_all = match tokens[range.0].kind {
+                .Ident(name) => name == "all" || name == "null",
+                _ => false,
+            }
+            if !first_is_all {
+                has_limit = true
+                limit_value = pl_parse_limit_value(tokens, range.0, range.1)
+            }
+        }
+    }
+    if fetch_range is .Some(range) {
+        has_limit = true
+        for i in range.0..range.1 {
+            match tokens[i].kind {
+                .Int(number) => if number >= 0 {
+                    limit_value = .Some(number.to_u64())
+                    break
+                },
+                .Ident(name) => if name == "first" || name == "next" {
+                    if i + 1 < range.1 {
+                        match tokens[i + 1].kind {
+                            .Int(number) => if number >= 0 {
+                                limit_value = .Some(number.to_u64())
+                                break
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let offset_value: u64 = if offset_range is .Some(range) {
+        has_limit = true
+        pl_literal_u64(tokens, range.0, range.1) ?? 0
+    } else { 0 }
+    if has_limit {
+        let limit = new_plan("Limit")
+        limit.plan_rows = mut_plan.plan_rows
+        if limit_value is .Some(maximum) {
+            if maximum.to_f64() < limit.plan_rows { limit.plan_rows = maximum.to_f64() }
+        }
+        if offset_value > 0 {
+            let remaining = limit.plan_rows - offset_value.to_f64()
+            limit.plan_rows = if remaining < 0.0 { 0.0 } else { remaining }
+        }
+        limit.plan_width = mut_plan.plan_width
+        let span = mut_plan.total_cost - mut_plan.startup_cost
+        if mut_plan.plan_rows > 0.0 {
+            let offset_fraction = offset_value.to_f64() / mut_plan.plan_rows
+            limit.startup_cost = mut_plan.startup_cost + span * offset_fraction
+            let fraction = limit.plan_rows / mut_plan.plan_rows
+            limit.total_cost = limit.startup_cost + span * fraction
+        } else {
+            limit.startup_cost = mut_plan.startup_cost
+            limit.total_cost = mut_plan.total_cost
+        }
+        mut_plan.parent_rel = "Outer"
+        limit.children.push(mut_plan)
+        mut_plan = limit
+    }
+    let _ = verbose
+    mut_plan
+}
+
+fn pl_plan_values_query(
+    db: view Database,
+    tokens: [Token],
+    end: u64,
+    verbose: bool,
+) -> PlanNode fails { SqlError } {
+    let (rows, at) = parse_values_rows(tokens)?
+    let row_count = rows.len()
+    let width: u64 = if rows.len() > 0 {
+        let first = rows[0]
+        let row_width: u64 = 0
+        for range in first {
+            row_width += pl_estimate_item_width(tokens, range.0, range.1, Vec.new<PlColumn>())
+        }
+        if row_width == 0 { 4 } else { row_width }
+    } else { 4 }
+    let node = new_plan("Values Scan")
+    node.alias = "*VALUES*"
+    node.relation = "*VALUES*"
+    node.plan_rows = row_count.to_f64()
+    node.plan_width = width
+    node.startup_cost = 0.0
+    node.total_cost = 0.01
+    if verbose {
+        node.output = ""
+    }
+    let (_, clauses) = pl_scan_clauses(tokens, at, end)
+    pl_wrap_order_and_limit(node, tokens, clauses, Vec.new<PlColumn>(), verbose)
+}
+
+fn pl_first_output_key(db: view Database, tokens: [Token], plan: view PlanNode) -> str {
+    let end = pl_effective_end(tokens)
+    if tokens[0].kind != .Ident("select") {
+        return "column1"
+    }
+    let items_start: u64 = 1
+    if items_start < end && (tokens[items_start].kind == .Ident("distinct") || tokens[items_start].kind == .Ident("all")) {
+        items_start += 1
+    }
+    let (items_end, _) = pl_scan_clauses(tokens, items_start, end)
+    let items = pl_parse_select_items(tokens, items_start, items_end)
+    if items.len() == 0 {
+        return "column1"
+    }
+    let item = items[0]
+    if !item.alias.is_empty() {
+        return item.alias.clone()
+    }
+    if item.is_star {
+        return "column1"
+    }
+    let (mut_start, mut_end) = pl_trim_parens(tokens, item.start, item.end) catch { _ => (item.start, item.end) }
+    if mut_end == mut_start + 1 {
+        match tokens[mut_start].kind {
+            .Ident(name) => {
+                if !plan.relation.is_empty() {
+                    let qualifier = if plan.alias.is_empty() { plan.relation.clone() } else { plan.alias.clone() }
+                    let out = ""
+                    out.push(qualifier)
+                    out.push(".")
+                    out.push(name.clone())
+                    return out
+                }
+                return name.clone()
+            },
+            _ => (),
+        }
+    }
+    if mut_end == mut_start + 3 && tokens[mut_start + 1].kind == .Symbol(46) {
+        let qualifier = match tokens[mut_start].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        let name = match tokens[mut_start + 2].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        let out = ""
+        out.push(qualifier)
+        out.push(".")
+        out.push(name)
+        return out
+    }
+    let rendered = pl_render_operand(tokens, mut_start, mut_end, Vec.new<PlColumn>(), false)
+    if rendered.is_empty() { "column1".clone() } else { rendered }
+}
+
+fn pl_distinct_for_key(db: view Database, plan: view PlanNode, key: str, snapshot: view Snapshot, xid: u64) -> f64 {
+    let start: u64 = 0
+    for i in 0..key.len() {
+        if key.byte(i) == 46 { start = i + 1 }
+    }
+    let column_name = key[start..key.len()].clone()
+    if !plan.relation.is_empty() {
+        if find_table(db.tables, plan.relation) is .Some(table_index) {
+            let table = db.tables[table_index]
+            if pl_lookup_column(table, column_name) is .Some(column_index) {
+                let stat = pl_table_stat(db, table_index, snapshot, xid)
+                if column_index < stat.columns.len() && stat.columns[column_index].distinct_count > 0 {
+                    return stat.columns[column_index].distinct_count.to_f64()
+                }
+            }
+        }
+    }
+    let fallback = plan.plan_rows / 10.0
+    if fallback < 1.0 { 1.0 } else { fallback }
+}
+
+fn pl_plan_set_operation(
+    db: view Database,
+    tokens: [Token],
+    end: u64,
+    op_index: u64,
+    op_kind: u8,
+    op_all: bool,
+    right_start: u64,
+    tail_start: u64,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+    verbose: bool,
+) -> PlanNode fails { SqlError } {
+    let left_tokens = pt_clone_range(tokens, 0, op_index)
+    let right_tokens = pt_clone_range(tokens, right_start, tail_start)
+    let left_plan = pl_plan_query(db, left_tokens, snapshot, xid, ctes, cte_limit, verbose)?
+    let right_plan = pl_plan_query(db, right_tokens, snapshot, xid, ctes, cte_limit, verbose)?
+    let left_rows = left_plan.plan_rows
+    let right_rows = right_plan.plan_rows
+    let width = if left_plan.plan_width > right_plan.plan_width { left_plan.plan_width } else { right_plan.plan_width }
+    let left_key = pl_first_output_key(db, left_tokens, left_plan)
+    let right_key = pl_first_output_key(db, right_tokens, right_plan)
+    let left_distinct = pl_distinct_for_key(db, left_plan, left_key, snapshot, xid)
+    let right_distinct = pl_distinct_for_key(db, right_plan, right_key, snapshot, xid)
+    let cpu_index_tuple_cost = guc_f64(db, "cpu_index_tuple_cost", 0.005)
+    let cpu_operator_cost = guc_f64(db, "cpu_operator_cost", 0.0025)
+    let cpu_tuple_cost = guc_f64(db, "cpu_tuple_cost", 0.01)
+    let mut_plan = new_plan("Result")
+    if op_kind == 0 && op_all {
+        let append = new_plan("Append")
+        append.plan_rows = left_rows + right_rows
+        append.plan_width = width
+        append.startup_cost = 0.0
+        append.total_cost = left_plan.total_cost + right_plan.total_cost + (left_rows + right_rows) * cpu_index_tuple_cost
+        let mut_l = left_plan
+        mut_l.parent_rel = "Member"
+        let mut_r = right_plan
+        mut_r.parent_rel = "Member"
+        append.children.push(mut_l)
+        append.children.push(mut_r)
+        mut_plan = append
+    } else if op_kind == 0 {
+        let append = new_plan("Append")
+        append.plan_rows = left_rows + right_rows
+        append.plan_width = width
+        append.startup_cost = 0.0
+        append.total_cost = left_plan.total_cost + right_plan.total_cost + (left_rows + right_rows) * cpu_index_tuple_cost
+        let mut_l = left_plan
+        mut_l.parent_rel = "Member"
+        let mut_r = right_plan
+        mut_r.parent_rel = "Member"
+        append.children.push(mut_l)
+        append.children.push(mut_r)
+        let union_rows = left_distinct + right_distinct
+        if guc_bool(db, "enable_hashagg", true) {
+            let agg = new_plan("HashAggregate")
+            agg.strategy = "Hashed"
+            agg.partial_mode = "Simple"
+            agg.group_keys.push(left_key)
+            agg.plan_rows = union_rows
+            agg.plan_width = width
+            agg.startup_cost = append.total_cost + (left_rows + right_rows) * cpu_operator_cost
+            agg.total_cost = agg.startup_cost + union_rows * cpu_tuple_cost
+            append.parent_rel = "Outer"
+            agg.children.push(append)
+            mut_plan = agg
+        } else {
+            let sort = new_plan("Sort")
+            sort.sort_keys.push(left_key)
+            sort.plan_rows = append.plan_rows
+            sort.plan_width = width
+            let sort_costs = pl_sort_costs(append.total_cost, append.plan_rows, cpu_operator_cost)
+            sort.startup_cost = sort_costs.0
+            sort.total_cost = sort_costs.1
+            append.parent_rel = "Outer"
+            sort.children.push(append)
+            let unique = new_plan("Unique")
+            unique.plan_rows = sort.plan_rows
+            unique.plan_width = width
+            unique.startup_cost = sort.total_cost
+            unique.total_cost = sort.total_cost
+            sort.parent_rel = "Outer"
+            unique.children.push(sort)
+            mut_plan = unique
+        }
+    } else {
+        let setop = new_plan(if op_kind == 1 { "HashSetOp Intersect" } else { "HashSetOp Except" })
+        setop.strategy = "Hashed"
+        setop.setop_command = if op_kind == 1 { "Intersect" } else { "Except" }
+        let combined = if left_distinct < right_distinct { left_distinct } else { right_distinct }
+        setop.plan_rows = combined
+        setop.plan_width = width
+        setop.startup_cost = left_plan.total_cost + right_plan.total_cost + (left_rows + right_rows) * cpu_operator_cost
+        setop.total_cost = setop.startup_cost + combined * cpu_operator_cost
+        let mut_l = left_plan
+        mut_l.parent_rel = "Outer"
+        let mut_r = right_plan
+        mut_r.parent_rel = "Inner"
+        setop.children.push(mut_l)
+        setop.children.push(mut_r)
+        mut_plan = setop
+    }
+    if tail_start < end {
+        let (_, tail_clauses) = pl_scan_clauses(tokens, tail_start, end)
+        mut_plan = pl_wrap_order_and_limit(mut_plan, tokens, tail_clauses, Vec.new<PlColumn>(), verbose)
+    }
+    mut_plan
+}
+
+fn pl_parse_window(tokens: [Token], items_start: u64, items_end: u64, columns: [PlColumn]) -> (str, Vec<str>) {
+    let depth: u64 = 0
+    let mut_i = items_start
+    while mut_i < items_end {
+        match tokens[mut_i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && name == "over" && mut_i + 1 < items_end && tokens[mut_i + 1].kind == .Symbol(40) {
+                    if pl_matching_paren(tokens, mut_i + 1) is .Some(close) {
+                        let inner_start = mut_i + 2
+                        let inner_end = close
+                        let partition_keys = Vec.new<str>()
+                        let order_keys = Vec.new<str>()
+                        let sort_keys = Vec.new<str>()
+                        let at = inner_start
+                        if at + 1 < inner_end && tokens[at].kind == .Ident("partition") && tokens[at + 1].kind == .Ident("by") {
+                            at += 2
+                            let stop = inner_end
+                            let d: u64 = 0
+                            for j in at..inner_end {
+                                match tokens[j].kind {
+                                    .Symbol(40) => d += 1,
+                                    .Symbol(41) => if d > 0 { d -= 1 },
+                                    .Ident(word) => if d == 0 && (word == "order" || word == "rows" || word == "range" || word == "groups") {
+                                        stop = j
+                                        break
+                                    },
+                                    _ => (),
+                                }
+                            }
+                            let parts = pl_split_top_commas(tokens, at, stop)
+                            for part in parts {
+                                let key = pl_render_operand(tokens, part.0, part.1, columns, false)
+                                partition_keys.push(key.clone())
+                                sort_keys.push(key)
+                            }
+                            at = stop
+                        }
+                        if at + 1 < inner_end && tokens[at].kind == .Ident("order") && tokens[at + 1].kind == .Ident("by") {
+                            at += 2
+                            let stop = inner_end
+                            let d: u64 = 0
+                            for j in at..inner_end {
+                                match tokens[j].kind {
+                                    .Symbol(40) => d += 1,
+                                    .Symbol(41) => if d > 0 { d -= 1 },
+                                    .Ident(word) => if d == 0 && (word == "rows" || word == "range" || word == "groups") {
+                                        stop = j
+                                        break
+                                    },
+                                    _ => (),
+                                }
+                            }
+                            let parts = pl_split_top_commas(tokens, at, stop)
+                            for part in parts {
+                                let mut_e = part.1
+                                let mut_s = part.0
+                                if mut_e > mut_s && (tokens[mut_e - 1].kind == .Ident("desc") || tokens[mut_e - 1].kind == .Ident("asc")) {
+                                    mut_e -= 1
+                                } else if mut_e >= mut_s + 2 && (tokens[mut_e - 1].kind == .Symbol(62) || tokens[mut_e - 1].kind == .Symbol(60)) && tokens[mut_e - 2].kind == .Ident("using") {
+                                    mut_e -= 2
+                                }
+                                if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("first") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+                                    mut_e -= 2
+                                }
+                                if mut_e > mut_s && tokens[mut_e - 1].kind == .Ident("last") && mut_e >= mut_s + 2 && tokens[mut_e - 2].kind == .Ident("nulls") {
+                                    mut_e -= 2
+                                }
+                                let key = pl_render_operand(tokens, mut_s, mut_e, columns, false)
+                                order_keys.push(key.clone())
+                                sort_keys.push(key)
+                            }
+                            at = stop
+                        }
+                        let frame_start = at
+                        let has_frame = frame_start < inner_end
+                        let desc = "w1 AS ("
+                        if partition_keys.len() > 0 {
+                            desc.push("PARTITION BY ")
+                            for k in 0..partition_keys.len() {
+                                if k > 0 { desc.push(", ") }
+                                desc.push(partition_keys[k].clone())
+                            }
+                        }
+                        if order_keys.len() > 0 {
+                            if partition_keys.len() > 0 { desc.push(" ") }
+                            desc.push("ORDER BY ")
+                            for k in 0..order_keys.len() {
+                                if k > 0 { desc.push(", ") }
+                                desc.push(order_keys[k].clone())
+                            }
+                            if !has_frame {
+                                desc.push(" ROWS UNBOUNDED PRECEDING")
+                            }
+                        }
+                        if has_frame {
+                            desc.push(" ")
+                            for j in frame_start..inner_end {
+                                match tokens[j].kind {
+                                    .Ident(word) => {
+                                        if word == "rows" || word == "range" || word == "groups" || word == "between" || word == "and" || word == "preceding" || word == "following" || word == "current" || word == "row" || word == "unbounded" || word == "exclude" || word == "ties" || word == "group" || word == "no" || word == "others" {
+                                            desc.push(std.text.ascii_upper_str(word))
+                                        } else {
+                                            desc.push(word.clone())
+                                        }
+                                        desc.push(" ")
+                                    },
+                                    .Int(number) => {
+                                        desc.push(std.text.show(number))
+                                        desc.push(" ")
+                                    },
+                                    .Symbol(44) => desc.push(", "),
+                                    _ => (),
+                                }
+                            }
+                        }
+                        desc.push(")")
+                        return (desc, sort_keys)
+                    }
+                }
+            },
+            _ => (),
+        }
+        mut_i += 1
+    }
+    ("", Vec.new<str>())
+}
+
+fn pl_estimate_group_rows(group_keys: [str], columns: [PlColumn], input_rows: f64, db: view Database, base_table: Option<u64>, snapshot: view Snapshot, xid: u64) -> f64 {
+    if input_rows <= 0.0 { return 0.0 }
+    let mut_groups = 1.0
+    let mut_found = false
+    if base_table is .Some(table_index) {
+        let table = db.tables[table_index]
+        let stat = pl_table_stat(db, table_index, snapshot, xid)
+        for key in group_keys {
+            let mut_name = key.clone()
+            if key.contains(".") {
+                // take suffix after last dot
+                let bytes = key.len()
+                let start: u64 = 0
+                for j in 0..bytes {
+                    if key.byte(j) == 46 { start = j + 1 }
+                }
+                mut_name = key[start..bytes].clone()
+            }
+            if pl_lookup_column(table, mut_name) is .Some(col) {
+                if col < stat.columns.len() {
+                    let distinct = stat.columns[col].distinct_count
+                    if distinct > 0 {
+                        mut_groups *= distinct.to_f64()
+                        mut_found = true
+                    }
+                }
+            }
+        }
+    }
+    if !mut_found {
+        return input_rows / 10.0 + 1.0
+    }
+    if mut_groups > input_rows { mut_groups = input_rows }
+    if mut_groups < 1.0 { mut_groups = 1.0 }
+    let rounded = std.f64.round(mut_groups)
+    rounded
+}
+
+fn pl_item_qualifier(item: view PlFromItem) -> str {
+    if !item.alias.is_empty() { item.alias.clone() } else { item.table_name.clone() }
+}
+
+fn pl_describe_columns(db: view Database, xid: u64, tokens: [Token], qualifier: str) -> Vec<PlColumn> {
+    let columns = Vec.new<PlColumn>()
+    let sql = render_tokens_sql(tokens)
+    let infos = describe_query(db, xid, sql, []) catch {
+        _ => Vec.new<ResultColumnInfo>(),
+    }
+    for info in infos {
+        columns.push(PlColumn {
+            name: info.name.clone()
+            type_oid: info.type_oid
+            width: pl_type_default_width(info.type_oid)
+            qualifier: qualifier.clone()
+        })
+    }
+    columns
+}
+
+fn pl_parse_from_item(
+    db: view Database,
+    tokens: [Token],
+    at: u64,
+    end: u64,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+) -> (PlFromItem, u64) fails { SqlError } {
+    let mut_at = at
+    if tokens[mut_at].kind == .Ident("lateral") {
+        mut_at += 1
+    }
+    if tokens[mut_at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_at)?
+        let body = pt_clone_range(tokens, mut_at + 1, close)
+        let (alias, after_alias) = pl_parse_optional_alias(tokens, close + 1)?
+        let kind: u8 = if body[0].kind == .Ident("values") { 2 } else { 1 }
+        let is_row_query = body[0].kind == .Ident("select") || body[0].kind == .Ident("values") || body[0].kind == .Ident("with") || body[0].kind == .Ident("table") || body[0].kind == .Symbol(40)
+        if !is_row_query {
+            let synthetic = Vec.with_capacity<Token>(body.len() + 4)
+            let pos = tokens[mut_at].start
+            synthetic.push(Token { kind: .Ident("select"), start: pos, end: pos })
+            synthetic.push(Token { kind: .Symbol(42), start: pos, end: pos })
+            synthetic.push(Token { kind: .Ident("from"), start: pos, end: pos })
+            for i in 0..body.len() - 1 {
+                synthetic.push(clone_token(body[i]))
+            }
+            let end_pos = tokens[close].end
+            synthetic.push(Token { kind: .End, start: end_pos, end: end_pos })
+            body = synthetic
+        }
+        let qualifier = if alias.is_empty() { "" } else { alias.clone() }
+        let columns = pl_describe_columns(db, xid, body, qualifier)
+        let width = if columns.len() > 0 { pl_source_width(columns) } else { 32 }
+        return (PlFromItem {
+            kind
+            table_name: ""
+            alias
+            table_index: 0
+            body
+            func_name: ""
+            columns
+            width
+            rows: 10.0
+            cte_index: .None
+            where_conjuncts: Vec.new<Vec<Token>>()
+        }, after_alias)
+    }
+    let (name, after_name) = pl_read_qualified_name(tokens, mut_at)?
+    mut_at = after_name
+    if tokens[mut_at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_at)?
+        let args = pt_clone_range(tokens, mut_at + 1, close)
+        let (alias, after_alias) = pl_parse_optional_alias(tokens, close + 1)?
+        let qualifier = if alias.is_empty() { name.clone() } else { alias.clone() }
+        let columns = Vec.new<PlColumn>()
+        columns.push(PlColumn { name: name.clone(), type_oid: 23, width: 4, qualifier: qualifier.clone() })
+        let rows: f64 = if name == "generate_series" {
+            let args_end = pl_effective_end(args)
+            let parts = pl_split_top_commas(args, 0, args_end)
+            if parts.len() >= 2 {
+                let start_v = pl_literal_u64(args, parts[0].0, parts[0].1)
+                let stop_v = pl_literal_u64(args, parts[1].0, parts[1].1)
+                if start_v is .Some(a) && stop_v is .Some(b) && b >= a { (b - a + 1).to_f64() } else { 10.0 }
+            } else { 10.0 }
+        } else { 10.0 }
+        return (PlFromItem {
+            kind: 3
+            table_name: ""
+            alias
+            table_index: 0
+            body: args
+            func_name: name
+            columns
+            width: 4
+            rows
+            cte_index: .None
+            where_conjuncts: Vec.new<Vec<Token>>()
+        }, after_alias)
+    }
+    let (alias, after_alias) = pl_parse_optional_alias(tokens, mut_at)?
+    let mut_cte: Option<u64> = .None
+    let mut_index: u64 = 0
+    while mut_index < cte_limit {
+        if ctes[mut_index].name == name {
+            mut_cte = .Some(mut_index)
+            break
+        }
+        mut_index += 1
+    }
+    if mut_cte is .Some(cte_index) {
+        let cte = ctes[cte_index]
+        let qualifier = if alias.is_empty() { cte.name.clone() } else { alias.clone() }
+        let columns = Vec.new<PlColumn>()
+        if cte.columns.len() > 0 {
+            for column_name in cte.columns {
+                columns.push(PlColumn { name: column_name.clone(), type_oid: 25, width: 32, qualifier: qualifier.clone() })
+            }
+        } else {
+            let described = pl_describe_columns(db, xid, cte.tokens, qualifier)
+            for column in described {
+                columns.push(column.clone())
+            }
+        }
+        let width = if columns.len() > 0 { pl_source_width(columns) } else { 32 }
+        return (PlFromItem {
+            kind: 4
+            table_name: cte.name.clone()
+            alias
+            table_index: 0
+            body: Vec.new<Token>()
+            func_name: ""
+            columns
+            width
+            rows: 10.0
+            cte_index: .Some(cte_index)
+            where_conjuncts: Vec.new<Vec<Token>>()
+        }, after_alias)
+    }
+    if find_table(db.tables, name) is .None {
+        if find_view(db, name) is .Some(view_index) {
+            let view = db.views[view_index]
+            let body = view.tokens.clone()
+            let qualifier = if alias.is_empty() { name.clone() } else { alias.clone() }
+            let columns = Vec.new<PlColumn>()
+            if view.columns.len() > 0 {
+                for column_name in view.columns {
+                    columns.push(PlColumn { name: column_name.clone(), type_oid: 25, width: 32, qualifier: qualifier.clone() })
+                }
+            } else {
+                let described = pl_describe_columns(db, xid, body, qualifier)
+                for column in described {
+                    columns.push(column.clone())
+                }
+            }
+            let width = if columns.len() > 0 { pl_source_width(columns) } else { 32 }
+            return (PlFromItem {
+                kind: 5
+                table_name: name
+                alias
+                table_index: 0
+                body
+                func_name: ""
+                columns
+                width
+                rows: 10.0
+                cte_index: .None
+                where_conjuncts: Vec.new<Vec<Token>>()
+            }, after_alias)
+        }
+    }
+    let table_index = match find_table(db.tables, name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let (columns, width, rows) = pl_table_columns_metadata(db, table_index, alias, snapshot, xid)
+    (PlFromItem {
+        kind: 0
+        table_name: name
+        alias
+        table_index
+        body: Vec.new<Token>()
+        func_name: ""
+        columns
+        width
+        rows
+        cte_index: .None
+        where_conjuncts: Vec.new<Vec<Token>>()
+    }, after_alias)
+}
+
+fn pl_join_prefix(tokens: [Token], at: u64, end: u64) -> Option<(str, u64)> {
+    if at >= end { return .None }
+    let i = at
+    let mut_join_type = "Inner"
+    if tokens[i].kind == .Ident("natural") {
+        i += 1
+    }
+    match tokens[i].kind {
+        .Ident(name) => {
+            if name == "left" { mut_join_type = "Left"; i += 1 }
+            else if name == "right" { mut_join_type = "Right"; i += 1 }
+            else if name == "full" { mut_join_type = "Full"; i += 1 }
+            else if name == "inner" || name == "cross" { i += 1 }
+        },
+        _ => return .None,
+    }
+    if i < end && tokens[i].kind == .Ident("outer") { i += 1 }
+    if i < end && tokens[i].kind == .Ident("join") {
+        return .Some((mut_join_type, i + 1))
+    }
+    .None
+}
+
+fn pl_parse_from_clause(
+    db: view Database,
+    from_tokens: [Token],
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+) -> (Vec<PlFromItem>, Vec<PlJoinSpec>) fails { SqlError } {
+    let items = Vec.new<PlFromItem>()
+    let joins = Vec.new<PlJoinSpec>()
+    let end = pl_effective_end(from_tokens)
+    let at: u64 = 0
+    let (first, after_first) = pl_parse_from_item(db, from_tokens, at, end, snapshot, xid, ctes, cte_limit)?
+    items.push(first)
+    let mut_at = after_first
+    while mut_at < end {
+        if from_tokens[mut_at].kind == .Symbol(44) {
+            mut_at += 1
+            let (next_item, after_item) = pl_parse_from_item(db, from_tokens, mut_at, end, snapshot, xid, ctes, cte_limit)?
+            items.push(next_item)
+            joins.push(PlJoinSpec { join_type: "Inner", is_comma: true, on_tokens: Vec.new<Token>(), has_on: false })
+            mut_at = after_item
+            continue
+        }
+        match pl_join_prefix(from_tokens, mut_at, end) {
+            .Some(found) => {
+                let join_type = found.0.clone()
+                mut_at = found.1
+                let (next_item, after_item) = pl_parse_from_item(db, from_tokens, mut_at, end, snapshot, xid, ctes, cte_limit)?
+                items.push(next_item)
+                mut_at = after_item
+                let mut_on = Vec.new<Token>()
+                let mut_has_on = false
+                if mut_at < end && from_tokens[mut_at].kind == .Ident("on") {
+                    mut_has_on = true
+                    let on_start = mut_at + 1
+                    let mut_stop = end
+                    let mut_d: u64 = 0
+                    let mut_j = on_start
+                    while mut_j < end {
+                        match from_tokens[mut_j].kind {
+                            .Symbol(40) => mut_d += 1,
+                            .Symbol(41) => if mut_d > 0 { mut_d -= 1 },
+                            .Symbol(44) => if mut_d == 0 {
+                                mut_stop = mut_j
+                                break
+                            },
+                            .Ident(_) => if mut_d == 0 && pl_join_prefix(from_tokens, mut_j, end) is .Some(_) {
+                                mut_stop = mut_j
+                                break
+                            },
+                            _ => (),
+                        }
+                        mut_j += 1
+                    }
+                    mut_on = pt_clone_range(from_tokens, on_start, mut_stop)
+                    mut_at = mut_stop
+                } else if mut_at < end && from_tokens[mut_at].kind == .Ident("using") {
+                    if from_tokens[mut_at + 1].kind == .Symbol(40) {
+                        let close = find_matching_paren(from_tokens, mut_at + 1)?
+                        mut_at = close + 1
+                    }
+                }
+                joins.push(PlJoinSpec { join_type, is_comma: false, on_tokens: mut_on, has_on: mut_has_on })
+            },
+            .None => break,
+        }
+    }
+    (items, joins)
+}
+
+fn pl_is_expr_keyword(name: str) -> bool {
+    name == "and" || name == "or" || name == "not" || name == "null" || name == "true" || name == "false"
+        || name == "is" || name == "in" || name == "like" || name == "ilike" || name == "between"
+        || name == "asc" || name == "desc" || name == "nulls" || name == "first" || name == "last"
+        || name == "as" || name == "case" || name == "when" || name == "then" || name == "else" || name == "end"
+        || name == "cast" || name == "interval" || name == "date" || name == "time" || name == "timestamp"
+        || name == "integer" || name == "int" || name == "bigint" || name == "text" || name == "numeric" || name == "boolean"
+}
+
+fn pl_push_ref(mut mut_refs: Vec<u64>, index: u64) {
+    for existing in mut_refs {
+        if existing == index {
+            return
+        }
+    }
+    mut_refs.push(index)
+}
+
+fn pl_conjunct_refs(tokens: [Token], start: u64, end: u64, items: [PlFromItem]) -> Vec<u64> {
+    let refs = Vec.new<u64>()
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if pl_is_expr_keyword(name) {
+                    i += 1
+                    continue
+                }
+                if i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                    i += 1
+                    continue
+                }
+                if i + 2 < end && tokens[i + 1].kind == .Symbol(46) {
+                    let column_name = match tokens[i + 2].kind {
+                        .Ident(value) => value.clone(),
+                        .QuotedIdent(value) => value.clone(),
+                        _ => "",
+                    }
+                    for idx in 0..items.len() {
+                        let qualifier = pl_item_qualifier(items[idx])
+                        if !column_name.is_empty() && (qualifier == name || items[idx].table_name == name) {
+                            let found = pl_lookup_source_column(items[idx].columns, "", column_name)
+                            if found is .Some(_) {
+                                pl_push_ref(mut refs, idx)
+                            }
+                        }
+                    }
+                    i += 3
+                    continue
+                }
+                for idx in 0..items.len() {
+                    if pl_lookup_source_column(items[idx].columns, "", name) is .Some(_) {
+                        pl_push_ref(mut refs, idx)
+                    }
+                }
+                i += 1
+            },
+            .QuotedIdent(name) => {
+                for idx in 0..items.len() {
+                    if pl_lookup_source_column(items[idx].columns, "", name) is .Some(_) {
+                        pl_push_ref(mut refs, idx)
+                    }
+                }
+                i += 1
+            },
+            _ => i += 1,
+        }
+    }
+    refs
+}
+
+struct PlEqui {
+    pub is_equi: bool
+    pub left_col: u64
+    pub right_col: u64
+    pub left_qual: str
+    pub left_name: str
+    pub right_qual: str
+    pub right_name: str
+}
+
+fn pl_parse_equi(tokens: [Token], start: u64, end: u64, combined: [PlColumn], left_count: u64) -> PlEqui {
+    let result = PlEqui {
+        is_equi: false
+        left_col: 0
+        right_col: 0
+        left_qual: ""
+        left_name: ""
+        right_qual: ""
+        right_name: ""
+    }
+    if start >= end {
+        return result
+    }
+    let depth: u64 = 0
+    let op_index: u64 = 0
+    let mut_i = start
+    while mut_i < end {
+        match tokens[mut_i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(61) => if depth == 0 {
+                op_index = mut_i
+                break
+            },
+            .End => break,
+            _ => (),
+        }
+        mut_i += 1
+    }
+    if op_index == 0 {
+        return result
+    }
+    let left_ref = pl_parse_column_ref(tokens, start, op_index, combined)
+    let right_ref = pl_parse_column_ref(tokens, op_index + 1, end, combined)
+    if left_ref is .Some(l) && right_ref is .Some(r) {
+        let l = match left_ref { .Some(value) => value, .None => return result }
+        let r = match right_ref { .Some(value) => value, .None => return result }
+        if l.0 < left_count && r.0 >= left_count {
+            return PlEqui { is_equi: true, left_col: l.0, right_col: r.0 - left_count, left_qual: l.1, left_name: l.2, right_qual: r.1, right_name: r.2 }
+        }
+        if r.0 < left_count && l.0 >= left_count {
+            return PlEqui { is_equi: true, left_col: r.0, right_col: l.0 - left_count, left_qual: r.1, left_name: r.2, right_qual: l.1, right_name: l.2 }
+        }
+    }
+    result
+}
+
+fn pl_inner_index_for_column(db: view Database, right: view PlSource, column: u64) -> Option<(u64, u64)> {
+    match right.base_table_index {
+        .Some(table_index) => {
+            let table = db.tables[table_index]
+            if column < right.columns.len() {
+                let column_name = right.columns[column].name.clone()
+                for i in 0..table.columns.len() {
+                    if table.columns[i].name == column_name {
+                        for index_index in 0..table.indexes.len() {
+                            let index = table.indexes[index_index]
+                            if index.column == i && !index.has_where {
+                                return .Some((table_index, index_index))
+                            }
+                        }
+                    }
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn pl_join_rows(db: view Database, left: view PlSource, right: view PlSource, join_type: str, equi: view PlEqui, snapshot: view Snapshot, xid: u64) -> f64 {
+    if join_type == "Cross" || !equi.is_equi {
+        if join_type == "Left" { return left.rows }
+        if join_type == "Right" { return right.rows }
+        if join_type == "Full" { return left.rows + right.rows }
+        return left.rows * right.rows
+    }
+    let mut_divisor = 10.0
+    let mut_found = false
+    if right.base_table_index is .Some(table_index) {
+        let stat = pl_table_stat(db, table_index, snapshot, xid)
+        if equi.right_col < stat.columns.len() && stat.columns[equi.right_col].distinct_count > 0 {
+            mut_divisor = stat.columns[equi.right_col].distinct_count.to_f64()
+            mut_found = true
+        }
+    }
+    if left.base_table_index is .Some(table_index) {
+        let stat = pl_table_stat(db, table_index, snapshot, xid)
+        if equi.left_col < stat.columns.len() && stat.columns[equi.left_col].distinct_count > 0 {
+            let left_distinct = stat.columns[equi.left_col].distinct_count.to_f64()
+            if !mut_found || left_distinct > mut_divisor {
+                mut_divisor = left_distinct
+            }
+            mut_found = true
+        }
+    }
+    if mut_divisor < 1.0 { mut_divisor = 1.0 }
+    let inner_rows = left.rows * right.rows / mut_divisor
+    if join_type == "Left" {
+        return if inner_rows > left.rows { inner_rows } else { left.rows }
+    }
+    if join_type == "Right" {
+        return if inner_rows > right.rows { inner_rows } else { right.rows }
+    }
+    if join_type == "Full" {
+        let mut_rows = if left.rows > right.rows { left.rows } else { right.rows }
+        return if inner_rows > mut_rows { inner_rows } else { mut_rows }
+    }
+    inner_rows
+}
+
+fn pl_plan_join(
+    db: view Database,
+    left: PlSource,
+    right: PlSource,
+    join_type: str,
+    condition_tokens: [Token],
+    snapshot: view Snapshot,
+    xid: u64,
+) -> PlSource fails { SqlError } {
+    let mut_columns = left.columns.clone()
+    for column in right.columns {
+        mut_columns.push(column.clone())
+    }
+    let cond_end = pl_effective_end(condition_tokens)
+    let cond = if cond_end > 0 {
+        pl_render_cond(condition_tokens, 0, cond_end, mut_columns, true)
+    } else { "" }
+    let equi = pl_parse_equi(condition_tokens, 0, cond_end, mut_columns, left.columns.len())
+    let enable_hashjoin = guc_bool(db, "enable_hashjoin", true)
+    let enable_mergejoin = guc_bool(db, "enable_mergejoin", true)
+    let enable_nestloop = guc_bool(db, "enable_nestloop", true)
+    let inner_index: Option<(u64, u64)> = if equi.is_equi { pl_inner_index_for_column(db, right, equi.right_col) } else { .None }
+    let mut_algo = "Nested Loop"
+    if join_type == "Cross" || cond_end == 0 {
+        mut_algo = "Nested Loop"
+    } else if equi.is_equi {
+        if enable_hashjoin {
+            mut_algo = "Hash Join"
+        } else if enable_nestloop && (inner_index is .Some(_) || !enable_mergejoin) {
+            mut_algo = "Nested Loop"
+        } else if enable_mergejoin {
+            mut_algo = "Merge Join"
+        } else {
+            mut_algo = "Nested Loop"
+        }
+    } else {
+        if enable_nestloop {
+            mut_algo = "Nested Loop"
+        } else if enable_mergejoin {
+            mut_algo = "Merge Join"
+        } else if enable_hashjoin {
+            mut_algo = "Hash Join"
+        } else {
+            mut_algo = "Nested Loop"
+        }
+    }
+    let text_type = if join_type == "Inner" || join_type == "Cross" {
+        mut_algo.clone()
+    } else {
+        let out = ""
+        if mut_algo == "Hash Join" {
+            out.push("Hash")
+        } else if mut_algo == "Merge Join" {
+            out.push("Merge")
+        } else {
+            out.push(mut_algo.clone())
+        }
+        out.push(" ")
+        out.push(join_type.clone())
+        out.push(" Join")
+        out
+    }
+    let json_join_type = if join_type == "Cross" { "Inner".clone() } else { join_type.clone() }
+    let rows = pl_join_rows(db, left, right, join_type, equi, snapshot, xid)
+    let width = left.width + right.width
+    let cpu_tuple_cost = guc_f64(db, "cpu_tuple_cost", 0.01)
+    let cpu_operator_cost = guc_f64(db, "cpu_operator_cost", 0.0025)
+    let random_page_cost = guc_f64(db, "random_page_cost", 4.0)
+    let cpu_index_tuple_cost = guc_f64(db, "cpu_index_tuple_cost", 0.005)
+    let plan = new_plan("Result")
+    if mut_algo == "Hash Join" {
+        let join = new_plan(text_type)
+        join.join_type = json_join_type
+        join.hash_cond = cond
+        join.plan_rows = rows
+        join.plan_width = width
+        join.startup_cost = left.plan.startup_cost
+        join.total_cost = left.plan.total_cost + right.plan.total_cost + (left.rows + right.rows) * cpu_operator_cost
+        let hash = new_plan("Hash")
+        hash.parent_rel = "Inner"
+        hash.plan_rows = right.rows
+        hash.plan_width = right.width
+        hash.startup_cost = right.plan.total_cost
+        hash.total_cost = right.plan.total_cost
+        let mut_l = left.plan.clone()
+        mut_l.parent_rel = "Outer"
+        let mut_r = right.plan.clone()
+        mut_r.parent_rel = "Outer"
+        hash.children.push(mut_r)
+        join.children.push(mut_l)
+        join.children.push(hash)
+        plan = join
+    } else if mut_algo == "Merge Join" {
+        let join = new_plan(text_type)
+        join.join_type = json_join_type
+        join.merge_cond = cond
+        join.plan_rows = rows
+        join.plan_width = width
+        let left_key = if equi.is_equi {
+            let key = ""
+            key.push(equi.left_qual.clone())
+            key.push(".")
+            key.push(equi.left_name.clone())
+            key
+        } else { "" }
+        let right_key = if equi.is_equi {
+            let key = ""
+            key.push(equi.right_qual.clone())
+            key.push(".")
+            key.push(equi.right_name.clone())
+            key
+        } else { "" }
+        let left_sort = new_plan("Sort")
+        left_sort.plan_rows = left.rows
+        left_sort.plan_width = left.width
+        left_sort.startup_cost = left.plan.total_cost
+        left_sort.total_cost = left.plan.total_cost + left.rows * cpu_operator_cost
+        if !left_key.is_empty() { left_sort.sort_keys.push(left_key) }
+        let mut_l = left.plan.clone()
+        mut_l.parent_rel = "Outer"
+        left_sort.children.push(mut_l)
+        let right_sort = new_plan("Sort")
+        right_sort.plan_rows = right.rows
+        right_sort.plan_width = right.width
+        right_sort.startup_cost = right.plan.total_cost
+        right_sort.total_cost = right.plan.total_cost + right.rows * cpu_operator_cost
+        if !right_key.is_empty() { right_sort.sort_keys.push(right_key) }
+        let mut_r = right.plan.clone()
+        mut_r.parent_rel = "Outer"
+        right_sort.children.push(mut_r)
+        left_sort.parent_rel = "Outer"
+        right_sort.parent_rel = "Inner"
+        join.startup_cost = left_sort.total_cost + right_sort.startup_cost
+        join.total_cost = left_sort.total_cost + right_sort.total_cost + (left.rows + right.rows) * cpu_operator_cost
+        join.children.push(left_sort)
+        join.children.push(right_sort)
+        plan = join
+    } else {
+        let join = new_plan(text_type)
+        join.join_type = json_join_type
+        join.plan_rows = rows
+        join.plan_width = width
+        join.startup_cost = left.plan.startup_cost
+        join.total_cost = left.plan.total_cost + right.plan.total_cost + (left.rows + right.rows) * cpu_tuple_cost
+        let mut_l = left.plan.clone()
+        mut_l.parent_rel = "Outer"
+        join.children.push(mut_l)
+        let mut_inner = right.plan.clone()
+        if inner_index is .Some(found) && equi.is_equi {
+            let table = db.tables[found.0]
+            let index = table.indexes[found.1]
+            let inner = new_plan("Index Scan")
+            inner.relation = table.name.clone()
+            inner.alias = right.alias.clone()
+            inner.index_name = index.name.clone()
+            inner.scan_direction = "Forward"
+            let mut_divisor = 10.0
+            let stat = pl_table_stat(db, found.0, snapshot, xid)
+            if equi.right_col < stat.columns.len() && stat.columns[equi.right_col].distinct_count > 0 {
+                mut_divisor = stat.columns[equi.right_col].distinct_count.to_f64()
+            }
+            let mut_inner_rows = right.rows / mut_divisor
+            if mut_inner_rows < 1.0 { mut_inner_rows = 1.0 }
+            let rounded_inner = std.f64.round(mut_inner_rows)
+            inner.plan_rows = rounded_inner
+            inner.plan_width = right.width
+            inner.startup_cost = if stat.rows > 100 { 0.28 } else { 0.14 }
+            inner.total_cost = inner.startup_cost + random_page_cost * 2.0 + rounded_inner * (cpu_index_tuple_cost + cpu_tuple_cost)
+            let cond_text = "("
+            cond_text.push(equi.right_name.clone())
+            cond_text.push(" = ")
+            cond_text.push(equi.left_qual.clone())
+            cond_text.push(".")
+            cond_text.push(equi.left_name.clone())
+            cond_text.push(")")
+            inner.index_cond = cond_text
+            mut_inner = inner
+        }
+        if inner_index is .Some(_) && equi.is_equi && guc_bool(db, "enable_memoize", true) {
+            let memo = new_plan("Memoize")
+            memo.cache_key = ""
+            memo.cache_key.push(equi.left_qual.clone())
+            memo.cache_key.push(".")
+            memo.cache_key.push(equi.left_name.clone())
+            memo.cache_mode = "logical"
+            memo.plan_rows = mut_inner.plan_rows
+            memo.plan_width = mut_inner.plan_width
+            memo.startup_cost = mut_inner.startup_cost
+            memo.total_cost = mut_inner.total_cost
+            mut_inner.parent_rel = "Outer"
+            memo.children.push(mut_inner)
+            mut_inner = memo
+        }
+        mut_inner.parent_rel = "Inner"
+        join.children.push(mut_inner)
+        plan = join
+    }
+    PlSource {
+        plan
+        columns: mut_columns
+        alias: ""
+        table: ""
+        rows
+        width
+        base_table_index: .None
+        is_base: false
+    }
+}
+
+fn pl_plan_from_query(
+    db: view Database,
+    from_tokens: [Token],
+    where_tokens: [Token],
+    select_tokens: [Token],
+    select_start: u64,
+    select_end: u64,
+    order_tokens: [Token],
+    has_order: bool,
+    order_start: u64,
+    order_end: u64,
+    limit_value: Option<u64>,
+    verbose: bool,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+) -> PlSource fails { SqlError } {
+    let (mut_items, joins) = pl_parse_from_clause(db, from_tokens, snapshot, xid, ctes, cte_limit)?
+    let where_end = pl_effective_end(where_tokens)
+    let conjuncts = pl_conjuncts_from_range(where_tokens, 0, where_end)
+    let mut_has_outer = false
+    for spec in joins {
+        if spec.join_type == "Left" || spec.join_type == "Right" || spec.join_type == "Full" {
+            mut_has_outer = true
+        }
+    }
+    let top_filters = Vec.new<Vec<Token>>()
+    let comma_conditions = Vec.new<Vec<Token>>()
+    let comma_cond_index = Vec.new<Option<u64>>()
+    for _ in 0..joins.len() {
+        comma_cond_index.push(.None)
+    }
+    let single_table = mut_items.len() == 1 && joins.len() == 0
+    for conjunct in conjuncts {
+        let refs = pl_conjunct_refs(conjunct, 0, pl_effective_end(conjunct), mut_items)
+        if refs.len() == 1 && !mut_has_outer && mut_items[refs[0]].kind == 0 {
+            mut_items[refs[0]].where_conjuncts.push(conjunct.clone())
+        } else if refs.len() == 2 {
+            let mut_placed = false
+            for j in 0..joins.len() {
+                if joins[j].is_comma && !joins[j].has_on && comma_cond_index[j] is .None {
+                    comma_cond_index[j] = .Some(comma_conditions.len())
+                    comma_conditions.push(conjunct.clone())
+                    mut_placed = true
+                    break
+                }
+            }
+            if !mut_placed {
+                top_filters.push(conjunct.clone())
+            }
+        } else {
+            top_filters.push(conjunct.clone())
+        }
+    }
+    let mut_sources = Vec.new<PlSource>()
+    for item in move mut_items {
+        let source = pl_plan_from_item(db, move item, select_tokens, select_start, select_end, order_tokens, has_order, order_start, order_end, limit_value, verbose, snapshot, xid, ctes, cte_limit)?
+        mut_sources.push(source)
+    }
+    let first_owned = std.Vec.try_remove(mut mut_sources, 0)
+    let mut_source = match first_owned {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "XX000", message: "missing from source" },
+    }
+    for j in 0..joins.len() {
+        let spec = joins[j]
+        let right_owned = std.Vec.try_remove(mut mut_sources, 0)
+        let right = match right_owned { .Some(value) => value, .None => fail .Runtime { code: "XX000", message: "missing join source" } }
+        let mut_cond_tokens = Vec.new<Token>()
+        if spec.has_on {
+            mut_cond_tokens = pt_clone_range(spec.on_tokens, 0, pl_effective_end(spec.on_tokens))
+        } else if spec.is_comma && comma_cond_index[j] is .Some(ci) {
+            let index = match comma_cond_index[j] { .Some(value) => value, .None => 0 }
+            mut_cond_tokens = pt_clone_range(comma_conditions[index], 0, pl_effective_end(comma_conditions[index]))
+        }
+        mut_source = pl_plan_join(db, mut_source, right, spec.join_type.clone(), mut_cond_tokens, snapshot, xid)?
+    }
+    if top_filters.len() > 0 {
+        let qualify = mut_source.columns.len() > 0 && !single_table
+        let rendered = pl_render_conjuncts(top_filters, mut_source.columns, qualify)
+        if !rendered.is_empty() {
+            if mut_source.plan.filter.is_empty() {
+                mut_source.plan.filter = rendered
+            } else {
+                let combined = "("
+                combined.push(mut_source.plan.filter.clone())
+                combined.push(" AND ")
+                combined.push(rendered)
+                combined.push(")")
+                mut_source.plan.filter = combined
+            }
+        }
+    }
+    mut_source
+}
+
+fn pl_plan_from_item(
+    db: view Database,
+    move item: PlFromItem,
+    select_tokens: [Token],
+    select_start: u64,
+    select_end: u64,
+    order_tokens: [Token],
+    has_order: bool,
+    order_start: u64,
+    order_end: u64,
+    limit_value: Option<u64>,
+    verbose: bool,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+) -> PlSource fails { SqlError } {
+    if item.kind == 0 {
+        return pl_plan_base_scan(db, item.table_index, item.alias, item.where_conjuncts, order_start, order_end, order_tokens, has_order, limit_value, select_tokens, select_start, select_end, verbose, snapshot, xid)?
+    }
+    if item.kind == 5 {
+        let inner = pl_plan_query(db, item.body, snapshot, xid, ctes, cte_limit, verbose)?
+        let columns = item.columns
+        let width = if columns.len() > 0 { pl_source_width(columns) } else { inner.plan_width }
+        let inner_rows = inner.plan_rows
+        let inner_alias = if item.alias.is_empty() { item.table_name.clone() } else { item.alias.clone() }
+        return PlSource {
+            plan: inner
+            columns
+            alias: inner_alias
+            table: item.table_name
+            rows: inner_rows
+            width
+            base_table_index: .None
+            is_base: false
+        }
+    }
+    if item.kind == 1 || item.kind == 2 {
+        let inner = if item.kind == 2 {
+            pl_plan_values_query(db, item.body, pl_effective_end(item.body), verbose)?
+        } else {
+            pl_plan_query(db, item.body, snapshot, xid, ctes, cte_limit, verbose)?
+        }
+        let sub = new_plan("Subquery Scan")
+        sub.alias = item.alias.clone()
+        sub.relation = item.alias.clone()
+        sub.plan_rows = inner.plan_rows
+        sub.plan_width = inner.plan_width
+        sub.startup_cost = inner.startup_cost
+        sub.total_cost = inner.total_cost + inner.plan_rows * 0.0025
+        let mut_inner = inner
+        mut_inner.parent_rel = "Outer"
+        sub.children.push(mut_inner)
+        let columns = item.columns
+        let width = if columns.len() > 0 { pl_source_width(columns) } else { sub.plan_width }
+        let sub_rows = sub.plan_rows
+        return PlSource {
+            plan: sub
+            columns
+            alias: item.alias
+            table: ""
+            rows: sub_rows
+            width
+            base_table_index: .None
+            is_base: false
+        }
+    }
+    if item.kind == 3 {
+        let func = new_plan("Function Scan")
+        func.relation = item.func_name.clone()
+        func.alias = if item.alias.is_empty() { item.func_name.clone() } else { item.alias.clone() }
+        func.plan_rows = item.rows
+        func.plan_width = item.width
+        func.startup_cost = 0.0
+        func.total_cost = 0.01 * item.rows
+        let func_alias = func.alias.clone()
+        let func_rows = item.rows
+        return PlSource {
+            plan: func
+            columns: item.columns
+            alias: func_alias
+            table: ""
+            rows: func_rows
+            width: item.width
+            base_table_index: .None
+            is_base: false
+        }
+    }
+    // CTE reference.
+    let cte_index = match item.cte_index {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "XX000", message: "missing CTE reference" },
+    }
+    let cte = ctes[cte_index]
+    let inline = !cte.materialized && !cte.recursive
+    if inline {
+        let inner = pl_plan_query(db, cte.tokens, snapshot, xid, ctes, cte_index, verbose)?
+        let columns = item.columns
+        let width = if columns.len() > 0 { pl_source_width(columns) } else { inner.plan_width }
+        let inner_rows = inner.plan_rows
+        let inner_alias = if item.alias.is_empty() { cte.name.clone() } else { item.alias.clone() }
+        return PlSource {
+            plan: inner
+            columns
+            alias: inner_alias
+            table: ""
+            rows: inner_rows
+            width
+            base_table_index: .None
+            is_base: false
+        }
+    }
+    let child = pl_plan_query(db, cte.tokens, snapshot, xid, ctes, cte_index, verbose)?
+    let scan = new_plan("CTE Scan")
+    scan.relation = cte.name.clone()
+    scan.alias = if item.alias.is_empty() { cte.name.clone() } else { item.alias.clone() }
+    scan.cte_name = cte.name.clone()
+    scan.plan_rows = child.plan_rows
+    scan.plan_width = child.plan_width
+    scan.startup_cost = child.startup_cost
+    scan.total_cost = child.total_cost
+    let mut_child = child
+    mut_child.parent_rel = "InitPlan"
+    let mut_subplan = "CTE "
+    mut_subplan.push(cte.name.clone())
+    mut_child.subplan_name = mut_subplan
+    scan.children.push(mut_child)
+    let columns = item.columns
+    let width = if columns.len() > 0 { pl_source_width(columns) } else { scan.plan_width }
+    let scan_rows = scan.plan_rows
+    let scan_alias = if item.alias.is_empty() { cte.name.clone() } else { item.alias.clone() }
+    PlSource {
+        plan: scan
+        columns
+        alias: scan_alias
+        table: ""
+        rows: scan_rows
+        width
+        base_table_index: .None
+        is_base: false
+    }
+}
+
+fn pl_group_keys(tokens: [Token], start: u64, end: u64, columns: [PlColumn]) -> Vec<str> {
+    let keys = Vec.new<str>()
+    if start >= end {
+        return keys
+    }
+    let parts = pl_split_top_commas(tokens, start, end)
+    for part in parts {
+        let key = pl_render_operand(tokens, part.0, part.1, columns, false)
+        if !key.is_empty() {
+            keys.push(key)
+        }
+    }
+    keys
+}
+
+fn pl_wrap_limit_only(move mut_plan: PlanNode, tokens: [Token], clauses: [PlClause]) -> PlanNode {
+    let limit_range = pl_clause_range(clauses, "limit")
+    let offset_range = pl_clause_range(clauses, "offset")
+    let fetch_range = pl_clause_range(clauses, "fetch")
+    let mut_limit_value: Option<u64> = .None
+    let mut_has_limit = false
+    if limit_range is .Some(range) {
+        if range.0 < range.1 {
+            let first_is_all = match tokens[range.0].kind {
+                .Ident(name) => name == "all" || name == "null",
+                _ => false,
+            }
+            if !first_is_all {
+                mut_has_limit = true
+                mut_limit_value = pl_parse_limit_value(tokens, range.0, range.1)
+            }
+        }
+    }
+    if fetch_range is .Some(range) {
+        mut_has_limit = true
+        for i in range.0..range.1 {
+            match tokens[i].kind {
+                .Int(number) => if number >= 0 {
+                    mut_limit_value = .Some(number.to_u64())
+                    break
+                },
+                _ => (),
+            }
+        }
+    }
+    let offset_value: u64 = if offset_range is .Some(range) {
+        mut_has_limit = true
+        pl_literal_u64(tokens, range.0, range.1) ?? 0
+    } else { 0 }
+    if !mut_has_limit {
+        return mut_plan
+    }
+    let limit = new_plan("Limit")
+    limit.plan_rows = mut_plan.plan_rows
+    if mut_limit_value is .Some(maximum) {
+        if maximum.to_f64() < limit.plan_rows { limit.plan_rows = maximum.to_f64() }
+    }
+    if offset_value > 0 {
+        let remaining = limit.plan_rows - offset_value.to_f64()
+        limit.plan_rows = if remaining < 0.0 { 0.0 } else { remaining }
+    }
+    limit.plan_width = mut_plan.plan_width
+    limit.startup_cost = mut_plan.startup_cost
+    let fraction = if mut_plan.plan_rows > 0.0 { limit.plan_rows / mut_plan.plan_rows } else { 1.0 }
+    limit.total_cost = mut_plan.startup_cost + (mut_plan.total_cost - mut_plan.startup_cost) * fraction
+    mut_plan.parent_rel = "Outer"
+    limit.children.push(mut_plan)
+    limit
+}
+
+
+struct PlSubqueryJoinInfo {
+    pub inner_source: PlSource
+    pub outer_qual: str
+    pub outer_name: str
+    pub inner_qual: str
+    pub inner_name: str
+    pub anti: bool
+}
+
+fn pl_find_top_level_symbol(tokens: [Token], start: u64, end: u64, symbol: u8) -> Option<u64> {
+    let depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(b) => if depth == 0 && b == symbol {
+                return .Some(i)
+            },
+            .End => break,
+            _ => (),
+        }
+    }
+    .None
+}
+
+fn pl_subquery_clause_end(tokens: [Token], start: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && (name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "union" || name == "intersect" || name == "except" || name == "for") {
+                return i
+            },
+            .End => return i,
+            _ => (),
+        }
+    }
+    end
+}
+
+fn pl_conjuncts_to_where_tokens(conjuncts: [Vec<Token>], skip: u64) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let first = true
+    let last_end: u64 = 0
+    for i in 0..conjuncts.len() {
+        if i == skip {
+            continue
+        }
+        let conjunct = conjuncts[i]
+        if !first {
+            out.push(Token { kind: .Ident("and"), start: last_end, end: last_end })
+        }
+        first = false
+        let end = pl_effective_end(conjunct)
+        for j in 0..end {
+            out.push(clone_token(conjunct[j]))
+            last_end = conjunct[j].end
+        }
+    }
+    out.push(Token { kind: .End, start: last_end, end: last_end })
+    out
+}
+
+fn pl_source_column_unique(db: view Database, source: view PlSource, column_name: str) -> bool {
+    match source.base_table_index {
+        .Some(table_index) => {
+            if table_index >= db.tables.len() { return false }
+            let table = db.tables[table_index]
+            let column_index: Option<u64> = .None
+            for i in 0..table.columns.len() {
+                if table.columns[i].name == column_name {
+                    column_index = .Some(i)
+                    break
+                }
+            }
+            match column_index {
+                .Some(ci) => {
+                    if table.columns[ci].primary_key || table.columns[ci].unique { return true }
+                    for i in 0..table.composite_uniques.len() {
+                        let cu = table.composite_uniques[i]
+                        if cu.columns.len() == 1 && cu.columns[0] == ci { return true }
+                    }
+                    for i in 0..table.indexes.len() {
+                        let index = table.indexes[i]
+                        if index.unique && !index.has_where && index.column == ci { return true }
+                    }
+                    false
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn pl_plan_simple_subquery_join(
+    db: view Database,
+    outer: PlSource,
+    inner: PlSource,
+    outer_qual: str,
+    outer_name: str,
+    inner_qual: str,
+    inner_name: str,
+    anti: bool,
+) -> PlSource {
+    let cpu_operator_cost = guc_f64(db, "cpu_operator_cost", 0.0025)
+    let inner_unique = pl_source_column_unique(db, inner, inner_name.clone())
+    let text_type = if anti { "Hash Anti Join".clone() } else if inner_unique { "Hash Join".clone() } else { "Hash Semi Join".clone() }
+    let join = new_plan(text_type)
+    join.join_type = if anti { "Anti".clone() } else if inner_unique { "Inner".clone() } else { "Semi".clone() }
+    let cond = "("
+    cond.push(outer_qual.clone())
+    cond.push(".")
+    cond.push(outer_name.clone())
+    cond.push(" = ")
+    cond.push(inner_qual.clone())
+    cond.push(".")
+    cond.push(inner_name.clone())
+    cond.push(")")
+    join.hash_cond = cond
+    let estimated = if outer.rows * 0.5 < 1.0 && outer.rows > 0.0 { 1.0 } else { outer.rows * 0.5 }
+    join.plan_rows = estimated
+    join.plan_width = outer.width
+    join.startup_cost = outer.plan.startup_cost
+    join.total_cost = outer.plan.total_cost + inner.plan.total_cost + (outer.rows + inner.rows) * cpu_operator_cost
+    let mut_l = outer.plan.clone()
+    mut_l.parent_rel = "Outer"
+    let hash = new_plan("Hash")
+    hash.parent_rel = "Inner"
+    hash.plan_rows = inner.rows
+    hash.plan_width = inner.width
+    hash.startup_cost = inner.plan.total_cost
+    hash.total_cost = inner.plan.total_cost
+    let mut_r = inner.plan.clone()
+    mut_r.parent_rel = "Outer"
+    hash.children.push(mut_r)
+    join.children.push(mut_l)
+    join.children.push(hash)
+    PlSource {
+        plan: join
+        columns: outer.columns.clone()
+        alias: outer.alias.clone()
+        table: outer.table.clone()
+        rows: estimated
+        width: outer.width
+        base_table_index: outer.base_table_index
+        is_base: false
+    }
+}
+
+fn pl_extract_subquery_join(
+    db: view Database,
+    from_tokens: [Token],
+    conjuncts: [Vec<Token>],
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+    verbose: bool,
+) -> Option<(u64, PlSubqueryJoinInfo)> fails { SqlError } {
+    let parsed_from = pl_parse_from_clause(db, from_tokens, snapshot, xid, ctes, cte_limit)?
+    let outer_items = parsed_from.0
+    let outer_joins = parsed_from.1
+    if outer_items.len() != 1 || outer_joins.len() != 0 || outer_items[0].kind != 0 {
+        return .None
+    }
+    let outer_item = outer_items[0]
+    let outer_columns = outer_item.columns
+    let outer_qual = if outer_item.alias.is_empty() { outer_item.table_name.clone() } else { outer_item.alias.clone() }
+    for ci in 0..conjuncts.len() {
+        let conjunct = conjuncts[ci]
+        let cend = pl_effective_end(conjunct)
+        if cend == 0 {
+            continue
+        }
+        let anti = false
+        let inner_start: u64 = 0
+        let inner_end: u64 = 0
+        let outer_col: Option<u64> = .None
+        let join_inner_col: Option<u64> = .None
+        let is_exists = false
+        // NOT IN / IN / = ANY.
+        let in_pos = pl_find_top_keyword(conjunct, 0, cend, "in")
+        let any_eq = pl_find_top_level_symbol(conjunct, 0, cend, 61)
+        let handled = false
+        if in_pos is .Some(in_at) {
+            let left_end = if in_at > 0 && conjunct[in_at - 1].kind == .Ident("not") { in_at - 1 } else { in_at }
+            anti = in_at > 0 && conjunct[in_at - 1].kind == .Ident("not")
+            if in_at + 1 < cend && conjunct[in_at + 1].kind == .Symbol(40) {
+                let close = find_matching_paren(conjunct, in_at + 1) catch { _ => cend }
+                if close + 1 == cend && starts_row_query(conjunct[in_at + 2]) {
+                    let inner = copy_subquery_tokens(conjunct, in_at + 1, close)
+                    inner_start = in_at + 1
+                    inner_end = close
+                    let left_ref = pl_parse_column_ref(conjunct, 0, left_end, outer_columns)
+                    if left_ref is .Some(found) {
+                        outer_col = .Some(found.0)
+                        let inner_plan_opt = pl_build_subquery_inner_plan(db, inner, true, outer_columns, outer_qual.clone(), snapshot, xid, ctes, cte_limit, verbose)?
+                        match inner_plan_opt {
+                            .Some(built) => {
+                                join_inner_col = .Some(built.1)
+                                let info = PlSubqueryJoinInfo {
+                                    inner_source: built.0, outer_qual: outer_qual.clone(),
+                                    outer_name: outer_columns[found.0].name.clone(),
+                                    inner_qual: built.2, inner_name: built.3, anti
+                                }
+                                return .Some((ci, info))
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            }
+        }
+        if !handled && in_pos is .None && any_eq is .Some(eq_at) {
+            let after_eq = eq_at + 1
+            if after_eq + 1 < cend && conjunct[after_eq].kind == .Ident("any") && conjunct[after_eq + 1].kind == .Symbol(40) {
+                let close = find_matching_paren(conjunct, after_eq + 1) catch { _ => cend }
+                if close + 1 == cend && starts_row_query(conjunct[after_eq + 2]) {
+                    let inner = copy_subquery_tokens(conjunct, after_eq + 1, close)
+                    if pl_parse_column_ref(conjunct, 0, eq_at, outer_columns) is .Some(found) {
+                        let inner_plan_opt = pl_build_subquery_inner_plan(db, inner, true, outer_columns, outer_qual.clone(), snapshot, xid, ctes, cte_limit, verbose)?
+                        match inner_plan_opt {
+                            .Some(built) => {
+                                let info = PlSubqueryJoinInfo {
+                                    inner_source: built.0, outer_qual: outer_qual.clone(),
+                                    outer_name: outer_columns[found.0].name.clone(),
+                                    inner_qual: built.2, inner_name: built.3, anti: false
+                                }
+                                return .Some((ci, info))
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            }
+        }
+        // EXISTS / NOT EXISTS.
+        if in_pos is .None && any_eq is .None {
+            let negated = conjunct[0].kind == .Ident("not") && conjunct[1].kind == .Ident("exists")
+            let exists_at = if conjunct[0].kind == .Ident("exists") { 0 } else if negated { 1 } else { cend }
+            if exists_at < cend && conjunct[exists_at].kind == .Ident("exists") && conjunct[exists_at + 1].kind == .Symbol(40) {
+                let open = exists_at + 1
+                let close = find_matching_paren(conjunct, open) catch { _ => cend }
+                if close + 1 == cend && starts_row_query(conjunct[open + 1]) {
+                    let inner = copy_subquery_tokens(conjunct, open, close)
+                    let inner_plan_opt = pl_build_subquery_inner_plan(db, inner, false, outer_columns, outer_qual.clone(), snapshot, xid, ctes, cte_limit, verbose)?
+                    match inner_plan_opt {
+                        .Some(built) => {
+                            let info = PlSubqueryJoinInfo {
+                                inner_source: built.0, outer_qual: outer_qual.clone(),
+                                outer_name: built.4, inner_qual: built.2, inner_name: built.3, anti: negated
+                            }
+                            return .Some((ci, info))
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Returns (inner_source, selected_inner_col, inner_qual, inner_col_name, matched_outer_col_name)
+fn pl_build_subquery_inner_plan(
+    db: view Database,
+    inner: [Token],
+    need_selected_column: bool,
+    outer_columns: [PlColumn],
+    outer_qual: str,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+    verbose: bool,
+) -> Option<(PlSource, u64, str, str, str)> fails { SqlError } {
+    let end = pl_effective_end(inner)
+    if end < 4 || inner[0].kind != .Ident("select") {
+        return .None
+    }
+    let from_at = match pl_find_top_keyword(inner, 1, end, "from") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let clause_at = pl_subquery_clause_end(inner, from_at + 1, end)
+    let inner_from_tokens = pt_clone_range(inner, from_at + 1, clause_at)
+    let parsed_from = pl_parse_from_clause(db, inner_from_tokens, snapshot, xid, ctes, cte_limit)?
+    let inner_items = parsed_from.0
+    let inner_joins = parsed_from.1
+    if inner_items.len() != 1 || inner_joins.len() != 0 || inner_items[0].kind != 0 {
+        return .None
+    }
+    let inner_item = inner_items[0]
+    let inner_columns = inner_item.columns
+    let inner_qual = if inner_item.alias.is_empty() { inner_item.table_name.clone() } else { inner_item.alias.clone() }
+    let where_conjuncts = Vec.new<Vec<Token>>()
+    let where_tokens = Vec.new<Token>()
+    if clause_at < end && inner[clause_at].kind == .Ident("where") {
+        let where_end = pl_subquery_clause_end(inner, clause_at + 1, end)
+        where_tokens = pt_clone_range(inner, clause_at + 1, where_end)
+        where_conjuncts = pl_conjuncts_from_range(where_tokens, 0, pl_effective_end(where_tokens))
+    }
+    // Resolve the selected column for IN/ANY.
+    let selected_col: Option<u64> = .None
+    if need_selected_column {
+        let default_start: u64 = 1
+        let default_end: u64 = from_at
+        let (item_start, item_end) = pl_trim_parens(inner, 1, from_at) catch { _ => (default_start, default_end) }
+        if item_start >= item_end {
+            return .None
+        }
+        match pl_parse_column_ref(inner, item_start, item_end, inner_columns) {
+            .Some(found) => selected_col = .Some(found.0),
+            .None => return .None,
+        }
+    }
+    let matched_outer_name = ""
+    let skip_index: Option<u64> = .None
+    if !need_selected_column {
+        // Find the correlation equality between outer and inner columns.
+        for wi in 0..where_conjuncts.len() {
+            let wc = where_conjuncts[wi]
+            let wend = pl_effective_end(wc)
+            match pl_find_top_level_symbol(wc, 0, wend, 61) {
+                .Some(eq_at) => {
+                    let left_outer = pl_parse_column_ref(wc, 0, eq_at, outer_columns)
+                    let right_inner = pl_parse_column_ref(wc, eq_at + 1, wend, inner_columns)
+                    let left_inner = pl_parse_column_ref(wc, 0, eq_at, inner_columns)
+                    let right_outer = pl_parse_column_ref(wc, eq_at + 1, wend, outer_columns)
+                    if left_outer is .Some(of) && right_inner is .Some(inf) {
+                        matched_outer_name = outer_columns[of.0].name.clone()
+                        selected_col = .Some(inf.0)
+                        skip_index = .Some(wi)
+                        break
+                    } else if left_inner is .Some(inf) && right_outer is .Some(of) {
+                        matched_outer_name = outer_columns[of.0].name.clone()
+                        selected_col = .Some(inf.0)
+                        skip_index = .Some(wi)
+                        break
+                    }
+                },
+                .None => (),
+            }
+        }
+        if selected_col is .None {
+            return .None
+        }
+    } else {
+        // Reject correlated IN subqueries in this simple path.
+        for wi in 0..where_conjuncts.len() {
+            let wc = where_conjuncts[wi]
+            let wend = pl_effective_end(wc)
+            for j in 0..wend {
+                if wc[j].kind is .Ident(name) {
+                    if name == outer_qual {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    let col_index = match selected_col { .Some(value) => value, .None => return .None }
+    let selected_name = inner_columns[col_index].name.clone()
+    let inner_where_tokens = Vec.new<Token>()
+    if skip_index is .Some(skip) {
+        inner_where_tokens = pl_conjuncts_to_where_tokens(where_conjuncts, skip)
+    } else {
+        inner_where_tokens = where_tokens
+    }
+    let inner_select_tokens = pt_clone_range(inner, 1, from_at)
+    let inner_select_end = pl_effective_end(inner_select_tokens)
+    let inner_source = pl_plan_from_query(db, inner_from_tokens, inner_where_tokens, inner_select_tokens, 0, inner_select_end, Vec.new<Token>(), false, 0, 0, .None, verbose, snapshot, xid, ctes, cte_limit)?
+    .Some((inner_source, col_index, inner_qual, selected_name, matched_outer_name))
+}
+
+fn pl_plan_select(
+    db: view Database,
+    tokens: [Token],
+    end: u64,
+    items_start: u64,
+    items_end: u64,
+    clauses: [PlClause],
+    distinct: bool,
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+    verbose: bool,
+) -> PlanNode fails { SqlError } {
+    let items = pl_parse_select_items(tokens, items_start, items_end)
+    let from_range = pl_clause_range(clauses, "from")
+    let where_range = pl_clause_range(clauses, "where")
+    let group_range = pl_clause_range(clauses, "group")
+    let having_range = pl_clause_range(clauses, "having")
+    let order_range = pl_clause_range(clauses, "order")
+    let order_tokens = if order_range is .Some(range) { pt_clone_range(tokens, range.0, range.1) } else { Vec.new<Token>() }
+    let has_order = order_range is .Some(_)
+    let order_end = pl_effective_end(order_tokens)
+    let mut_limit_value: Option<u64> = .None
+    let limit_range = pl_clause_range(clauses, "limit")
+    let fetch_range = pl_clause_range(clauses, "fetch")
+    if limit_range is .Some(range) {
+        if range.0 < range.1 {
+            let first_is_all = match tokens[range.0].kind {
+                .Ident(name) => name == "all" || name == "null",
+                _ => false,
+            }
+            if !first_is_all {
+                mut_limit_value = pl_parse_limit_value(tokens, range.0, range.1)
+            }
+        }
+    }
+    if fetch_range is .Some(range) {
+        for i in range.0..range.1 {
+            match tokens[i].kind {
+                .Int(number) => if number >= 0 {
+                    mut_limit_value = .Some(number.to_u64())
+                    break
+                },
+                _ => (),
+            }
+        }
+    }
+    let pre_agg = pl_has_aggregate(tokens, items_start, items_end)
+    let pre_window = pl_has_window(tokens, items_start, items_end)
+    let pre_blocking = pre_agg || pre_window || distinct || group_range is .Some(_) || having_range is .Some(_)
+    let scan_order_tokens = if pre_blocking { Vec.new<Token>() } else { order_tokens.clone() }
+    let scan_has_order = has_order && !pre_blocking
+    let scan_order_end = pl_effective_end(scan_order_tokens)
+    let scan_limit_value: Option<u64> = if pre_blocking { .None } else { mut_limit_value }
+    let mut_plan = new_plan("Result")
+    let mut_columns = Vec.new<PlColumn>()
+    let mut_source_base: Option<u64> = .None
+    let mut_source_rows: f64 = 1.0
+    let mut_has_source = false
+    let output_width: u64 = 0
+    if from_range is .Some(range) {
+        let from_tokens = pt_clone_range(tokens, range.0, range.1)
+        let where_tokens = if where_range is .Some(w) { pt_clone_range(tokens, w.0, w.1) } else { Vec.new<Token>() }
+        let mut_where_tokens = where_tokens
+        let subquery_join: Option<PlSubqueryJoinInfo> = .None
+        if where_range is .Some(_) && mut_where_tokens.len() > 0 {
+            let where_end = pl_effective_end(mut_where_tokens)
+            let conjuncts = pl_conjuncts_from_range(mut_where_tokens, 0, where_end)
+            match pl_extract_subquery_join(db, from_tokens, conjuncts, snapshot, xid, ctes, cte_limit, verbose)? {
+                .Some(found) => {
+                    subquery_join = .Some(found.1)
+                    mut_where_tokens = pl_conjuncts_to_where_tokens(conjuncts, found.0)
+                },
+                .None => (),
+            }
+        }
+        let source = pl_plan_from_query(db, from_tokens, mut_where_tokens, tokens, items_start, items_end, scan_order_tokens, scan_has_order, 0, scan_order_end, scan_limit_value, verbose, snapshot, xid, ctes, cte_limit)?
+        let source = match subquery_join {
+            .Some(info) => pl_plan_simple_subquery_join(db, source, info.inner_source, info.outer_qual, info.outer_name, info.inner_qual, info.inner_name, info.anti),
+            .None => source,
+        }
+        let width = pl_estimate_select_width(tokens, items, source.columns)
+        output_width = width
+        mut_plan = source.plan
+        mut_columns = source.columns
+        mut_source_base = source.base_table_index
+        mut_source_rows = source.rows
+        mut_has_source = true
+    } else {
+        let width = pl_estimate_select_width(tokens, items, mut_columns)
+        output_width = width
+        mut_plan = new_plan("Result")
+        mut_plan.plan_rows = 1.0
+        mut_plan.plan_width = width
+        mut_plan.startup_cost = 0.0
+        mut_plan.total_cost = 0.01
+        if where_range is .Some(w) {
+            let where_tokens = pt_clone_range(tokens, w.0, w.1)
+            let conjuncts = pl_conjuncts_from_range(where_tokens, 0, pl_effective_end(where_tokens))
+            mut_plan.filter = pl_render_conjuncts(conjuncts, mut_columns, false)
+        }
+    }
+    let output_text = if verbose { pl_output_list(tokens, items, mut_columns) } else { "".clone() }
+    // Aggregate/grouping.
+    let mut_has_agg = pl_has_aggregate(tokens, items_start, items_end)
+    if having_range is .Some(range) && pl_has_aggregate(tokens, range.0, range.1) {
+        mut_has_agg = true
+    }
+    if order_range is .Some(range) && pl_has_aggregate(tokens, range.0, range.1) {
+        mut_has_agg = true
+    }
+    let group_keys = if group_range is .Some(range) { pl_group_keys(tokens, range.0, range.1, mut_columns) } else { Vec.new<str>() }
+    let has_grouping = mut_has_agg || group_range is .Some(_)
+    if has_grouping {
+        let input_rows = mut_plan.plan_rows
+        let groups = if group_keys.len() == 0 {
+            1.0
+        } else {
+            pl_estimate_group_rows(group_keys, mut_columns, input_rows, db, mut_source_base, snapshot, xid)
+        }
+        let having_text = if having_range is .Some(range) {
+            let end_h = range.1
+            let d: u64 = 0
+            let mut_cond_end = end_h
+            for j in range.0..end_h {
+                match tokens[j].kind {
+                    .Symbol(40) => d += 1,
+                    .Symbol(41) => if d > 0 { d -= 1 },
+                    _ => (),
+                }
+            }
+            let _ = mut_cond_end
+            pl_render_cond(tokens, range.0, range.1, mut_columns, false)
+        } else { "" }
+        let cpu_operator_cost = guc_f64(db, "cpu_operator_cost", 0.0025)
+        let cpu_tuple_cost = guc_f64(db, "cpu_tuple_cost", 0.01)
+        let agg_count = pl_count_aggregates(tokens, items_start, items_end) + if having_range is .Some(range) { pl_count_aggregates(tokens, range.0, range.1) } else { 0 }
+        let agg_ops = if agg_count == 0 { 1 } else { agg_count }
+        if group_keys.len() == 0 {
+            let agg = new_plan("Aggregate")
+            agg.strategy = "Plain"
+            agg.partial_mode = "Simple"
+            agg.plan_rows = groups
+            agg.plan_width = output_width
+            agg.startup_cost = mut_plan.total_cost + input_rows * cpu_operator_cost * agg_ops.to_f64()
+            agg.total_cost = agg.startup_cost + groups * cpu_tuple_cost
+            agg.filter = having_text
+            if verbose { agg.output = output_text.clone() }
+            mut_plan.parent_rel = "Outer"
+            agg.children.push(mut_plan)
+            mut_plan = agg
+        } else if guc_bool(db, "enable_hashagg", true) {
+            let agg = new_plan("HashAggregate")
+            agg.strategy = "Hashed"
+            agg.partial_mode = "Simple"
+            let group_key_count = group_keys.len()
+            agg.group_keys = group_keys
+            agg.plan_rows = groups
+            agg.plan_width = output_width
+            agg.startup_cost = mut_plan.total_cost + input_rows * cpu_operator_cost * (group_key_count + agg_ops).to_f64()
+            agg.total_cost = agg.startup_cost + groups * cpu_tuple_cost
+            agg.filter = having_text
+            if verbose { agg.output = output_text.clone() }
+            mut_plan.parent_rel = "Outer"
+            agg.children.push(mut_plan)
+            mut_plan = agg
+        } else {
+            let sort = new_plan("Sort")
+            sort.sort_keys = group_keys.clone()
+            sort.plan_rows = input_rows
+            sort.plan_width = output_width
+            let sort_costs = pl_sort_costs(mut_plan.total_cost, input_rows, cpu_operator_cost)
+            sort.startup_cost = sort_costs.0
+            sort.total_cost = sort_costs.1
+            mut_plan.parent_rel = "Outer"
+            sort.children.push(mut_plan)
+            let agg = new_plan("GroupAggregate")
+            agg.strategy = "Sorted"
+            agg.partial_mode = "Simple"
+            agg.group_keys = group_keys.clone()
+            agg.plan_rows = groups
+            agg.plan_width = output_width
+            agg.startup_cost = sort.total_cost + input_rows * cpu_operator_cost * (group_keys.len() + agg_ops).to_f64()
+            agg.total_cost = agg.startup_cost + groups * cpu_tuple_cost
+            agg.filter = having_text
+            agg.provided_order = group_keys
+            if verbose { agg.output = output_text.clone() }
+            sort.parent_rel = "Outer"
+            agg.children.push(sort)
+            mut_plan = agg
+        }
+    }
+    // Window functions.
+    if pl_has_window(tokens, items_start, items_end) {
+        let (window_desc, sort_keys) = pl_parse_window(tokens, items_start, items_end, mut_columns)
+        if !window_desc.is_empty() {
+            let mut_window_width = output_width
+            for sk in 0..sort_keys.len() {
+                let key = sort_keys[sk].clone()
+                let key_end = key.len()
+                if key.ends_with(" NULLS FIRST") { key_end -= 12 }
+                else if key.ends_with(" NULLS LAST") { key_end -= 11 }
+                if key_end >= 5 && key[0..key_end].ends_with(" DESC") { key_end -= 5 }
+                else if key_end >= 4 && key[0..key_end].ends_with(" ASC") { key_end -= 4 }
+                let key_text = key[0..key_end].clone()
+                let key_start: u64 = 0
+                for j in 0..key_text.len() {
+                    if key_text.byte(j) == 46 { key_start = j + 1 }
+                }
+                let column_name = key_text[key_start..key_text.len()].clone()
+                let already_selected = false
+                for item in items {
+                    if !item.is_star && pl_render_operand(tokens, item.start, item.end, mut_columns, false) == column_name {
+                        already_selected = true
+                        break
+                    }
+                }
+                if !already_selected {
+                    if pl_lookup_source_column(mut_columns, "", column_name) is .Some(found) {
+                        mut_window_width += mut_columns[found].width
+                    }
+                }
+            }
+            if sort_keys.len() > 0 {
+                let sort = new_plan("Sort")
+                sort.sort_keys = sort_keys
+                sort.plan_rows = mut_plan.plan_rows
+                sort.plan_width = pl_scan_width(tokens, items_start, items_end, mut_columns)
+                let sort_costs = pl_sort_costs(mut_plan.total_cost, mut_plan.plan_rows, guc_f64(db, "cpu_operator_cost", 0.0025))
+                sort.startup_cost = sort_costs.0
+                sort.total_cost = sort_costs.1
+                mut_plan.parent_rel = "Outer"
+                sort.children.push(mut_plan)
+                mut_plan = sort
+            }
+            let win = new_plan("WindowAgg")
+            win.window_desc = window_desc
+            win.plan_rows = mut_plan.plan_rows
+            win.plan_width = mut_window_width
+            win.startup_cost = mut_plan.total_cost
+            win.total_cost = mut_plan.total_cost + mut_plan.plan_rows * 0.0025
+            if verbose { win.output = output_text.clone() }
+            mut_plan.parent_rel = "Outer"
+            win.children.push(mut_plan)
+            mut_plan = win
+        }
+    }
+    // DISTINCT without grouping.
+    if distinct && !has_grouping {
+        let keys = Vec.new<str>()
+        for item in items {
+            if item.is_star {
+                for column in mut_columns {
+                    keys.push(column.name.clone())
+                }
+            } else {
+                let key = pl_render_operand(tokens, item.start, item.end, mut_columns, false)
+                if !key.is_empty() { keys.push(key) }
+            }
+        }
+        let input_rows = mut_plan.plan_rows
+        let groups = pl_estimate_group_rows(keys, mut_columns, input_rows, db, mut_source_base, snapshot, xid)
+        if guc_bool(db, "enable_hashagg", true) {
+            let agg = new_plan("HashAggregate")
+            agg.strategy = "Hashed"
+            agg.partial_mode = "Simple"
+            let distinct_key_count = keys.len()
+            agg.group_keys = keys
+            agg.plan_rows = groups
+            agg.plan_width = output_width
+            let cpu_op = guc_f64(db, "cpu_operator_cost", 0.0025)
+            let cpu_tup = guc_f64(db, "cpu_tuple_cost", 0.01)
+            agg.startup_cost = mut_plan.total_cost + input_rows * cpu_op * distinct_key_count.to_f64()
+            agg.total_cost = agg.startup_cost + groups * cpu_tup
+            if verbose { agg.output = output_text.clone() }
+            mut_plan.parent_rel = "Outer"
+            agg.children.push(mut_plan)
+            mut_plan = agg
+        } else {
+            let sort = new_plan("Sort")
+            sort.sort_keys = keys.clone()
+            sort.plan_rows = input_rows
+            sort.plan_width = output_width
+            let sort_costs = pl_sort_costs(mut_plan.total_cost, input_rows, guc_f64(db, "cpu_operator_cost", 0.0025))
+            sort.startup_cost = sort_costs.0
+            sort.total_cost = sort_costs.1
+            mut_plan.parent_rel = "Outer"
+            sort.children.push(mut_plan)
+            let unique = new_plan("Unique")
+            unique.plan_rows = groups
+            unique.plan_width = output_width
+            unique.startup_cost = sort.total_cost
+            unique.total_cost = sort.total_cost + groups * guc_f64(db, "cpu_tuple_cost", 0.01)
+            sort.parent_rel = "Outer"
+            unique.children.push(sort)
+            mut_plan = unique
+        }
+    }
+    mut_plan = pl_wrap_order_and_limit(move mut_plan, tokens, clauses, mut_columns, verbose)
+    if mut_has_source {
+        // Top-level output width for simple projections is the select-list width.
+        if mut_plan.node_type == "Seq Scan" || mut_plan.node_type == "Index Scan" || mut_plan.node_type == "Index Only Scan" {
+            mut_plan.plan_width = output_width
+        }
+    }
+    if verbose && mut_plan.output.is_empty() {
+        mut_plan.output = output_text
+    }
+    mut_plan
+}
+
+fn pl_plan_dml(
+    db: view Database,
+    tokens: [Token],
+    end: u64,
+    snapshot: view Snapshot,
+    xid: u64,
+    verbose: bool,
+) -> PlanNode fails { SqlError } {
+    let keyword = match tokens[0].kind { .Ident(name) => name.clone(), _ => "" }
+    if keyword == "insert" {
+        let mut_at: u64 = 1
+        if tokens[mut_at].kind == .Ident("into") { mut_at += 1 }
+        let (name, after_name) = pl_read_qualified_name(tokens, mut_at)?
+        let table_index = match find_table(db.tables, name) {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let table = db.tables[table_index]
+        let mut_at = after_name
+        if tokens[mut_at].kind == .Symbol(40) {
+            let close = find_matching_paren(tokens, mut_at)?
+            mut_at = close + 1
+        }
+        let child = new_plan("Result")
+        if mut_at < end && tokens[mut_at].kind == .Ident("values") {
+            let values_tokens = pt_clone_range(tokens, mut_at, end)
+            let (rows, _) = parse_values_rows(values_tokens)?
+            let row_count = rows.len()
+            let width: u64 = if rows.len() > 0 {
+                let row_width: u64 = 0
+                for range in rows[0] {
+                    row_width += pl_estimate_item_width(values_tokens, range.0, range.1, Vec.new<PlColumn>())
+                }
+                row_width
+            } else { 0 }
+            child.plan_rows = row_count.to_f64()
+            child.plan_width = width
+            child.startup_cost = 0.0
+            child.total_cost = 0.01
+        } else if mut_at < end && (tokens[mut_at].kind == .Ident("select") || tokens[mut_at].kind == .Ident("with") || tokens[mut_at].kind == .Symbol(40)) {
+            let query_tokens = pt_clone_range(tokens, mut_at, end)
+            let planned = pl_plan_query(db, query_tokens, snapshot, xid, Vec.new<PlCte>(), 0, verbose)?
+            let mut_child = planned
+            child.plan_rows = mut_child.plan_rows
+            child.plan_width = mut_child.plan_width
+            child.startup_cost = mut_child.startup_cost
+            child.total_cost = mut_child.total_cost
+            child.children.push(mut_child)
+            child.node_type = "Result"
+        }
+        let insert = new_plan("Insert")
+        insert.relation = table.name.clone()
+        insert.alias = table.name.clone()
+        insert.plan_rows = 0.0
+        insert.plan_width = 0
+        insert.startup_cost = 0.0
+        insert.total_cost = 0.01
+        let mut_child = child
+        mut_child.parent_rel = "Outer"
+        insert.children.push(mut_child)
+        return insert
+    }
+    if keyword == "update" {
+        let (name, after_name) = pl_read_qualified_name(tokens, 1)?
+        let table_index = match find_table(db.tables, name) {
+            .Some(index) => index,
+            .None => {
+                let message = "relation \"${name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        let table = db.tables[table_index]
+        let mut_alias = ""
+        let mut_at = after_name
+        if tokens[mut_at].kind == .Ident("as") {
+            let (alias, _, after) = pl_read_ident(tokens, mut_at + 1)?
+            mut_alias = alias
+            mut_at = after
+        } else if tokens[mut_at].kind is .Ident(candidate) && candidate != "set" {
+            mut_alias = candidate.clone()
+            mut_at += 1
+        }
+        let where_index = pl_find_top_keyword(tokens, mut_at, end, "where")
+        let where_tokens = if where_index is .Some(index) {
+            let stop = pl_find_top_keyword(tokens, index + 1, end, "returning") ?? end
+            pt_clone_range(tokens, index + 1, stop)
+        } else { Vec.new<Token>() }
+        let conjuncts = pl_conjuncts_from_range(where_tokens, 0, pl_effective_end(where_tokens))
+        let scan = pl_plan_base_scan(db, table_index, mut_alias, conjuncts, 0, 0, Vec.new<Token>(), false, .None, Vec.new<Token>(), 0, 0, verbose, snapshot, xid)?
+        let update = new_plan("Update")
+        update.relation = table.name.clone()
+        update.alias = if mut_alias.is_empty() { table.name.clone() } else { mut_alias.clone() }
+        update.plan_rows = 0.0
+        update.plan_width = 0
+        update.startup_cost = scan.plan.startup_cost
+        update.total_cost = scan.plan.total_cost
+        let mut_scan = scan.plan
+        mut_scan.parent_rel = "Outer"
+        update.children.push(mut_scan)
+        return update
+    }
+    // DELETE
+    let mut_at: u64 = 1
+    if tokens[mut_at].kind == .Ident("from") { mut_at += 1 }
+    let (name, after_name) = pl_read_qualified_name(tokens, mut_at)?
+    let table_index = match find_table(db.tables, name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table = db.tables[table_index]
+    let mut_alias = ""
+    let mut_at = after_name
+    if tokens[mut_at].kind == .Ident("as") {
+        let (alias, _, after) = pl_read_ident(tokens, mut_at + 1)?
+        mut_alias = alias
+        mut_at = after
+    } else if tokens[mut_at].kind is .Ident(candidate) && candidate != "using" && candidate != "where" && candidate != "returning" {
+        mut_alias = candidate.clone()
+        mut_at += 1
+    }
+    let where_index = pl_find_top_keyword(tokens, mut_at, end, "where")
+    let where_tokens = if where_index is .Some(index) {
+        let stop = pl_find_top_keyword(tokens, index + 1, end, "returning") ?? end
+        pt_clone_range(tokens, index + 1, stop)
+    } else { Vec.new<Token>() }
+    let conjuncts = pl_conjuncts_from_range(where_tokens, 0, pl_effective_end(where_tokens))
+    let scan = pl_plan_base_scan(db, table_index, mut_alias, conjuncts, 0, 0, Vec.new<Token>(), false, .None, Vec.new<Token>(), 0, 0, verbose, snapshot, xid)?
+    let delete = new_plan("Delete")
+    delete.relation = table.name.clone()
+    delete.alias = if mut_alias.is_empty() { table.name.clone() } else { mut_alias.clone() }
+    delete.plan_rows = 0.0
+    delete.plan_width = 0
+    delete.startup_cost = scan.plan.startup_cost
+    delete.total_cost = scan.plan.total_cost
+    let mut_scan = scan.plan
+    mut_scan.parent_rel = "Outer"
+    delete.children.push(mut_scan)
+    delete
+}
+
+pub fn pl_plan_query(
+    db: view Database,
+    tokens: [Token],
+    snapshot: view Snapshot,
+    xid: u64,
+    ctes: [PlCte],
+    cte_limit: u64,
+    verbose: bool,
+) -> PlanNode fails { SqlError } {
+    let end = pl_effective_end(tokens)
+    if end == 0 {
+        fail .Syntax { message: "empty statement", position: tokens[0].start }
+    }
+    if tokens[0].kind == .Symbol(40) {
+        let close = match pl_matching_paren(tokens, 0) {
+            .Some(value) => value,
+            .None => fail .Syntax { message: "unterminated subquery", position: tokens[0].start },
+        }
+        let after = close + 1
+        let after_is_setop = after < end && match tokens[after].kind {
+            .Ident(name) => name == "union" || name == "intersect" || name == "except",
+            _ => false,
+        }
+        if !after_is_setop {
+            let inner = pt_clone_range(tokens, 1, close)
+            if after >= end {
+                return pl_plan_query(db, inner, snapshot, xid, ctes, cte_limit, verbose)?
+            }
+            let combined = Vec.with_capacity<Token>(inner.len() + end - after)
+            for i in 0..inner.len() - 1 {
+                combined.push(clone_token(inner[i]))
+            }
+            for i in after..end {
+                combined.push(clone_token(tokens[i]))
+            }
+            let end_pos = tokens[end - 1].end
+            combined.push(Token { kind: .End, start: end_pos, end: end_pos })
+            return pl_plan_query(db, combined, snapshot, xid, ctes, cte_limit, verbose)?
+        }
+    }
+    if (tokens[0].kind == .Ident("select") || tokens[0].kind == .Symbol(40)) && find_top_level_set_operator(tokens) is .Some(_) {
+        let op = match find_top_level_set_operator(tokens) { .Some(value) => value, .None => fail .Syntax { message: "syntax error", position: tokens[0].start } }
+        if op.index < end {
+            let tail = find_set_trailing_clause(tokens, last_top_level_set_operator_index(tokens)) ?? end
+            return pl_plan_set_operation(db, tokens, end, op.index, op.kind, op.all, op.right_start, tail, snapshot, xid, ctes, cte_limit, verbose)?
+        }
+    }
+    let first = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
+    }
+    if first == "with" {
+        let (local_ctes, main_start) = pl_parse_ctes(tokens, end)?
+        let main_tokens = pt_clone_range(tokens, main_start, end)
+        let count = local_ctes.len()
+        return pl_plan_query(db, main_tokens, snapshot, xid, local_ctes, count, verbose)?
+    }
+    if first == "values" {
+        return pl_plan_values_query(db, tokens, end, verbose)?
+    }
+    if first == "select" {
+        let mut_items_start: u64 = 1
+        let mut_distinct = false
+        if tokens[mut_items_start].kind == .Ident("distinct") {
+            mut_distinct = true
+            mut_items_start += 1
+        } else if tokens[mut_items_start].kind == .Ident("all") {
+            mut_items_start += 1
+        }
+        let (items_end, clauses) = pl_scan_clauses(tokens, mut_items_start, end)
+        return pl_plan_select(db, tokens, end, mut_items_start, items_end, clauses, mut_distinct, snapshot, xid, ctes, cte_limit, verbose)?
+    }
+    if first == "insert" || first == "update" || first == "delete" {
+        return pl_plan_dml(db, tokens, end, snapshot, xid, verbose)?
+    }
+    fail .Unsupported { feature: first, position: tokens[0].start }
+}
+
+pub fn pl_plan_statement(db: view Database, tokens: [Token], snapshot: view Snapshot, xid: u64, verbose: bool) -> PlanNode fails { SqlError } {
+    pl_plan_query(db, tokens, snapshot, xid, Vec.new<PlCte>(), 0, verbose)?
+}

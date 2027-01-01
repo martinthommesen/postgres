@@ -1,0 +1,167 @@
+namespace postgres.sql
+
+fn logical_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn logical_require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn logical_rows(values: Vec<Value>) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    for value in values {
+        let row = Vec.new<Value>()
+        row.push(clone_value(value))
+        rows.push(row)
+    }
+    rows
+}
+
+test "logical boolean aggregates ignore NULLs and handle empty input" {
+    let and_rows = logical_rows([Value.Bool(true), Value.Null, Value.Bool(true)].to_vec())
+    assert(compute_logical_aggregate("bool_and", 0, and_rows)? is .Bool(true))
+    let every_rows = logical_rows([Value.Bool(true), Value.Bool(false), Value.Null].to_vec())
+    assert(compute_logical_aggregate("every", 0, every_rows)? is .Bool(false))
+    let or_rows = logical_rows([Value.Null, Value.Bool(false), Value.Bool(true)].to_vec())
+    assert(compute_logical_aggregate("bool_or", 0, or_rows)? is .Bool(true))
+    let false_rows = logical_rows([Value.Null, Value.Bool(false), Value.Bool(false)].to_vec())
+    assert(compute_logical_aggregate("bool_or", 0, false_rows)? is .Bool(false))
+    let all_null = logical_rows([Value.Null, Value.Null].to_vec())
+    assert(compute_logical_aggregate("bool_and", 0, all_null)? is .Null)
+    assert(compute_logical_aggregate("every", 0, all_null)? is .Null)
+    assert(compute_logical_aggregate("bool_or", 0, all_null)? is .Null)
+    let empty = Vec.new<Vec<Value>>()
+    assert(compute_logical_aggregate("bool_and", 0, empty)? is .Null)
+    assert(compute_logical_aggregate("every", 0, empty)? is .Null)
+    assert(compute_logical_aggregate("bool_or", 0, empty)? is .Null)
+}
+
+test "logical bitwise aggregates handle signed values, NULLs, and empty input" {
+    let and_rows = logical_rows([Value.Int(12), Value.Null, Value.Int(10)].to_vec())
+    assert(compute_logical_aggregate("bit_and", 0, and_rows)? is .Int(8))
+    let or_rows = logical_rows([Value.Null, Value.Int(5), Value.Int(2)].to_vec())
+    assert(compute_logical_aggregate("bit_or", 0, or_rows)? is .Int(7))
+    let xor_rows = logical_rows([Value.Int(5), Value.Int(3), Value.Null, Value.Int(6)].to_vec())
+    assert(compute_logical_aggregate("bit_xor", 0, xor_rows)? is .Int(0))
+    let signed_and = logical_rows([Value.Int(-1), Value.Int(5)].to_vec())
+    assert(compute_logical_aggregate("bit_and", 0, signed_and)? is .Int(5))
+    let signed_or = logical_rows([Value.Int(-4), Value.Int(1)].to_vec())
+    assert(compute_logical_aggregate("bit_or", 0, signed_or)? is .Int(-3))
+    let signed_xor = logical_rows([Value.Int(-1), Value.Int(1)].to_vec())
+    assert(compute_logical_aggregate("bit_xor", 0, signed_xor)? is .Int(-2))
+    let large_or = logical_rows([Value.Int(4294967296), Value.Int(8589934592)].to_vec())
+    assert(compute_logical_aggregate("bit_or", 0, large_or)? is .Int(12884901888))
+    let large_and = logical_rows([Value.Int(4294967296), Value.Int(8589934592)].to_vec())
+    assert(compute_logical_aggregate("bit_and", 0, large_and)? is .Int(0))
+    let large_xor = logical_rows([Value.Int(4294967296), Value.Int(8589934592)].to_vec())
+    assert(compute_logical_aggregate("bit_xor", 0, large_xor)? is .Int(12884901888))
+    let all_null = logical_rows([Value.Null, Value.Null].to_vec())
+    assert(compute_logical_aggregate("bit_and", 0, all_null)? is .Null)
+    assert(compute_logical_aggregate("bit_or", 0, all_null)? is .Null)
+    assert(compute_logical_aggregate("bit_xor", 0, all_null)? is .Null)
+    let empty = Vec.new<Vec<Value>>()
+    assert(compute_logical_aggregate("bit_and", 0, empty)? is .Null)
+    assert(compute_logical_aggregate("bit_or", 0, empty)? is .Null)
+    assert(compute_logical_aggregate("bit_xor", 0, empty)? is .Null)
+}
+
+test "logical aggregates read the requested column and reject incompatible values" {
+    let rows = Vec.new<Vec<Value>>()
+    rows.push([Value.Int(7), Value.Bool(true), Value.Int(12)].to_vec())
+    rows.push([Value.Int(7), Value.Bool(false), Value.Int(10)].to_vec())
+    assert(compute_logical_aggregate("bool_and", 1, rows)? is .Bool(false))
+    assert(compute_logical_aggregate("bool_or", 1, rows)? is .Bool(true))
+    assert(compute_logical_aggregate("bit_and", 2, rows)? is .Int(8))
+    assert(compute_logical_aggregate("bit_or", 2, rows)? is .Int(14))
+    assert(compute_logical_aggregate("bit_xor", 2, rows)? is .Int(6))
+
+    let bad_bool = try compute_logical_aggregate("bool_and", 0, logical_rows([Value.Int(1)].to_vec()))
+    assert(bad_bool is .Err(.Runtime { code: "42883", .. }))
+    let bad_every = try compute_logical_aggregate("every", 0, logical_rows([Value.Int(1)].to_vec()))
+    assert(bad_every is .Err(.Runtime { code: "42883", .. }))
+    let bad_bool_or = try compute_logical_aggregate("bool_or", 0, logical_rows([Value.Text("true")].to_vec()))
+    assert(bad_bool_or is .Err(.Runtime { code: "42883", .. }))
+    let bad_bit_and = try compute_logical_aggregate("bit_and", 0, logical_rows([Value.Bool(true)].to_vec()))
+    assert(bad_bit_and is .Err(.Runtime { code: "42883", .. }))
+    let bad_bit_or = try compute_logical_aggregate("bit_or", 0, logical_rows([Value.Int(1), Value.Bool(true)].to_vec()))
+    assert(bad_bit_or is .Err(.Runtime { code: "42883", .. }))
+    let bad_bit_xor = try compute_logical_aggregate("bit_xor", 0, logical_rows([Value.Int(1), Value.Float(1.0)].to_vec()))
+    assert(bad_bit_xor is .Err(.Runtime { code: "42883", .. }))
+    let unknown = try compute_logical_aggregate("logical_sum", 0, logical_rows([Value.Int(1)].to_vec()))
+    assert(unknown is .Err(.Runtime { code: "42883", .. }))
+}
+
+test "logical aggregate SQL covers whole-table, grouped, filtered, and empty cases" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE logical_t (id int PRIMARY KEY, grp text, b bool, i int, big bigint)", logical_params())?
+    let _ = execute_statement(mut db, "INSERT INTO logical_t VALUES (1,'a',true,12,6),(2,'a',true,10,3),(3,'a',NULL,NULL,NULL),(4,'b',false,5,-1),(5,'b',true,3,1),(6,'b',NULL,NULL,NULL),(7,'c',NULL,NULL,NULL)", logical_params())?
+
+    let all = logical_require_rows(move execute_statement(mut db, "SELECT bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM logical_t", logical_params())?)
+    assert(all.rows.len() == 1)
+    assert(all.rows[0][0] is .Bool(false))
+    assert(all.rows[0][1] is .Bool(false))
+    assert(all.rows[0][2] is .Bool(true))
+    assert(all.rows[0][3] is .Int(0))
+    assert(all.rows[0][4] is .Int(15))
+    assert(all.rows[0][5] is .Int(0))
+    assert(all.rows[0][6] is .Int(0))
+    assert(all.rows[0][7] is .Int(-1))
+    assert(all.rows[0][8] is .Int(-5))
+
+    let grouped = logical_require_rows(move execute_statement(mut db, "SELECT grp, bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM logical_t GROUP BY grp ORDER BY grp", logical_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(grouped.rows[0][0] is .Text("a"))
+    assert(grouped.rows[0][1] is .Bool(true))
+    assert(grouped.rows[0][2] is .Bool(true))
+    assert(grouped.rows[0][3] is .Bool(true))
+    assert(grouped.rows[0][4] is .Int(8))
+    assert(grouped.rows[0][5] is .Int(14))
+    assert(grouped.rows[0][6] is .Int(6))
+    assert(grouped.rows[0][7] is .Int(2))
+    assert(grouped.rows[0][8] is .Int(7))
+    assert(grouped.rows[0][9] is .Int(5))
+    assert(grouped.rows[1][0] is .Text("b"))
+    assert(grouped.rows[1][1] is .Bool(false))
+    assert(grouped.rows[1][2] is .Bool(false))
+    assert(grouped.rows[1][3] is .Bool(true))
+    assert(grouped.rows[1][4] is .Int(1))
+    assert(grouped.rows[1][5] is .Int(7))
+    assert(grouped.rows[1][6] is .Int(6))
+    assert(grouped.rows[1][7] is .Int(1))
+    assert(grouped.rows[1][8] is .Int(-1))
+    assert(grouped.rows[1][9] is .Int(-2))
+    assert(grouped.rows[2][0] is .Text("c"))
+    for i in 1..10 {
+        assert(grouped.rows[2][i] is .Null)
+    }
+
+    let filtered = logical_require_rows(move execute_statement(mut db, "SELECT bit_and(i) FILTER (WHERE b), bool_or(b) FILTER (WHERE NOT b), bit_xor(i) FILTER (WHERE i >= 10), bool_and(b) FILTER (WHERE id > 99) FROM logical_t", logical_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(filtered.rows[0][0] is .Int(0))
+    assert(filtered.rows[0][1] is .Bool(false))
+    assert(filtered.rows[0][2] is .Int(6))
+    assert(filtered.rows[0][3] is .Null)
+
+    let distinct = logical_require_rows(move execute_statement(mut db, "SELECT bit_xor(DISTINCT i), bool_and(DISTINCT b), bit_or(DISTINCT big) FROM logical_t", logical_params())?)
+    assert(distinct.rows.len() == 1)
+    assert(distinct.rows[0][0] is .Int(0))
+    assert(distinct.rows[0][1] is .Bool(false))
+    assert(distinct.rows[0][2] is .Int(-1))
+
+    let having = logical_require_rows(move execute_statement(mut db, "SELECT grp FROM logical_t GROUP BY grp HAVING bool_or(b) AND bit_and(big) = 1 ORDER BY grp", logical_params())?)
+    assert(having.rows.len() == 1)
+    assert(having.rows[0][0] is .Text("b"))
+
+    let empty = logical_require_rows(move execute_statement(mut db, "SELECT bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM logical_t WHERE id > 99", logical_params())?)
+    assert(empty.rows.len() == 1)
+    for i in 0..9 {
+        assert(empty.rows[0][i] is .Null)
+    }
+}

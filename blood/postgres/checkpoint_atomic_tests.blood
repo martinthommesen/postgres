@@ -1,0 +1,128 @@
+namespace postgres.sql
+
+fn cp_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn cp_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn cp_assert_ids(mut pdb: PersistentDb, expected: [i64]) -> () needs { std.sys.Fs } fails { SqlError } {
+    let rows = cp_rows(pdb.execute("SELECT id FROM atomic_ckpt ORDER BY id", cp_params())?)
+    assert(rows.rows.len() == expected.len())
+    for i in 0..expected.len() {
+        let expected_id = std.text.show(expected[i])
+        assert(value_text(rows.rows[i][0]) == .Some(expected_id))
+    }
+}
+
+fn cp_has_temp_checkpoint(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with("checkpoint.pgsnap.tmp") {
+            return true
+        }
+    }
+    false
+}
+
+test "old WAL recovers before and after checkpoint publication and later commits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let wal_path = "${dir}/wal.log"
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE atomic_ckpt (id int PRIMARY KEY)", cp_params())?
+        let _ = pdb.execute("INSERT INTO atomic_ckpt VALUES (1), (2)", cp_params())?
+
+        let before_checkpoint = PersistentDb.open(dir)?
+        cp_assert_ids(mut before_checkpoint, [1, 2])?
+        let _ = before_checkpoint.execute("INSERT INTO atomic_ckpt VALUES (3)", cp_params())?
+        let old_wal = std.sys.Fs.read(wal_path)?
+
+        let _ = before_checkpoint.execute("CHECKPOINT", cp_params())?
+        assert(std.sys.Fs.read(wal_path)?.len() == 8)
+        assert(std.sys.Fs.exists("${dir}/checkpoint.pgsnap")?)
+
+        // Simulate a crash after the checkpoint became durable but before WAL compaction.
+        std.sys.Fs.write_durable(wal_path, old_wal, std.os.SyncMode.Stable)?
+        let after_publish = PersistentDb.open(dir)?
+        cp_assert_ids(mut after_publish, [1, 2, 3])?
+        let _ = after_publish.execute("INSERT INTO atomic_ckpt VALUES (4)", cp_params())?
+
+        let final = PersistentDb.open(dir)?
+        cp_assert_ids(mut final, [1, 2, 3, 4])?
+    }
+}
+
+test "failed checkpoint publication keeps old checkpoint and WAL intact for recovery" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let checkpoint_path = "${dir}/checkpoint.pgsnap"
+        let backup_path = "${dir}/checkpoint.pgsnap.old"
+        let wal_path = "${dir}/wal.log"
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE atomic_ckpt (id int PRIMARY KEY)", cp_params())?
+        let _ = pdb.execute("INSERT INTO atomic_ckpt VALUES (1)", cp_params())?
+        let _ = pdb.execute("CHECKPOINT", cp_params())?
+        let _ = pdb.execute("INSERT INTO atomic_ckpt VALUES (2)", cp_params())?
+        let old_wal = std.sys.Fs.read(wal_path)?
+
+        // Block publication of the replacement checkpoint while the durable old copy is preserved.
+        std.sys.Fs.rename(checkpoint_path, backup_path)?
+        std.sys.Fs.make_dir_all(checkpoint_path)?
+        let old_checkpoint = std.sys.Fs.read(backup_path)?
+        let failed = try pdb.execute("CHECKPOINT", cp_params())
+        assert(failed is .Err(.Runtime { code: "58030", .. }))
+        assert(std.sys.Fs.read(wal_path)? == old_wal)
+        assert(std.sys.Fs.read(backup_path)? == old_checkpoint)
+        assert(!cp_has_temp_checkpoint(dir)?)
+        cp_assert_ids(mut pdb, [1, 2])?
+
+        std.sys.Fs.remove(checkpoint_path)?
+        std.sys.Fs.rename(backup_path, checkpoint_path)?
+        let reopened = PersistentDb.open(dir)?
+        cp_assert_ids(mut reopened, [1, 2])?
+        let _ = reopened.execute("INSERT INTO atomic_ckpt VALUES (3)", cp_params())?
+        let later = PersistentDb.open(dir)?
+        cp_assert_ids(mut later, [1, 2, 3])?
+    }
+}
+
+test "failed WAL compaction after checkpoint publication recovers old WAL and later commits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let wal_path = "${dir}/wal.log"
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE atomic_ckpt (id int PRIMARY KEY)", cp_params())?
+        let _ = pdb.execute("INSERT INTO atomic_ckpt VALUES (1), (2)", cp_params())?
+        let old_wal = std.sys.Fs.read(wal_path)?
+        let real_wal_path = pdb.wal.path.clone()
+
+        // The checkpoint is published, but compacting WAL onto a directory fails.
+        pdb.wal.path = temp.path().clone()
+        let failed = try pdb.execute("CHECKPOINT", cp_params())
+        assert(failed is .Err(.Runtime { code: "58030", .. }))
+        pdb.wal.path = real_wal_path
+        assert(std.sys.Fs.exists("${dir}/checkpoint.pgsnap")?)
+        assert(std.sys.Fs.read(wal_path)? == old_wal)
+        assert(!cp_has_temp_checkpoint(dir)?)
+
+        let reopened = PersistentDb.open(dir)?
+        cp_assert_ids(mut reopened, [1, 2])?
+        let _ = reopened.execute("INSERT INTO atomic_ckpt VALUES (3)", cp_params())?
+        let later = PersistentDb.open(dir)?
+        cp_assert_ids(mut later, [1, 2, 3])?
+    }
+}

@@ -1,0 +1,140 @@
+namespace postgres.sql
+
+fn guc_test_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn guc_test_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn guc_test_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "common GUC defaults and SHOW formatting" {
+    let db = Database.new()
+    let defaults = guc_test_rows(execute_statement(mut db, "SELECT current_setting('server_encoding'), current_setting('client_encoding'), current_setting('DateStyle'), current_setting('IntervalStyle'), current_setting('work_mem'), current_setting('statement_timeout'), current_setting('shared_buffers'), current_setting('effective_cache_size'), current_setting('max_connections'), current_setting('server_version'), current_setting('server_version_num'), current_setting('integer_datetimes'), current_setting('standard_conforming_strings'), current_setting('bytea_output'), current_setting('default_text_search_config'), current_setting('Extra_float_digits'), current_setting('TimeZone_Abbreviations')", guc_test_params())?)
+    assert(guc_test_text(defaults, 0, 0) == "UTF8")
+    assert(guc_test_text(defaults, 0, 1) == "UTF8")
+    assert(guc_test_text(defaults, 0, 2) == "ISO, MDY")
+    assert(guc_test_text(defaults, 0, 3) == "postgres")
+    assert(guc_test_text(defaults, 0, 4) == "4MB")
+    assert(guc_test_text(defaults, 0, 5) == "0")
+    assert(guc_test_text(defaults, 0, 6) == "128MB")
+    assert(guc_test_text(defaults, 0, 7) == "4GB")
+    assert(guc_test_text(defaults, 0, 8) == "100")
+    assert(guc_test_text(defaults, 0, 9) == "20devel")
+    assert(guc_test_text(defaults, 0, 10) == "200000")
+    assert(guc_test_text(defaults, 0, 11) == "on")
+    assert(guc_test_text(defaults, 0, 12) == "on")
+    assert(guc_test_text(defaults, 0, 13) == "hex")
+    assert(guc_test_text(defaults, 0, 14) == "pg_catalog.english")
+    assert(guc_test_text(defaults, 0, 15) == "1")
+    assert(guc_test_text(defaults, 0, 16) == "Default")
+    let shown = guc_test_rows(execute_statement(mut db, "SHOW work_mem", guc_test_params())?)
+    assert(guc_test_text(shown, 0, 0) == "4MB")
+    let all = guc_test_rows(execute_statement(mut db, "SHOW ALL", guc_test_params())?)
+    assert(all.rows.len() >= 35)
+    assert(all.columns.len() == 3)
+    let previous = ""
+    let found_work_mem = false
+    for i in 0..all.rows.len() {
+        let name = guc_test_text(all, i, 0)
+        if i > 0 {
+            assert(previous <= name)
+        }
+        previous = name.clone()
+        if name == "work_mem" {
+            found_work_mem = true
+            assert(guc_test_text(all, i, 1) == "4MB")
+        }
+    }
+    assert(found_work_mem)
+}
+
+test "SET RESET SET LOCAL set_config and current_setting" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "SET statement_timeout TO '5s'", guc_test_params())?
+    let timeout = guc_test_rows(execute_statement(mut db, "SELECT current_setting('statement_timeout')", guc_test_params())?)
+    assert(guc_test_text(timeout, 0, 0) == "5s")
+    let raw = guc_test_rows(execute_statement(mut db, "SELECT setting, unit FROM pg_settings WHERE name = 'statement_timeout'", guc_test_params())?)
+    assert(guc_test_text(raw, 0, 0) == "5000")
+    assert(guc_test_text(raw, 0, 1) == "ms")
+    let _ = execute_statement(mut db, "SET statement_timeout TO DEFAULT", guc_test_params())?
+    let reset_default = guc_test_rows(execute_statement(mut db, "SHOW statement_timeout", guc_test_params())?)
+    assert(guc_test_text(reset_default, 0, 0) == "0")
+
+    let _ = execute_statement(mut db, "BEGIN", guc_test_params())?
+    let _ = execute_statement(mut db, "SET LOCAL work_mem = '16MB'", guc_test_params())?
+    let local = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(local, 0, 0) == "16MB")
+    let _ = execute_statement(mut db, "COMMIT", guc_test_params())?
+    let after_commit = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(after_commit, 0, 0) == "4MB")
+
+    let _ = execute_statement(mut db, "BEGIN", guc_test_params())?
+    let _ = execute_statement(mut db, "SET work_mem = '32MB'", guc_test_params())?
+    let in_tx = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(in_tx, 0, 0) == "32MB")
+    let _ = execute_statement(mut db, "ROLLBACK", guc_test_params())?
+    let after_rollback = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(after_rollback, 0, 0) == "4MB")
+
+    let set_config = guc_test_rows(execute_statement(mut db, "SELECT set_config('work_mem', '8MB', false), current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(set_config, 0, 0) == "8MB")
+    assert(guc_test_text(set_config, 0, 1) == "8MB")
+    let _ = execute_statement(mut db, "BEGIN", guc_test_params())?
+    let local_config = guc_test_rows(execute_statement(mut db, "SELECT set_config('work_mem', '64MB', true)", guc_test_params())?)
+    assert(guc_test_text(local_config, 0, 0) == "64MB")
+    let during = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(during, 0, 0) == "64MB")
+    let _ = execute_statement(mut db, "ROLLBACK", guc_test_params())?
+    let after_local_rollback = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem')", guc_test_params())?)
+    assert(guc_test_text(after_local_rollback, 0, 0) == "8MB")
+
+    let missing = guc_test_rows(execute_statement(mut db, "SELECT current_setting('missing_setting', true)", guc_test_params())?)
+    assert(missing.rows[0][0] is .Null)
+    let missing_error = try execute_statement(mut db, "SELECT current_setting('missing_setting')", guc_test_params())
+    assert(missing_error is .Err(.Runtime { code: "42704", .. }))
+
+    let _ = execute_statement(mut db, "RESET ALL", guc_test_params())?
+    let reset_all = guc_test_rows(execute_statement(mut db, "SELECT current_setting('work_mem'), current_setting('DateStyle')", guc_test_params())?)
+    assert(guc_test_text(reset_all, 0, 0) == "4MB")
+    assert(guc_test_text(reset_all, 0, 1) == "ISO, MDY")
+}
+
+test "GUC validation and output formatting styles" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "SET DateStyle TO 'SQL, DMY'", guc_test_params())?
+    let styled = guc_test_rows(execute_statement(mut db, "SELECT date '2024-02-29', timestamp '2024-02-29 13:04:05.5'", guc_test_params())?)
+    let fmt = value_format_for_db(db)
+    assert(value_text_with_format(styled.rows[0][0], fmt) == .Some("29/02/2024"))
+    assert(value_text_with_format(styled.rows[0][1], fmt) == .Some("29/02/2024 13:04:05.5"))
+    let _ = execute_statement(mut db, "SET IntervalStyle TO 'iso_8601'", guc_test_params())?
+    let iso = guc_test_rows(execute_statement(mut db, "SELECT interval '1 year 2 mons 3 days 04:05:06.7'", guc_test_params())?)
+    assert(value_text_with_format(iso.rows[0][0], value_format_for_db(db)) == .Some("P1Y2M3DT4H5M6.7S"))
+    let _ = execute_statement(mut db, "SET IntervalStyle TO 'sql_standard'", guc_test_params())?
+    let sql = guc_test_rows(execute_statement(mut db, "SELECT interval '1 year 2 mons 3 days 04:05:06.7'", guc_test_params())?)
+    assert(value_text_with_format(sql.rows[0][0], value_format_for_db(db)) == .Some("+1-2 +3 +4:05:06.7"))
+    let _ = execute_statement(mut db, "SET bytea_output TO 'escape'", guc_test_params())?
+    let bytes = guc_test_rows(execute_statement(mut db, "SELECT '\\x00ff20'::bytea", guc_test_params())?)
+    assert(value_text_with_format(bytes.rows[0][0], value_format_for_db(db)) == .Some("\\000\\377 "))
+
+    let internal = try execute_statement(mut db, "SET server_encoding TO 'LATIN1'", guc_test_params())
+    assert(internal is .Err(.Runtime { code: "55P02", .. }))
+    let postmaster = try execute_statement(mut db, "SET max_connections TO 50", guc_test_params())
+    assert(postmaster is .Err(.Runtime { code: "55P02", .. }))
+    let invalid_bool = try execute_statement(mut db, "SET standard_conforming_strings TO 'maybe'", guc_test_params())
+    assert(invalid_bool is .Err(.Runtime { code: "22023", .. }))
+    let invalid_enum = try execute_statement(mut db, "SET IntervalStyle TO 'bogus'", guc_test_params())
+    assert(invalid_enum is .Err(.Runtime { code: "22023", .. }))
+    let unknown = try execute_statement(mut db, "SET no_such_parameter TO 'x'", guc_test_params())
+    assert(unknown is .Err(.Runtime { code: "42704", .. }))
+}

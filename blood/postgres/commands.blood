@@ -1,0 +1,271 @@
+namespace postgres.protocol
+
+pub struct ParseCommand {
+    pub statement: str
+    pub query: str
+    pub param_types: Vec<u32>
+}
+
+pub struct BindCommand {
+    pub portal: str
+    pub statement: str
+    pub param_formats: Vec<u16>
+    pub params: Vec<Option<Vec<u8>>>
+    pub result_formats: Vec<u16>
+}
+
+pub struct DescribeCommand {
+    pub kind: u8
+    pub name: str
+}
+
+pub struct ExecuteCommand {
+    pub portal: str
+    pub max_rows: u32
+}
+
+pub struct CloseCommand {
+    pub kind: u8
+    pub name: str
+}
+
+pub struct FunctionCallCommand {
+    pub function_oid: u32
+    pub arg_formats: Vec<u16>
+    pub args: Vec<Option<Vec<u8>>>
+    pub result_format: u16
+}
+
+pub enum FrontendMessage {
+    Query(str)
+    Parse(ParseCommand)
+    Bind(BindCommand)
+    Describe(DescribeCommand)
+    Execute(ExecuteCommand)
+    Close(CloseCommand)
+    Flush
+    Sync
+    Terminate
+    FunctionCall(FunctionCallCommand)
+    Password(Vec<u8>)
+    CopyData(Vec<u8>)
+    CopyDone
+    CopyFail(str)
+}
+
+pub fn decode_frontend(move frame: Frame) -> FrontendMessage fails { ProtocolError } {
+    let payload = frame.payload
+    let tag = frame.tag
+    if tag == MSG_QUERY {
+        let (sql, at) = read_cstring(payload, 0)?
+        require_end(payload, at)?
+        return .Query(sql)
+    }
+    if tag == MSG_PARSE {
+        return .Parse(decode_parse(payload)?)
+    }
+    if tag == MSG_BIND {
+        return .Bind(decode_bind(payload)?)
+    }
+    if tag == MSG_DESCRIBE {
+        return .Describe(decode_describe(payload)?)
+    }
+    if tag == MSG_EXECUTE {
+        return .Execute(decode_execute(payload)?)
+    }
+    if tag == MSG_CLOSE {
+        return .Close(decode_close(payload)?)
+    }
+    if tag == MSG_FLUSH {
+        require_end(payload, 0)?
+        return .Flush
+    }
+    if tag == MSG_SYNC {
+        require_end(payload, 0)?
+        return .Sync
+    }
+    if tag == MSG_TERMINATE {
+        require_end(payload, 0)?
+        return .Terminate
+    }
+    if tag == MSG_FUNCTION_CALL {
+        return .FunctionCall(decode_function_call(payload)?)
+    }
+    if tag == 112 {
+        return .Password(payload)
+    }
+    if tag == MSG_COPY_DATA {
+        return .CopyData(payload)
+    }
+    if tag == MSG_COPY_DONE {
+        require_end(payload, 0)?
+        return .CopyDone
+    }
+    if tag == MSG_COPY_FAIL {
+        let (message, at) = read_cstring(payload, 0)?
+        require_end(payload, at)?
+        return .CopyFail(message)
+    }
+    fail .UnknownMessage
+}
+
+fn decode_parse(payload: [u8]) -> ParseCommand fails { ProtocolError } {
+    let (statement, at) = read_cstring(payload, 0)?
+    let (query, at) = read_cstring(payload, at)?
+    let (count, at) = read_u16(payload, at)?
+    let param_types = Vec.with_capacity<u32>(count.to_u64())
+    let cursor = at
+    for _ in 0..count {
+        let (oid, next) = read_u32(payload, cursor)?
+        param_types.push(oid)
+        cursor = next
+    }
+    require_end(payload, cursor)?
+    ParseCommand { statement, query, param_types }
+}
+
+fn decode_bind(payload: [u8]) -> BindCommand fails { ProtocolError } {
+    let (portal, at) = read_cstring(payload, 0)?
+    let (statement, at) = read_cstring(payload, at)?
+    let (format_count, at) = read_u16(payload, at)?
+    let param_formats = read_formats(payload, at, format_count)?
+    let (param_count, at) = read_u16(payload, param_formats.next)?
+    let params = read_params(payload, at, param_count)?
+    let (result_count, at) = read_u16(payload, params.next)?
+    let result_formats = read_formats(payload, at, result_count)?
+    require_end(payload, result_formats.next)?
+    BindCommand {
+        portal
+        statement
+        param_formats: param_formats.values
+        params: params.values
+        result_formats: result_formats.values
+    }
+}
+
+fn decode_describe(payload: [u8]) -> DescribeCommand fails { ProtocolError } {
+    let (kind, at) = read_kind(payload, 0)?
+    let (name, at) = read_cstring(payload, at)?
+    require_end(payload, at)?
+    DescribeCommand { kind, name }
+}
+
+fn decode_execute(payload: [u8]) -> ExecuteCommand fails { ProtocolError } {
+    let (portal, at) = read_cstring(payload, 0)?
+    let (max_rows, at) = read_u32(payload, at)?
+    require_end(payload, at)?
+    ExecuteCommand { portal, max_rows }
+}
+
+fn decode_close(payload: [u8]) -> CloseCommand fails { ProtocolError } {
+    let (kind, at) = read_kind(payload, 0)?
+    let (name, at) = read_cstring(payload, at)?
+    require_end(payload, at)?
+    CloseCommand { kind, name }
+}
+
+fn decode_function_call(payload: [u8]) -> FunctionCallCommand fails { ProtocolError } {
+    let (function_oid, at) = read_u32(payload, 0)?
+    let (format_count, at) = read_u16(payload, at)?
+    let arg_formats = read_formats(payload, at, format_count)?
+    let (arg_count, at) = read_u16(payload, arg_formats.next)?
+    let args = read_params(payload, at, arg_count)?
+    let (result_format, at) = read_u16(payload, args.next)?
+    require_end(payload, at)?
+    FunctionCallCommand {
+        function_oid
+        arg_formats: arg_formats.values
+        args: args.values
+        result_format
+    }
+}
+
+struct FormatList {
+    values: Vec<u16>
+    next: u64
+}
+
+struct ParamList {
+    values: Vec<Option<Vec<u8>>>
+    next: u64
+}
+
+fn read_formats(payload: [u8], at: u64, count: u16) -> FormatList fails { ProtocolError } {
+    let values = Vec.with_capacity<u16>(count.to_u64())
+    let cursor = at
+    for _ in 0..count {
+        let (format, next) = read_u16(payload, cursor)?
+        values.push(format)
+        cursor = next
+    }
+    FormatList { values, next: cursor }
+}
+
+fn read_params(payload: [u8], at: u64, count: u16) -> ParamList fails { ProtocolError } {
+    let values = Vec.with_capacity<Option<Vec<u8>>>(count.to_u64())
+    let cursor = at
+    for _ in 0..count {
+        let (length, next) = read_u32(payload, cursor)?
+        if length == 0xffffffff {
+            values.push(.None)
+            cursor = next
+        } else {
+            if length > 0x7fffffff {
+                fail .InvalidMessage
+            }
+            let size = length.to_u64()
+            if next + size > payload.len() {
+                fail .Truncated
+            }
+            values.push(.Some(payload[next..next + size].to_vec()))
+            cursor = next + size
+        }
+    }
+    ParamList { values, next: cursor }
+}
+
+fn read_kind(payload: [u8], at: u64) -> (u8, u64) fails { ProtocolError } {
+    if at >= payload.len() {
+        fail .Truncated
+    }
+    let kind = payload[at]
+    if kind != 83 && kind != 80 {
+        fail .InvalidMessage
+    }
+    (kind, at + 1)
+}
+
+fn read_cstring(payload: [u8], at: u64) -> (str, u64) fails { ProtocolError } {
+    if at > payload.len() {
+        fail .Truncated
+    }
+    let end = std.bytes.find_byte(payload, at, payload.len(), 0)
+    if end == payload.len() {
+        fail .MissingTerminator
+    }
+    let text = match own_utf8(payload[at..end]) {
+        .Some(value) => value,
+        .None => fail .InvalidUtf8,
+    }
+    (text, end + 1)
+}
+
+fn read_u16(payload: [u8], at: u64) -> (u16, u64) fails { ProtocolError } {
+    if at + 2 > payload.len() {
+        fail .Truncated
+    }
+    (std.bytes.load_u16_be(payload, at), at + 2)
+}
+
+fn read_u32(payload: [u8], at: u64) -> (u32, u64) fails { ProtocolError } {
+    if at + 4 > payload.len() {
+        fail .Truncated
+    }
+    (std.bytes.load_u32_be(payload, at), at + 4)
+}
+
+fn require_end(payload: [u8], at: u64) -> () fails { ProtocolError } {
+    if at != payload.len() {
+        fail .InvalidMessage
+    }
+}

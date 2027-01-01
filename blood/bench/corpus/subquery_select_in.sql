@@ -1,0 +1,14 @@
+CREATE TABLE diff_scust (id integer PRIMARY KEY, tier integer);
+INSERT INTO diff_scust VALUES (1, 1), (2, 2), (3, 1), (4, 3);
+CREATE TABLE diff_sorders (id integer PRIMARY KEY, cust_id integer, amount integer);
+INSERT INTO diff_sorders VALUES (10, 1, 100), (11, 1, 250), (12, 2, 50), (13, 4, 300);
+SELECT id, (SELECT max(amount) FROM diff_sorders WHERE cust_id = diff_scust.id) AS max_amount FROM diff_scust ORDER BY id;
+SELECT id, (SELECT min(cust_id) FROM diff_sorders) AS m FROM diff_scust ORDER BY id;
+SELECT id, (SELECT cust_id FROM diff_sorders WHERE id = 999) AS missing FROM diff_scust ORDER BY id;
+SELECT id FROM diff_scust WHERE id IN (SELECT cust_id FROM diff_sorders) ORDER BY id;
+SELECT id FROM diff_scust WHERE id NOT IN (SELECT cust_id FROM diff_sorders) ORDER BY id;
+SELECT id FROM diff_scust WHERE id IN (SELECT cust_id FROM diff_sorders WHERE id = 999) ORDER BY id;
+SELECT id FROM diff_scust WHERE id NOT IN (SELECT cust_id FROM diff_sorders WHERE id = 999) ORDER BY id;
+SELECT id FROM diff_scust WHERE id = ANY (SELECT cust_id FROM diff_sorders) ORDER BY id;
+SELECT id FROM diff_scust WHERE id > ALL (SELECT cust_id FROM diff_sorders WHERE cust_id < 3) ORDER BY id;
+SELECT id FROM diff_scust WHERE id <> ALL (SELECT cust_id FROM diff_sorders) ORDER BY id;

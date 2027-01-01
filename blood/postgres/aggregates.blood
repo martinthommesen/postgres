@@ -1,0 +1,2292 @@
+namespace postgres.sql
+
+struct AggregateCall {
+    name: str
+    star: bool
+    distinct: bool
+    column: u64
+    argument: Option<Vec<Token>>
+    argument2: Option<Vec<Token>>
+    predicate_argument: bool
+    input_oid: u32
+    result_oid: u32
+    order_keys: Vec<OrderKey>
+    filter: Option<Vec<Token>>
+    grouping: bool
+    grouping_keys: Vec<u64>
+    within_group: bool
+    within_order: Option<Vec<Token>>
+    within_desc: bool
+    within_nulls_first: bool
+}
+
+struct GroupOrderSpec {
+    output: bool
+    output_index: u64
+    expr: Vec<Token>
+    desc: bool
+    nulls_first: bool
+}
+
+fn is_aggregate_name(name: str) -> bool {
+    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" || name == "xmlagg" || is_logical_aggregate(name) || is_collection_aggregate(name)
+        || name == "string_agg" || name == "json_object_agg" || name == "jsonb_object_agg" || is_unary_stat_aggregate(name) || is_binary_stat_aggregate(name)
+        || is_ordered_set_aggregate(name) || is_custom_aggregate_call_name(name)
+}
+
+fn aggregate_result_oid(name: str, input: u32) -> u32 fails { SqlError } {
+    if name == "count" {
+        return 20
+    }
+    if name == "xmlagg" {
+        if input == 142 || input == 25 || input == 0 {
+            return 142
+        }
+        fail .Runtime { code: "42883", message: "function xmlagg does not accept this column type" }
+    }
+    if is_collection_aggregate(name) {
+        return collection_aggregate_oid(name, input)?
+    }
+    if is_logical_aggregate(name) {
+        let valid = if name == "bool_and" || name == "bool_or" || name == "every" {
+            input == 16
+        } else {
+            input == 23 || input == 20
+        }
+        if !valid {
+            fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" }
+        }
+        return input
+    }
+    if name == "string_agg" || name == "json_object_agg" || name == "jsonb_object_agg" || is_unary_stat_aggregate(name) || is_binary_stat_aggregate(name) || is_ordered_set_aggregate(name) {
+        return builtin_aggregate_result_oid(name, input)?
+    }
+    if name == "sum" || name == "avg" {
+        if input == 701 {
+            return 701
+        }
+        if input == 20 || input == 1700 {
+            return 1700
+        }
+        if input == 23 {
+            return if name == "avg" { 1700 } else { 20 }
+        }
+        fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" }
+    }
+    input
+}
+
+fn group_input_column(source: view JoinSourceData, index: u64) -> ColumnDef {
+    if index < source.columns.len() {
+        return clone_column_def(source.columns[index])
+    }
+    clone_column_def(source.extra_columns[index - source.columns.len()])
+}
+
+fn group_source_column(source: view JoinSourceData, prefix: str, name: str) -> u64 fails { SqlError } {
+    if prefix != "" && !source_qualifier_exists(source, prefix) {
+        fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${prefix}\"" }
+    }
+    match resolve_source_column(source, prefix, name)? {
+        .Some(index) => index,
+        .None => fail .Runtime { code: "42703", message: "column \"${name}\" does not exist" },
+    }
+}
+
+fn parse_aggregate_order_keys(tokens: [Token], at: u64, source: view JoinSourceData, distinct: bool, argument_column: u64) -> (Vec<OrderKey>, u64) fails { SqlError } {
+    let keys = Vec.new<OrderKey>()
+    if tokens[at].kind != .Ident("order") {
+        return (keys, at)
+    }
+    if tokens[at + 1].kind != .Ident("by") {
+        fail .Syntax { message: "expected BY after ORDER", position: tokens[at + 1].start }
+    }
+    let cursor = at + 2
+    loop {
+        let (prefix, field, next) = read_column_ref(tokens, cursor)?
+        let column = group_source_column(source, prefix, field)?
+        let (desc, nulls_first, after_sort) = parse_sort_direction(tokens, next)?
+        cursor = after_sort
+        if distinct && column != argument_column {
+            fail .Runtime { code: "42P10", message: "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list" }
+        }
+        keys.push(OrderKey { column, desc, nulls_first, expr_is: false, expr_start: 0, expr_end: 0 })
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (keys, cursor)
+}
+
+fn aggregate_argument_end(tokens: [Token], start: u64, close: u64) -> u64 {
+    let depth: u64 = 0
+    for i in start..close {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident("order") | .Symbol(44) => if depth == 0 { return i },
+            _ => {},
+        }
+    }
+    close
+}
+
+fn matching_paren_before(tokens: [Token], open: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if depth == 0 {
+                    return i
+                }
+            },
+            _ => (),
+        }
+    }
+    end
+}
+
+fn predicate_prefix_boundary(kind: TokenKind) -> bool {
+    match kind {
+        .Symbol(40) | .Symbol(44) | .Symbol(60) | .Symbol(62) | .Symbol(61) | .Symbol(43) | .Symbol(45) | .Symbol(42) | .Symbol(47) | .Symbol(37) | .Symbol(38) | .Symbol(124) | .Symbol(33) | .Symbol(126) | .Symbol(64) | .Symbol(35) | .Symbol(63) => true,
+        .Ident(name) => name == "select" || name == "where" || name == "and" || name == "or" || name == "not" || name == "when" || name == "then" || name == "else" || name == "returning" || name == "set" || name == "by" || name == "on" || name == "having" || name == "distinct" || name == "values",
+        _ => false,
+    }
+}
+
+fn predicate_token_at_top(tokens: [Token], at: u64) -> bool {
+    match tokens[at].kind {
+        .Symbol(60) => tokens[at + 1].kind != .Symbol(60) && tokens[at + 1].kind != .Symbol(64) && tokens[at + 1].kind != .Symbol(94) && !(tokens[at + 1].kind == .Symbol(45) && tokens[at + 2].kind == .Symbol(62)) && (at == 0 || (tokens[at - 1].kind != .Symbol(60) && tokens[at - 1].kind != .Symbol(38) && tokens[at - 1].kind != .Symbol(64))),
+        .Symbol(62) => tokens[at + 1].kind != .Symbol(62) && tokens[at + 1].kind != .Symbol(94) && (at == 0 || (tokens[at - 1].kind != .Symbol(62) && tokens[at - 1].kind != .Symbol(38) && tokens[at - 1].kind != .Symbol(64))) && !(at >= 2 && tokens[at - 1].kind == .Symbol(45) && tokens[at - 2].kind == .Symbol(60)),
+        .Symbol(61) => at == 0 || tokens[at - 1].kind != .Symbol(126),
+        .Symbol(64) => if at + 2 < tokens.len() && tokens[at + 1].kind == .Symbol(45) && tokens[at + 2].kind == .Symbol(64) {
+            false
+        } else {
+            !(at == 0 || predicate_prefix_boundary(tokens[at - 1].kind))
+        },
+        .Symbol(33) => at + 1 < tokens.len() && (tokens[at + 1].kind == .Symbol(61) || tokens[at + 1].kind == .Symbol(126)),
+        .Ident(name) => name == "and" || name == "or" || name == "not" || name == "is" || name == "isnull" || name == "notnull" || name == "like" || name == "ilike" || name == "in" || name == "between",
+        _ => false,
+    }
+}
+
+fn expression_is_predicate(tokens: [Token], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    if tokens[start].kind == .Symbol(40) {
+        let close = matching_paren_before(tokens, start, end)
+        if close == end - 1 {
+            return expression_is_predicate(tokens, start + 1, close)
+        }
+    }
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Ident(name) => {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" && case_depth > 0 {
+                    case_depth -= 1
+                } else if depth == 0 && bracket_depth == 0 && case_depth == 0 && predicate_token_at_top(tokens, i) {
+                    return true
+                }
+            },
+            _ => if depth == 0 && bracket_depth == 0 && case_depth == 0 && predicate_token_at_top(tokens, i) {
+                return true
+            },
+        }
+    }
+    false
+}
+
+fn input_expression_oid(expr: [Token], source: view JoinSourceData, params: [Option<Value>], predicate: bool) -> u32 fails { SqlError } {
+    if predicate {
+        return 16
+    }
+    let slots = Vec.with_capacity<u64>(source.columns.len() + source.extra_columns.len())
+    for i in 0..source.columns.len() + source.extra_columns.len() { slots.push(i) }
+    group_expression_oid(expr, slots, Vec.new<AggregateCall>(), source, params)?
+}
+
+fn aggregate_expr_contains_array(expr: [Token]) -> bool {
+    for i in 0..expr.len() {
+        if expr[i].kind == .Symbol(91) {
+            return true
+        }
+        if expr[i].kind == .Ident("array") && i + 1 < expr.len() && expr[i + 1].kind == .Symbol(91) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_aggregate_call(tokens: [Token], at: u64, source: view JoinSourceData, params: [Option<Value>]) -> (AggregateCall, u64) fails { SqlError } {
+    let (name, open) = read_name(tokens, at)?
+    let close_paren = find_matching_paren(tokens, open)?
+    let cursor = open + 1
+    let distinct = tokens[cursor].kind == .Ident("distinct")
+    if distinct || tokens[cursor].kind == .Ident("all") {
+        cursor += 1
+    }
+    let star = tokens[cursor].kind == .Symbol(42)
+    let column: u64 = 0
+    let input: u32 = 0
+    let argument: Option<Vec<Token>> = .None
+    let argument2: Option<Vec<Token>> = .None
+    let predicate_argument = false
+    let sentinel = source.columns.len() + source.extra_columns.len()
+    let first_start = cursor
+    let first_end: u64 = 0
+    if star {
+        if distinct || cursor != open + 1 {
+            fail .Syntax { message: "unexpected *", position: tokens[cursor].start }
+        }
+        if name != "count" {
+            fail .Runtime { code: "42883", message: "function ${name}() does not exist" }
+        }
+        cursor += 1
+    } else if tokens[cursor].kind == .Symbol(41) && name == "mode" {
+        column = sentinel
+        cursor = close_paren
+    } else {
+        let end = aggregate_argument_end(tokens, cursor, close_paren)
+        if end == cursor {
+            fail .Syntax { message: "expected aggregate argument", position: tokens[cursor].start }
+        }
+        first_end = end
+        let expr = bind_input_expression(tokens, cursor, end, source)?
+        if expr.len() == 2 && expr[0].kind is .BoundColumn(slot) {
+            column = slot
+            input = group_input_column(source, column).type_oid
+        } else {
+            if expr.len() == 2 && (expr[0].kind is .Ident(_) || expr[0].kind is .QuotedIdent(_)) && expr[0].kind != .Ident("null") && expr[0].kind != .Ident("true") && expr[0].kind != .Ident("false") {
+                let (unknown, _) = read_name(expr, 0)?
+                fail .Runtime { code: "42703", message: "column \"${unknown}\" does not exist" }
+            }
+            let predicate = expression_is_predicate(expr, 0, expr.len() - 1)
+            input = input_expression_oid(expr, source, params, predicate)?
+            predicate_argument = predicate
+            column = sentinel
+            argument = .Some(expr)
+        }
+        cursor = end
+        if tokens[cursor].kind == .Symbol(44) {
+            let second_start = cursor + 1
+            let second_end = aggregate_argument_end(tokens, second_start, close_paren)
+            if second_end == second_start {
+                fail .Syntax { message: "expected aggregate argument", position: tokens[second_start].start }
+            }
+            let expr2 = bind_input_expression(tokens, second_start, second_end, source)?
+            argument2 = .Some(expr2)
+            let first_expr = bind_input_expression(tokens, first_start, first_end, source)?
+            argument = .Some(first_expr)
+            column = sentinel
+            predicate_argument = false
+            cursor = second_end
+            if tokens[cursor].kind == .Symbol(44) {
+                fail .Syntax { message: "aggregate accepts at most two arguments", position: tokens[cursor].start }
+            }
+        }
+    }
+    if star && tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after *", position: tokens[cursor].start }
+    }
+    let (order_keys, after_order) = parse_aggregate_order_keys(tokens, cursor, source, distinct && argument2 is .None, column)?
+    cursor = after_order
+    if tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after aggregate argument", position: tokens[cursor].start }
+    }
+    let (predicate, mut_end) = parse_aggregate_filter(tokens, cursor + 1)?
+    let within_group = false
+    let within_order: Option<Vec<Token>> = .None
+    let within_desc = false
+    let within_nulls_first = false
+    let end_cursor = mut_end
+    if tokens[end_cursor].kind == .Ident("within") {
+        if tokens[end_cursor + 1].kind != .Ident("group") {
+            fail .Syntax { message: "expected GROUP after WITHIN", position: tokens[end_cursor + 1].start }
+        }
+        if tokens[end_cursor + 2].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after WITHIN GROUP", position: tokens[end_cursor + 2].start }
+        }
+        let wg_close = find_matching_paren(tokens, end_cursor + 2)?
+        let wg_cursor = end_cursor + 3
+        if tokens[wg_cursor].kind != .Ident("order") || tokens[wg_cursor + 1].kind != .Ident("by") {
+            fail .Syntax { message: "expected ORDER BY in WITHIN GROUP", position: tokens[wg_cursor].start }
+        }
+        let expr_start = wg_cursor + 2
+        let expr_end = expr_start
+        let depth: u64 = 0
+        let scan = expr_start
+        while scan < wg_close {
+            match tokens[scan].kind {
+                .Symbol(40) | .Symbol(91) => depth += 1,
+                .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                .Ident(word) => {
+                    if depth == 0 && (word == "asc" || word == "desc" || word == "nulls" || word == "first" || word == "last") {
+                        expr_end = scan
+                        break
+                    }
+                },
+                _ => (),
+            }
+            scan += 1
+        }
+        if expr_end == expr_start {
+            expr_end = scan
+        }
+        if expr_end <= expr_start {
+            fail .Syntax { message: "expected expression in WITHIN GROUP ORDER BY", position: tokens[expr_start].start }
+        }
+        let order_expr = bind_input_expression(tokens, expr_start, expr_end, source)?
+        within_order = .Some(order_expr.clone())
+        let sort_cursor = expr_end
+        if tokens[sort_cursor].kind == .Ident("desc") {
+            within_desc = true
+            sort_cursor += 1
+        } else if tokens[sort_cursor].kind == .Ident("asc") {
+            sort_cursor += 1
+        }
+        if tokens[sort_cursor].kind == .Ident("nulls") {
+            if tokens[sort_cursor + 1].kind == .Ident("first") {
+                within_nulls_first = true
+            }
+            sort_cursor += 2
+        }
+        if sort_cursor != wg_close {
+            fail .Syntax { message: "unexpected token in WITHIN GROUP", position: tokens[sort_cursor].start }
+        }
+        input = input_expression_oid(order_expr, source, params, false)?
+        within_group = true
+        mut_end = wg_close + 1
+        let after_filter = parse_aggregate_filter(tokens, mut_end)?
+        match after_filter.0 {
+            .Some(filter_expr) => {
+                let bound_filter = bind_input_expression(filter_expr, 0, filter_expr.len() - 1, source)?
+                predicate = .Some(bound_filter)
+            },
+            .None => (),
+        }
+        mut_end = after_filter.1
+    }
+    let filter: Option<Vec<Token>> = match predicate {
+        .Some(expr) => .Some(bind_input_expression(expr, 0, expr.len() - 1, source)?),
+        .None => .None,
+    }
+    if is_multi_arg_aggregate(name) && argument2 is .None {
+        fail .Runtime { code: "42883", message: "function ${name} requires two arguments" }
+    }
+    if !is_multi_arg_aggregate(name) && !within_group && argument2 is .Some(_) {
+        fail .Runtime { code: "42883", message: "function ${name} does not accept two arguments" }
+    }
+    if is_ordered_set_aggregate(name) && !within_group {
+        fail .Runtime { code: "42809", message: "function ${name} requires WITHIN GROUP" }
+    }
+    let result_oid = 0
+    if within_group {
+        if name == "mode" {
+            if argument is .Some(_) || argument2 is .Some(_) {
+                fail .Runtime { code: "42883", message: "function mode takes no direct arguments" }
+            }
+            result_oid = input
+        } else if name == "percentile_disc" {
+            let is_array = match argument {
+                .Some(expr) => aggregate_expr_contains_array(expr),
+                .None => false,
+            }
+            if is_array {
+                result_oid = match array_oid_for_element(input) {
+                    .Some(oid) => oid,
+                    .None => fail .Runtime { code: "42883", message: "function percentile_disc does not accept this column type" },
+                }
+            } else {
+                result_oid = input
+            }
+        } else if name == "percentile_cont" {
+            let is_array = match argument {
+                .Some(expr) => aggregate_expr_contains_array(expr),
+                .None => false,
+            }
+            if input == 1186 {
+                result_oid = if is_array { 1187 } else { 1186 }
+            } else {
+                result_oid = if is_array { 1022 } else { 701 }
+            }
+        } else {
+            fail .Runtime { code: "42883", message: "function ${name} does not support WITHIN GROUP" }
+        }
+    } else if is_custom_aggregate_call_name(name) {
+        if source.db is .Some(fdb) {
+            result_oid = custom_aggregate_result_oid(fdb, name, input)?
+        } else {
+            fail .Runtime { code: "42883", message: "function ${custom_aggregate_original_name(name)} does not exist" }
+        }
+    } else {
+        result_oid = aggregate_result_oid(name, input)?
+    }
+    (AggregateCall {
+        name
+        star
+        distinct
+        column
+        argument
+        argument2
+        predicate_argument
+        input_oid: input
+        result_oid
+        order_keys
+        filter
+        grouping: false
+        grouping_keys: Vec.new<u64>()
+        within_group
+        within_order
+        within_desc
+        within_nulls_first
+    }, mut_end)
+}
+
+fn is_grouping_call(tokens: [Token], at: u64) -> bool {
+    at + 1 < tokens.len() && tokens[at].kind == .Ident("grouping") && tokens[at + 1].kind == .Symbol(40)
+}
+
+fn parse_grouping_call(tokens: [Token], at: u64, source: view JoinSourceData, keys: [u64], key_exprs: [(u64, u64)]) -> (AggregateCall, u64) fails { SqlError } {
+    let open = at + 1
+    let close = find_matching_paren(tokens, open)?
+    if close == open + 1 {
+        fail .Syntax { message: "syntax error at or near \")\"", position: tokens[close].start }
+    }
+    let args = split_token_ranges(tokens, open + 1, close)?
+    let grouping_keys = Vec.with_capacity<u64>(args.len())
+    for arg in args {
+        let (arg_start, arg_end) = pt_trim_parens(tokens, arg.0, arg.1)?
+        let resolved = false
+        let key_index: u64 = 0
+        for gi in 0..key_exprs.len() {
+            let range = key_exprs[gi]
+            if range.1 > range.0 {
+                let trimmed = pt_trim_parens(tokens, range.0, range.1)?
+                if token_ranges_equal(tokens, arg_start, arg_end, trimmed.0, trimmed.1) {
+                    key_index = gi
+                    resolved = true
+                    break
+                }
+            }
+        }
+        if !resolved && arg_start < arg_end && (tokens[arg_start].kind is .Ident(_) || tokens[arg_start].kind is .QuotedIdent(_)) {
+            let parsed_ref = read_column_ref(tokens, arg_start)?
+            if parsed_ref.2 == arg_end {
+                let column = group_source_column(source, parsed_ref.0, parsed_ref.1)?
+                match find_group_position(keys, column) {
+                    .Some(position) => {
+                        key_index = position
+                        resolved = true
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !resolved {
+            fail .Runtime { code: "42803", message: "arguments to GROUPING must be grouping expressions of the associated query level" }
+        }
+        grouping_keys.push(key_index)
+    }
+    let call = AggregateCall {
+        name: "grouping"
+        star: false
+        distinct: false
+        column: 0
+        argument: .None
+        argument2: .None
+        predicate_argument: false
+        input_oid: 23
+        result_oid: 23
+        order_keys: Vec.new<OrderKey>()
+        filter: .None
+        grouping: true
+        grouping_keys
+        within_group: false
+        within_order: .None
+        within_desc: false
+        within_nulls_first: false
+    }
+    (call, close + 1)
+}
+
+fn evaluate_grouping_call(call: view AggregateCall, active_keys: [bool]) -> Value {
+    let mask: i64 = 0
+    for key_index in call.grouping_keys {
+        mask = mask << 1
+        let active = key_index < active_keys.len() && active_keys[key_index]
+        if !active {
+            mask |= 1
+        }
+    }
+    Value.Int(mask)
+}
+
+fn compute_window_string_agg(column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    let out = ""
+    let any = false
+    for row in rows {
+        let cell = row[column]
+        let fields = match cell {
+            .Composite(_, values) => values,
+            _ => fail .Runtime { code: "42804", message: "string_agg argument mismatch" },
+        }
+        if fields.len() < 2 || fields[0] is .Null {
+            continue
+        }
+        let delimiter = fields[1]
+        if any && !(delimiter is .Null) {
+            match value_text(delimiter) {
+                .Some(text) => out.push(text),
+                .None => (),
+            }
+        }
+        match value_text(fields[0]) {
+            .Some(text) => out.push(text),
+            .None => (),
+        }
+        any = true
+    }
+    if any { .Text(out) } else { .Null }
+}
+
+fn reduce_aggregate(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    let column = call.column
+    if call.name == "count" {
+        if call.star {
+            return .Int(rows.len().to_i64())
+        }
+        let count: i64 = 0
+        for row in rows {
+            if !(row[column] is .Null) {
+                count += 1
+            }
+        }
+        return .Int(count)
+    }
+    if call.name == "xmlagg" {
+        let out = ""
+        let any_value = false
+        for row in rows {
+            let cell = row[column]
+            if cell is .Null {
+                continue
+            }
+            match cell {
+                .Xml(text) => {
+                    out.push(text)
+                    any_value = true
+                },
+                .Text(text) => {
+                    out.push(text)
+                    any_value = true
+                },
+                _ => (),
+            }
+        }
+        if !any_value {
+            return .Null
+        }
+        return .Xml(out)
+    }
+    if call.name == "string_agg" {
+        if call.argument2 is .Some(_) {
+            return compute_string_agg(column, column + 1, rows, call.input_oid)?
+        }
+        return compute_window_string_agg(column, rows)?
+    }
+    if is_collection_aggregate(call.name) {
+        return compute_collection_aggregate(call.name, call.input_oid, column, rows)?
+    }
+    if call.result_oid == 1700 && (call.name == "sum" || call.name == "avg") {
+        return compute_numeric_aggregate(column, rows, call.name == "avg")?
+    }
+    if call.name == "sum" {
+        return compute_sum(column, rows)?
+    }
+    if call.name == "avg" {
+        return compute_average(column, rows)?
+    }
+    if is_logical_aggregate(call.name) {
+        return compute_logical_aggregate(call.name, column, rows)?
+    }
+    if call.name == "json_object_agg" || call.name == "jsonb_object_agg" {
+        return compute_json_object_agg(call.name, column, column + 1, rows)?
+    }
+    if is_unary_stat_aggregate(call.name) {
+        return compute_unary_stat(call.name, column, rows, call.input_oid, call.result_oid)?
+    }
+    if is_binary_stat_aggregate(call.name) {
+        return compute_binary_stat(call.name, column, column + 1, rows)?
+    }
+    let best: Value = .Null
+    let minimum = call.name == "min"
+    for row in rows {
+        let cell = row[column]
+        if cell is .Null {
+            continue
+        }
+        if best is .Null || compare_order(cell, best, !minimum) < 0 {
+            best = clone_value(cell)
+        }
+    }
+    best
+}
+
+fn ordered_aggregate_rows(order_keys: [OrderKey], rows: [Vec<Value>]) -> Vec<Vec<Value>> {
+    let ordered = Vec.with_capacity<Vec<Value>>(rows.len())
+    for row in rows {
+        ordered.push(clone_row_values(row))
+    }
+    if order_keys.len() == 0 || ordered.len() <= 1 {
+        return ordered
+    }
+    let keys = Vec.with_capacity<Vec<Value>>(ordered.len())
+    for i in 0..ordered.len() {
+        let row = ordered[i]
+        let key = Vec.with_capacity<Value>(order_keys.len())
+        for order_key in order_keys {
+            key.push(clone_value(row[order_key.column]))
+        }
+        keys.push(key)
+    }
+    sort_order_rows(mut ordered, mut keys, order_keys)
+    ordered
+}
+
+fn reduce_distinct_aggregate(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    // DISTINCT keeps a single NULL; each aggregate decides whether to consume it.
+    let distinct = distinct_rows_by_column(call.column, rows)
+    reduce_aggregate(call, distinct)?
+}
+
+fn aggregate_over_rows(call: view AggregateCall, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    if call.order_keys.len() > 0 {
+        let ordered = ordered_aggregate_rows(call.order_keys, rows)
+        if call.distinct {
+            return reduce_distinct_aggregate(call, ordered)?
+        }
+        return reduce_aggregate(call, ordered)?
+    }
+    if call.distinct {
+        return reduce_distinct_aggregate(call, rows)?
+    }
+    reduce_aggregate(call, rows)?
+}
+
+fn eval_aggregate_argument(db: Database, expr: [Token], predicate: bool, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> Value fails { SqlError } {
+    let value: Value = .Null
+    if predicate {
+        let (truth, next) = eval_row_predicate_or(db, expr, 0, params, source, row)?
+        if expr[next].kind != .End {
+            fail .Syntax { message: "unexpected token in aggregate argument", position: expr[next].start }
+        }
+        value = match truth {
+            .Some(true) => .Bool(true),
+            .Some(false) => .Bool(false),
+            .None => .Null,
+        }
+    } else {
+        let (evaluated, next) = eval_correlated_expr(db, expr, 0, params, source, row)?
+        if expr[next].kind != .End {
+            fail .Syntax { message: "unexpected token in aggregate argument", position: expr[next].start }
+        }
+        value = evaluated
+    }
+    value
+}
+
+fn evaluate_aggregate(db: Database, call: view AggregateCall, rows: [Vec<Value>], params: [Option<Value>], source: view JoinSourceData) -> Value fails { SqlError } {
+    if call.within_group {
+        return compute_ordered_set_aggregate(db, call, rows, params, source)?
+    }
+    if is_custom_aggregate_call_name(call.name) {
+        return evaluate_custom_aggregate(call, rows, params, source)?
+    }
+    if call.filter is .None && call.argument is .None && call.argument2 is .None {
+        return aggregate_over_rows(call, rows)?
+    }
+    let inputs = Vec.new<Vec<Value>>()
+    for row in rows {
+        if call.filter is .Some(filter) && !aggregate_filter_matches(db, filter, params, source, row)? {
+            continue
+        }
+        let input = clone_row_values(row)
+        if call.argument is .Some(expr) {
+            input.push(eval_aggregate_argument(db, expr, call.predicate_argument, params, source, row)?)
+            }
+            if call.argument2 is .Some(expr2) {
+                input.push(eval_aggregate_argument(db, expr2, false, params, source, row)?)
+        }
+        inputs.push(input)
+    }
+    aggregate_over_rows(call, inputs)?
+}
+
+fn xml_syntax_name(tokens: [Token], start: u64, at: u64) -> bool {
+    if at >= start + 2 && tokens[at - 1].kind == .Symbol(40) && (tokens[at - 2].kind == .Ident("xmlelement") || tokens[at - 2].kind == .Ident("xmlparse") || tokens[at - 2].kind == .Ident("xmlserialize")) {
+        return true
+    }
+    if at >= start + 3 && tokens[at - 1].kind == .Ident("name") && tokens[at - 2].kind == .Symbol(40) && tokens[at - 3].kind == .Ident("xmlelement") {
+        return true
+    }
+    false
+}
+
+fn expression_column(tokens: [Token], start: u64, at: u64, source: view JoinSourceData) -> Option<(u64, u64)> fails { SqlError } {
+    let token = tokens[at]
+    if !(token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) || tokens[at + 1].kind == .Symbol(40) {
+        return .None
+    }
+    if xml_syntax_name(tokens, start, at) {
+        return .None
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Symbol(58) {
+        return .None
+    }
+    if at >= start + 3 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return .None
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Ident("extract") && tokens[at - 1].kind == .Symbol(40) {
+        return .None
+    }
+    if token.kind is .Ident(_) && tokens[at + 1].kind is .String(_) {
+        return .None
+    }
+    if token.kind == .Ident("collate") {
+        return .None
+    }
+    if at >= start + 1 && tokens[at - 1].kind == .Ident("collate") {
+        return .None
+    }
+    if at >= start + 3 && tokens[at - 1].kind == .Symbol(46) && tokens[at - 3].kind == .Ident("collate") && (tokens[at - 2].kind is .Ident(_) || tokens[at - 2].kind is .QuotedIdent(_)) {
+        return .None
+    }
+    let (prefix, name, next) = read_column_ref(tokens, at)?
+    if prefix == "" && find_column(source.columns, name) is .None && find_column(source.extra_columns, name) is .None {
+        return .None
+    }
+    .Some((group_source_column(source, prefix, name)?, next))
+}
+
+fn input_syntax_keyword(name: str) -> bool {
+    name == "and" || name == "or" || name == "not" || name == "is" || name == "isnull" || name == "notnull"
+        || name == "null" || name == "true" || name == "false" || name == "unknown"
+        || name == "case" || name == "when" || name == "then" || name == "else" || name == "end"
+        || name == "like" || name == "ilike" || name == "in" || name == "between" || name == "symmetric"
+        || name == "distinct" || name == "from" || name == "as"
+        || name == "asc" || name == "desc" || name == "nulls" || name == "using" || name == "first" || name == "last"
+        || name == "all" || name == "order" || name == "by" || name == "filter" || name == "where"
+        || name == "both" || name == "leading" || name == "trailing" || name == "placing" || name == "for"
+}
+
+fn input_token_is_column(tokens: [Token], start: u64, at: u64) -> bool {
+    let token = tokens[at]
+    let is_ident = token.kind is .Ident(_)
+    let is_quoted = token.kind is .QuotedIdent(_)
+    if !is_ident && !is_quoted {
+        return false
+    }
+    if tokens[at + 1].kind == .Symbol(40) {
+        return false
+    }
+    if is_ident && tokens[at + 1].kind is .String(_) {
+        return false
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Symbol(58) {
+        return false
+    }
+    if at >= start + 3 && tokens[at - 2].kind == .Symbol(58) && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return false
+    }
+    if is_ident && at >= start + 1 && tokens[at - 1].kind == .Ident("as") {
+        return false
+    }
+    if is_ident && at >= start + 2 && tokens[at - 2].kind == .Ident("as") && tokens[at - 1].kind == .Ident("double") && token.kind == .Ident("precision") {
+        return false
+    }
+    if at >= start + 2 && tokens[at - 2].kind == .Ident("extract") && tokens[at - 1].kind == .Symbol(40) {
+        return false
+    }
+    if at >= start + 1 && tokens[at - 1].kind == .Ident("collate") {
+        return false
+    }
+    if at >= start + 3 && tokens[at - 1].kind == .Symbol(46) && tokens[at - 3].kind == .Ident("collate") && (tokens[at - 2].kind is .Ident(_) || tokens[at - 2].kind is .QuotedIdent(_)) {
+        return false
+    }
+    if xml_syntax_name(tokens, start, at) {
+        return false
+    }
+    if is_ident {
+        let name = match token.kind {
+            .Ident(value) => value.clone(),
+            _ => "",
+        }
+        if name == "array" && tokens[at + 1].kind == .Symbol(91) {
+            return false
+        }
+        if name == "collation" && tokens[at + 1].kind == .Ident("for") {
+            return false
+        }
+        if name == "collate" {
+            return false
+        }
+        if input_syntax_keyword(name) {
+            return false
+        }
+    }
+    true
+}
+
+// Aggregate arguments and FILTER see input rows, even for an implicit group
+// over an empty relation. Resolve ambiguity and missing names before evaluating
+// any rows, including references in nested expressions and CASE branches.
+fn bind_input_expression(tokens: [Token], start: u64, end: u64, source: view JoinSourceData) -> Vec<Token> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let at = start
+    while at < end {
+        if is_aggregate_call(tokens, at) {
+            fail .Runtime { code: "42803", message: "aggregate function calls cannot be nested" }
+        }
+        if tokens[at].kind == .Symbol(46) && at + 1 < end && (tokens[at + 1].kind is .Ident(_) || tokens[at + 1].kind is .QuotedIdent(_)) {
+            out.push(clone_token(tokens[at]))
+            out.push(clone_token(tokens[at + 1]))
+            at += 2
+            continue
+        }
+        if expression_column(tokens, start, at, source)? is .Some(column) {
+            out.push(Token { kind: .BoundColumn(column.0), start: tokens[at].start, end: tokens[column.1 - 1].end })
+            at = column.1
+        } else {
+            if input_token_is_column(tokens, start, at) {
+                let (unknown, _) = read_name(tokens, at)?
+                fail .Runtime { code: "42703", message: "column \"${unknown}\" does not exist" }
+            }
+            out.push(clone_token(tokens[at]))
+            at += 1
+        }
+    }
+    out.push(Token { kind: .End, start: tokens[end].start, end: tokens[end].start })
+    out
+}
+
+// Group expressions see the grouping keys followed by the aggregate results.
+// Keep client parameters separate so a missing parameter can never read a group slot.
+fn aggregate_uses_outer_column(tokens: [Token], at: u64, source: view JoinSourceData, keys: [u64]) -> bool fails { SqlError } {
+    let close = find_matching_paren(tokens, at + 1)?
+    let j = at + 2
+    while j < close {
+        if tokens[j].kind is .Ident(_) || tokens[j].kind is .QuotedIdent(_) {
+            if tokens[j + 1].kind == .Symbol(46) {
+                let parsed_ref = read_column_ref(tokens, j)?
+                if resolve_source_column(source, parsed_ref.0, parsed_ref.1)? is .Some(_) {
+                    return true
+                }
+                j = parsed_ref.2
+                continue
+            }
+            if input_token_is_column(tokens, at + 2, j) {
+                let parsed_name = read_name(tokens, j)?
+                if resolve_source_column(source, "", parsed_name.0)? is .Some(index) && find_group_position(keys, index) is .Some(_) {
+                    return true
+                }
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+fn bind_group_expression(tokens: [Token], start: u64, end: u64, source: view JoinSourceData, keys: [u64], key_exprs: [(u64, u64)], params: [Option<Value>], mut calls: Vec<AggregateCall>) -> Vec<Token> fails { SqlError } {
+    let nested_windows = Vec.new<WindowCall>()
+    bind_group_expression_impl(tokens, start, end, source, keys, key_exprs, params, mut calls, mut nested_windows, [], false)?
+}
+
+fn bind_group_expression_impl(tokens: [Token], start: u64, end: u64, source: view JoinSourceData, keys: [u64], key_exprs: [(u64, u64)], params: [Option<Value>], mut calls: Vec<AggregateCall>, mut windows: Vec<WindowCall>, defs: [NamedWindow], allow_windows: bool) -> Vec<Token> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let cursor = start
+    while cursor < end {
+        let token = tokens[cursor]
+        if is_window_function_at(tokens, cursor) {
+            if !allow_windows {
+                fail .Runtime { code: "42P20", message: "window functions are not allowed here" }
+            }
+            let parsed = parse_raw_window_call(tokens, cursor)?
+            let raw = parsed.0
+            let next = parsed.1
+            if raw.distinct {
+                fail .Runtime { code: "0A000", message: "DISTINCT is not implemented for window functions" }
+            }
+            for arg in raw.args {
+                if window_slice_contains_window_call(tokens, arg.0, arg.1) {
+                    fail .Runtime { code: "42P20", message: "window function calls cannot be nested" }
+                }
+            }
+            if raw.filter is .Some(filter_range) {
+                if window_slice_contains_window_call(tokens, filter_range.0, filter_range.1) {
+                    fail .Runtime { code: "42P20", message: "window function calls cannot be nested" }
+                }
+                for j in filter_range.0..filter_range.1 {
+                    if is_aggregate_call(tokens, j) {
+                        fail .Runtime { code: "42803", message: "aggregate functions are not allowed in FILTER" }
+                    }
+                }
+            }
+            let name = raw.name.clone()
+            let star = raw.star
+            if raw.filter is .Some(_) && !is_aggregate_name(name) {
+                fail .Runtime { code: "0A000", message: "FILTER is not implemented for non-aggregate window functions" }
+            }
+            let bound_args = Vec.new<Vec<Token>>()
+            for arg in raw.args {
+                let bound = bind_group_expression_impl(tokens, arg.0, arg.1, source, keys, key_exprs, params, mut calls, mut windows, defs, false)?
+                bound_args.push(bound)
+            }
+            let filter_bound: Option<Vec<Token>> = match raw.filter {
+                .Some(range) => .Some(bind_group_expression_impl(tokens, range.0, range.1, source, keys, key_exprs, params, mut calls, mut windows, defs, false)?),
+                .None => .None,
+            }
+            let over_name = raw.over_name.clone()
+            let resolved = resolve_raw_spec_parts(over_name, raw.spec, defs)?
+            let spec = bind_window_spec_group(resolved, tokens, source, keys, params, mut calls)?
+            let arg_oids = Vec.new<u32>()
+            for arg_expr in bound_args {
+                arg_oids.push(group_expression_oid(arg_expr, keys, calls, source, params)?)
+            }
+            let info = window_result_info(name, star, arg_oids)?
+            let input_oid = info.0
+            let result_oid = info.1
+            if (name == "lag" || name == "lead") && arg_oids.len() >= 3 {
+                let common = group_type_common(arg_oids[0], arg_oids[2])
+                if common != 0 {
+                    result_oid = common
+                }
+            }
+            let window_index = windows.len()
+            windows.push(WindowCall { name, star, args: bound_args, filter: filter_bound, spec, result_oid, input_oid })
+            out.push(Token { kind: .BoundColumn(WINDOW_SLOT_SENTINEL + window_index), start: token.start, end: tokens[next - 1].end })
+            cursor = next
+            continue
+        }
+        if token.kind == .Symbol(40) && cursor + 1 < end && starts_row_query(tokens[cursor + 1]) {
+            let close = find_matching_paren(tokens, cursor)?
+            out.push(clone_token(tokens[cursor]))
+            let j = cursor + 1
+            while j < close {
+                if is_aggregate_call(tokens, j) && aggregate_uses_outer_column(tokens, j, source, keys)? {
+                    let (call, next) = parse_aggregate_call(tokens, j, source, params)?
+                    let slot = source.columns.len() + keys.len() + calls.len()
+                    calls.push(call)
+                    out.push(Token { kind: .BoundColumn(slot), start: tokens[j].start, end: tokens[next - 1].end })
+                    j = next
+                    continue
+                }
+                out.push(clone_token(tokens[j]))
+                j += 1
+            }
+            out.push(clone_token(tokens[close]))
+            cursor = close + 1
+            continue
+        }
+        if is_grouping_call(tokens, cursor) {
+            let parsed_call = parse_grouping_call(tokens, cursor, source, keys, key_exprs)?
+            let call = parsed_call.0
+            let next = parsed_call.1
+            let slot = keys.len() + calls.len()
+            calls.push(call)
+            out.push(Token { kind: .BoundColumn(slot), start: token.start, end: tokens[next - 1].end })
+            cursor = next
+            continue
+        }
+        let matched_group_expr = false
+        for gi in 0..key_exprs.len() {
+            let range = key_exprs[gi]
+            if range.1 > range.0 && cursor + (range.1 - range.0) <= end && token_ranges_equal(tokens, cursor, cursor + (range.1 - range.0), range.0, range.1) {
+                out.push(Token { kind: .BoundColumn(gi), start: token.start, end: tokens[cursor + (range.1 - range.0) - 1].end })
+                cursor += range.1 - range.0
+                matched_group_expr = true
+                break
+            }
+        }
+        if matched_group_expr {
+            continue
+        }
+        if is_aggregate_call(tokens, cursor) {
+            let (call, next) = parse_aggregate_call(tokens, cursor, source, params)?
+            let slot = keys.len() + calls.len()
+            calls.push(call)
+            out.push(Token { kind: .BoundColumn(slot), start: token.start, end: tokens[next - 1].end })
+            cursor = next
+            continue
+        }
+        if expression_column(tokens, start, cursor, source)? is .Some(column) {
+            let slot = match find_group_position(keys, column.0) {
+                .Some(index) => index,
+                .None => {
+                    let name = group_input_column(source, column.0).name
+                    fail .Runtime { code: "42803", message: "column \"${name}\" must appear in the GROUP BY clause or be used in an aggregate function" }
+                },
+            }
+            out.push(Token { kind: .BoundColumn(slot), start: token.start, end: tokens[column.1 - 1].end })
+            cursor = column.1
+            continue
+        }
+        out.push(clone_token(token))
+        cursor += 1
+    }
+    out.push(Token { kind: .End, start: tokens[end].start, end: tokens[end].start })
+    out
+}
+
+fn group_column_info(expr: [Token], alias: str, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> ResultColumnInfo fails { SqlError } {
+    let name = "?column?"
+    let oid: u32 = 0
+    let typmod: i32 = -1
+    // Only a cast of the entire projection carries its modifier to the
+    // result. An enclosing operation such as addition discards that scale.
+    let cast_end: u64 = 0
+    if expr.len() > 4 {
+        let (_, base_end) = group_type_base(expr, 0, keys, calls, source, params)?
+        let at = base_end
+        while at > 0 && at + 1 < expr.len() && expr[at].kind == .Symbol(58) && expr[at + 1].kind == .Symbol(58) {
+            let (_, next, modifier) = group_type_cast_details(expr, at)?
+            if next <= at { break }
+            if next == expr.len() - 1 {
+                typmod = modifier
+                cast_end = next
+            }
+            at = next
+        }
+    }
+    if expr[0].kind is .BoundColumn(slot) {
+        if cast_end > 0 {
+            name = if slot < keys.len() { group_input_column(source, keys[slot]).name } else { calls[slot - keys.len()].name.clone() }
+        }
+        if slot < keys.len() {
+            let column = group_input_column(source, keys[slot])
+            let (subscript_oid, end) = group_type_subscripts(expr, 1, column.type_oid)
+            if expr[end].kind == .End {
+                name = column.name.clone()
+                oid = subscript_oid
+                if end == 1 { typmod = column.typmod }
+            }
+        } else if expr[1].kind == .End {
+            let call = calls[slot - keys.len()]
+            name = call.name.clone()
+            oid = call.result_oid
+        }
+    } else if expr[0].kind is .Ident(function_name) && expr[1].kind == .Symbol(40) {
+        name = function_name.clone()
+    } else if expr[0].kind is .Int(number) && expr[1].kind == .End {
+        oid = value_type_oid(Value.Int(number))
+    }
+    if oid == 0 { oid = group_expression_oid(expr, keys, calls, source, params)? }
+    if alias != "" { name = alias.clone() }
+    ResultColumnInfo { name, type_oid: oid, type_size: type_size_for_oid(oid), type_modifier: typmod }
+}
+
+fn empty_group_source() -> JoinSourceData {
+    JoinSourceData {
+        table: "", alias: "", columns: Vec.new<ColumnDef>(), rows: Vec.new<Vec<Value>>()
+        extra_table: "", extra_alias: "", extra_columns: empty_extra_columns()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: .None
+    }
+}
+
+fn group_input(mut db: Database, tokens: [Token], start: u64, params: [Option<Value>], xid: u64, snapshot: view Snapshot) -> (JoinSourceData, u64) fails { SqlError } {
+    let source = empty_group_source()
+    let table_index: Option<u64> = .None
+    let at = start
+    if tokens[at].kind != .Ident("from") {
+        source.rows.push(Vec.new<Value>())
+    } else {
+        let parsed = parse_join_source(db, tokens, at + 1, params, xid, snapshot)?
+        source = parsed.0
+        at = parsed.1
+    }
+    let conditions = Vec.new<Condition>()
+    let use_predicate = false
+    let where_start = at + 1
+    if tokens[at].kind == .Ident("where") {
+        let end = find_select_where_end(tokens, where_start)
+        if window_slice_contains_window_call(tokens, where_start, end) {
+            fail .Runtime { code: "42P20", message: "window functions are not allowed in WHERE" }
+        }
+        let json = for column in source.columns {
+            if column.type_oid == 114 || column.type_oid == 3802 { break true }
+        } else { false }
+        use_predicate = (source.columns.len() == 0 || tokens_reference_user_function_range(tokens, where_start, end, db) || where_has_boolean_features(tokens, where_start, end)) && where_predicate_compatible(tokens, where_start, end, json)
+        if use_predicate {
+            at = end
+        } else {
+            at = where_start
+            loop {
+                let (condition, next) = parse_condition(db, tokens, at, params, source.columns)?
+                conditions.push(condition)
+                at = next
+                if tokens[at].kind != .Ident("and") { break }
+                at += 1
+            }
+        }
+    }
+    if table_index is .Some(index) {
+        if !use_predicate {
+            source.rows = collect_matching_rows(db, db.tables[index], conditions, snapshot, xid)?
+        } else {
+            for row in db.tables[index].rows {
+                if row_visible(db, row, snapshot, xid) && rls_row_allowed(db, db.tables[index], row.values, RLS_SELECT, xid, snapshot)? && eval_join_keep(db, tokens, true, where_start, at, params, source, row.values, conditions)? {
+                    source.rows.push(clone_row_values(row.values))
+                }
+            }
+        }
+    } else if use_predicate || conditions.len() > 0 {
+        let input = std.mem.replace(mut source.rows, Vec.new<Vec<Value>>())
+        for row in move input {
+            if eval_join_keep(db, tokens, use_predicate, where_start, at, params, source, row, conditions)? {
+                source.rows.push(row)
+            }
+        }
+    }
+    source.db = source_db(db)
+    (source, at)
+}
+
+fn group_rows(move rows: Vec<Vec<Value>>, keys: [u64]) -> Vec<GroupBucket> {
+    let groups = Vec.new<GroupBucket>()
+    if keys.len() == 0 {
+        groups.push(GroupBucket { key: Vec.new<Value>(), rows, active: Vec.new<bool>() })
+        return groups
+    }
+    for row in move rows {
+        let key = Vec.with_capacity<Value>(keys.len())
+        for index in keys { key.push(clone_value(row[index])) }
+        let found = for i in 0..groups.len() {
+            if group_keys_equal(groups[i].key, key) { break Option.Some(i) }
+        } else { Option.None }
+        if found is .Some(index) {
+            groups[index].rows.push(row)
+        } else {
+            let bucket = Vec.new<Vec<Value>>()
+            bucket.push(row)
+            groups.push(GroupBucket { key, rows: bucket, active: Vec.filled<bool>(keys.len(), true) })
+        }
+    }
+    groups
+}
+
+struct GroupBySpec {
+    keys: Vec<u64>
+    key_exprs: Vec<(u64, u64)>
+    sets: Vec<Vec<u64>>
+    next: u64
+}
+
+fn find_group_by_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(59) => if depth == 0 && bracket_depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 && bracket_depth == 0 {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth > 0 {
+                        case_depth -= 1
+                    }
+                } else if case_depth == 0 && (name == "having" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "window" || name == "for" || name == "union" || name == "intersect" || name == "except" || name == "returning") {
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn register_group_expression_key(db: Database, tokens: [Token], raw_start: u64, raw_end: u64, mut source: JoinSourceData, params: [Option<Value>], xid: u64, snapshot: Snapshot, mut keys: Vec<u64>, mut key_exprs: Vec<(u64, u64)>) -> u64 fails { SqlError } {
+    let trimmed = pt_trim_parens(tokens, raw_start, raw_end)?
+    let start = trimmed.0
+    let stop = trimmed.1
+    if start >= stop {
+        fail .Syntax { message: "expected GROUP BY expression", position: tokens[raw_start].start }
+    }
+    for gi in 0..key_exprs.len() {
+        let range = key_exprs[gi]
+        if range.1 > range.0 {
+            let existing = pt_trim_parens(tokens, range.0, range.1)?
+            if token_ranges_equal(tokens, start, stop, existing.0, existing.1) {
+                return gi
+            }
+        }
+    }
+    let simple = false
+    let simple_prefix = ""
+    let simple_name = ""
+    if (tokens[start].kind is .Ident(_) || tokens[start].kind is .QuotedIdent(_)) && tokens[start + 1].kind != .Symbol(40) {
+        let parsed_ref = read_column_ref(tokens, start)?
+        if parsed_ref.2 == stop {
+            simple = true
+            simple_prefix = parsed_ref.0
+            simple_name = parsed_ref.1
+        }
+    }
+    if simple {
+        let column = group_source_column(source, simple_prefix, simple_name)?
+        match find_group_position(keys, column) {
+            .Some(position) => return position,
+            .None => (),
+        }
+        let position = keys.len()
+        keys.push(column)
+        key_exprs.push((0, 0))
+        return position
+    }
+    for i in start..stop {
+        if is_aggregate_call(tokens, i) {
+            fail .Runtime { code: "42803", message: "aggregate functions are not allowed in GROUP BY" }
+        }
+        if is_window_function_at(tokens, i) {
+            fail .Runtime { code: "42P20", message: "window functions are not allowed in GROUP BY" }
+        }
+        if is_grouping_call(tokens, i) {
+            fail .Runtime { code: "42803", message: "aggregate functions are not allowed in GROUP BY" }
+        }
+    }
+    let synthetic_name = if tokens[start].kind is .Ident(function_name) && tokens[start + 1].kind == .Symbol(40) { function_name.clone() } else { "?column?" }
+    let values = Vec.with_capacity<Value>(source.rows.len())
+    let inferred_oid: u32 = 0
+    let inferred_size: i16 = -1
+    for ri in 0..source.rows.len() {
+        let value = eval_expr_range(db, tokens, start, stop, params, xid, snapshot, source, source.rows[ri])?
+        if !(value is .Null) && inferred_oid == 0 {
+            inferred_oid = value_type_oid(value)
+            inferred_size = value_type_size(value)
+        }
+        values.push(value)
+    }
+    let column_oid = if inferred_oid == 0 { 25 } else { inferred_oid }
+    let column_size = if inferred_oid == 0 { -1 } else { inferred_size }
+    source.columns.push(function_column(synthetic_name, column_oid, column_size))
+    for ri in 0..source.rows.len() {
+        source.rows[ri].push(clone_value(values[ri]))
+    }
+    let synthetic_index = source.columns.len() - 1
+    let position = keys.len()
+    keys.push(synthetic_index)
+    key_exprs.push((start, stop))
+    position
+}
+
+fn register_group_key(db: Database, tokens: [Token], raw_start: u64, raw_end: u64, items: [(u64, u64, str)], mut source: JoinSourceData, params: [Option<Value>], xid: u64, snapshot: Snapshot, mut keys: Vec<u64>, mut key_exprs: Vec<(u64, u64)>) -> u64 fails { SqlError } {
+    let trimmed = pt_trim_parens(tokens, raw_start, raw_end)?
+    let start = trimmed.0
+    let stop = trimmed.1
+    if stop == start + 1 && tokens[start].kind is .Int(position) {
+        if position < 1 || position.to_u64() > items.len() {
+            fail .Runtime { code: "42P10", message: "GROUP BY position is not in select list" }
+        }
+        let chosen = items[(position - 1).to_u64()]
+        if is_aggregate_call(tokens, chosen.0) || is_grouping_call(tokens, chosen.0) {
+            fail .Runtime { code: "42803", message: "aggregate functions are not allowed in GROUP BY" }
+        }
+        return register_group_expression_key(db, tokens, chosen.0, chosen.1, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+    }
+    register_group_expression_key(db, tokens, start, stop, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+}
+
+fn parse_grouping_unit(db: Database, tokens: [Token], raw_start: u64, raw_end: u64, items: [(u64, u64, str)], mut source: JoinSourceData, params: [Option<Value>], xid: u64, snapshot: Snapshot, mut keys: Vec<u64>, mut key_exprs: Vec<(u64, u64)>) -> Vec<u64> fails { SqlError } {
+    let unit = Vec.new<u64>()
+    if raw_start < raw_end && tokens[raw_start].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, raw_start)?
+        if close == raw_end - 1 {
+            if close == raw_start + 1 {
+                return unit
+            }
+            let inner = split_token_ranges(tokens, raw_start + 1, close)?
+            for r in inner {
+                let key = register_group_key(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+                unit.push(key)
+            }
+            return unit
+        }
+    }
+    let trimmed = pt_trim_parens(tokens, raw_start, raw_end)?
+    let start = trimmed.0
+    let stop = trimmed.1
+    if start >= stop {
+        return unit
+    }
+    let key = register_group_key(db, tokens, start, stop, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+    unit.push(key)
+    unit
+}
+
+fn parse_grouping_element(db: Database, tokens: [Token], raw_start: u64, raw_end: u64, items: [(u64, u64, str)], mut source: JoinSourceData, params: [Option<Value>], xid: u64, snapshot: Snapshot, mut keys: Vec<u64>, mut key_exprs: Vec<(u64, u64)>) -> Vec<Vec<u64>> fails { SqlError } {
+    if raw_start < raw_end && tokens[raw_start].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, raw_start)?
+        if close == raw_end - 1 {
+            if close == raw_start + 1 {
+                let result = Vec.new<Vec<u64>>()
+                result.push(Vec.new<u64>())
+                return result
+            }
+            let inner = split_token_ranges(tokens, raw_start + 1, close)?
+            if inner.len() == 1 && (tokens[inner[0].0].kind == .Symbol(40) || (tokens[inner[0].0].kind is .Ident(word) && (word == "rollup" || word == "cube" || word == "grouping"))) {
+                return parse_grouping_element(db, tokens, inner[0].0, inner[0].1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+            }
+            let set = Vec.new<u64>()
+            for r in inner {
+                let key = register_group_key(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+                set.push(key)
+            }
+            let result = Vec.new<Vec<u64>>()
+            result.push(set)
+            return result
+        }
+    }
+    let trimmed = pt_trim_parens(tokens, raw_start, raw_end)?
+    let start = trimmed.0
+    let stop = trimmed.1
+    if start >= stop {
+        fail .Syntax { message: "expected GROUP BY expression", position: tokens[raw_start].start }
+    }
+    if tokens[start].kind == .Ident("grouping") && start + 2 < stop && tokens[start + 1].kind == .Ident("sets") && tokens[start + 2].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, start + 2)?
+        if close != stop - 1 {
+            fail .Syntax { message: "unexpected token after GROUPING SETS", position: tokens[close + 1].start }
+        }
+        let inner = split_token_ranges(tokens, start + 3, close)?
+        if inner.len() == 0 {
+            fail .Syntax { message: "expected grouping set", position: tokens[close].start }
+        }
+        let result = Vec.new<Vec<u64>>()
+        for r in inner {
+            let child = parse_grouping_element(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+            for set in child {
+                let copied = Vec.with_capacity<u64>(set.len())
+                for k in 0..set.len() {
+                    copied.push(set[k])
+                }
+                result.push(copied)
+            }
+        }
+        return result
+    }
+    if tokens[start].kind == .Ident("rollup") && start + 1 < stop && tokens[start + 1].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, start + 1)?
+        if close != stop - 1 {
+            fail .Syntax { message: "unexpected token after ROLLUP", position: tokens[close + 1].start }
+        }
+        let inner = split_token_ranges(tokens, start + 2, close)?
+        if inner.len() == 0 {
+            fail .Syntax { message: "expected ROLLUP expression", position: tokens[close].start }
+        }
+        let units = Vec.new<Vec<u64>>()
+        for r in inner {
+            units.push(parse_grouping_unit(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?)
+        }
+        let result = Vec.new<Vec<u64>>()
+        for cut in 0..=units.len() {
+            let set = Vec.new<u64>()
+            let limit = units.len() - cut
+            for u in 0..limit {
+                for k in 0..units[u].len() {
+                    set.push(units[u][k])
+                }
+            }
+            result.push(set)
+        }
+        return result
+    }
+    if tokens[start].kind == .Ident("cube") && start + 1 < stop && tokens[start + 1].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, start + 1)?
+        if close != stop - 1 {
+            fail .Syntax { message: "unexpected token after CUBE", position: tokens[close + 1].start }
+        }
+        let inner = split_token_ranges(tokens, start + 2, close)?
+        if inner.len() == 0 {
+            fail .Syntax { message: "expected CUBE expression", position: tokens[close].start }
+        }
+        let units = Vec.new<Vec<u64>>()
+        for r in inner {
+            units.push(parse_grouping_unit(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?)
+        }
+        let total: u64 = 1 << units.len()
+        let result = Vec.new<Vec<u64>>()
+        for mask in 0..total {
+            let set = Vec.new<u64>()
+            for u in 0..units.len() {
+                if (mask & (1 << u)) != 0 {
+                    for k in 0..units[u].len() {
+                        set.push(units[u][k])
+                    }
+                }
+            }
+            result.push(set)
+        }
+        return result
+    }
+    if tokens[start].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, start)?
+        if close == stop - 1 {
+            let inner = split_token_ranges(tokens, start + 1, close)?
+            if inner.len() == 1 && tokens[inner[0].0].kind is .Ident(word) && (word == "rollup" || word == "cube" || word == "grouping") {
+                return parse_grouping_element(db, tokens, inner[0].0, inner[0].1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+            }
+            let set = Vec.new<u64>()
+            for r in inner {
+                let key = register_group_key(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+                set.push(key)
+            }
+            let result = Vec.new<Vec<u64>>()
+            result.push(set)
+            return result
+        }
+    }
+    let key = register_group_key(db, tokens, start, stop, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+    let set = Vec.new<u64>()
+    set.push(key)
+    let result = Vec.new<Vec<u64>>()
+    result.push(set)
+    result
+}
+
+fn parse_group_by_clause(db: Database, tokens: [Token], at: u64, items: [(u64, u64, str)], mut source: JoinSourceData, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> (GroupBySpec, u64) fails { SqlError } {
+    let keys = Vec.new<u64>()
+    let key_exprs = Vec.new<(u64, u64)>()
+    let sets = Vec.new<Vec<u64>>()
+    sets.push(Vec.new<u64>())
+    if tokens[at].kind != .Ident("group") || tokens[at + 1].kind != .Ident("by") {
+        return (GroupBySpec { keys, key_exprs, sets, next: at }, at)
+    }
+    let start = at + 2
+    let distinct_sets = tokens[start].kind == .Ident("distinct")
+    if distinct_sets {
+        start += 1
+    }
+    let end = find_group_by_end(tokens, start)
+    if start >= end {
+        fail .Syntax { message: "expected GROUP BY expression", position: tokens[start].start }
+    }
+    let ranges = split_token_ranges(tokens, start, end)?
+    let combined = Vec.new<Vec<u64>>()
+    combined.push(Vec.new<u64>())
+    for r in ranges {
+        let element_sets = parse_grouping_element(db, tokens, r.0, r.1, items, mut source, params, xid, snapshot, mut keys, mut key_exprs)?
+        let next_combined = Vec.new<Vec<u64>>()
+        for bi in 0..combined.len() {
+            for ai in 0..element_sets.len() {
+                let merged = Vec.new<u64>()
+                for j in 0..combined[bi].len() {
+                    merged.push(combined[bi][j])
+                }
+                for j in 0..element_sets[ai].len() {
+                    merged.push(element_sets[ai][j])
+                }
+                next_combined.push(merged)
+            }
+        }
+        combined = next_combined
+    }
+    let final_sets = combined
+    if distinct_sets {
+        let unique_sets = Vec.new<Vec<u64>>()
+        for si in 0..final_sets.len() {
+            let candidate = final_sets[si]
+            let duplicate = for ui in 0..unique_sets.len() {
+                if unique_sets[ui].len() == candidate.len() {
+                    let same = for k in 0..candidate.len() {
+                        if unique_sets[ui][k] != candidate[k] { break false }
+                    } else { true }
+                    if same { break true }
+                }
+            } else { false }
+            if !duplicate {
+                let copied = Vec.with_capacity<u64>(candidate.len())
+                for k in 0..candidate.len() { copied.push(candidate[k]) }
+                unique_sets.push(copied)
+            }
+        }
+        return (GroupBySpec { keys, key_exprs, sets: unique_sets, next: end }, end)
+    }
+    (GroupBySpec { keys, key_exprs, sets: final_sets, next: end }, end)
+}
+
+fn group_rows_with_sets(rows: [Vec<Value>], keys: [u64], sets: [Vec<u64>]) -> Vec<GroupBucket> {
+    let groups = Vec.new<GroupBucket>()
+    for set in sets {
+        let active = Vec.filled<bool>(keys.len(), false)
+        let has_active = false
+        for key_pos in set {
+            if key_pos < active.len() {
+                active[key_pos] = true
+                has_active = true
+            }
+        }
+        if !has_active {
+            let key = Vec.filled<Value>(keys.len(), Value.Null)
+            let bucket_rows = Vec.with_capacity<Vec<Value>>(rows.len())
+            for ri in 0..rows.len() {
+                bucket_rows.push(clone_row_values(rows[ri]))
+            }
+            groups.push(GroupBucket { key, rows: bucket_rows, active })
+        } else {
+            let set_groups = Vec.new<GroupBucket>()
+            for ri in 0..rows.len() {
+                let row = rows[ri]
+                let key = Vec.filled<Value>(keys.len(), Value.Null)
+                for ki in 0..keys.len() {
+                    if active[ki] {
+                        key[ki] = clone_value(row[keys[ki]])
+                    }
+                }
+                let found = for g in 0..set_groups.len() {
+                    if group_keys_equal(set_groups[g].key, key) {
+                        break Option.Some(g)
+                    }
+                } else {
+                    Option.None
+                }
+                if found is .Some(index) {
+                    set_groups[index].rows.push(clone_row_values(row))
+                } else {
+                    let bucket = Vec.new<Vec<Value>>()
+                    bucket.push(clone_row_values(row))
+                    let active_copy = Vec.with_capacity<bool>(active.len())
+                    for a in 0..active.len() {
+                        active_copy.push(active[a])
+                    }
+                    set_groups.push(GroupBucket { key, rows: bucket, active: active_copy })
+                }
+            }
+            for bucket in move set_groups {
+                groups.push(bucket)
+            }
+        }
+    }
+    groups
+}
+
+fn parse_group_items(tokens: [Token]) -> (Vec<(u64, u64, str)>, u64) fails { SqlError } {
+    let prefix = parse_select_prefix(tokens)?
+    let at: u64 = prefix.next
+    let items = Vec.new<(u64, u64, str)>()
+    loop {
+        let start = at
+        let end = find_select_item_end(tokens, start)
+        if end == start {
+            fail .Syntax { message: "expected select expression", position: tokens[start].start }
+        }
+        let alias = ""
+        at = end
+        if tokens[at].kind == .Ident("as") {
+            let parsed = read_name(tokens, at + 1)?
+            alias = parsed.0
+            at = parsed.1
+        }
+        items.push((start, end, alias))
+        if tokens[at].kind != .Symbol(44) { break }
+        at += 1
+    }
+    (items, at)
+}
+
+fn execute_group_query(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let lock_start = find_top_level_locking_start(tokens)
+    if lock_start is .Some(index) {
+        let parsed_lock = parse_locking_clauses(tokens, index)?
+        let distinct_group = tokens[1].kind == .Ident("distinct")
+        validate_locking_context(tokens, parsed_lock.clauses, distinct_group)?
+    }
+    let (items, at) = parse_group_items(tokens)?
+    let (source, after_input) = group_input(mut db, tokens, at, params, xid, snapshot)?
+    execute_group_rows(db, tokens, params, items, move source, after_input, xid, snapshot)?
+}
+
+fn eval_group_predicate(db: Database, tokens: [Token], start: u64, end: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot, corr_source: view JoinSourceData, corr_row: [Value], bound: [Value]) -> Option<bool> fails { SqlError } {
+    let scope = empty_group_source()
+    scope.db = source_db(db)
+    if token_range_has_subquery(tokens, start, end) {
+        let sub_outer = clone_row_values(corr_row)
+        for i in 0..bound.len() {
+            sub_outer.push(clone_value(bound[i]))
+        }
+        let expanded = expand_subquery_tokens(db, tokens, start, end, params, xid, snapshot, corr_source, sub_outer)?
+        let (result, next) = eval_row_predicate_or(db, expanded, 0, params, scope, bound)?
+        if expanded[next].kind != .End {
+            fail .Syntax { message: "unexpected token in HAVING", position: expanded[next].start }
+        }
+        return result
+    }
+    let (result, next) = eval_row_predicate_or(db, tokens, start, params, scope, bound)?
+    if next != end {
+        fail .Syntax { message: "unexpected token in HAVING", position: tokens[next].start }
+    }
+    result
+}
+
+fn eval_group_expr(db: Database, tokens: [Token], start: u64, end: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot, corr_source: view JoinSourceData, corr_row: [Value], bound: [Value]) -> Value fails { SqlError } {
+    let scope = empty_group_source()
+    scope.db = source_db(db)
+    if token_range_has_subquery(tokens, start, end) {
+        let sub_outer = clone_row_values(corr_row)
+        for i in 0..bound.len() {
+            sub_outer.push(clone_value(bound[i]))
+        }
+        let expanded = expand_subquery_tokens(db, tokens, start, end, params, xid, snapshot, corr_source, sub_outer)?
+        if expression_is_predicate(expanded, 0, expanded.len() - 1) {
+            let (truth, next) = eval_row_predicate_or(db, expanded, 0, params, scope, bound)?
+            if expanded[next].kind != .End {
+                fail .Syntax { message: "unexpected token in select expression", position: expanded[next].start }
+            }
+            return match truth {
+                .Some(true) => Value.Bool(true),
+                .Some(false) => Value.Bool(false),
+                .None => Value.Null,
+            }
+        }
+        let (value, next) = eval_correlated_expr(db, expanded, 0, params, scope, bound)?
+        if expanded[next].kind != .End {
+            fail .Syntax { message: "unexpected token in select expression", position: expanded[next].start }
+        }
+        return value
+    }
+    if expression_is_predicate(tokens, start, end) {
+        let (truth, next) = eval_row_predicate_or(db, tokens, start, params, scope, bound)?
+        if next != end {
+            fail .Syntax { message: "unexpected token in select expression", position: tokens[next].start }
+        }
+        return match truth {
+            .Some(true) => Value.Bool(true),
+            .Some(false) => Value.Bool(false),
+            .None => Value.Null,
+        }
+    }
+    let (value, next) = eval_correlated_expr(db, tokens, start, params, scope, bound)?
+    if next != end {
+        fail .Syntax { message: "unexpected token in select expression", position: tokens[next].start }
+    }
+    value
+}
+
+fn evaluate_group_order_values(db: Database, specs: [GroupOrderSpec], output: [Value], params: [Option<Value>], xid: u64, snapshot: Snapshot, corr_source: view JoinSourceData, corr_row: [Value], bound: [Value]) -> Vec<Value> fails { SqlError } {
+    let values = Vec.with_capacity<Value>(specs.len())
+    for spec in specs {
+        if spec.output {
+            values.push(clone_value(output[spec.output_index]))
+        } else {
+            let value = eval_group_expr(db, spec.expr, 0, spec.expr.len() - 1, params, xid, snapshot, corr_source, corr_row, bound)?
+            values.push(value)
+        }
+    }
+    values
+}
+
+fn evaluate_order_values(db: Database, specs: [GroupOrderSpec], output: [Value], params: [Option<Value>], scope: view JoinSourceData, bound: [Value]) -> Vec<Value> fails { SqlError } {
+    let values = Vec.with_capacity<Value>(specs.len())
+    for spec in specs {
+        if spec.output {
+            values.push(clone_value(output[spec.output_index]))
+        } else {
+            let (value, next) = eval_correlated_expr(db, spec.expr, 0, params, scope, bound)?
+            if spec.expr[next].kind != .End {
+                fail .Syntax { message: "unexpected token in ORDER BY expression", position: spec.expr[next].start }
+            }
+            values.push(value)
+        }
+    }
+    values
+}
+
+fn sort_output_rows(mut rows: Vec<Vec<Value>>, mut order_values: Vec<Vec<Value>>, specs: [GroupOrderSpec]) {
+    let key_defs = Vec.with_capacity<OrderKey>(specs.len())
+    for spec in specs {
+        key_defs.push(OrderKey { column: 0, desc: spec.desc, nulls_first: spec.nulls_first, expr_is: false, expr_start: 0, expr_end: 0 })
+    }
+    sort_order_rows(mut rows, mut order_values, key_defs)
+}
+
+fn parse_group_order_specs(tokens: [Token], at: u64, source: view JoinSourceData, keys: [u64], key_exprs: [(u64, u64)], columns: [ResultColumnInfo], params: [Option<Value>], mut calls: Vec<AggregateCall>) -> (Vec<GroupOrderSpec>, u64) fails { SqlError } {
+    let specs = Vec.new<GroupOrderSpec>()
+    if tokens[at].kind != .Ident("order") {
+        return (specs, at)
+    }
+    if tokens[at + 1].kind != .Ident("by") {
+        fail .Syntax { message: "expected BY after ORDER", position: tokens[at + 1].start }
+    }
+    let cursor = at + 2
+    loop {
+        let item_start = cursor
+        let item_end = find_order_item_end(tokens, item_start)
+        if item_end == item_start {
+            fail .Syntax { message: "expected ORDER BY expression", position: tokens[item_start].start }
+        }
+        let output = false
+        let output_index: u64 = 0
+        let expr = Vec.new<Token>()
+        let (trim_start, trim_stop) = pt_trim_parens(tokens, item_start, item_end)?
+        let signed_position = signed_int_position(tokens, trim_start, trim_stop)
+        if signed_position is .Some(position) {
+            if position < 1 || position.to_u64() > columns.len() {
+                fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+            }
+            output = true
+            output_index = (position - 1).to_u64()
+        } else if order_constant_keyword(tokens, trim_start, trim_stop) {
+            fail .Syntax { message: "non-integer constant in ORDER BY", position: tokens[trim_start].start }
+        } else if trim_start + 1 == trim_stop && tokens[trim_start].kind is .Int(position) {
+            if position < 1 || position.to_u64() > columns.len() {
+                fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+            }
+            output = true
+            output_index = (position - 1).to_u64()
+        } else if trim_start + 1 == trim_stop && (tokens[trim_start].kind is .Ident(_) || tokens[trim_start].kind is .QuotedIdent(_)) {
+            let name = match tokens[trim_start].kind {
+                .Ident(value) => value.clone(),
+                .QuotedIdent(value) => value.clone(),
+                _ => "",
+            }
+            let found_output = find_output_info_checked(columns, name)?
+            if found_output is .Some(index) {
+                output = true
+                output_index = index
+            } else {
+                expr = bind_group_expression(tokens, item_start, item_end, source, keys, key_exprs, params, mut calls)?
+            }
+        } else {
+            expr = bind_group_expression(tokens, item_start, item_end, source, keys, key_exprs, params, mut calls)?
+        }
+        let (desc, nulls_first, after_sort) = parse_sort_direction(tokens, item_end)?
+        cursor = after_sort
+        specs.push(GroupOrderSpec { output, output_index, expr, desc, nulls_first })
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (specs, cursor)
+}
+
+fn deduplicate_group_order_rows(rows: [Vec<Value>], keys: [Vec<Value>]) -> (Vec<Vec<Value>>, Vec<Vec<Value>>) {
+    let unique_rows = Vec.new<Vec<Value>>()
+    let unique_keys = Vec.new<Vec<Value>>()
+    for i in 0..rows.len() {
+        let duplicate = for j in 0..unique_rows.len() {
+            if rows_equal(unique_rows[j], rows[i]) { break true }
+        } else { false }
+        if !duplicate {
+            unique_rows.push(clone_row_values(rows[i]))
+            if i < keys.len() {
+                unique_keys.push(clone_row_values(keys[i]))
+            }
+        }
+    }
+    (unique_rows, unique_keys)
+}
+
+fn parse_group_order_specs_window(tokens: [Token], at: u64, source: view JoinSourceData, keys: [u64], key_exprs: [(u64, u64)], columns: [ResultColumnInfo], params: [Option<Value>], mut calls: Vec<AggregateCall>, mut windows: Vec<WindowCall>, defs: [NamedWindow]) -> (Vec<GroupOrderSpec>, u64) fails { SqlError } {
+    let specs = Vec.new<GroupOrderSpec>()
+    if tokens[at].kind != .Ident("order") {
+        return (specs, at)
+    }
+    if tokens[at + 1].kind != .Ident("by") {
+        fail .Syntax { message: "expected BY after ORDER", position: tokens[at + 1].start }
+    }
+    let cursor = at + 2
+    loop {
+        let item_start = cursor
+        let item_end = find_order_item_end(tokens, item_start)
+        if item_end == item_start {
+            fail .Syntax { message: "expected ORDER BY expression", position: tokens[item_start].start }
+        }
+        let output = false
+        let output_index: u64 = 0
+        let expr = Vec.new<Token>()
+        if item_end == item_start + 1 && tokens[item_start].kind is .Int(position) {
+            if position < 1 || position.to_u64() > columns.len() {
+                fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+            }
+            output = true
+            output_index = (position - 1).to_u64()
+        } else if item_end == item_start + 1 && (tokens[item_start].kind is .Ident(_) || tokens[item_start].kind is .QuotedIdent(_)) {
+            let name = match tokens[item_start].kind {
+                .Ident(value) => value.clone(),
+                .QuotedIdent(value) => value.clone(),
+                _ => "",
+            }
+            let found_output = find_output_info(columns, name)
+            if found_output is .Some(index) {
+                output = true
+                output_index = index
+            } else {
+                expr = bind_group_expression_impl(tokens, item_start, item_end, source, keys, key_exprs, params, mut calls, mut windows, defs, true)?
+            }
+        } else {
+            expr = bind_group_expression_impl(tokens, item_start, item_end, source, keys, key_exprs, params, mut calls, mut windows, defs, true)?
+        }
+        let (desc, nulls_first, after_sort) = parse_sort_direction(tokens, item_end)?
+        cursor = after_sort
+        specs.push(GroupOrderSpec { output, output_index, expr, desc, nulls_first })
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (specs, cursor)
+}
+
+fn execute_group_rows_window(db: Database, tokens: [Token], params: [Option<Value>], items: [(u64, u64, str)], move source: JoinSourceData, after_input: u64, xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let select_prefix = parse_select_prefix(tokens)?
+    let distinct = select_prefix.distinct
+    let has_distinct_on = select_prefix.has_on
+    let distinct_on_exprs = select_prefix.on_exprs
+    let grouped = window_query_grouped(tokens)
+    let defs = Vec.new<NamedWindow>()
+    let has_clause = false
+    let clause_start: u64 = 0
+    let clause_end: u64 = 0
+    let clause = parse_window_clause(tokens)
+    match clause {
+        .Some(found) => {
+            has_clause = true
+            clause_start = found.0
+            defs = found.1
+            clause_end = found.2
+        },
+        .None => (),
+    }
+    let at = after_input
+    if grouped {
+        let parsed_group = parse_group_by_clause(db, tokens, at, items, mut source, params, xid, snapshot)?
+        let group_spec = parsed_group.0
+        let keys = group_spec.keys
+        let key_exprs = group_spec.key_exprs
+        let grouping_sets = group_spec.sets
+        at = group_spec.next
+        let calls = Vec.new<AggregateCall>()
+        let windows = Vec.new<WindowCall>()
+        let bound_projections = Vec.new<Vec<Token>>()
+        for item in items {
+            bound_projections.push(bind_group_expression_impl(tokens, item.0, item.1, source, keys, key_exprs, params, mut calls, mut windows, defs, true)?)
+        }
+        let columns = Vec.new<ResultColumnInfo>()
+        let base_now = keys.len() + calls.len()
+        let type_calls_now = window_type_calls(calls, windows)
+        for i in 0..items.len() {
+            let rewritten = rewrite_window_slots(bound_projections[i], base_now)
+            columns.push(group_column_info(rewritten, items[i].2, keys, type_calls_now, source, params)?)
+        }
+        let having = Vec.new<Token>()
+        if tokens[at].kind == .Ident("having") {
+            let end = find_having_end(tokens, at + 1)
+            if window_slice_contains_window_call(tokens, at + 1, end) {
+                fail .Runtime { code: "42P20", message: "window functions are not allowed in HAVING" }
+            }
+            having = bind_group_expression_impl(tokens, at + 1, end, source, keys, key_exprs, params, mut calls, mut windows, defs, false)?
+            at = end
+        }
+        if has_clause && at == clause_start {
+            at = clause_end
+        } else if has_clause && tokens[at].kind == .Ident("window") {
+            at = clause_end
+        }
+        let order_clause_at = at
+        let order_result = parse_group_order_specs_window(tokens, at, source, keys, key_exprs, columns, params, mut calls, mut windows, defs)?
+        let order_specs = order_result.0
+        at = order_result.1
+        let on_bound_exprs = Vec.new<Vec<Token>>()
+        if has_distinct_on {
+            let order_ranges = collect_order_raw_ranges(tokens, order_clause_at)
+            let select_ranges = Vec.with_capacity<(u64, u64)>(items.len())
+            let aliases = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() {
+                select_ranges.push((items[i].0, items[i].1))
+                aliases.push(columns[i].name.clone())
+            }
+            validate_distinct_on_order(tokens, distinct_on_exprs, select_ranges, aliases, order_ranges)?
+            for range in distinct_on_exprs {
+                on_bound_exprs.push(bind_group_expression_impl(tokens, range.0, range.1, source, keys, key_exprs, params, mut calls, mut windows, defs, true)?)
+            }
+        }
+        let final_base = keys.len() + calls.len()
+        let projections = Vec.with_capacity<Vec<Token>>(bound_projections.len())
+        for expr in bound_projections {
+            projections.push(rewrite_window_slots(expr, final_base))
+        }
+        let rewritten_order = Vec.with_capacity<GroupOrderSpec>(order_specs.len())
+        for spec in move order_specs {
+            if spec.output {
+                rewritten_order.push(spec)
+            } else {
+                rewritten_order.push(GroupOrderSpec {
+                    output: false
+                    output_index: spec.output_index
+                    expr: rewrite_window_slots(spec.expr, final_base)
+                    desc: spec.desc
+                    nulls_first: spec.nulls_first
+                })
+            }
+        }
+        let rewritten_on = Vec.with_capacity<Vec<Token>>(on_bound_exprs.len())
+        for expr in on_bound_exprs {
+            rewritten_on.push(rewrite_window_slots(expr, final_base))
+        }
+        let input = std.mem.replace(mut source.rows, Vec.new<Vec<Value>>())
+        let groups = group_rows_with_sets(input, keys, grouping_sets)
+        let bound_rows = Vec.new<Vec<Value>>()
+        for group in move groups {
+            let bound = group.key
+            let active = group.active
+            for call in calls {
+                if call.grouping {
+                    bound.push(evaluate_grouping_call(call, active))
+                } else {
+                    bound.push(evaluate_aggregate(db, call, group.rows, params, source)?)
+                }
+            }
+            if having.len() > 0 {
+                let scope = empty_group_source()
+                let evaluated = eval_row_predicate_or(db, having, 0, params, scope, bound)?
+                if having[evaluated.1].kind != .End {
+                    fail .Syntax { message: "unexpected token in HAVING", position: having[evaluated.1].start }
+                }
+                if !(evaluated.0 is .Some(true)) {
+                    continue
+                }
+            }
+            bound_rows.push(bound)
+        }
+        let window_values = evaluate_windows(db, windows, bound_rows, params)?
+        let rows = Vec.new<Vec<Value>>()
+        let order_values = Vec.new<Vec<Value>>()
+        for i in 0..bound_rows.len() {
+            let extended = clone_row_values(bound_rows[i])
+            for value in window_values[i] {
+                extended.push(clone_value(value))
+            }
+            let output = Vec.with_capacity<Value>(projections.len())
+            for j in 0..projections.len() {
+                output.push(window_eval_expr(db, projections[j], params, extended)?)
+            }
+            if rewritten_order.len() > 0 {
+                let scope = empty_group_source()
+                order_values.push(evaluate_order_values(db, rewritten_order, output, params, scope, extended)?)
+            }
+            if has_distinct_on {
+                for j in 0..rewritten_on.len() {
+                    output.push(window_eval_expr(db, rewritten_on[j], params, extended)?)
+                }
+            }
+            rows.push(output)
+        }
+        for i in 0..columns.len() {
+            if columns[i].type_oid == 0 {
+                columns[i].type_oid = 25
+            }
+        }
+        if distinct && !has_distinct_on {
+            if rewritten_order.len() > 0 {
+                let deduped = deduplicate_group_order_rows(rows, order_values)
+                rows = deduped.0
+                order_values = deduped.1
+            } else {
+                rows = deduplicate_rows(rows)
+            }
+        }
+        if rewritten_order.len() > 0 {
+            sort_output_rows(mut rows, mut order_values, rewritten_order)
+        }
+        if has_distinct_on {
+            let deduped = deduplicate_distinct_on_rows(rows, columns.len())
+            rows = truncate_row_columns(deduped, columns.len())
+        }
+        let result = ResultSet { columns, rows }
+        return .Rows(apply_sorted_tail_clause(db, tokens, at, params, move result, rewritten_order, order_values)?)
+    }
+    let width = source.columns.len() + source.extra_columns.len()
+    let keys = Vec.with_capacity<u64>(width)
+    for i in 0..width {
+        keys.push(i)
+    }
+    let calls = Vec.new<AggregateCall>()
+    let windows = Vec.new<WindowCall>()
+    let bound_projections = Vec.new<Vec<Token>>()
+    for item in items {
+        bound_projections.push(bind_group_expression_impl(tokens, item.0, item.1, source, keys, [], params, mut calls, mut windows, defs, true)?)
+    }
+    let columns = Vec.new<ResultColumnInfo>()
+    let base_now = keys.len() + calls.len()
+    let type_calls_now = window_type_calls(calls, windows)
+    for i in 0..items.len() {
+        let rewritten = rewrite_window_slots(bound_projections[i], base_now)
+        columns.push(group_column_info(rewritten, items[i].2, keys, type_calls_now, source, params)?)
+    }
+    if has_clause && at == clause_start {
+        at = clause_end
+    } else if has_clause && tokens[at].kind == .Ident("window") {
+        at = clause_end
+    }
+    let order_clause_at = at
+    let order_result = parse_group_order_specs_window(tokens, at, source, keys, [], columns, params, mut calls, mut windows, defs)?
+    let order_specs = order_result.0
+    at = order_result.1
+    let on_bound_exprs = Vec.new<Vec<Token>>()
+    if has_distinct_on {
+        let order_ranges = collect_order_raw_ranges(tokens, order_clause_at)
+        let select_ranges = Vec.with_capacity<(u64, u64)>(items.len())
+        let aliases = Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            select_ranges.push((items[i].0, items[i].1))
+            aliases.push(columns[i].name.clone())
+        }
+        validate_distinct_on_order(tokens, distinct_on_exprs, select_ranges, aliases, order_ranges)?
+        for range in distinct_on_exprs {
+            on_bound_exprs.push(bind_group_expression_impl(tokens, range.0, range.1, source, keys, [], params, mut calls, mut windows, defs, true)?)
+        }
+    }
+    let final_base = keys.len() + calls.len()
+    let projections = Vec.with_capacity<Vec<Token>>(bound_projections.len())
+    for expr in bound_projections {
+        projections.push(rewrite_window_slots(expr, final_base))
+    }
+    let rewritten_order = Vec.with_capacity<GroupOrderSpec>(order_specs.len())
+    for spec in move order_specs {
+        if spec.output {
+            rewritten_order.push(spec)
+        } else {
+            rewritten_order.push(GroupOrderSpec {
+                output: false
+                output_index: spec.output_index
+                expr: rewrite_window_slots(spec.expr, final_base)
+                desc: spec.desc
+                nulls_first: spec.nulls_first
+            })
+        }
+    }
+    let rewritten_on = Vec.with_capacity<Vec<Token>>(on_bound_exprs.len())
+    for expr in on_bound_exprs {
+        rewritten_on.push(rewrite_window_slots(expr, final_base))
+    }
+    let base_rows = std.mem.replace(mut source.rows, Vec.new<Vec<Value>>())
+    let window_values = evaluate_windows(db, windows, base_rows, params)?
+    let rows = Vec.new<Vec<Value>>()
+    let order_values = Vec.new<Vec<Value>>()
+    for i in 0..base_rows.len() {
+        let extended = clone_row_values(base_rows[i])
+        for value in window_values[i] {
+            extended.push(clone_value(value))
+        }
+        let output = Vec.with_capacity<Value>(projections.len())
+        for j in 0..projections.len() {
+            output.push(window_eval_expr(db, projections[j], params, extended)?)
+        }
+        if rewritten_order.len() > 0 {
+            let scope = empty_group_source()
+            order_values.push(evaluate_order_values(db, rewritten_order, output, params, scope, extended)?)
+        }
+        if has_distinct_on {
+            for j in 0..rewritten_on.len() {
+                output.push(window_eval_expr(db, rewritten_on[j], params, extended)?)
+            }
+        }
+        rows.push(output)
+    }
+    for i in 0..columns.len() {
+        if columns[i].type_oid == 0 {
+            columns[i].type_oid = 25
+        }
+    }
+    if distinct && !has_distinct_on {
+        if rewritten_order.len() > 0 {
+            let deduped = deduplicate_group_order_rows(rows, order_values)
+            rows = deduped.0
+            order_values = deduped.1
+        } else {
+            rows = deduplicate_rows(rows)
+        }
+    }
+    if rewritten_order.len() > 0 {
+        sort_output_rows(mut rows, mut order_values, rewritten_order)
+    }
+    if has_distinct_on {
+        let deduped = deduplicate_distinct_on_rows(rows, columns.len())
+        rows = truncate_row_columns(deduped, columns.len())
+    }
+    let result = ResultSet { columns, rows }
+    .Rows(apply_sorted_tail_clause(db, tokens, at, params, move result, rewritten_order, order_values)?)
+}
+
+fn execute_group_rows(db: Database, tokens: [Token], params: [Option<Value>], items: [(u64, u64, str)], move source: JoinSourceData, after_input: u64, xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if source.db is .None {
+        source.db = source_db(db)
+    }
+    if has_top_level_window(tokens) {
+        return execute_group_rows_window(db, tokens, params, items, move source, after_input, xid, snapshot)?
+    }
+    let select_prefix = parse_select_prefix(tokens)?
+    let distinct = select_prefix.distinct
+    let has_distinct_on = select_prefix.has_on
+    let distinct_on_exprs = select_prefix.on_exprs
+    let parsed_group = parse_group_by_clause(db, tokens, after_input, items, mut source, params, xid, snapshot)?
+    let group_spec = parsed_group.0
+    let keys = group_spec.keys
+    let key_exprs = group_spec.key_exprs
+    let grouping_sets = group_spec.sets
+    let at = group_spec.next
+    let calls = Vec.new<AggregateCall>()
+    let columns = Vec.new<ResultColumnInfo>()
+    let projections = Vec.new<Vec<Token>>()
+    for item in items {
+        let expr = bind_group_expression(tokens, item.0, item.1, source, keys, key_exprs, params, mut calls)?
+        columns.push(group_column_info(expr, item.2, keys, calls, source, params)?)
+        projections.push(expr)
+    }
+    let having = Vec.new<Token>()
+    if tokens[at].kind == .Ident("having") {
+        let end = find_having_end(tokens, at + 1)
+        having = bind_group_expression(tokens, at + 1, end, source, keys, key_exprs, params, mut calls)?
+        at = end
+    }
+    let order_clause_at = at
+    let order_result = parse_group_order_specs(tokens, at, source, keys, key_exprs, columns, params, mut calls)?
+    let order_specs = order_result.0
+    at = order_result.1
+    if has_distinct_on {
+        let order_ranges = collect_order_raw_ranges(tokens, order_clause_at)
+        let select_ranges = Vec.with_capacity<(u64, u64)>(items.len())
+        let aliases = Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            select_ranges.push((items[i].0, items[i].1))
+            aliases.push(columns[i].name.clone())
+        }
+        validate_distinct_on_order(tokens, distinct_on_exprs, select_ranges, aliases, order_ranges)?
+    }
+    let on_bound_exprs = Vec.new<Vec<Token>>()
+    if has_distinct_on {
+        for range in distinct_on_exprs {
+            on_bound_exprs.push(bind_group_expression(tokens, range.0, range.1, source, keys, key_exprs, params, mut calls)?)
+        }
+    }
+    let input = std.mem.replace(mut source.rows, Vec.new<Vec<Value>>())
+    let groups = group_rows_with_sets(input, keys, grouping_sets)
+    let rows = Vec.new<Vec<Value>>()
+    let order_values = Vec.new<Vec<Value>>()
+    for group in move groups {
+        let bound = group.key
+        let active = group.active
+        for call in calls {
+            if call.grouping {
+                bound.push(evaluate_grouping_call(call, active))
+            } else {
+                bound.push(evaluate_aggregate(db, call, group.rows, params, source)?)
+            }
+        }
+        let corr_row = Vec.filled<Value>(source.columns.len(), Value.Null)
+        for ki in 0..keys.len() {
+            if keys[ki] < corr_row.len() && ki < bound.len() {
+                corr_row[keys[ki]] = clone_value(bound[ki])
+            }
+        }
+        if having.len() > 0 {
+            let keep = eval_group_predicate(db, having, 0, having.len() - 1, params, xid, snapshot, source, corr_row, bound)?
+            if !(keep is .Some(true)) { continue }
+        }
+        let output = Vec.with_capacity<Value>(projections.len())
+        for i in 0..projections.len() {
+            let value = eval_group_expr(db, projections[i], 0, projections[i].len() - 1, params, xid, snapshot, source, corr_row, bound)?
+            if columns[i].type_oid == 0 && !(value is .Null) {
+                columns[i].type_oid = value_type_oid(value)
+                columns[i].type_size = value_type_size(value)
+            }
+            output.push(value)
+        }
+        if order_specs.len() > 0 {
+            order_values.push(evaluate_group_order_values(db, order_specs, output, params, xid, snapshot, source, corr_row, bound)?)
+        }
+        if has_distinct_on {
+            for i in 0..on_bound_exprs.len() {
+                let key_value = eval_group_expr(db, on_bound_exprs[i], 0, on_bound_exprs[i].len() - 1, params, xid, snapshot, source, corr_row, bound)?
+                output.push(key_value)
+            }
+        }
+        rows.push(output)
+    }
+    for i in 0..columns.len() {
+        if columns[i].type_oid == 0 { columns[i].type_oid = 25 }
+    }
+    if distinct && !has_distinct_on {
+        if order_specs.len() > 0 {
+            let deduped = deduplicate_group_order_rows(rows, order_values)
+            rows = deduped.0
+            order_values = deduped.1
+        } else {
+            rows = deduplicate_rows(rows)
+        }
+    }
+    if order_specs.len() > 0 {
+        sort_output_rows(mut rows, mut order_values, order_specs)
+    }
+    if has_distinct_on {
+        let deduped = deduplicate_distinct_on_rows(rows, columns.len())
+        rows = truncate_row_columns(deduped, columns.len())
+    }
+    let result = ResultSet { columns, rows }
+    .Rows(apply_sorted_tail_clause(db, tokens, at, params, move result, order_specs, order_values)?)
+}
+
+fn collect_order_raw_ranges(tokens: [Token], at: u64) -> Vec<(u64, u64)> {
+    let ranges = Vec.new<(u64, u64)>()
+    if at >= tokens.len() || tokens[at].kind != .Ident("order") {
+        return ranges
+    }
+    if tokens[at + 1].kind != .Ident("by") {
+        return ranges
+    }
+    let cursor = at + 2
+    loop {
+        let item_start = cursor
+        let item_end = find_order_item_end(tokens, item_start)
+        if item_end <= item_start {
+            break
+        }
+        ranges.push((item_start, item_end))
+        let after_sort = parse_sort_direction(tokens, item_end) catch {
+            _ => break,
+        }
+        cursor = after_sort.2
+        if cursor >= tokens.len() || tokens[cursor].kind != .Symbol(44) {
+            break
+        }
+        cursor += 1
+    }
+    ranges
+}

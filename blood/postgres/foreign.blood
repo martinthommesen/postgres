@@ -1,0 +1,2215 @@
+namespace postgres.sql
+
+pub struct ForeignDataWrapperDef {
+    pub oid: u64
+    pub name: str
+    pub owner: u64
+    pub handler: u64
+    pub validator: u64
+    pub connection: u64
+    pub options: Vec<(str, str)>
+    pub extension: str
+}
+
+pub struct ForeignServerDef {
+    pub oid: u64
+    pub name: str
+    pub owner: u64
+    pub fdw_oid: u64
+    pub server_type: str
+    pub version: str
+    pub options: Vec<(str, str)>
+}
+
+pub struct UserMappingDef {
+    pub oid: u64
+    pub user_oid: u64
+    pub server_oid: u64
+    pub options: Vec<(str, str)>
+}
+
+pub struct ForeignTableDef {
+    pub table_name: str
+    pub server_oid: u64
+    pub options: Vec<(str, str)>
+    pub column_options: Vec<Vec<(str, str)>>
+}
+
+pub const FOREIGN_ROW_XID: u64 = 0xFFFFFFFFFFFFFFFF
+pub const RELKIND_FOREIGN: u8 = 3
+
+pub fn clone_fdw_def(fdw: view ForeignDataWrapperDef) -> ForeignDataWrapperDef {
+    ForeignDataWrapperDef {
+        oid: fdw.oid
+        name: fdw.name.clone()
+        owner: fdw.owner
+        handler: fdw.handler
+        validator: fdw.validator
+        connection: fdw.connection
+        options: fdw.options.clone()
+        extension: fdw.extension.clone()
+    }
+}
+
+pub fn clone_server_def(server: view ForeignServerDef) -> ForeignServerDef {
+    ForeignServerDef {
+        oid: server.oid
+        name: server.name.clone()
+        owner: server.owner
+        fdw_oid: server.fdw_oid
+        server_type: server.server_type.clone()
+        version: server.version.clone()
+        options: server.options.clone()
+    }
+}
+
+pub fn clone_user_mapping_def(mapping: view UserMappingDef) -> UserMappingDef {
+    UserMappingDef {
+        oid: mapping.oid
+        user_oid: mapping.user_oid
+        server_oid: mapping.server_oid
+        options: mapping.options.clone()
+    }
+}
+
+pub fn clone_foreign_table_def(def: view ForeignTableDef) -> ForeignTableDef {
+    ForeignTableDef {
+        table_name: def.table_name.clone()
+        server_oid: def.server_oid
+        options: def.options.clone()
+        column_options: def.column_options.clone()
+    }
+}
+
+pub fn find_fdw_index_by_name(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.fdws.len() {
+        if db.fdws[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_fdw_index_by_oid(db: view Database, oid: u64) -> Option<u64> {
+    for i in 0..db.fdws.len() {
+        if db.fdws[i].oid == oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_server_index_by_name(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.foreign_servers.len() {
+        if db.foreign_servers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_server_index_by_oid(db: view Database, oid: u64) -> Option<u64> {
+    for i in 0..db.foreign_servers.len() {
+        if db.foreign_servers[i].oid == oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_user_mapping_index(db: view Database, user_oid: u64, server_oid: u64) -> Option<u64> {
+    for i in 0..db.user_mappings.len() {
+        if db.user_mappings[i].user_oid == user_oid && db.user_mappings[i].server_oid == server_oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_foreign_table_index(db: view Database, table_name: str) -> Option<u64> {
+    for i in 0..db.foreign_tables.len() {
+        if db.foreign_tables[i].table_name == table_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn is_foreign_table(db: view Database, table_name: str) -> bool {
+    find_foreign_table_index(db, table_name) is .Some(_)
+}
+
+pub fn foreign_table_def(db: view Database, table_name: str) -> Option<ForeignTableDef> {
+    match find_foreign_table_index(db, table_name) {
+        .Some(index) => .Some(clone_foreign_table_def(db.foreign_tables[index])),
+        .None => .None,
+    }
+}
+
+pub fn relation_is_foreign(table: view Table) -> bool {
+    table.relkind == RELKIND_FOREIGN
+}
+
+fn foreign_next_fdw_oid(db: view Database) -> u64 {
+    let next: u64 = 17000
+    for i in 0..db.fdws.len() {
+        if db.fdws[i].oid >= next {
+            next = db.fdws[i].oid + 1
+        }
+    }
+    next
+}
+
+fn foreign_next_server_oid(db: view Database) -> u64 {
+    let next: u64 = 17500
+    for i in 0..db.foreign_servers.len() {
+        if db.foreign_servers[i].oid >= next {
+            next = db.foreign_servers[i].oid + 1
+        }
+    }
+    next
+}
+
+fn foreign_next_mapping_oid(db: view Database) -> u64 {
+    let next: u64 = 18000
+    for i in 0..db.user_mappings.len() {
+        if db.user_mappings[i].oid >= next {
+            next = db.user_mappings[i].oid + 1
+        }
+    }
+    next
+}
+
+pub fn install_builtin_fdw(mut db: Database, name: str, handler: u64, validator: u64, extension: str) {
+    if find_fdw_index_by_name(db, name) is .Some(_) {
+        return
+    }
+    let oid = foreign_next_fdw_oid(db)
+    db.fdws.push(ForeignDataWrapperDef {
+        oid
+        name: name.clone()
+        owner: ROLE_BOOTSTRAP_OID
+        handler
+        validator
+        connection: 0
+        options: Vec.new<(str, str)>()
+        extension: extension.clone()
+    })
+}
+
+fn foreign_server_dependents(db: view Database, server_oid: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..db.user_mappings.len() {
+        if db.user_mappings[i].server_oid == server_oid {
+            out.push("mapping".clone())
+        }
+    }
+    for i in 0..db.foreign_tables.len() {
+        if db.foreign_tables[i].server_oid == server_oid {
+            out.push(db.foreign_tables[i].table_name.clone())
+        }
+    }
+    out
+}
+
+fn foreign_drop_server_internal(mut db: Database, server_index: u64) {
+    let server_oid = db.foreign_servers[server_index].oid
+    let kept_mappings = Vec.new<UserMappingDef>()
+    for i in 0..db.user_mappings.len() {
+        if db.user_mappings[i].server_oid != server_oid {
+            kept_mappings.push(clone_user_mapping_def(db.user_mappings[i]))
+        }
+    }
+    db.user_mappings = kept_mappings
+    let kept_tables = Vec.new<Table>()
+    let kept_foreign = Vec.new<ForeignTableDef>()
+    for i in 0..db.tables.len() {
+        let table = db.tables[i]
+        let is_on_server = relation_is_foreign(table) && find_foreign_table_index(db, table.name) is .Some(fti) && db.foreign_tables[fti].server_oid == server_oid
+        if is_on_server {
+            remove_object_acls(mut db, ACL_TABLE, table.name)
+            continue
+        }
+        kept_tables.push(table.clone())
+        if find_foreign_table_index(db, table.name) is .Some(fti) {
+            kept_foreign.push(clone_foreign_table_def(db.foreign_tables[fti]))
+        }
+    }
+    db.tables = kept_tables
+    db.foreign_tables = kept_foreign
+    let server_name = db.foreign_servers[server_index].name.clone()
+    remove_object_acls(mut db, ACL_SERVER, server_name)
+    let _ = std.Vec.try_remove(mut db.foreign_servers, server_index)
+}
+
+pub fn remove_fdw_by_name_cascade(mut db: Database, name: str) {
+    let fdw_index = match find_fdw_index_by_name(db, name) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let fdw_oid = db.fdws[fdw_index].oid
+    // Drop servers using this wrapper (and their dependent mappings/tables).
+    let mut_cursor: u64 = 0
+    while mut_cursor < db.foreign_servers.len() {
+        if db.foreign_servers[mut_cursor].fdw_oid == fdw_oid {
+            foreign_drop_server_internal(mut db, mut_cursor)
+        } else {
+            mut_cursor += 1
+        }
+    }
+    let idx = find_fdw_index_by_oid(db, fdw_oid)
+    if idx is .Some(found) {
+        remove_object_acls(mut db, ACL_FDW, name)
+        let _ = std.Vec.try_remove(mut db.fdws, found)
+    }
+}
+
+fn foreign_role_superuser(db: view Database) -> bool {
+    role_is_superuser(db, current_user_oid(db))
+}
+
+fn foreign_is_owner_or_super(db: view Database, owner: u64) -> bool {
+    if foreign_role_superuser(db) {
+        return true
+    }
+    let user_oid = current_user_oid(db)
+    user_oid == owner || role_inherits_role(db, user_oid, owner)
+}
+
+fn foreign_require_owner(db: view Database, owner: u64, label: str, name: str) -> () fails { SqlError } {
+    if !foreign_is_owner_or_super(db, owner) {
+        let message = "must be owner of ${label} ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+fn foreign_fdw_usage_allowed(db: view Database, fdw: view ForeignDataWrapperDef) -> bool {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return true
+    }
+    if fdw.owner == user_oid || role_inherits_role(db, user_oid, fdw.owner) {
+        return true
+    }
+    role_has_privilege(db, user_oid, ACL_FDW, fdw.name, PRIV_USAGE)
+}
+
+fn foreign_server_usage_allowed(db: view Database, server: view ForeignServerDef) -> bool {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return true
+    }
+    if server.owner == user_oid || role_inherits_role(db, user_oid, server.owner) {
+        return true
+    }
+    role_has_privilege(db, user_oid, ACL_SERVER, server.name, PRIV_USAGE)
+}
+
+fn foreign_require_fdw_usage(db: view Database, fdw: view ForeignDataWrapperDef) -> () fails { SqlError } {
+    if !foreign_fdw_usage_allowed(db, fdw) {
+        let message = "permission denied for foreign-data wrapper ${fdw.name}"
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+fn foreign_require_server_usage(db: view Database, server: view ForeignServerDef) -> () fails { SqlError } {
+    if !foreign_server_usage_allowed(db, server) {
+        let message = "permission denied for foreign server ${server.name}"
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+fn foreign_options_array(opts: [(str, str)]) -> Value {
+    if opts.len() == 0 {
+        return .Null
+    }
+    let elements = Vec.new<Value>()
+    for i in 0..opts.len() {
+        let item = "${opts[i].0}=${opts[i].1}"
+        elements.push(Value.Text(item))
+    }
+    .Array(elements, 25)
+}
+
+fn foreign_find_option(opts: [(str, str)], key: str) -> Option<str> {
+    for i in 0..opts.len() {
+        if opts[i].0 == key {
+            return .Some(opts[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn foreign_bool_option(value: str, default_value: bool) -> bool {
+    let lowered = std.text.ascii_lower_str(value)
+    if lowered == "true" || lowered == "on" || lowered == "1" || lowered == "yes" {
+        return true
+    }
+    if lowered == "false" || lowered == "off" || lowered == "0" || lowered == "no" {
+        return false
+    }
+    default_value
+}
+
+fn foreign_single_char(value: str, label: str) -> u8 fails { SqlError } {
+    if value == "\\t" {
+        return 9
+    }
+    if value.len() != 1 {
+        let message = "invalid ${label} option"
+        fail .Runtime { code: "HV00D", message }
+    }
+    value.byte(0)
+}
+
+fn foreign_fdw_name_for_server(db: view Database, server_oid: u64) -> str {
+    match find_server_index_by_oid(db, server_oid) {
+        .Some(si) => {
+            let fdw_oid = db.foreign_servers[si].fdw_oid
+            match find_fdw_index_by_oid(db, fdw_oid) {
+                .Some(fi) => db.fdws[fi].name.clone(),
+                .None => "".clone(),
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+fn foreign_validate_options(db: view Database, fdw_name: str, catalog_kind: u8, opts: [(str, str)], column_options: [(str, str)]) -> () fails { SqlError } {
+    if fdw_name == "file_fdw" {
+        if catalog_kind == 3 {
+            for i in 0..opts.len() {
+                let key = opts[i].0.clone()
+                let valid = key == "filename" || key == "program" || key == "format" || key == "header" || key == "delimiter" || key == "quote" || key == "escape" || key == "null" || key == "default" || key == "encoding" || key == "on_error" || key == "log_verbosity" || key == "reject_limit"
+                if !valid {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+            if foreign_find_option(opts, "filename") is .None && foreign_find_option(opts, "program") is .None {
+                let message = "either filename or program is required for file_fdw foreign tables"
+                fail .Runtime { code: "HV00B", message }
+            }
+            let has_filename = foreign_find_option(opts, "filename") is .Some(_)
+            if has_filename && !foreign_role_superuser(db) {
+                let user_oid = current_user_oid(db)
+                let allowed = role_is_member_of(db, user_oid, role_oid_by_name(db, "pg_read_server_files") ?? 0)
+                if !allowed {
+                    let message = "permission denied to set the \"filename\" option of a file_fdw foreign table"
+                    fail .Runtime { code: "42501", message }
+                }
+            }
+            let has_program = foreign_find_option(opts, "program") is .Some(_)
+            if has_program && !foreign_role_superuser(db) {
+                let user_oid = current_user_oid(db)
+                let allowed = role_is_member_of(db, user_oid, role_oid_by_name(db, "pg_execute_server_program") ?? 0)
+                if !allowed {
+                    let message = "permission denied to set the \"program\" option of a file_fdw foreign table"
+                    fail .Runtime { code: "42501", message }
+                }
+            }
+        } else if catalog_kind == 4 {
+            for i in 0..column_options.len() {
+                let key = column_options[i].0.clone()
+                if key != "force_not_null" && key != "force_null" {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+        } else if opts.len() > 0 || column_options.len() > 0 {
+            let key = if opts.len() > 0 { opts[0].0.clone() } else { column_options[0].0.clone() }
+            let message = "invalid option \"${key}\""
+            fail .Runtime { code: "HV00D", message }
+        }
+    } else if fdw_name == "postgres_fdw" {
+        if catalog_kind == 1 {
+            for i in 0..opts.len() {
+                let key = opts[i].0.clone()
+                let valid = key == "host" || key == "port" || key == "dbname" || key == "user" || key == "password" || key == "connect_timeout" || key == "application_name" || key == "options" || key == "sslmode" || key == "sslcert" || key == "sslkey" || key == "sslrootcert" || key == "use_remote_estimate" || key == "fdw_startup_cost" || key == "fdw_tuple_cost" || key == "extensions" || key == "fetch_size" || key == "batch_size" || key == "async_capable" || key == "parallel_commit" || key == "parallel_abort" || key == "keep_connections"
+                if !valid {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+        } else if catalog_kind == 2 {
+            for i in 0..opts.len() {
+                let key = opts[i].0.clone()
+                if key != "user" && key != "password" {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+        } else if catalog_kind == 3 {
+            for i in 0..opts.len() {
+                let key = opts[i].0.clone()
+                let valid = key == "schema_name" || key == "table_name" || key == "use_remote_estimate" || key == "fetch_size" || key == "batch_size" || key == "updatable" || key == "truncatable" || key == "options"
+                if !valid {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+        } else if catalog_kind == 4 {
+            for i in 0..column_options.len() {
+                let key = column_options[i].0.clone()
+                if key != "column_name" {
+                    let message = "invalid option \"${key}\""
+                    fail .Runtime { code: "HV00D", message }
+                }
+            }
+        }
+    }
+}
+
+fn foreign_resolve_function_oid(db: view Database, name: str, expected_oid: u32, label: str) -> u64 fails { SqlError } {
+    if expected_oid == 3115 && (name == "file_fdw_handler" || name == "postgres_fdw_handler") {
+        if name == "file_fdw_handler" {
+            return FILE_FDW_HANDLER_OID
+        }
+        return POSTGRES_FDW_HANDLER_OID
+    }
+    if expected_oid == 2278 && (name == "file_fdw_validator" || name == "postgres_fdw_validator") {
+        if name == "file_fdw_validator" {
+            return FILE_FDW_VALIDATOR_OID
+        }
+        return POSTGRES_FDW_VALIDATOR_OID
+    }
+    match find_user_function(db, name, 0) {
+        .Some(index) => {
+            if db.functions[index].result_oid != expected_oid {
+                let message = "function ${name} must return type ${label}"
+                fail .Runtime { code: "42P13", message }
+            }
+            db.functions[index].oid
+        },
+        .None => {
+            let message = "function ${name}() does not exist"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+}
+
+fn foreign_read_handler_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (first, after) = read_name(tokens, at)?
+    let mut_name = std.text.ascii_lower_str(first)
+    let mut_cursor = after
+    if tokens[mut_cursor].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, mut_cursor + 1)?
+        mut_name = std.text.ascii_lower_str(second)
+        mut_cursor = after_second
+    }
+    (mut_name, mut_cursor)
+}
+
+pub fn execute_create_foreign_data_wrapper(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 4
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+    if find_fdw_index_by_name(db, name) is .Some(_) {
+        let message = "foreign-data wrapper \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if !foreign_role_superuser(db) {
+        let message = "permission denied to create foreign-data wrapper \"${name}\""
+        fail .Runtime { code: "42501", message }
+    }
+    let mut_handler: u64 = 0
+    let mut_validator: u64 = 0
+    let mut_connection: u64 = 0
+    let mut_options = Vec.new<(str, str)>()
+    loop {
+        if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+            break
+        }
+        let word = match tokens[mut_cursor].kind {
+            .Ident(value) => value.clone(),
+            _ => "".clone(),
+        }
+        if word == "handler" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            mut_handler = foreign_resolve_function_oid(db, parsed.0, 3115, "fdw_handler")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("handler") {
+            mut_handler = 0
+            mut_cursor += 2
+        } else if word == "validator" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            mut_validator = foreign_resolve_function_oid(db, parsed.0, 2278, "void")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("validator") {
+            mut_validator = 0
+            mut_cursor += 2
+        } else if word == "connection" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            mut_connection = foreign_resolve_function_oid(db, parsed.0, 2278, "void")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("connection") {
+            mut_connection = 0
+            mut_cursor += 2
+        } else if word == "options" {
+            let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+            mut_options = parsed_opts.0
+            mut_cursor = parsed_opts.1
+        } else {
+            fail .Syntax { message: "unexpected token in CREATE FOREIGN DATA WRAPPER", position: tokens[mut_cursor].start }
+        }
+    }
+    finish_statement(tokens, mut_cursor)?
+    let oid = foreign_next_fdw_oid(db)
+    db.fdws.push(ForeignDataWrapperDef {
+        oid
+        name: name.clone()
+        owner: current_user_oid(db)
+        handler: mut_handler
+        validator: mut_validator
+        connection: mut_connection
+        options: mut_options
+        extension: "".clone()
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE FOREIGN DATA WRAPPER")
+}
+
+pub fn execute_alter_foreign_data_wrapper(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 4
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+    let index = match find_fdw_index_by_name(db, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "foreign-data wrapper \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    foreign_require_owner(db, db.fdws[index].owner, "foreign-data wrapper", name.clone())?
+    if tokens[mut_cursor].kind == .Ident("rename") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[mut_cursor + 1].start }
+        }
+        let (raw_new, after_new) = read_name(tokens, mut_cursor + 2)?
+        let new_name = std.text.ascii_lower_str(raw_new)
+        finish_statement(tokens, after_new)?
+        if find_fdw_index_by_name(db, new_name) is .Some(_) {
+            let message = "foreign-data wrapper \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.fdws[index].name = new_name.clone()
+        rename_object_acls(mut db, ACL_FDW, name, new_name)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER FOREIGN DATA WRAPPER")
+    }
+    if tokens[mut_cursor].kind == .Ident("owner") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[mut_cursor + 1].start }
+        }
+        let (owner_name, after_owner) = lang_resolve_owner_name_and_end(db, tokens, mut_cursor + 2)?
+        finish_statement(tokens, after_owner)?
+        let owner_oid = match role_oid_by_name(db, owner_name) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${owner_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.fdws[index].owner = owner_oid
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER FOREIGN DATA WRAPPER")
+    }
+    if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+        fail .Syntax { message: "syntax error at or near \";\"", position: tokens[mut_cursor].start }
+    }
+    let mut_done = false
+    while !mut_done {
+        if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+            break
+        }
+        let word = match tokens[mut_cursor].kind {
+            .Ident(value) => value.clone(),
+            _ => "".clone(),
+        }
+        if word == "handler" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            db.fdws[index].handler = foreign_resolve_function_oid(db, parsed.0, 3115, "fdw_handler")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("handler") {
+            db.fdws[index].handler = 0
+            mut_cursor += 2
+        } else if word == "validator" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            db.fdws[index].validator = foreign_resolve_function_oid(db, parsed.0, 2278, "void")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("validator") {
+            db.fdws[index].validator = 0
+            mut_cursor += 2
+        } else if word == "connection" {
+            let parsed = foreign_read_handler_name(tokens, mut_cursor + 1)?
+            db.fdws[index].connection = foreign_resolve_function_oid(db, parsed.0, 2278, "void")?
+            mut_cursor = parsed.1
+        } else if word == "no" && tokens[mut_cursor + 1].kind == .Ident("connection") {
+            db.fdws[index].connection = 0
+            mut_cursor += 2
+        } else if word == "options" {
+            let parsed_opts = ext_apply_options(db.fdws[index].options.clone(), tokens, mut_cursor)?
+            db.fdws[index].options = parsed_opts.0
+            mut_cursor = parsed_opts.1
+        } else {
+            fail .Syntax { message: "unexpected token in ALTER FOREIGN DATA WRAPPER", position: tokens[mut_cursor].start }
+        }
+    }
+    finish_statement(tokens, mut_cursor)?
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("ALTER FOREIGN DATA WRAPPER")
+}
+
+pub fn execute_drop_foreign_data_wrapper(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 4
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    let names = Vec.new<str>()
+    loop {
+        let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+        names.push(std.text.ascii_lower_str(raw_name))
+        mut_cursor = after_name
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        break
+    }
+    let mut_cascade = false
+    if tokens[mut_cursor].kind == .Ident("cascade") {
+        mut_cascade = true
+        mut_cursor += 1
+    } else if tokens[mut_cursor].kind == .Ident("restrict") {
+        mut_cursor += 1
+    }
+    finish_statement(tokens, mut_cursor)?
+    for name in names {
+        let index = match find_fdw_index_by_name(db, name) {
+            .Some(value) => value,
+            .None => {
+                if mut_if_exists {
+                    continue
+                }
+                let message = "foreign-data wrapper \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        foreign_require_owner(db, db.fdws[index].owner, "foreign-data wrapper", name.clone())?
+        let fdw_oid = db.fdws[index].oid
+        let mut_dependents = false
+        for i in 0..db.foreign_servers.len() {
+            if db.foreign_servers[i].fdw_oid == fdw_oid {
+                mut_dependents = true
+                break
+            }
+        }
+        if mut_dependents && !mut_cascade {
+            let message = "cannot drop foreign-data wrapper ${name} because other objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if mut_dependents {
+            remove_fdw_by_name_cascade(mut db, name)
+        } else {
+            let found = find_fdw_index_by_name(db, name)
+            if found is .Some(idx) {
+                remove_object_acls(mut db, ACL_FDW, name)
+                let _ = std.Vec.try_remove(mut db.fdws, idx)
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+    }
+    .Command("DROP FOREIGN DATA WRAPPER")
+}
+
+pub fn execute_create_server(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 2
+    let mut_if_not_exists = false
+    if match_if_not_exists(tokens, mut_cursor) {
+        mut_if_not_exists = true
+        mut_cursor += 3
+    }
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+    if find_server_index_by_name(db, name) is .Some(_) {
+        if mut_if_not_exists {
+            return .Command("CREATE SERVER")
+        }
+        let message = "server \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let mut_server_type = "".clone()
+    let mut_version = "".clone()
+    if tokens[mut_cursor].kind == .Ident("type") {
+        match tokens[mut_cursor + 1].kind {
+            .String(value) => {
+                mut_server_type = value.clone()
+                mut_cursor += 2
+            },
+            _ => fail .Syntax { message: "expected string after TYPE", position: tokens[mut_cursor + 1].start },
+        }
+    }
+    if tokens[mut_cursor].kind == .Ident("version") {
+        match tokens[mut_cursor + 1].kind {
+            .String(value) => {
+                mut_version = value.clone()
+                mut_cursor += 2
+            },
+            _ => fail .Syntax { message: "expected string after VERSION", position: tokens[mut_cursor + 1].start },
+        }
+    }
+    if tokens[mut_cursor].kind != .Ident("foreign") || tokens[mut_cursor + 1].kind != .Ident("data") || tokens[mut_cursor + 2].kind != .Ident("wrapper") {
+        fail .Syntax { message: "expected FOREIGN DATA WRAPPER", position: tokens[mut_cursor].start }
+    }
+    let (raw_fdw, after_fdw) = read_name(tokens, mut_cursor + 3)?
+    let fdw_name = std.text.ascii_lower_str(raw_fdw)
+    mut_cursor = after_fdw
+    let fdw_index = match find_fdw_index_by_name(db, fdw_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "foreign-data wrapper \"${fdw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let fdw_oid = db.fdws[fdw_index].oid
+    let fdw_name_for_validation = db.fdws[fdw_index].name.clone()
+    foreign_require_fdw_usage(db, db.fdws[fdw_index])?
+    let mut_options = Vec.new<(str, str)>()
+    if tokens[mut_cursor].kind == .Ident("options") {
+        let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+        mut_options = parsed_opts.0
+        mut_cursor = parsed_opts.1
+    }
+    finish_statement(tokens, mut_cursor)?
+    foreign_validate_options(db, fdw_name_for_validation, 1, mut_options, Vec.new<(str, str)>())?
+    let oid = foreign_next_server_oid(db)
+    db.foreign_servers.push(ForeignServerDef {
+        oid
+        name: name.clone()
+        owner: current_user_oid(db)
+        fdw_oid
+        server_type: mut_server_type
+        version: mut_version
+        options: mut_options
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE SERVER")
+}
+
+pub fn execute_alter_server(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 2
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+    let index = match find_server_index_by_name(db, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "server \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    foreign_require_owner(db, db.foreign_servers[index].owner, "foreign server", name.clone())?
+    if tokens[mut_cursor].kind == .Ident("rename") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[mut_cursor + 1].start }
+        }
+        let (raw_new, after_new) = read_name(tokens, mut_cursor + 2)?
+        let new_name = std.text.ascii_lower_str(raw_new)
+        finish_statement(tokens, after_new)?
+        if find_server_index_by_name(db, new_name) is .Some(_) {
+            let message = "server \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.foreign_servers[index].name = new_name.clone()
+        rename_object_acls(mut db, ACL_SERVER, name, new_name)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER SERVER")
+    }
+    if tokens[mut_cursor].kind == .Ident("owner") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[mut_cursor + 1].start }
+        }
+        let (owner_name, after_owner) = lang_resolve_owner_name_and_end(db, tokens, mut_cursor + 2)?
+        finish_statement(tokens, after_owner)?
+        let owner_oid = match role_oid_by_name(db, owner_name) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${owner_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.foreign_servers[index].owner = owner_oid
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER SERVER")
+    }
+    let mut_done = false
+    while !mut_done {
+        if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+            break
+        }
+        let word = match tokens[mut_cursor].kind {
+            .Ident(value) => value.clone(),
+            _ => "".clone(),
+        }
+        if word == "version" {
+            match tokens[mut_cursor + 1].kind {
+                .String(value) => {
+                    db.foreign_servers[index].version = value.clone()
+                    mut_cursor += 2
+                },
+                _ => fail .Syntax { message: "expected string after VERSION", position: tokens[mut_cursor + 1].start },
+            }
+        } else if word == "options" {
+            let parsed_opts = ext_apply_options(db.foreign_servers[index].options.clone(), tokens, mut_cursor)?
+            let fdw_name = foreign_fdw_name_for_server(db, db.foreign_servers[index].oid)
+            foreign_validate_options(db, fdw_name, 1, parsed_opts.0, Vec.new<(str, str)>())?
+            db.foreign_servers[index].options = parsed_opts.0
+            mut_cursor = parsed_opts.1
+        } else {
+            fail .Syntax { message: "unexpected token in ALTER SERVER", position: tokens[mut_cursor].start }
+        }
+    }
+    finish_statement(tokens, mut_cursor)?
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("ALTER SERVER")
+}
+
+pub fn execute_drop_server(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 2
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    let names = Vec.new<str>()
+    loop {
+        let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+        names.push(std.text.ascii_lower_str(raw_name))
+        mut_cursor = after_name
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        break
+    }
+    let mut_cascade = false
+    if tokens[mut_cursor].kind == .Ident("cascade") {
+        mut_cascade = true
+        mut_cursor += 1
+    } else if tokens[mut_cursor].kind == .Ident("restrict") {
+        mut_cursor += 1
+    }
+    finish_statement(tokens, mut_cursor)?
+    for name in names {
+        let index = match find_server_index_by_name(db, name) {
+            .Some(value) => value,
+            .None => {
+                if mut_if_exists {
+                    continue
+                }
+                let message = "server \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        foreign_require_owner(db, db.foreign_servers[index].owner, "foreign server", name.clone())?
+        let server_oid = db.foreign_servers[index].oid
+        let dependents = foreign_server_dependents(db, server_oid)
+        if dependents.len() > 0 && !mut_cascade {
+            let message = "cannot drop server ${name} because other objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if dependents.len() > 0 {
+            foreign_drop_server_internal(mut db, index)
+        } else {
+            remove_object_acls(mut db, ACL_SERVER, name)
+            let _ = std.Vec.try_remove(mut db.foreign_servers, index)
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+    }
+    .Command("DROP SERVER")
+}
+
+fn foreign_resolve_mapping_user(db: view Database, tokens: [Token], at: u64) -> (u64, u64) fails { SqlError } {
+    let word = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => return foreign_mapping_user_named(db, value.clone(), at + 1)?,
+        _ => fail .Syntax { message: "expected user name or PUBLIC", position: tokens[at].start },
+    }
+    if word == "public" {
+        return (0, at + 1)
+    }
+    if word == "current_user" || word == "current_role" {
+        return (current_user_oid(db), at + 1)
+    }
+    if word == "session_user" {
+        return (session_user_oid(db), at + 1)
+    }
+    if word == "user" {
+        return (current_user_oid(db), at + 1)
+    }
+    foreign_mapping_user_named(db, word, at + 1)?
+}
+
+fn foreign_mapping_user_named(db: view Database, name: str, after: u64) -> (u64, u64) fails { SqlError } {
+    match role_oid_by_name(db, name) {
+        .Some(oid) => (oid, after),
+        .None => {
+            let message = "role \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+fn foreign_mapping_user_label(db: view Database, user_oid: u64) -> str {
+    if user_oid == 0 {
+        return "public".clone()
+    }
+    role_name_by_oid(db, user_oid) ?? "unknown".clone()
+}
+
+pub fn execute_create_user_mapping(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let mut_if_not_exists = false
+    if match_if_not_exists(tokens, mut_cursor) {
+        mut_if_not_exists = true
+        mut_cursor += 3
+    }
+    if tokens[mut_cursor].kind != .Ident("for") {
+        fail .Syntax { message: "expected FOR", position: tokens[mut_cursor].start }
+    }
+    let parsed_user = foreign_resolve_mapping_user(db, tokens, mut_cursor + 1)?
+    let user_oid = parsed_user.0
+    mut_cursor = parsed_user.1
+    if tokens[mut_cursor].kind != .Ident("server") {
+        fail .Syntax { message: "expected SERVER", position: tokens[mut_cursor].start }
+    }
+    let (raw_server, after_server) = read_name(tokens, mut_cursor + 1)?
+    let server_name = std.text.ascii_lower_str(raw_server)
+    mut_cursor = after_server
+    let server_index = match find_server_index_by_name(db, server_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "server \"${server_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let server_oid = db.foreign_servers[server_index].oid
+    let server_owner = db.foreign_servers[server_index].owner
+    if !foreign_is_owner_or_super(db, server_owner) {
+        let self_mapping = user_oid == current_user_oid(db)
+        if !self_mapping || !foreign_server_usage_allowed(db, db.foreign_servers[server_index]) {
+            let message = "permission denied for foreign server ${server_name}"
+            fail .Runtime { code: "42501", message }
+        }
+    }
+    if find_user_mapping_index(db, user_oid, server_oid) is .Some(_) {
+        if mut_if_not_exists {
+            return .Command("CREATE USER MAPPING")
+        }
+        let user_label = foreign_mapping_user_label(db, user_oid)
+        let message = "user mapping for \"${user_label}\" already exists for server \"${server_name}\""
+        fail .Runtime { code: "42710", message }
+    }
+    let mut_options = Vec.new<(str, str)>()
+    if tokens[mut_cursor].kind == .Ident("options") {
+        let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+        mut_options = parsed_opts.0
+        mut_cursor = parsed_opts.1
+    }
+    finish_statement(tokens, mut_cursor)?
+    let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+    foreign_validate_options(db, fdw_name, 2, mut_options, Vec.new<(str, str)>())?
+    let oid = foreign_next_mapping_oid(db)
+    db.user_mappings.push(UserMappingDef {
+        oid
+        user_oid
+        server_oid
+        options: mut_options
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE USER MAPPING")
+}
+
+pub fn execute_alter_user_mapping(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    if tokens[mut_cursor].kind != .Ident("for") {
+        fail .Syntax { message: "expected FOR", position: tokens[mut_cursor].start }
+    }
+    let parsed_user = foreign_resolve_mapping_user(db, tokens, mut_cursor + 1)?
+    let user_oid = parsed_user.0
+    mut_cursor = parsed_user.1
+    if tokens[mut_cursor].kind != .Ident("server") {
+        fail .Syntax { message: "expected SERVER", position: tokens[mut_cursor].start }
+    }
+    let (raw_server, after_server) = read_name(tokens, mut_cursor + 1)?
+    let server_name = std.text.ascii_lower_str(raw_server)
+    mut_cursor = after_server
+    let server_index = match find_server_index_by_name(db, server_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "server \"${server_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let server_oid = db.foreign_servers[server_index].oid
+    let mapping_index = match find_user_mapping_index(db, user_oid, server_oid) {
+        .Some(value) => value,
+        .None => {
+            let user_label = foreign_mapping_user_label(db, user_oid)
+            let message = "user mapping for \"${user_label}\" does not exist for server \"${server_name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    if !foreign_is_owner_or_super(db, db.foreign_servers[server_index].owner) && user_oid != current_user_oid(db) {
+        let message = "must be owner of foreign server ${server_name}"
+        fail .Runtime { code: "42501", message }
+    }
+    if tokens[mut_cursor].kind != .Ident("options") {
+        fail .Syntax { message: "expected OPTIONS", position: tokens[mut_cursor].start }
+    }
+    let parsed_opts = ext_apply_options(db.user_mappings[mapping_index].options.clone(), tokens, mut_cursor)?
+    let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+    foreign_validate_options(db, fdw_name, 2, parsed_opts.0, Vec.new<(str, str)>())?
+    db.user_mappings[mapping_index].options = parsed_opts.0
+    finish_statement(tokens, parsed_opts.1)?
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("ALTER USER MAPPING")
+}
+
+pub fn execute_drop_user_mapping(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    if tokens[mut_cursor].kind != .Ident("for") {
+        fail .Syntax { message: "expected FOR", position: tokens[mut_cursor].start }
+    }
+    let parsed_user = foreign_resolve_mapping_user(db, tokens, mut_cursor + 1)?
+    let user_oid = parsed_user.0
+    mut_cursor = parsed_user.1
+    if tokens[mut_cursor].kind != .Ident("server") {
+        fail .Syntax { message: "expected SERVER", position: tokens[mut_cursor].start }
+    }
+    let (raw_server, after_server) = read_name(tokens, mut_cursor + 1)?
+    let server_name = std.text.ascii_lower_str(raw_server)
+    mut_cursor = after_server
+    finish_statement(tokens, mut_cursor)?
+    let server_index = match find_server_index_by_name(db, server_name) {
+        .Some(value) => value,
+        .None => {
+            if mut_if_exists {
+                return .Command("DROP USER MAPPING")
+            }
+            let message = "server \"${server_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let server_oid = db.foreign_servers[server_index].oid
+    if !foreign_is_owner_or_super(db, db.foreign_servers[server_index].owner) && user_oid != current_user_oid(db) {
+        let message = "must be owner of foreign server ${server_name}"
+        fail .Runtime { code: "42501", message }
+    }
+    match find_user_mapping_index(db, user_oid, server_oid) {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut db.user_mappings, index)
+        },
+        .None => {
+            if !mut_if_exists {
+                let user_label = foreign_mapping_user_label(db, user_oid)
+                let message = "user mapping for \"${user_label}\" does not exist for server \"${server_name}\""
+                fail .Runtime { code: "42704", message }
+            }
+        },
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("DROP USER MAPPING")
+}
+
+fn foreign_parse_type(tokens: [Token], at: u64) -> (u32, i32, i16, u64) fails { SqlError } {
+    let (raw_type_name, next) = read_name(tokens, at)?
+    let mut_type_name = raw_type_name
+    let mut_cursor = next
+    if mut_type_name == "double" && tokens[mut_cursor].kind == .Ident("precision") {
+        mut_type_name = "double precision".clone()
+        mut_cursor += 1
+    }
+    let mut_type_oid = type_oid_for(mut_type_name, tokens[at].start)?
+    let mut_typmod: i32 = -1
+    if (mut_type_name == "numeric" || mut_type_name == "decimal") && tokens[mut_cursor].kind == .Symbol(40) {
+        let parsed_typmod = parse_numeric_typmod(tokens, mut_cursor)?
+        mut_typmod = parsed_typmod.0
+        mut_cursor = parsed_typmod.1
+    }
+    if tokens[mut_cursor].kind == .Symbol(91) && tokens[mut_cursor + 1].kind == .Symbol(93) {
+        if mut_typmod != -1 {
+            fail .Unsupported { feature: "array element typmod", position: tokens[mut_cursor].start }
+        }
+        mut_type_oid = match array_oid_for_element(mut_type_oid) {
+            .Some(oid) => oid,
+            .None => fail .Unsupported { feature: "array type", position: tokens[mut_cursor].start },
+        }
+        mut_cursor += 2
+        while tokens[mut_cursor].kind == .Symbol(91) && tokens[mut_cursor + 1].kind == .Symbol(93) {
+            mut_cursor += 2
+        }
+    }
+    let type_size: i16 = if mut_type_oid == 16 { 1 } else if mut_type_oid == 1186 { 16 } else if mut_type_oid == 20 || mut_type_oid == 701 || mut_type_oid == 1114 || mut_type_oid == 1083 { 8 } else if mut_type_oid == 23 || mut_type_oid == 1082 { 4 } else { -1 }
+    (mut_type_oid, mut_typmod, type_size, mut_cursor)
+}
+
+fn foreign_parse_column(tokens: [Token], at: u64, params: [Option<Value>], foreign_options: Vec<(str, str)>, table_name: str) -> (ColumnDef, Vec<(str, str)>, Vec<CheckConstraint>, u64) fails { SqlError } {
+    let (column_name, after_name) = read_name(tokens, at)?
+    let mut_cursor = after_name
+    let parsed_type = foreign_parse_type(tokens, mut_cursor)?
+    let type_oid = parsed_type.0
+    let typmod = parsed_type.1
+    let type_size = parsed_type.2
+    mut_cursor = parsed_type.3
+    let mut_options = foreign_options.clone()
+    let nullable = true
+    let default_value: Option<Value> = .None
+    let default_tokens: Option<Vec<Token>> = .None
+    let checks = Vec.new<CheckConstraint>()
+    let mut_done = false
+    while !mut_done {
+        if tokens[mut_cursor].kind == .Ident("options") {
+            let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+            mut_options = parsed_opts.0
+            mut_cursor = parsed_opts.1
+        } else if tokens[mut_cursor].kind == .Ident("not") && tokens[mut_cursor + 1].kind == .Ident("null") {
+            nullable = false
+            mut_cursor += 2
+        } else if tokens[mut_cursor].kind == .Ident("null") {
+            nullable = true
+            mut_cursor += 1
+        } else if tokens[mut_cursor].kind == .Ident("default") {
+            mut_cursor += 1
+            let expr_end = find_default_expr_end(tokens, mut_cursor)
+            let expr_tokens = clone_token_range(tokens, mut_cursor, expr_end)
+            default_tokens = .Some(expr_tokens)
+            mut_cursor = expr_end
+        } else if tokens[mut_cursor].kind == .Ident("check") {
+            let parsed_check = parse_check_expression(tokens, mut_cursor + 1)?
+            let check_name = "${object_basename(table_name)}_${column_name}_check"
+            checks.push(CheckConstraint { name: check_name, tokens: parsed_check.0, validated: true })
+            mut_cursor = parsed_check.1
+        } else if tokens[mut_cursor].kind == .Ident("collate") {
+            mut_cursor += 2
+        } else if tokens[mut_cursor].kind == .Ident("primary") {
+            fail .Runtime { code: "0A000", message: "primary key constraints are not supported on foreign tables" }
+        } else if tokens[mut_cursor].kind == .Ident("unique") {
+            fail .Runtime { code: "0A000", message: "unique constraints are not supported on foreign tables" }
+        } else if tokens[mut_cursor].kind == .Ident("references") {
+            fail .Runtime { code: "0A000", message: "foreign key constraints are not supported on foreign tables" }
+        } else {
+            break
+        }
+    }
+    let column = ColumnDef {
+        name: column_name.clone()
+        type_oid
+        type_size
+        typmod
+        nullable
+        unique: false
+        primary_key: false
+        default_value
+        default_tokens
+        references: .None
+        identity: 0
+        identity_next: 1
+        generated_tokens: .None
+        collation_oid: 0
+        system: false
+    }
+    let _ = params
+    (column, mut_options, checks, mut_cursor)
+}
+
+pub fn execute_create_foreign_table(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let mut_if_not_exists = false
+    if match_if_not_exists(tokens, mut_cursor) {
+        mut_if_not_exists = true
+        mut_cursor += 3
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, mut_cursor)?
+    mut_cursor = after_name
+    let name = resolve_relation_for_create(mut db, schema_raw, raw_name.clone(), false)?
+    if !schema_exists(db, object_schema(name)) {
+        let message = "schema \"${object_schema(name)}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    require_schema_privilege(db, object_schema(name), PRIV_CREATE)?
+    if tokens[mut_cursor].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after foreign table name", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let columns = Vec.new<ColumnDef>()
+    let column_options = Vec.new<Vec<(str, str)>>()
+    let checks = Vec.new<CheckConstraint>()
+    if tokens[mut_cursor].kind != .Symbol(41) {
+        loop {
+            let is_table_constraint = tokens[mut_cursor].kind == .Ident("constraint") || tokens[mut_cursor].kind == .Ident("primary") || tokens[mut_cursor].kind == .Ident("unique") || tokens[mut_cursor].kind == .Ident("foreign") || tokens[mut_cursor].kind == .Ident("check")
+            if is_table_constraint {
+                let mut_explicit_name = "".clone()
+                if tokens[mut_cursor].kind == .Ident("constraint") {
+                    let parsed_cname = read_name(tokens, mut_cursor + 1)?
+                    mut_explicit_name = parsed_cname.0
+                    mut_cursor = parsed_cname.1
+                }
+                if tokens[mut_cursor].kind == .Ident("primary") {
+                    fail .Runtime { code: "0A000", message: "primary key constraints are not supported on foreign tables" }
+                }
+                if tokens[mut_cursor].kind == .Ident("unique") {
+                    fail .Runtime { code: "0A000", message: "unique constraints are not supported on foreign tables" }
+                }
+                if tokens[mut_cursor].kind == .Ident("foreign") {
+                    fail .Runtime { code: "0A000", message: "foreign key constraints are not supported on foreign tables" }
+                }
+                if tokens[mut_cursor].kind == .Ident("check") {
+                    let parsed_check = parse_check_expression(tokens, mut_cursor + 1)?
+                    let check_name = if mut_explicit_name != "" { mut_explicit_name.clone() } else { "${object_basename(name)}_check" }
+                    checks.push(CheckConstraint { name: check_name, tokens: parsed_check.0, validated: true })
+                    mut_cursor = parsed_check.1
+                }
+            } else {
+                let parsed_col = foreign_parse_column(tokens, mut_cursor, params, Vec.new<(str, str)>(), name.clone())?
+                columns.push(parsed_col.0)
+                column_options.push(parsed_col.1)
+                for ci in 0..parsed_col.2.len() {
+                    checks.push(CheckConstraint { name: parsed_col.2[ci].name.clone(), tokens: parsed_col.2[ci].tokens.clone(), validated: true })
+                }
+                mut_cursor = parsed_col.3
+            }
+            if tokens[mut_cursor].kind == .Symbol(44) {
+                mut_cursor += 1
+                continue
+            }
+            if tokens[mut_cursor].kind == .Symbol(41) {
+                mut_cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[mut_cursor].start }
+        }
+    } else {
+        mut_cursor += 1
+    }
+    if tokens[mut_cursor].kind != .Ident("server") {
+        fail .Syntax { message: "expected SERVER", position: tokens[mut_cursor].start }
+    }
+    let (raw_server, after_server) = read_name(tokens, mut_cursor + 1)?
+    let server_name = std.text.ascii_lower_str(raw_server)
+    mut_cursor = after_server
+    let server_index = match find_server_index_by_name(db, server_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "server \"${server_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let server_oid = db.foreign_servers[server_index].oid
+    let server_owner = db.foreign_servers[server_index].owner
+    foreign_require_server_usage(db, db.foreign_servers[server_index])?
+    let mut_table_options = Vec.new<(str, str)>()
+    if tokens[mut_cursor].kind == .Ident("options") {
+        let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+        mut_table_options = parsed_opts.0
+        mut_cursor = parsed_opts.1
+    }
+    finish_statement(tokens, mut_cursor)?
+    if relation_exists(db, name) {
+        if mut_if_not_exists {
+            return .Command("CREATE FOREIGN TABLE")
+        }
+        let message = "relation \"${raw_name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+    foreign_validate_options(db, fdw_name, 3, mut_table_options, Vec.new<(str, str)>())?
+    for c in 0..column_options.len() {
+        foreign_validate_options(db, fdw_name, 4, Vec.new<(str, str)>(), column_options[c])?
+    }
+    let table = Table {
+        name: name.clone()
+        columns
+        rows: Vec.new<RowVersion>()
+        indexes: Vec.new<Index>()
+        composite_uniques: Vec.new<CompositeUnique>()
+        foreign_keys: Vec.new<TableForeignKey>()
+        checks: checks
+        exclusion_constraints: Vec.new<ExclusionConstraint>()
+        replica_identity: 0
+        replica_identity_index: "".clone()
+        persistence: 0
+        on_commit: 0
+        relkind: RELKIND_FOREIGN
+        matview_sql: "".clone()
+        matview_tokens: Vec.new<Token>()
+        populated: true
+        owner: current_user_oid(db)
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<Policy>()
+        stats: .None
+        parents: Vec.new<str>()
+        partition_strategy: 0
+        partition_columns: Vec.new<u64>()
+        partition_bound: .None
+    }
+    db.tables.push(table)
+    db.foreign_tables.push(ForeignTableDef {
+        table_name: name.clone()
+        server_oid
+        options: mut_table_options
+        column_options
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE FOREIGN TABLE")
+}
+
+pub fn execute_alter_foreign_table(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    if tokens[mut_cursor].kind == .Ident("only") {
+        mut_cursor += 1
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, mut_cursor)?
+    mut_cursor = after_name
+    let table_name = if schema_raw == "" {
+        match resolve_relation_lookup(db, "", raw_name.clone()) {
+            .Some(value) => value,
+            .None => raw_name.clone(),
+        }
+    } else {
+        resolve_relation_lookup(db, schema_raw, raw_name.clone()) ?? raw_name.clone()
+    }
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(value) => value,
+        .None => {
+            if mut_if_exists {
+                return .Command("ALTER FOREIGN TABLE")
+            }
+            let message = "foreign table \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    if !relation_is_foreign(db.tables[table_index]) {
+        let message = "\"${raw_name}\" is not a foreign table"
+        fail .Runtime { code: "42809", message }
+    }
+    let def_index = match find_foreign_table_index(db, table_name) {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "42704", message: "foreign table \"${raw_name}\" does not exist" },
+    }
+    foreign_require_owner(db, db.tables[table_index].owner, "foreign table", raw_name.clone())?
+    if tokens[mut_cursor].kind == .Ident("rename") {
+        if tokens[mut_cursor + 1].kind == .Ident("to") {
+            let (raw_new, after_new) = read_name(tokens, mut_cursor + 2)?
+            let new_name = resolve_relation_for_create(mut db, schema_raw, raw_new, false)?
+            finish_statement(tokens, after_new)?
+            if relation_exists(db, new_name) {
+                let message = "relation \"${object_basename(new_name)}\" already exists"
+                fail .Runtime { code: "42P07", message }
+            }
+            db.tables[table_index].name = new_name.clone()
+            db.foreign_tables[def_index].table_name = new_name.clone()
+            rename_object_acls(mut db, ACL_TABLE, table_name, new_name)
+            db.last_statement_wrote = true
+            db.last_statement_temp = false
+            return .Command("ALTER FOREIGN TABLE")
+        }
+        if tokens[mut_cursor + 1].kind == .Ident("column") || tokens[mut_cursor + 1].kind is .Ident(_) {
+            mut_cursor += 1
+            if tokens[mut_cursor].kind == .Ident("column") {
+                mut_cursor += 1
+            }
+            let (raw_old, after_old) = read_name(tokens, mut_cursor)?
+            mut_cursor = after_old
+            if tokens[mut_cursor].kind != .Ident("to") {
+                fail .Syntax { message: "expected TO after RENAME COLUMN", position: tokens[mut_cursor].start }
+            }
+            let (raw_col_new, after_col_new) = read_name(tokens, mut_cursor + 1)?
+            finish_statement(tokens, after_col_new)?
+            let old_name = std.text.ascii_lower_str(raw_old)
+            let new_col_name = std.text.ascii_lower_str(raw_col_new)
+            let col_index = match find_column(db.tables[table_index].columns, old_name.clone()) {
+                .Some(value) => value,
+                .None => {
+                    let message = "column \"${old_name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            if find_column(db.tables[table_index].columns, new_col_name.clone()) is .Some(_) {
+                let message = "column \"${new_col_name}\" of relation \"${raw_name}\" already exists"
+                fail .Runtime { code: "42701", message }
+            }
+            db.tables[table_index].columns[col_index].name = new_col_name
+            db.last_statement_wrote = true
+            db.last_statement_temp = false
+            return .Command("ALTER FOREIGN TABLE")
+        }
+    }
+    if tokens[mut_cursor].kind == .Ident("set") && tokens[mut_cursor + 1].kind == .Ident("schema") {
+        let (raw_schema, after_schema) = read_name(tokens, mut_cursor + 2)?
+        let new_schema = std.text.ascii_lower_str(raw_schema)
+        finish_statement(tokens, after_schema)?
+        if !schema_exists(db, new_schema) {
+            let message = "schema \"${new_schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        let new_name = resolve_relation_for_create(mut db, new_schema, object_basename(table_name), false)?
+        if relation_exists(db, new_name) {
+            let message = "relation \"${object_basename(new_name)}\" already exists"
+            fail .Runtime { code: "42P07", message }
+        }
+        db.tables[table_index].name = new_name.clone()
+        db.foreign_tables[def_index].table_name = new_name.clone()
+        rename_object_acls(mut db, ACL_TABLE, table_name, new_name)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER FOREIGN TABLE")
+    }
+    if tokens[mut_cursor].kind == .Ident("owner") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[mut_cursor + 1].start }
+        }
+        let (owner_name, after_owner) = lang_resolve_owner_name_and_end(db, tokens, mut_cursor + 2)?
+        finish_statement(tokens, after_owner)?
+        let owner_oid = match role_oid_by_name(db, owner_name) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${owner_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.tables[table_index].owner = owner_oid
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER FOREIGN TABLE")
+    }
+    let mut_done = false
+    while !mut_done {
+        if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+            break
+        }
+        if tokens[mut_cursor].kind == .Ident("options") {
+            let parsed_opts = ext_apply_options(db.foreign_tables[def_index].options.clone(), tokens, mut_cursor)?
+            let server_oid = db.foreign_tables[def_index].server_oid
+            let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+            foreign_validate_options(db, fdw_name, 3, parsed_opts.0, Vec.new<(str, str)>())?
+            db.foreign_tables[def_index].options = parsed_opts.0
+            mut_cursor = parsed_opts.1
+        } else if tokens[mut_cursor].kind == .Ident("add") && tokens[mut_cursor + 1].kind == .Ident("column") {
+            mut_cursor += 2
+            let mut_if_not_exists_col = false
+            if match_if_not_exists(tokens, mut_cursor) {
+                mut_if_not_exists_col = true
+                mut_cursor += 3
+            }
+            let parsed_col = foreign_parse_column(tokens, mut_cursor, params, Vec.new<(str, str)>(), table_name.clone())?
+            let col_name = parsed_col.0.name.clone()
+            if find_column(db.tables[table_index].columns, col_name.clone()) is .Some(_) {
+                if !mut_if_not_exists_col {
+                    let message = "column \"${col_name}\" of relation \"${raw_name}\" already exists"
+                    fail .Runtime { code: "42701", message }
+                }
+            } else {
+                let server_oid = db.foreign_tables[def_index].server_oid
+                let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+                foreign_validate_options(db, fdw_name, 4, Vec.new<(str, str)>(), parsed_col.1)?
+                db.tables[table_index].columns.push(parsed_col.0)
+                db.foreign_tables[def_index].column_options.push(parsed_col.1)
+                for ci in 0..parsed_col.2.len() {
+                    db.tables[table_index].checks.push(CheckConstraint { name: parsed_col.2[ci].name.clone(), tokens: parsed_col.2[ci].tokens.clone(), validated: true })
+                }
+            }
+            mut_cursor = parsed_col.3
+        } else if tokens[mut_cursor].kind == .Ident("drop") && tokens[mut_cursor + 1].kind == .Ident("column") {
+            mut_cursor += 2
+            let mut_if_exists_col = false
+            if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+                mut_if_exists_col = true
+                mut_cursor += 2
+            }
+            let (raw_col, after_col) = read_name(tokens, mut_cursor)?
+            let col_name = std.text.ascii_lower_str(raw_col)
+            mut_cursor = after_col
+            if tokens[mut_cursor].kind == .Ident("restrict") || tokens[mut_cursor].kind == .Ident("cascade") {
+                mut_cursor += 1
+            }
+            match find_column(db.tables[table_index].columns, col_name.clone()) {
+                .Some(col_index) => {
+                    let _ = std.Vec.try_remove(mut db.tables[table_index].columns, col_index)
+                    if col_index < db.foreign_tables[def_index].column_options.len() {
+                        let _ = std.Vec.try_remove(mut db.foreign_tables[def_index].column_options, col_index)
+                    }
+                },
+                .None => {
+                    if !mut_if_exists_col {
+                        let message = "column \"${col_name}\" of relation \"${raw_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    }
+                },
+            }
+        } else if tokens[mut_cursor].kind == .Ident("alter") {
+            mut_cursor += 1
+            if tokens[mut_cursor].kind == .Ident("column") {
+                mut_cursor += 1
+            }
+            let (raw_col, after_col) = read_name(tokens, mut_cursor)?
+            let col_name = std.text.ascii_lower_str(raw_col)
+            mut_cursor = after_col
+            let col_index = match find_column(db.tables[table_index].columns, col_name.clone()) {
+                .Some(value) => value,
+                .None => {
+                    let message = "column \"${col_name}\" of relation \"${raw_name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let word = match tokens[mut_cursor].kind {
+                .Ident(value) => value.clone(),
+                _ => "".clone(),
+            }
+            if word == "options" {
+                let current_opts = if col_index < db.foreign_tables[def_index].column_options.len() {
+                    db.foreign_tables[def_index].column_options[col_index].clone()
+                } else {
+                    Vec.new<(str, str)>()
+                }
+                let parsed_opts = ext_apply_options(current_opts, tokens, mut_cursor)?
+                let server_oid = db.foreign_tables[def_index].server_oid
+                let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+                foreign_validate_options(db, fdw_name, 4, Vec.new<(str, str)>(), parsed_opts.0)?
+                while db.foreign_tables[def_index].column_options.len() <= col_index {
+                    db.foreign_tables[def_index].column_options.push(Vec.new<(str, str)>())
+                }
+                db.foreign_tables[def_index].column_options[col_index] = parsed_opts.0
+                mut_cursor = parsed_opts.1
+            } else if word == "type" || (word == "set" && tokens[mut_cursor + 1].kind == .Ident("data") && tokens[mut_cursor + 2].kind == .Ident("type")) {
+                if word == "set" {
+                    mut_cursor += 3
+                } else {
+                    mut_cursor += 1
+                }
+                let parsed_type = foreign_parse_type(tokens, mut_cursor)?
+                db.tables[table_index].columns[col_index].type_oid = parsed_type.0
+                db.tables[table_index].columns[col_index].typmod = parsed_type.1
+                db.tables[table_index].columns[col_index].type_size = parsed_type.2
+                mut_cursor = parsed_type.3
+            } else if word == "set" && tokens[mut_cursor + 1].kind == .Ident("default") {
+                mut_cursor += 2
+                let expr_end = find_default_expr_end(tokens, mut_cursor)
+                db.tables[table_index].columns[col_index].default_tokens = .Some(clone_token_range(tokens, mut_cursor, expr_end))
+                mut_cursor = expr_end
+            } else if word == "drop" && tokens[mut_cursor + 1].kind == .Ident("default") {
+                db.tables[table_index].columns[col_index].default_value = .None
+                db.tables[table_index].columns[col_index].default_tokens = .None
+                mut_cursor += 2
+            } else if word == "set" && tokens[mut_cursor + 1].kind == .Ident("not") && tokens[mut_cursor + 2].kind == .Ident("null") {
+                db.tables[table_index].columns[col_index].nullable = false
+                mut_cursor += 3
+            } else if word == "drop" && tokens[mut_cursor + 1].kind == .Ident("not") && tokens[mut_cursor + 2].kind == .Ident("null") {
+                db.tables[table_index].columns[col_index].nullable = true
+                mut_cursor += 3
+            } else {
+                fail .Syntax { message: "unexpected token in ALTER FOREIGN TABLE column action", position: tokens[mut_cursor].start }
+            }
+        } else {
+            fail .Syntax { message: "unexpected token in ALTER FOREIGN TABLE", position: tokens[mut_cursor].start }
+        }
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        break
+    }
+    finish_statement(tokens, mut_cursor)?
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("ALTER FOREIGN TABLE")
+}
+
+pub fn execute_drop_foreign_table(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    let names = Vec.new<str>()
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, mut_cursor)?
+        let resolved = resolve_relation_lookup(db, schema_raw, raw_name.clone()) ?? raw_name.clone()
+        names.push(resolved)
+        mut_cursor = after_name
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        break
+    }
+    let mut_cascade = false
+    if tokens[mut_cursor].kind == .Ident("cascade") {
+        mut_cascade = true
+        mut_cursor += 1
+    } else if tokens[mut_cursor].kind == .Ident("restrict") {
+        mut_cursor += 1
+    }
+    finish_statement(tokens, mut_cursor)?
+    let _ = mut_cascade
+    for name in names {
+        let table_index = match find_table(db.tables, name) {
+            .Some(value) => value,
+            .None => {
+                if mut_if_exists {
+                    continue
+                }
+                let message = "foreign table \"${object_basename(name)}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        if !relation_is_foreign(db.tables[table_index]) {
+            let message = "\"${object_basename(name)}\" is not a foreign table"
+            fail .Runtime { code: "42809", message }
+        }
+        foreign_require_owner(db, db.tables[table_index].owner, "foreign table", object_basename(name))?
+        remove_object_acls(mut db, ACL_TABLE, name)
+        let _ = std.Vec.try_remove(mut db.tables, table_index)
+        if find_foreign_table_index(db, name) is .Some(def_index) {
+            let _ = std.Vec.try_remove(mut db.foreign_tables, def_index)
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+    }
+    .Command("DROP FOREIGN TABLE")
+}
+
+pub fn rewrite_loopback_foreign_tables(db: view Database, tokens: [Token]) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    let mut_cursor: u64 = 0
+    while mut_cursor < tokens.len() {
+        let token = tokens[mut_cursor]
+        let candidate = match token.kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => {
+                out.push(clone_token(token))
+                mut_cursor += 1
+                continue
+            },
+        }
+        let mut_table_name = candidate.clone()
+        let mut_consumed: u64 = 1
+        if mut_cursor + 2 < tokens.len() && tokens[mut_cursor + 1].kind == .Symbol(46) {
+            let second = match tokens[mut_cursor + 2].kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if second != "" {
+                mut_table_name = "${candidate}.${second}"
+                mut_consumed = 3
+            }
+        }
+        let mut_replaced = false
+        if find_foreign_table_index(db, mut_table_name.clone()) is .Some(def_index) {
+            let def = db.foreign_tables[def_index]
+            let fdw_name = foreign_fdw_name_for_server(db, def.server_oid)
+            if fdw_name == "postgres_fdw" {
+                let schema_name = foreign_find_option(def.options, "schema_name") ?? "public".clone()
+                let table_base = foreign_find_option(def.options, "table_name") ?? object_basename(mut_table_name.clone())
+                let target_full = qualify_in_schema(schema_name.clone(), table_base.clone())
+                if target_full != mut_table_name {
+                    if find_table(db.tables, target_full.clone()) is .Some(target_index) {
+                        if !relation_is_foreign(db.tables[target_index]) {
+                            let token_start = token.start
+                            let token_end = tokens[mut_cursor + mut_consumed - 1].end
+                            if schema_name == "public" {
+                                out.push(Token { kind: .Ident(target_full.clone()), start: token_start, end: token_end })
+                            } else {
+                                out.push(Token { kind: .Ident(schema_name.clone()), start: token_start, end: token_start })
+                                out.push(Token { kind: .Symbol(46), start: token_start, end: token_start })
+                                out.push(Token { kind: .Ident(table_base.clone()), start: token_start, end: token_end })
+                            }
+                            mut_replaced = true
+                        }
+                    }
+                }
+            }
+        }
+        if mut_replaced {
+            mut_cursor += mut_consumed
+            continue
+        }
+        out.push(clone_token(token))
+        mut_cursor += 1
+    }
+    out
+}
+
+pub fn loopback_tokens_equal(left: [Token], right: [Token]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i].kind != right[i].kind {
+            return false
+        }
+    }
+    true
+}
+
+pub fn execute_import_foreign_schema(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 3
+    let (raw_remote_schema, after_remote) = read_name(tokens, mut_cursor)?
+    let remote_schema = std.text.ascii_lower_str(raw_remote_schema)
+    mut_cursor = after_remote
+    let mut_limit_mode: u8 = 0
+    let mut_table_filter = Vec.new<str>()
+    if tokens[mut_cursor].kind == .Ident("limit") && tokens[mut_cursor + 1].kind == .Ident("to") {
+        mut_limit_mode = 1
+        mut_cursor += 2
+    } else if tokens[mut_cursor].kind == .Ident("except") {
+        mut_limit_mode = 2
+        mut_cursor += 1
+    }
+    if mut_limit_mode != 0 {
+        if tokens[mut_cursor].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after LIMIT TO/EXCEPT", position: tokens[mut_cursor].start }
+        }
+        mut_cursor += 1
+        loop {
+            let (raw_table, after_table) = read_name(tokens, mut_cursor)?
+            mut_table_filter.push(std.text.ascii_lower_str(raw_table))
+            mut_cursor = after_table
+            if tokens[mut_cursor].kind == .Symbol(44) {
+                mut_cursor += 1
+                continue
+            }
+            if tokens[mut_cursor].kind == .Symbol(41) {
+                mut_cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in IMPORT FOREIGN SCHEMA", position: tokens[mut_cursor].start }
+        }
+    }
+    if tokens[mut_cursor].kind != .Ident("from") || tokens[mut_cursor + 1].kind != .Ident("server") {
+        fail .Syntax { message: "expected FROM SERVER", position: tokens[mut_cursor].start }
+    }
+    let (raw_server, after_server) = read_name(tokens, mut_cursor + 2)?
+    let server_name = std.text.ascii_lower_str(raw_server)
+    mut_cursor = after_server
+    if tokens[mut_cursor].kind != .Ident("into") {
+        fail .Syntax { message: "expected INTO", position: tokens[mut_cursor].start }
+    }
+    let (raw_local_schema, after_local) = read_name(tokens, mut_cursor + 1)?
+    let local_schema = std.text.ascii_lower_str(raw_local_schema)
+    mut_cursor = after_local
+    let mut_import_options = Vec.new<(str, str)>()
+    if tokens[mut_cursor].kind == .Ident("options") {
+        let parsed_opts = ext_parse_options(tokens, mut_cursor + 1)?
+        mut_import_options = parsed_opts.0
+        mut_cursor = parsed_opts.1
+    }
+    finish_statement(tokens, mut_cursor)?
+    let server_index = match find_server_index_by_name(db, server_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "server \"${server_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let server_oid = db.foreign_servers[server_index].oid
+    foreign_require_server_usage(db, db.foreign_servers[server_index])?
+    if !schema_exists(db, local_schema) {
+        let message = "schema \"${local_schema}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    require_schema_privilege(db, local_schema, PRIV_CREATE)?
+    let fdw_oid = db.foreign_servers[server_index].fdw_oid
+    let fdw_index = match find_fdw_index_by_oid(db, fdw_oid) {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "42704", message: "foreign-data wrapper does not exist" },
+    }
+    let fdw = db.fdws[fdw_index]
+    if fdw.handler == 0 {
+        let message = "foreign-data wrapper \"${fdw.name}\" has no handler"
+        fail .Runtime { code: "55000", message }
+    }
+    if fdw.name != "postgres_fdw" {
+        let message = "IMPORT FOREIGN SCHEMA is not supported by foreign-data wrapper \"${fdw.name}\""
+        fail .Runtime { code: "0A000", message }
+    }
+    let _ = mut_import_options
+    // Loopback postgres_fdw imports matching local tables from remote_schema.
+    let sources = Vec.new<u64>()
+    for i in 0..db.tables.len() {
+        let table = db.tables[i]
+        if relation_is_foreign(table) {
+            continue
+        }
+        if object_schema(table.name) != remote_schema {
+            continue
+        }
+        let base = object_basename(table.name)
+        let mut_allowed = true
+        if mut_limit_mode == 1 {
+            mut_allowed = mut_table_filter.contains(base.clone())
+        } else if mut_limit_mode == 2 {
+            mut_allowed = !mut_table_filter.contains(base.clone())
+        }
+        if mut_allowed {
+            sources.push(i)
+        }
+    }
+    for s in 0..sources.len() {
+        let source = db.tables[sources[s]]
+        let target_name = qualify_in_schema(local_schema, object_basename(source.name))
+        if relation_exists(db, target_name) {
+            let message = "relation \"${object_basename(source.name)}\" already exists"
+            fail .Runtime { code: "42P07", message }
+        }
+        let mut_columns = Vec.new<ColumnDef>()
+        for c in 0..source.columns.len() {
+            let col = source.columns[c]
+            mut_columns.push(ColumnDef {
+                name: col.name.clone()
+                type_oid: col.type_oid
+                type_size: col.type_size
+                typmod: col.typmod
+                nullable: col.nullable
+                unique: false
+                primary_key: false
+                default_value: .None
+                default_tokens: .None
+                references: .None
+                identity: 0
+                identity_next: 1
+                generated_tokens: .None
+                collation_oid: 0
+                system: false
+            })
+        }
+        let col_count = mut_columns.len()
+        let mut_column_options = Vec.new<Vec<(str, str)>>()
+        for c in 0..col_count {
+            mut_column_options.push(Vec.new<(str, str)>())
+        }
+        let options = Vec.new<(str, str)>()
+        options.push(("schema_name".clone(), remote_schema.clone()))
+        options.push(("table_name".clone(), object_basename(source.name)))
+        let table = Table {
+            name: target_name.clone()
+            columns: mut_columns
+            rows: Vec.new<RowVersion>()
+            indexes: Vec.new<Index>()
+            composite_uniques: Vec.new<CompositeUnique>()
+            foreign_keys: Vec.new<TableForeignKey>()
+            checks: Vec.new<CheckConstraint>()
+            exclusion_constraints: Vec.new<ExclusionConstraint>()
+            replica_identity: 0
+            replica_identity_index: "".clone()
+            persistence: 0
+            on_commit: 0
+            relkind: RELKIND_FOREIGN
+            matview_sql: "".clone()
+            matview_tokens: Vec.new<Token>()
+            populated: true
+            owner: current_user_oid(db)
+            rls_enabled: false
+            rls_forced: false
+            policies: Vec.new<Policy>()
+            stats: .None
+            parents: Vec.new<str>()
+            partition_strategy: 0
+            partition_columns: Vec.new<u64>()
+            partition_bound: .None
+        }
+        db.tables.push(table)
+        db.foreign_tables.push(ForeignTableDef {
+            table_name: target_name
+            server_oid
+            options
+            column_options: mut_column_options
+        })
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("IMPORT FOREIGN SCHEMA")
+}
+
+pub fn pg_foreign_data_wrapper_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.fdws.len() {
+        let fdw = db.fdws[i]
+        rows.push(cat_row([
+            cat_oid(fdw.oid), cat_name(fdw.name.clone()), cat_oid(fdw.owner), cat_oid(fdw.handler),
+            cat_oid(fdw.validator), cat_oid(fdw.connection), .Null, foreign_options_array(fdw.options),
+        ]))
+    }
+    rows
+}
+
+pub fn pg_foreign_server_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.foreign_servers.len() {
+        let server = db.foreign_servers[i]
+        let server_type: Value = if server.server_type == "" { .Null } else { cat_text(server.server_type.clone()) }
+        let version: Value = if server.version == "" { .Null } else { cat_text(server.version.clone()) }
+        rows.push(cat_row([
+            cat_oid(server.oid), cat_name(server.name.clone()), cat_oid(server.owner), cat_oid(server.fdw_oid),
+            server_type, version, .Null, foreign_options_array(server.options),
+        ]))
+    }
+    rows
+}
+
+pub fn pg_user_mapping_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.user_mappings.len() {
+        let mapping = db.user_mappings[i]
+        rows.push(cat_row([
+            cat_oid(mapping.oid), cat_oid(mapping.user_oid), cat_oid(mapping.server_oid),
+            foreign_options_array(mapping.options),
+        ]))
+    }
+    rows
+}
+
+pub fn pg_foreign_table_rows(db: view Database, index: view CatalogIndex) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.foreign_tables.len() {
+        let def = db.foreign_tables[i]
+        let table_index = find_table(db.tables, def.table_name)
+        let relid = match table_index {
+            .Some(ti) => index.table_oids[ti],
+            .None => 0,
+        }
+        rows.push(cat_row([cat_oid(relid), cat_oid(def.server_oid), foreign_options_array(def.options)]))
+    }
+    rows
+}
+
+pub fn foreign_table_column_options(db: view Database, table_name: str, column_index: u64) -> Vec<(str, str)> {
+    if find_foreign_table_index(db, table_name) is .Some(def_index) {
+        if column_index < db.foreign_tables[def_index].column_options.len() {
+            return db.foreign_tables[def_index].column_options[column_index].clone()
+        }
+    }
+    Vec.new<(str, str)>()
+}
+
+pub fn validate_foreign_reads(db: view Database, tokens: [Token]) -> () fails { SqlError } {
+    for i in 0..tokens.len() {
+        let candidate = match tokens[i].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => continue,
+        };
+        if find_table(db.tables, candidate) is .Some(ti) {
+            if relation_is_foreign(db.tables[ti]) {
+                let def = match find_foreign_table_index(db, candidate) {
+                    .Some(di) => db.foreign_tables[di]
+                    .None => continue,
+                }
+                let server_index = match find_server_index_by_oid(db, def.server_oid) {
+                    .Some(si) => si,
+                    .None => continue,
+                }
+                let fdw_oid = db.foreign_servers[server_index].fdw_oid
+                match find_fdw_index_by_oid(db, fdw_oid) {
+                    .Some(fi) => {
+                        if db.fdws[fi].handler == 0 {
+                            let message = "foreign-data wrapper \"${db.fdws[fi].name}\" has no handler"
+                            fail .Runtime { code: "55000", message }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+}
+
+pub fn require_foreign_table_writable(db: view Database, table_name: str, operation: str) -> () fails { SqlError } {
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(value) => value,
+        .None => return,
+    }
+    if !relation_is_foreign(db.tables[table_index]) {
+        return
+    }
+    let def = match find_foreign_table_index(db, table_name) {
+        .Some(di) => db.foreign_tables[di]
+        .None => return,
+    }
+    let server_index = match find_server_index_by_oid(db, def.server_oid) {
+        .Some(si) => si,
+        .None => return,
+    }
+    let fdw_oid = db.foreign_servers[server_index].fdw_oid
+    let fdw_index = match find_fdw_index_by_oid(db, fdw_oid) {
+        .Some(fi) => fi,
+        .None => return,
+    }
+    let fdw = db.fdws[fdw_index]
+    if fdw.handler == 0 {
+        let message = "foreign-data wrapper \"${fdw.name}\" has no handler"
+        fail .Runtime { code: "55000", message }
+    }
+    if fdw.name == "file_fdw" {
+        let message = "cannot ${operation} foreign table \"${object_basename(table_name)}\""
+        fail .Runtime { code: "0A000", message }
+    }
+}
+
+pub fn refresh_foreign_tables(mut db: Database, sql: str) -> () needs { std.sys.Fs } fails { SqlError } {
+    let tokens = lex(sql) catch { _ => return }
+    for i in 0..db.foreign_tables.len() {
+        let table_name = db.foreign_tables[i].table_name.clone()
+        let base = object_basename(table_name)
+        let mut_referenced = false
+        for t in 0..tokens.len() {
+            match tokens[t].kind {
+                .Ident(name) => if name == base || name == table_name {
+                    mut_referenced = true
+                    break
+                },
+                .QuotedIdent(name) => if name == base || name == table_name {
+                    mut_referenced = true
+                    break
+                },
+                _ => (),
+            }
+        }
+        if !mut_referenced {
+            continue
+        }
+        let table_index = match find_table(db.tables, table_name) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if !relation_is_foreign(db.tables[table_index]) {
+            continue
+        }
+        let server_oid = db.foreign_tables[i].server_oid
+        let fdw_name = foreign_fdw_name_for_server(db, server_oid)
+        if fdw_name != "file_fdw" {
+            continue
+        }
+        load_file_fdw_rows(mut db, table_index, i)?
+    }
+}
+
+fn load_file_fdw_rows(mut db: Database, table_index: u64, def_index: u64) -> () needs { std.sys.Fs } fails { SqlError } {
+    let options = db.foreign_tables[def_index].options.clone()
+    let filename = match foreign_find_option(options.clone(), "filename") {
+        .Some(value) => value,
+        .None => {
+            let message = "either filename or program is required for file_fdw foreign tables"
+            fail .Runtime { code: "HV00B", message }
+        },
+    }
+    if foreign_find_option(options.clone(), "program") is .Some(_) {
+        let message = "program option is not supported"
+        fail .Runtime { code: "0A000", message }
+    }
+    let data = std.sys.Fs.read(filename.clone()) catch {
+        _ => {
+            let message = "could not open file \"${filename}\" for reading: No such file or directory"
+            fail .Runtime { code: "58P01", message }
+        },
+    }
+    let format: u8 = if std.text.ascii_lower_str(foreign_find_option(options.clone(), "format") ?? "text".clone()) == "csv" { 1 } else { 0 }
+    let header = foreign_bool_option(foreign_find_option(options.clone(), "header") ?? "false".clone(), false)
+    let delimiter: u8 = match foreign_find_option(options.clone(), "delimiter") {
+        .Some(value) => foreign_single_char(value, "delimiter")?,
+        .None => if format == 1 { 44 } else { 9 },
+    }
+    let quote: u8 = match foreign_find_option(options.clone(), "quote") {
+        .Some(value) => foreign_single_char(value, "quote")?,
+        .None => 34,
+    }
+    let escape: u8 = match foreign_find_option(options.clone(), "escape") {
+        .Some(value) => foreign_single_char(value, "escape")?,
+        .None => quote,
+    }
+    let null_text = match foreign_find_option(options.clone(), "null") {
+        .Some(value) => value,
+        .None => if format == 1 { "".clone() } else { "\\N".clone() },
+    }
+    let spec = CopySpec {
+        direction: 1
+        table: "".clone()
+        columns: Vec.new<str>()
+        format
+        header
+        delimiter
+        null_text
+        quote
+        escape
+    }
+    let columns = db.tables[table_index].columns
+    let parsed_rows = copy_parse_rows(data.view_of(), columns.len(), spec)?
+    let new_rows = Vec.new<RowVersion>()
+    for r in 0..parsed_rows.len() {
+        let fields = parsed_rows[r]
+        let values = Vec.new<Value>()
+        for c in 0..columns.len() {
+            let field = fields[c]
+            match field {
+                .None => values.push(Value.Null),
+                .Some(text) => {
+                    let converted = coerce_value(.Text(text.clone()), columns[c].type_oid)?
+                    values.push(converted)
+                },
+            }
+        }
+        new_rows.push(RowVersion { xmin: FOREIGN_ROW_XID, xmax: 0, row_id: 0, values })
+    }
+    db.tables[table_index].rows = new_rows
+}
+
+fn lang_resolve_owner_name_and_end(db: view Database, tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let word = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        _ => {
+            let parsed = read_name(tokens, at)?
+            return (parsed.0, parsed.1)
+        },
+    }
+    if word == "current_user" || word == "current_role" {
+        return (db.current_user.clone(), at + 1)
+    }
+    if word == "session_user" {
+        return (db.session_user.clone(), at + 1)
+    }
+    let parsed = read_name(tokens, at)?
+    (parsed.0, parsed.1)
+}

@@ -1,0 +1,694 @@
+namespace postgres.sql
+
+pub struct CursorState {
+    pub name: str
+    pub query: str
+    pub params: Vec<Option<Value>>
+    pub columns: Vec<ResultColumnInfo>
+    pub rows: Vec<Vec<Value>>
+    pub loaded: bool
+    pub binary: bool
+    pub hold: bool
+    pub scroll: bool
+    pub portal_pos: u64
+    pub at_start: bool
+    pub at_end: bool
+    pub created_xid: u64
+    pub created_in_tx: bool
+    pub created_level: u64
+    pub is_protocol_portal: bool
+}
+
+struct CursorDecl {
+    name: str
+    binary: bool
+    hold: bool
+    scroll: Option<bool>
+    query: str
+    query_tokens: Vec<Token>
+}
+
+struct CursorDirection {
+    kind: u8
+    count: i64
+    all: bool
+}
+
+struct CursorFetchOutcome {
+    count: u64
+    rows: Vec<Vec<Value>>
+}
+
+pub fn cursor_index(cursors: [CursorState], name: str) -> Option<u64> {
+    for i in 0..cursors.len() {
+        if cursors[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn cursor_clone_rows(rows: [Vec<Value>], start: u64, count: u64, reverse: bool) -> Vec<Vec<Value>> {
+    let out = Vec.with_capacity<Vec<Value>>(count)
+    for k in 0..count {
+        let index = if reverse { start - 1 - k } else { start + k }
+        let row = rows[index]
+        let cloned = Vec.with_capacity<Value>(row.len())
+        for value in row {
+            cloned.push(clone_value(value))
+        }
+        out.push(cloned)
+    }
+    out
+}
+
+fn cursor_rewind(mut cursor: CursorState) -> () fails { SqlError } {
+    if cursor.at_start && !cursor.at_end {
+        return
+    }
+    if !cursor.scroll {
+        fail .Runtime { code: "55000", message: "cursor can only scan forward" }
+    }
+    cursor.at_start = true
+    cursor.at_end = false
+    cursor.portal_pos = 0
+}
+
+fn cursor_run_select(mut cursor: CursorState, forward: bool, count: u64, all: bool, collect: bool) -> CursorFetchOutcome fails { SqlError } {
+    let out_rows = Vec.new<Vec<Value>>()
+    if forward {
+        if cursor.at_end || (!all && count == 0) {
+            return CursorFetchOutcome { count: 0, rows: out_rows }
+        }
+        let available = cursor.rows.len() - cursor.portal_pos
+        let n = if all { available } else if count < available { count } else { available }
+        if collect {
+            out_rows = cursor_clone_rows(cursor.rows, cursor.portal_pos, n, false)
+        }
+        if n > 0 {
+            cursor.at_start = false
+        }
+        if all || n < count {
+            cursor.at_end = true
+        }
+        cursor.portal_pos += n
+        return CursorFetchOutcome { count: n, rows: out_rows }
+    }
+    if !cursor.scroll {
+        fail .Runtime { code: "55000", message: "cursor can only scan forward" }
+    }
+    if cursor.at_start || (!all && count == 0) {
+        return CursorFetchOutcome { count: 0, rows: out_rows }
+    }
+    let effective_pos = if cursor.at_end { cursor.portal_pos + 1 } else { cursor.portal_pos }
+    let available = if effective_pos > 1 { effective_pos - 1 } else { 0 }
+    let n = if all { available } else if count < available { count } else { available }
+    if collect {
+        out_rows = cursor_clone_rows(cursor.rows, effective_pos - 1, n, true)
+    }
+    if n > 0 && cursor.at_end {
+        cursor.at_end = false
+        cursor.portal_pos += 1
+    }
+    if all || n < count {
+        cursor.at_start = true
+        cursor.portal_pos = 0
+    } else {
+        cursor.portal_pos -= n
+    }
+    CursorFetchOutcome { count: n, rows: out_rows }
+}
+
+fn cursor_fetch_at(mut cursor: CursorState, direction: CursorDirection, is_move: bool) -> CursorFetchOutcome fails { SqlError } {
+    let kind = direction.kind
+    let count = direction.count
+    let all = direction.all
+    if kind == 0 && count < 0 {
+        kind = 1
+        count = -count
+    } else if kind == 1 && count < 0 {
+        kind = 0
+        count = -count
+    }
+    if kind == 2 {
+        if count > 0 {
+            cursor_rewind(mut cursor)?
+            if count > 1 {
+                let _ = cursor_run_select(mut cursor, true, (count - 1).to_u64(), false, false)?
+            }
+            return cursor_run_select(mut cursor, true, 1, false, !is_move)?
+        }
+        if count < 0 {
+            let _ = cursor_run_select(mut cursor, true, 0, true, false)?
+            if count < -1 {
+                let _ = cursor_run_select(mut cursor, false, (-count - 1).to_u64(), false, false)?
+            }
+            return cursor_run_select(mut cursor, false, 1, false, !is_move)?
+        }
+        cursor_rewind_safe(mut cursor)?
+        return cursor_run_select(mut cursor, true, 0, false, !is_move)?
+    }
+    if kind == 3 {
+        if count > 0 {
+            if count > 1 {
+                let _ = cursor_run_select(mut cursor, true, (count - 1).to_u64(), false, false)?
+            }
+            return cursor_run_select(mut cursor, true, 1, false, !is_move)?
+        }
+        if count < 0 {
+            if count < -1 {
+                let _ = cursor_run_select(mut cursor, false, (-count - 1).to_u64(), false, false)?
+            }
+            return cursor_run_select(mut cursor, false, 1, false, !is_move)?
+        }
+        kind = 0
+    }
+    let forward = kind == 0
+    if !all && count == 0 {
+        let on_row = !cursor.at_start && !cursor.at_end
+        if is_move {
+            return CursorFetchOutcome { count: if on_row { 1 } else { 0 }, rows: Vec.new<Vec<Value>>() }
+        }
+        if on_row {
+            let _ = cursor_run_select(mut cursor, false, 1, false, false)?
+            let fetched = cursor_run_select(mut cursor, true, 1, false, true)?
+            return fetched
+        }
+        let fetched = cursor_run_select(mut cursor, forward, 0, false, true)?
+        return fetched
+    }
+    if !forward && all && is_move {
+        let result = cursor.portal_pos
+        let adjusted = if result > 0 && !cursor.at_end { result - 1 } else { result }
+        cursor_rewind(mut cursor)?
+        return CursorFetchOutcome { count: adjusted, rows: Vec.new<Vec<Value>>() }
+    }
+    let count_u = if count < 0 { 0 } else { count.to_u64() }
+    cursor_run_select(mut cursor, forward, count_u, all, !is_move)?
+}
+
+fn cursor_rewind_safe(mut cursor: CursorState) -> () fails { SqlError } {
+    if cursor.at_start && !cursor.at_end {
+        return
+    }
+    if !cursor.scroll {
+        fail .Runtime { code: "55000", message: "cursor can only scan forward" }
+    }
+    cursor.at_start = true
+    cursor.at_end = false
+    cursor.portal_pos = 0
+}
+
+fn cursor_read_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    if at >= tokens.len() {
+        fail .Syntax { message: "expected cursor name", position: 0 }
+    }
+    match tokens[at].kind {
+        .Ident(name) => (name.clone(), at + 1),
+        .QuotedIdent(name) => (name.clone(), at + 1),
+        _ => fail .Syntax { message: "expected cursor name", position: tokens[at].start },
+    }
+}
+
+fn cursor_query_has_row_marks(tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && name == "for" && i + 1 < tokens.len() {
+                    match tokens[i + 1].kind {
+                        .Ident(next) => if next == "update" || next == "share" || next == "no" || next == "key" { return true },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn parse_declare_cursor(tokens: [Token], sql: str) -> CursorDecl fails { SqlError } {
+    if tokens.len() < 3 || tokens[0].kind != .Ident("declare") {
+        fail .Syntax { message: "syntax error in DECLARE CURSOR", position: 0 }
+    }
+    let parsed_name = cursor_read_name(tokens, 1)?
+    let name = parsed_name.0
+    let cursor = parsed_name.1
+    let binary = false
+    let insensitive = false
+    let scroll: Option<bool> = .None
+    let hold = false
+    loop {
+        if cursor >= tokens.len() {
+            fail .Syntax { message: "incomplete DECLARE CURSOR", position: 0 }
+        }
+        match tokens[cursor].kind {
+            .Ident(word) => {
+                if word == "binary" {
+                    binary = true
+                    cursor += 1
+                } else if word == "insensitive" || word == "asensitive" {
+                    insensitive = true
+                    cursor += 1
+                } else if word == "scroll" {
+                    scroll = .Some(true)
+                    cursor += 1
+                } else if word == "no" && tokens[cursor + 1].kind == .Ident("scroll") {
+                    scroll = .Some(false)
+                    cursor += 2
+                } else if word == "cursor" {
+                    cursor += 1
+                    break
+                } else {
+                    fail .Syntax { message: "syntax error at or near \"${word}\"", position: tokens[cursor].start }
+                }
+            },
+            _ => fail .Syntax { message: "syntax error in DECLARE CURSOR", position: tokens[cursor].start },
+        }
+    }
+    if tokens[cursor].kind == .Ident("with") {
+        if tokens[cursor + 1].kind != .Ident("hold") {
+            fail .Syntax { message: "syntax error in DECLARE CURSOR", position: tokens[cursor].start }
+        }
+        hold = true
+        cursor += 2
+    } else if tokens[cursor].kind == .Ident("without") {
+        fail .Syntax { message: "syntax error at or near \"without\"", position: tokens[cursor].start }
+    }
+    if cursor >= tokens.len() || tokens[cursor].kind != .Ident("for") {
+        let position = if cursor < tokens.len() { tokens[cursor].start } else { 0 }
+        fail .Syntax { message: "expected FOR in DECLARE CURSOR", position }
+    }
+    let query_start_at = cursor + 1
+    if query_start_at >= tokens.len() || tokens[query_start_at].kind == .End {
+        fail .Syntax { message: "DECLARE CURSOR requires a query", position: tokens[cursor].end }
+    }
+    let query_start = tokens[query_start_at].start
+    let mut_end = tokens.len() - 1
+    if mut_end > query_start_at && tokens[mut_end - 1].kind == .Symbol(59) {
+        mut_end -= 1
+    }
+    if mut_end <= query_start_at {
+        fail .Syntax { message: "DECLARE CURSOR requires a query", position: tokens[cursor].end }
+    }
+    let query_end = tokens[mut_end - 1].end
+    let query = ""
+    query.push(sql[query_start..query_end].trim())
+    let query_tokens = Vec.with_capacity<Token>(mut_end - query_start_at)
+    for i in query_start_at..mut_end {
+        query_tokens.push(clone_token(tokens[i]))
+    }
+    let _ = insensitive
+    CursorDecl { name, binary, hold, scroll, query, query_tokens }
+}
+
+pub fn execute_cursor_declare(mut db: Database, mut session: DbSession, sql: str, params: [Option<Value>], tx: Option<Transaction>) -> StatementResult fails { SqlError } {
+    let tokens = lex(sql)?
+    let decl = parse_declare_cursor(tokens, sql)?
+    let first_word = match decl.query_tokens[0].kind {
+        .Ident(word) => word.clone(),
+        .Symbol(40) => "select",
+        _ => "",
+    }
+    if first_word != "select" && first_word != "with" && first_word != "values" && first_word != "table" {
+        fail .Runtime { code: "42601", message: "non-SELECT statement in DECLARE CURSOR" }
+    }
+    if cursor_index(session.cursors, decl.name) is .Some(_) {
+        let message = "cursor \"${decl.name}\" already exists"
+        fail .Runtime { code: "42P03", message }
+    }
+    if decl.hold && cursor_query_has_row_marks(decl.query_tokens) {
+        fail .Runtime { code: "0A000", message: "DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported" }
+    }
+    if tx is .None && !decl.hold {
+        fail .Runtime { code: "25P01", message: "DECLARE CURSOR can only be used in transaction blocks" }
+    }
+    let result = if tx is .Some(transaction) {
+        execute_in_transaction(mut db, transaction, decl.query, params)?
+    } else {
+        let temporary = begin_transaction(mut db)
+        let outcome = execute_in_transaction(mut db, temporary, decl.query, params) catch {
+            error => {
+                abort_xid(mut db, temporary.xid)
+                fail error
+            },
+        }
+        commit_xid(mut db, temporary.xid)
+        outcome
+    }
+    let set = match move result {
+        .Rows(value) => value,
+        .Command(_) => fail .Runtime { code: "42601", message: "non-SELECT statement in DECLARE CURSOR" },
+    }
+    let scroll = match decl.scroll {
+        .Some(value) => value,
+        .None => !cursor_query_has_row_marks(decl.query_tokens),
+    }
+    let created_xid = match tx {
+        .Some(transaction) => transaction.xid,
+        .None => 0,
+    }
+    let created_in_tx = tx is .Some(_)
+    let created_level = if tx is .Some(transaction) { current_savepoint_level(db, transaction.xid) } else { 0 }
+    let owned_name = ""
+    owned_name.push(decl.name)
+    session.cursors.push(CursorState {
+        name: owned_name
+        query: decl.query
+        params: clone_cursor_params(params)
+        columns: set.columns
+        rows: set.rows
+        loaded: true
+        binary: decl.binary
+        hold: decl.hold
+        scroll
+        portal_pos: 0
+        at_start: true
+        at_end: false
+        created_xid
+        created_in_tx
+        created_level
+        is_protocol_portal: false
+    })
+    .Command("DECLARE CURSOR")
+}
+
+fn clone_cursor_params(params: [Option<Value>]) -> Vec<Option<Value>> {
+    let out = Vec.with_capacity<Option<Value>>(params.len())
+    for param in params {
+        match param {
+            .None => out.push(.None),
+            .Some(value) => out.push(.Some(clone_value(value))),
+        }
+    }
+    out
+}
+
+pub fn cursor_add_protocol_portal(mut session: DbSession, name: str, query: str, params: [Option<Value>], columns: [ResultColumnInfo], tx: Option<Transaction>, db: view Database) -> () fails { SqlError } {
+    if name.is_empty() {
+        return
+    }
+    if cursor_index(session.cursors, name) is .Some(index) {
+        let _ = std.Vec.try_remove(mut session.cursors, index)
+    }
+    let created_xid = match tx {
+        .Some(transaction) => transaction.xid,
+        .None => 0,
+    }
+    let created_level = if tx is .Some(transaction) { current_savepoint_level(db, transaction.xid) } else { 0 }
+    let owned_name = ""
+    owned_name.push(name)
+    let owned_query = ""
+    owned_query.push(query)
+    let cols = Vec.with_capacity<ResultColumnInfo>(columns.len())
+    for col in columns {
+        cols.push(ResultColumnInfo { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size, type_modifier: col.type_modifier })
+    }
+    session.cursors.push(CursorState {
+        name: owned_name
+        query: owned_query
+        params: clone_cursor_params(params)
+        columns: cols
+        rows: Vec.new<Vec<Value>>()
+        loaded: false
+        binary: false
+        hold: false
+        scroll: true
+        portal_pos: 0
+        at_start: true
+        at_end: false
+        created_xid
+        created_in_tx: tx is .Some(_)
+        created_level
+        is_protocol_portal: true
+    })
+}
+
+pub fn cursor_remove_by_name(mut session: DbSession, name: str) -> bool {
+    match cursor_index(session.cursors, name) {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut session.cursors, index)
+            true
+        },
+        .None => false,
+    }
+}
+
+fn cursor_ensure_loaded(mut db: Database, mut session: DbSession, index: u64, tx: Option<Transaction>) -> () fails { SqlError } {
+    if session.cursors[index].loaded {
+        return
+    }
+    let query = session.cursors[index].query.clone()
+    let params = session.cursors[index].params.clone()
+    let result = if tx is .Some(transaction) {
+        execute_in_transaction(mut db, transaction, query, params)?
+    } else {
+        let temporary = begin_transaction(mut db)
+        let outcome = execute_in_transaction(mut db, temporary, query, params) catch {
+            error => {
+                abort_xid(mut db, temporary.xid)
+                fail error
+            },
+        }
+        commit_xid(mut db, temporary.xid)
+        outcome
+    }
+    let set = match move result {
+        .Rows(value) => value,
+        .Command(_) => fail .Runtime { code: "42601", message: "non-SELECT statement in DECLARE CURSOR" },
+    }
+    session.cursors[index].rows = set.rows
+    if session.cursors[index].columns.is_empty() {
+        session.cursors[index].columns = set.columns
+    }
+    session.cursors[index].loaded = true
+}
+
+fn cursor_parse_signed(tokens: [Token], at: u64) -> (i64, u64) fails { SqlError } {
+    let negative = false
+    let cursor = at
+    if cursor < tokens.len() && tokens[cursor].kind == .Symbol(45) {
+        negative = true
+        cursor += 1
+    } else if cursor < tokens.len() && tokens[cursor].kind == .Symbol(43) {
+        cursor += 1
+    }
+    if cursor >= tokens.len() {
+        fail .Syntax { message: "expected integer in cursor direction", position: 0 }
+    }
+    match tokens[cursor].kind {
+        .Int(number) => {
+            if negative {
+                if number == -9223372036854775808 {
+                    fail .Runtime { code: "22003", message: "bigint out of range" }
+                }
+                (-number, cursor + 1)
+            } else {
+                (number, cursor + 1)
+            }
+        },
+        _ => fail .Syntax { message: "expected integer in cursor direction", position: tokens[cursor].start },
+    }
+}
+
+fn cursor_signed_start(tokens: [Token], at: u64) -> bool {
+    if at >= tokens.len() {
+        return false
+    }
+    tokens[at].kind is .Int(_) || tokens[at].kind == .Symbol(45) || tokens[at].kind == .Symbol(43)
+}
+
+fn parse_fetch_direction(tokens: [Token]) -> (CursorDirection, str) fails { SqlError } {
+    let at: u64 = 1
+    let direction = CursorDirection { kind: 0, count: 1, all: false }
+    if at >= tokens.len() || tokens[at].kind == .End {
+        fail .Syntax { message: "FETCH requires a cursor name", position: 0 }
+    }
+    let mut_cursor = at
+    if tokens[mut_cursor].kind == .Ident("from") || tokens[mut_cursor].kind == .Ident("in") {
+        mut_cursor += 1
+    } else if tokens[mut_cursor].kind is .Ident(word) {
+        if word == "next" {
+            mut_cursor += 1
+        } else if word == "prior" {
+            direction.kind = 1
+            direction.count = 1
+            mut_cursor += 1
+        } else if word == "first" {
+            direction.kind = 2
+            direction.count = 1
+            mut_cursor += 1
+        } else if word == "last" {
+            direction.kind = 2
+            direction.count = -1
+            mut_cursor += 1
+        } else if word == "all" {
+            direction.kind = 0
+            direction.count = 0
+            direction.all = true
+            mut_cursor += 1
+        } else if word == "absolute" {
+            let parsed = cursor_parse_signed(tokens, mut_cursor + 1)?
+            direction.kind = 2
+            direction.count = parsed.0
+            mut_cursor = parsed.1
+        } else if word == "relative" {
+            let parsed = cursor_parse_signed(tokens, mut_cursor + 1)?
+            direction.kind = 3
+            direction.count = parsed.0
+            mut_cursor = parsed.1
+        } else if word == "forward" || word == "backward" {
+            direction.kind = if word == "forward" { 0 } else { 1 }
+            mut_cursor += 1
+            if tokens[mut_cursor].kind == .Ident("all") {
+                direction.all = true
+                direction.count = 0
+                mut_cursor += 1
+            } else if cursor_signed_start(tokens, mut_cursor) {
+                let parsed = cursor_parse_signed(tokens, mut_cursor)?
+                direction.count = parsed.0
+                mut_cursor = parsed.1
+            } else {
+                direction.count = 1
+            }
+        } else {
+            direction.kind = 0
+            direction.count = 1
+        }
+        if tokens[mut_cursor].kind == .Ident("from") || tokens[mut_cursor].kind == .Ident("in") {
+            mut_cursor += 1
+        }
+    } else if cursor_signed_start(tokens, mut_cursor) {
+        let parsed = cursor_parse_signed(tokens, mut_cursor)?
+        direction.kind = 0
+        direction.count = parsed.0
+        mut_cursor = parsed.1
+        if tokens[mut_cursor].kind == .Ident("from") || tokens[mut_cursor].kind == .Ident("in") {
+            mut_cursor += 1
+        }
+    }
+    let parsed_name = cursor_read_name(tokens, mut_cursor)?
+    let name = parsed_name.0
+    finish_statement(tokens, parsed_name.1)?
+    (direction, name)
+}
+
+pub fn execute_cursor_fetch(mut db: Database, mut session: DbSession, sql: str, is_move: bool, tx: Option<Transaction>) -> StatementResult fails { SqlError } {
+    let tokens = lex(sql)?
+    let parsed = parse_fetch_direction(tokens)?
+    let direction = parsed.0
+    let name = parsed.1
+    let index = match cursor_index(session.cursors, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "cursor \"${name}\" does not exist"
+            fail .Runtime { code: "34000", message }
+        },
+    }
+    cursor_ensure_loaded(mut db, mut session, index, tx)?
+    let outcome = cursor_fetch_at(mut session.cursors[index], direction, is_move)?
+    if is_move {
+        return .Command("MOVE ${outcome.count}")
+    }
+    let columns = session.cursors[index].columns.clone()
+    .Rows(ResultSet { columns, rows: outcome.rows, binary: session.cursors[index].binary })
+}
+
+pub fn execute_cursor_close(mut session: DbSession, sql: str) -> StatementResult fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("close") {
+        fail .Syntax { message: "syntax error in CLOSE", position: 0 }
+    }
+    if tokens[1].kind == .Ident("all") {
+        finish_statement(tokens, 2)?
+        session.cursors.clear()
+        return .Command("CLOSE CURSOR ALL")
+    }
+    let parsed = cursor_read_name(tokens, 1)?
+    let name = parsed.0
+    finish_statement(tokens, parsed.1)?
+    if cursor_index(session.cursors, name) is .None {
+        let message = "cursor \"${name}\" does not exist"
+        fail .Runtime { code: "34000", message }
+    }
+    let _ = cursor_remove_by_name(mut session, name)
+    .Command("CLOSE CURSOR")
+}
+
+pub fn cursors_on_commit(mut session: DbSession) {
+    let kept = Vec.new<CursorState>()
+    for cursor in move std.mem.take(mut session.cursors) {
+        if cursor.hold {
+            let mut_cursor = cursor
+            mut_cursor.created_in_tx = false
+            mut_cursor.created_xid = 0
+            mut_cursor.created_level = 0
+            kept.push(move mut_cursor)
+        }
+    }
+    session.cursors = kept
+}
+
+pub fn cursors_on_rollback(mut session: DbSession) {
+    let kept = Vec.new<CursorState>()
+    for cursor in move std.mem.take(mut session.cursors) {
+        if cursor.hold && !cursor.created_in_tx {
+            kept.push(move cursor)
+        }
+    }
+    session.cursors = kept
+}
+
+pub fn cursors_on_savepoint_rollback(mut session: DbSession, target_level: u64) {
+    if target_level == 0 {
+        return
+    }
+    let kept = Vec.new<CursorState>()
+    for cursor in move std.mem.take(mut session.cursors) {
+        if cursor.created_in_tx && cursor.created_level >= target_level {
+            continue
+        }
+        kept.push(move cursor)
+    }
+    session.cursors = kept
+}
+
+pub fn cursors_before_prepare(session: view DbSession, xid: u64) -> () fails { SqlError } {
+    for cursor in session.cursors {
+        if cursor.hold && cursor.created_in_tx && cursor.created_xid == xid {
+            fail .Runtime { code: "0A000", message: "cannot PREPARE a transaction that has created a cursor WITH HOLD" }
+        }
+    }
+}
+
+pub fn cursors_after_prepare(mut session: DbSession) {
+    let kept = Vec.new<CursorState>()
+    for cursor in move std.mem.take(mut session.cursors) {
+        if cursor.hold && !cursor.created_in_tx {
+            kept.push(move cursor)
+        }
+    }
+    session.cursors = kept
+}
+
+pub fn cursor_fetch_columns(cursors: [CursorState], sql: str) -> Option<Vec<ResultColumnInfo>> fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("fetch") {
+        return .None
+    }
+    let parsed = parse_fetch_direction(tokens)?
+    let name = parsed.1
+    match cursor_index(cursors, name) {
+        .Some(index) => {
+            let cols = Vec.with_capacity<ResultColumnInfo>(cursors[index].columns.len())
+            for col in cursors[index].columns {
+                cols.push(ResultColumnInfo { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size, type_modifier: col.type_modifier })
+            }
+            .Some(cols)
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,104 @@
+namespace postgres.protocol
+
+fn assert_decoded_float(decoded: Option<postgres.sql.Value>, expected_bits: u64) {
+    let matched = match decoded {
+        .Some(.Float(number)) => std.f64.to_bits(number) == expected_bits,
+        _ => false,
+    }
+    assert(matched)
+}
+
+fn assert_decoded_numeric(decoded: Option<postgres.sql.Value>, expected: str) {
+    let matched = match decoded {
+        .Some(.Numeric(text)) => text == expected,
+        _ => false,
+    }
+    assert(matched)
+}
+
+fn decode_text_float8(text: str) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    let bytes = std.bytes.of_str(text)
+    decode_param(701, 0, Option.Some(bytes))?
+}
+
+test "decode binary float8 finite and special values" {
+    assert_decoded_float(decode_param(701, 1, Option.Some([63u8, 248, 0, 0, 0, 0, 0, 0].to_vec()))?, 0x3ff8_0000_0000_0000)
+    assert_decoded_float(decode_param(701, 1, Option.Some([192u8, 2, 0, 0, 0, 0, 0, 0].to_vec()))?, 0xc002_0000_0000_0000)
+    assert_decoded_float(decode_param(701, 1, Option.Some([128u8, 0, 0, 0, 0, 0, 0, 0].to_vec()))?, 0x8000_0000_0000_0000)
+    assert_decoded_float(decode_param(701, 1, Option.Some([127u8, 248, 0, 0, 0, 0, 0, 0].to_vec()))?, 0x7ff8_0000_0000_0000)
+    assert_decoded_float(decode_param(701, 1, Option.Some([127u8, 248, 0, 0, 0, 0, 0, 66].to_vec()))?, 0x7ff8_0000_0000_0042)
+    assert_decoded_float(decode_param(701, 1, Option.Some([127u8, 240, 0, 0, 0, 0, 0, 0].to_vec()))?, 0x7ff0_0000_0000_0000)
+    assert_decoded_float(decode_param(701, 1, Option.Some([255u8, 240, 0, 0, 0, 0, 0, 0].to_vec()))?, 0xfff0_0000_0000_0000)
+    let short = try decode_param(701, 1, Option.Some([0u8, 0, 0, 0, 0, 0, 0].to_vec()))
+    assert(short is .Err(.Runtime { code: "08P01", .. }))
+    let long = try decode_param(701, 1, Option.Some([0u8, 0, 0, 0, 0, 0, 0, 0, 0].to_vec()))
+    assert(long is .Err(.Runtime { code: "22P03", .. }))
+}
+
+test "decode text float8 finite and special values" {
+    assert_decoded_float(decode_text_float8("1.5")?, 0x3ff8_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("  -2.25\t")?, 0xc002_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("-0.0")?, 0x8000_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("1e2")?, 0x4059_0000_0000_0000)
+    assert_decoded_float(decode_text_float8(".5")?, 0x3fe0_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("1.")?, 0x3ff0_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("NaN")?, 0x7ff8_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("nan")?, 0x7ff8_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("-NaN")?, 0xfff8_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("NaN(1)")?, 0x7ff8_0000_0000_0001)
+    assert_decoded_float(decode_text_float8("NaN(0x10)")?, 0x7ff8_0000_0000_0010)
+    assert_decoded_float(decode_text_float8("-NaN(1)")?, 0xfff8_0000_0000_0001)
+    assert_decoded_float(decode_text_float8("Infinity")?, 0x7ff0_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("+inf")?, 0x7ff0_0000_0000_0000)
+    assert_decoded_float(decode_text_float8("-infinity")?, 0xfff0_0000_0000_0000)
+    let overflow = try decode_text_float8("1e309")
+    assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    let underflow = try decode_text_float8("1e-400")
+    assert(underflow is .Err(.Runtime { code: "22003", .. }))
+    let invalid = try decode_text_float8("abc")
+    assert(invalid is .Err(.Runtime { code: "22P02", .. }))
+    let empty = try decode_text_float8(" \t")
+    assert(empty is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "decode binary numeric finite and special values" {
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 2, 0, 0, 0, 0, 0, 2, 0, 123, 17, 148].to_vec()))?, "123.45")
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 192, 0, 0, 0].to_vec()))?, "NaN")
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 208, 0, 0, 0].to_vec()))?, "Infinity")
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 240, 0, 0, 0].to_vec()))?, "-Infinity")
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 192, 0, 0, 2].to_vec()))?, "NaN")
+    assert_decoded_numeric(decode_param(1700, 1, Option.Some([0u8, 1, 0, 0, 192, 0, 0, 0, 0, 1].to_vec()))?, "NaN")
+    let bad_sign = try decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 80, 0, 0, 0].to_vec()))
+    assert(bad_sign is .Err(.Runtime { code: "22P03", .. }))
+    let bad_scale = try decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 192, 0, 255, 255].to_vec()))
+    assert(bad_scale is .Err(.Runtime { code: "22P03", .. }))
+    let bad_length = try decode_param(1700, 1, Option.Some([0u8, 0, 0, 0, 192, 0, 0, 0, 0].to_vec()))
+    assert(bad_length is .Err(.Runtime { code: "22P03", .. }))
+}
+
+test "decode binary float8 arrays use special float decoding" {
+    let bytes = [
+        0u8, 0, 0, 1,
+        0, 0, 0, 0,
+        0, 0, 2, 189,
+        0, 0, 0, 1,
+        0, 0, 0, 1,
+        0, 0, 0, 8,
+        127, 240, 0, 0, 0, 0, 0, 0,
+    ].to_vec()
+    let decoded = decode_param(1022, 1, Option.Some(bytes))?
+    let ok = match decoded {
+        .Some(.Array(elements, element_oid)) => {
+            if element_oid != 701 || elements.len() != 1 {
+                false
+            } else {
+                match elements[0] {
+                    .Float(number) => std.f64.to_bits(number) == 0x7ff0_0000_0000_0000,
+                    _ => false,
+                }
+            }
+        },
+        _ => false,
+    }
+    assert(ok)
+}

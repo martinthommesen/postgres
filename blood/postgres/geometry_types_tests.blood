@@ -1,0 +1,179 @@
+namespace postgres.sql
+
+fn gt_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn gt_select(sql: str) -> Vec<ResultColumn> {
+    eval_select(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+}
+
+fn gt_text(sql: str, index: u64) -> Option<str> {
+    let columns = gt_select(sql)
+    if index >= columns.len() {
+        return .None
+    }
+    value_text(columns[index].value)
+}
+
+fn gt_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "geometry text input output and typed literals" {
+    assert(gt_text("SELECT '(1,2)'::point, '(1.5,-2.25)'::point, '(1e10,1e-10)'::point", 0) == .Some("(1,2)"))
+    assert(gt_text("SELECT '(1,2)'::point, '(1.5,-2.25)'::point, '(1e10,1e-10)'::point", 1) == .Some("(1.5,-2.25)"))
+    assert(gt_text("SELECT '(1,2)'::point, '(1.5,-2.25)'::point, '(1e10,1e-10)'::point", 2) == .Some("(10000000000,1e-10)"))
+    assert(gt_text("SELECT '[(1,2),(3,4)]'::lseg, '((1,2),(3,4))'::lseg", 0) == .Some("[(1,2),(3,4)]"))
+    assert(gt_text("SELECT '[(1,2),(3,4)]'::lseg, '((1,2),(3,4))'::lseg", 1) == .Some("[(1,2),(3,4)]"))
+    assert(gt_text("SELECT '{1,2,3}'::line, '((1,2),(3,4))'::box, '(1,2),(3,4)'::box", 0) == .Some("{1,2,3}"))
+    assert(gt_text("SELECT '{1,2,3}'::line, '((1,2),(3,4))'::box, '(1,2),(3,4)'::box", 1) == .Some("(3,4),(1,2)"))
+    assert(gt_text("SELECT '{1,2,3}'::line, '((1,2),(3,4))'::box, '(1,2),(3,4)'::box", 2) == .Some("(3,4),(1,2)"))
+    assert(gt_text("SELECT '((1,2),(3,4))'::path, '[(1,2),(3,4)]'::path, '((1,2),(3,4))'::polygon", 0) == .Some("((1,2),(3,4))"))
+    assert(gt_text("SELECT '((1,2),(3,4))'::path, '[(1,2),(3,4)]'::path, '((1,2),(3,4))'::polygon", 1) == .Some("[(1,2),(3,4)]"))
+    assert(gt_text("SELECT '((1,2),(3,4))'::path, '[(1,2),(3,4)]'::path, '((1,2),(3,4))'::polygon", 2) == .Some("((1,2),(3,4))"))
+    assert(gt_text("SELECT '<(1,2),3>'::circle, '((1,2),3)'::circle", 0) == .Some("<(1,2),3>"))
+    assert(gt_text("SELECT '<(1,2),3>'::circle, '((1,2),3)'::circle", 1) == .Some("<(1,2),3>"))
+    assert(gt_text("SELECT POINT '(1,2)', BOX '(0,0),(3,4)', CIRCLE '<(1,2),3>', PATH '((0,0),(1,1))'", 0) == .Some("(1,2)"))
+    assert(gt_text("SELECT POINT '(1,2)', BOX '(0,0),(3,4)', CIRCLE '<(1,2),3>', PATH '((0,0),(1,1))'", 1) == .Some("(3,4),(0,0)"))
+    assert(gt_text("SELECT POINT '(1,2)', BOX '(0,0),(3,4)', CIRCLE '<(1,2),3>', PATH '((0,0),(1,1))'", 2) == .Some("<(1,2),3>"))
+    assert(gt_text("SELECT POINT '(1,2)', BOX '(0,0),(3,4)', CIRCLE '<(1,2),3>', PATH '((0,0),(1,1))'", 3) == .Some("((0,0),(1,1))"))
+    assert((try eval_select("SELECT 'bad'::point")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT '((1,2)'::box")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "geometry constructors functions casts and arithmetic" {
+    assert(gt_text("SELECT point(1,2), lseg(point(1,2),point(3,4)), box(point(3,4),point(1,2)), circle(point(1,2),3)", 0) == .Some("(1,2)"))
+    assert(gt_text("SELECT point(1,2), lseg(point(1,2),point(3,4)), box(point(3,4),point(1,2)), circle(point(1,2),3)", 1) == .Some("[(1,2),(3,4)]"))
+    assert(gt_text("SELECT point(1,2), lseg(point(1,2),point(3,4)), box(point(3,4),point(1,2)), circle(point(1,2),3)", 2) == .Some("(3,4),(1,2)"))
+    assert(gt_text("SELECT point(1,2), lseg(point(1,2),point(3,4)), box(point(3,4),point(1,2)), circle(point(1,2),3)", 3) == .Some("<(1,2),3>"))
+    assert(gt_text("SELECT line(point(1,2),point(3,4)), line(point(1,2),point(1,4)), slope(point(0,0),point(3,4))", 0) == .Some("{1,-1,1}"))
+    assert(gt_text("SELECT line(point(1,2),point(3,4)), line(point(1,2),point(1,4)), slope(point(0,0),point(3,4))", 1) == .Some("{-1,0,1}"))
+    assert(gt_text("SELECT line(point(1,2),point(3,4)), line(point(1,2),point(1,4)), slope(point(0,0),point(3,4))", 2) == .Some("1.3333333333333333"))
+    assert(gt_text("SELECT area(box(point(0,0),point(3,4))), center(box(point(0,0),point(3,4))), height(box(point(0,0),point(3,4))), width(box(point(0,0),point(3,4)))", 0) == .Some("12"))
+    assert(gt_text("SELECT area(box(point(0,0),point(3,4))), center(box(point(0,0),point(3,4))), height(box(point(0,0),point(3,4))), width(box(point(0,0),point(3,4)))", 1) == .Some("(1.5,2)"))
+    assert(gt_text("SELECT area(box(point(0,0),point(3,4))), center(box(point(0,0),point(3,4))), height(box(point(0,0),point(3,4))), width(box(point(0,0),point(3,4)))", 2) == .Some("4"))
+    assert(gt_text("SELECT area(box(point(0,0),point(3,4))), center(box(point(0,0),point(3,4))), height(box(point(0,0),point(3,4))), width(box(point(0,0),point(3,4)))", 3) == .Some("3"))
+    assert(gt_text("SELECT area(path '((0,0),(3,0),(3,4))'), length(path '((0,0),(3,0),(3,4))'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))')", 0) == .Some("6"))
+    assert(gt_text("SELECT area(path '((0,0),(3,0),(3,4))'), length(path '((0,0),(3,0),(3,4))'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))')", 1) == .Some("12"))
+    assert(gt_text("SELECT area(path '((0,0),(3,0),(3,4))'), length(path '((0,0),(3,0),(3,4))'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))')", 2) == .Some("3"))
+    assert(gt_text("SELECT area(path '((0,0),(3,0),(3,4))'), length(path '((0,0),(3,0),(3,4))'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))')", 3) == .Some("t"))
+    assert(gt_text("SELECT area(path '((0,0),(3,0),(3,4))'), length(path '((0,0),(3,0),(3,4))'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))')", 4) == .Some("f"))
+    assert(gt_text("SELECT pclose(path '((0,0),(3,0),(3,4))'), popen(path '[(0,0),(3,0),(3,4)]'), radius(circle(point(1,2),3)), diameter(circle(point(1,2),3))", 0) == .Some("((0,0),(3,0),(3,4))"))
+    assert(gt_text("SELECT pclose(path '((0,0),(3,0),(3,4))'), popen(path '[(0,0),(3,0),(3,4)]'), radius(circle(point(1,2),3)), diameter(circle(point(1,2),3))", 1) == .Some("[(0,0),(3,0),(3,4)]"))
+    assert(gt_text("SELECT pclose(path '((0,0),(3,0),(3,4))'), popen(path '[(0,0),(3,0),(3,4)]'), radius(circle(point(1,2),3)), diameter(circle(point(1,2),3))", 2) == .Some("3"))
+    assert(gt_text("SELECT pclose(path '((0,0),(3,0),(3,4))'), popen(path '[(0,0),(3,0),(3,4)]'), radius(circle(point(1,2),3)), diameter(circle(point(1,2),3))", 3) == .Some("6"))
+    assert(gt_text("SELECT poly_center(polygon '((0,0),(3,0),(3,4))'), bound_box('(0,0),(1,1)'::box, '(2,2),(3,3)'::box), box_intersect('(0,0),(4,4)'::box, '(2,2),(6,6)'::box)", 0) == .Some("(2,1.3333333333333333)"))
+    assert(gt_text("SELECT poly_center(polygon '((0,0),(3,0),(3,4))'), bound_box('(0,0),(1,1)'::box, '(2,2),(3,3)'::box), box_intersect('(0,0),(4,4)'::box, '(2,2),(6,6)'::box)", 1) == .Some("(3,3),(0,0)"))
+    assert(gt_text("SELECT poly_center(polygon '((0,0),(3,0),(3,4))'), bound_box('(0,0),(1,1)'::box, '(2,2),(3,3)'::box), box_intersect('(0,0),(4,4)'::box, '(2,2),(6,6)'::box)", 2) == .Some("(4,4),(2,2)"))
+    assert(gt_text("SELECT '(1,2)'::point::box, '((0,0),(3,4))'::box::point, '[(1,2),(3,4)]'::lseg::point, '((0,0),(3,0),(3,4))'::polygon::box", 0) == .Some("(1,2),(1,2)"))
+    assert(gt_text("SELECT '(1,2)'::point::box, '((0,0),(3,4))'::box::point, '[(1,2),(3,4)]'::lseg::point, '((0,0),(3,0),(3,4))'::polygon::box", 1) == .Some("(1.5,2)"))
+    assert(gt_text("SELECT '(1,2)'::point::box, '((0,0),(3,4))'::box::point, '[(1,2),(3,4)]'::lseg::point, '((0,0),(3,0),(3,4))'::polygon::box", 2) == .Some("(2,3)"))
+    assert(gt_text("SELECT '(1,2)'::point::box, '((0,0),(3,4))'::box::point, '[(1,2),(3,4)]'::lseg::point, '((0,0),(3,0),(3,4))'::polygon::box", 3) == .Some("(3,4),(0,0)"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box::lseg, '((0,0),(3,4))'::box::polygon, '((0,0),(3,4))'::box::circle, '((0,0),(3,0),(3,4))'::polygon::path", 0) == .Some("[(3,4),(0,0)]"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box::lseg, '((0,0),(3,4))'::box::polygon, '((0,0),(3,4))'::box::circle, '((0,0),(3,0),(3,4))'::polygon::path", 1) == .Some("((0,0),(0,4),(3,4),(3,0))"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box::lseg, '((0,0),(3,4))'::box::polygon, '((0,0),(3,4))'::box::circle, '((0,0),(3,0),(3,4))'::polygon::path", 2) == .Some("<(1.5,2),2.5>"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box::lseg, '((0,0),(3,4))'::box::polygon, '((0,0),(3,4))'::box::circle, '((0,0),(3,0),(3,4))'::polygon::path", 3) == .Some("((0,0),(3,0),(3,4))"))
+    assert(gt_text("SELECT '(3,4)'::point * '(2,3)'::point, '(3,4)'::point / '(2,2)'::point, '((0,0),(3,4))'::box + '(1,2)'::point", 0) == .Some("(-6,17)"))
+    assert(gt_text("SELECT '(3,4)'::point * '(2,3)'::point, '(3,4)'::point / '(2,2)'::point, '((0,0),(3,4))'::box + '(1,2)'::point", 1) == .Some("(1.75,0.25)"))
+    assert(gt_text("SELECT '(3,4)'::point * '(2,3)'::point, '(3,4)'::point / '(2,2)'::point, '((0,0),(3,4))'::box + '(1,2)'::point", 2) == .Some("(4,6),(1,2)"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box * '(2,2)'::point, '((0,0),(3,4))'::box / '(2,2)'::point, '<(1,2),3>'::circle * '(2,2)'::point", 0) == .Some("(0,14),(-2,0)"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box * '(2,2)'::point, '((0,0),(3,4))'::box / '(2,2)'::point, '<(1,2),3>'::circle * '(2,2)'::point", 1) == .Some("(1.75,0.25),(0,0)"))
+    assert(gt_text("SELECT '((0,0),(3,4))'::box * '(2,2)'::point, '((0,0),(3,4))'::box / '(2,2)'::point, '<(1,2),3>'::circle * '(2,2)'::point", 2) == .Some("<(-2,6),8.485281374238571>"))
+    assert(gt_text("SELECT #(path '((0,0),(3,0),(3,4))'), @@(box '(0,0),(3,4)'), @-@(path '((0,0),(3,0),(3,4))')", 0) == .Some("3"))
+    assert(gt_text("SELECT #(path '((0,0),(3,0),(3,4))'), @@(box '(0,0),(3,4)'), @-@(path '((0,0),(3,0),(3,4))')", 1) == .Some("(1.5,2)"))
+    assert(gt_text("SELECT #(path '((0,0),(3,0),(3,4))'), @@(box '(0,0),(3,4)'), @-@(path '((0,0),(3,0),(3,4))')", 2) == .Some("12"))
+}
+
+test "geometry operators predicates comparisons arrays and catalog" {
+    assert(gt_text("SELECT '(1,2)'::point <-> '(4,6)'::point, '(1,2)'::point <-> '[(4,2),(4,6)]'::lseg, '(1,2)'::point <-> '(0,0),(4,4)'::box", 0) == .Some("5"))
+    assert(gt_text("SELECT '(1,2)'::point <-> '(4,6)'::point, '(1,2)'::point <-> '[(4,2),(4,6)]'::lseg, '(1,2)'::point <-> '(0,0),(4,4)'::box", 1) == .Some("3"))
+    assert(gt_text("SELECT '(1,2)'::point <-> '(4,6)'::point, '(1,2)'::point <-> '[(4,2),(4,6)]'::lseg, '(1,2)'::point <-> '(0,0),(4,4)'::box", 2) == .Some("0"))
+    assert(gt_text("SELECT '(1,1)'::point ## '[(0,0),(4,4)]'::lseg, '(1,1)'::point ## '(0,0),(4,4)'::box, '[(0,0),(4,4)]'::lseg # '[(0,4),(4,0)]'::lseg", 0) == .Some("(1,1)"))
+    assert(gt_text("SELECT '(1,1)'::point ## '[(0,0),(4,4)]'::lseg, '(1,1)'::point ## '(0,0),(4,4)'::box, '[(0,0),(4,4)]'::lseg # '[(0,4),(4,0)]'::lseg", 1) == .Some("(1,1)"))
+    assert(gt_text("SELECT '(1,1)'::point ## '[(0,0),(4,4)]'::lseg, '(1,1)'::point ## '(0,0),(4,4)'::box, '[(0,0),(4,4)]'::lseg # '[(0,4),(4,0)]'::lseg", 2) == .Some("(2,2)"))
+    assert(gt_text("SELECT '(1,2)'::point ~= '(1,2)'::point, '(1,2)'::point << '(3,4)'::point, '(1,2)'::point <^ '(3,4)'::point, '(1,2)'::point >^ '(3,4)'::point", 0) == .Some("t"))
+    assert(gt_text("SELECT '(1,2)'::point ~= '(1,2)'::point, '(1,2)'::point << '(3,4)'::point, '(1,2)'::point <^ '(3,4)'::point, '(1,2)'::point >^ '(3,4)'::point", 1) == .Some("t"))
+    assert(gt_text("SELECT '(1,2)'::point ~= '(1,2)'::point, '(1,2)'::point << '(3,4)'::point, '(1,2)'::point <^ '(3,4)'::point, '(1,2)'::point >^ '(3,4)'::point", 2) == .Some("t"))
+    assert(gt_text("SELECT '(1,2)'::point ~= '(1,2)'::point, '(1,2)'::point << '(3,4)'::point, '(1,2)'::point <^ '(3,4)'::point, '(1,2)'::point >^ '(3,4)'::point", 3) == .Some("f"))
+    assert(gt_text("SELECT '(0,0),(4,4)'::box @> '(1,1)'::point, '(1,1)'::point <@ '(0,0),(4,4)'::box, '(0,0),(4,4)'::box && '(2,2),(6,6)'::box", 0) == .Some("t"))
+    assert(gt_text("SELECT '(0,0),(4,4)'::box @> '(1,1)'::point, '(1,1)'::point <@ '(0,0),(4,4)'::box, '(0,0),(4,4)'::box && '(2,2),(6,6)'::box", 1) == .Some("t"))
+    assert(gt_text("SELECT '(0,0),(4,4)'::box @> '(1,1)'::point, '(1,1)'::point <@ '(0,0),(4,4)'::box, '(0,0),(4,4)'::box && '(2,2),(6,6)'::box", 2) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(1,1))'::box <@ '((0,0),(2,2))'::box, '((0,0),(1,1))'::box << '((2,0),(3,1))'::box, '((0,0),(1,1))'::box &< '((0,0),(2,2))'::box, '((0,0),(1,1))'::box &> '((0,0),(2,2))'::box", 0) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(1,1))'::box <@ '((0,0),(2,2))'::box, '((0,0),(1,1))'::box << '((2,0),(3,1))'::box, '((0,0),(1,1))'::box &< '((0,0),(2,2))'::box, '((0,0),(1,1))'::box &> '((0,0),(2,2))'::box", 1) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(1,1))'::box <@ '((0,0),(2,2))'::box, '((0,0),(1,1))'::box << '((2,0),(3,1))'::box, '((0,0),(1,1))'::box &< '((0,0),(2,2))'::box, '((0,0),(1,1))'::box &> '((0,0),(2,2))'::box", 2) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(1,1))'::box <@ '((0,0),(2,2))'::box, '((0,0),(1,1))'::box << '((2,0),(3,1))'::box, '((0,0),(1,1))'::box &< '((0,0),(2,2))'::box, '((0,0),(1,1))'::box &> '((0,0),(2,2))'::box", 3) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(2,1))'::box = '((0,0),(1,2))'::box, '((0,0),(2,1))'::box ~= '((0,0),(1,2))'::box, '[(0,0),(1,1)]'::lseg = '[(1,1),(0,0)]'::lseg, '((0,0),(1,1))'::polygon ~= '((1,1),(0,0))'::polygon", 0) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(2,1))'::box = '((0,0),(1,2))'::box, '((0,0),(2,1))'::box ~= '((0,0),(1,2))'::box, '[(0,0),(1,1)]'::lseg = '[(1,1),(0,0)]'::lseg, '((0,0),(1,1))'::polygon ~= '((1,1),(0,0))'::polygon", 1) == .Some("f"))
+    assert(gt_text("SELECT '((0,0),(2,1))'::box = '((0,0),(1,2))'::box, '((0,0),(2,1))'::box ~= '((0,0),(1,2))'::box, '[(0,0),(1,1)]'::lseg = '[(1,1),(0,0)]'::lseg, '((0,0),(1,1))'::polygon ~= '((1,1),(0,0))'::polygon", 2) == .Some("f"))
+    assert(gt_text("SELECT '((0,0),(2,1))'::box = '((0,0),(1,2))'::box, '((0,0),(2,1))'::box ~= '((0,0),(1,2))'::box, '[(0,0),(1,1)]'::lseg = '[(1,1),(0,0)]'::lseg, '((0,0),(1,1))'::polygon ~= '((1,1),(0,0))'::polygon", 3) == .Some("t"))
+    assert(gt_text("SELECT '<(0,0),2>'::circle @> '(1,1)'::point, '<(0,0),2>'::circle && '<(3,0),2>'::circle, '<(0,0),2>'::circle << '<(5,0),1>'::circle", 0) == .Some("t"))
+    assert(gt_text("SELECT '<(0,0),2>'::circle @> '(1,1)'::point, '<(0,0),2>'::circle && '<(3,0),2>'::circle, '<(0,0),2>'::circle << '<(5,0),1>'::circle", 1) == .Some("t"))
+    assert(gt_text("SELECT '<(0,0),2>'::circle @> '(1,1)'::point, '<(0,0),2>'::circle && '<(3,0),2>'::circle, '<(0,0),2>'::circle << '<(5,0),1>'::circle", 2) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(3,0),(3,4))'::polygon @> '(1,1)'::point, '((0,0),(3,0),(3,4))'::polygon && '((2,2),(5,2),(5,5),(2,5))'::polygon, '((0,0),(3,0),(3,4))'::polygon << '((5,0),(6,0),(6,4),(5,4))'::polygon", 0) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(3,0),(3,4))'::polygon @> '(1,1)'::point, '((0,0),(3,0),(3,4))'::polygon && '((2,2),(5,2),(5,5),(2,5))'::polygon, '((0,0),(3,0),(3,4))'::polygon << '((5,0),(6,0),(6,4),(5,4))'::polygon", 1) == .Some("t"))
+    assert(gt_text("SELECT '((0,0),(3,0),(3,4))'::polygon @> '(1,1)'::point, '((0,0),(3,0),(3,4))'::polygon && '((2,2),(5,2),(5,5),(2,5))'::polygon, '((0,0),(3,0),(3,4))'::polygon << '((5,0),(6,0),(6,4),(5,4))'::polygon", 2) == .Some("t"))
+    assert(gt_text("SELECT '[(0,0),(1,1)]'::lseg <@ '((0,0),(2,2))'::box, '[(0,0),(4,4)]'::lseg ?# '((1,1),(2,2))'::box, '((0,0),(3,4))'::path @> '(1,1)'::point", 0) == .Some("t"))
+    assert(gt_text("SELECT '[(0,0),(1,1)]'::lseg <@ '((0,0),(2,2))'::box, '[(0,0),(4,4)]'::lseg ?# '((1,1),(2,2))'::box, '((0,0),(3,4))'::path @> '(1,1)'::point", 1) == .Some("t"))
+    assert(gt_text("SELECT '[(0,0),(1,1)]'::lseg <@ '((0,0),(2,2))'::box, '[(0,0),(4,4)]'::lseg ?# '((1,1),(2,2))'::box, '((0,0),(3,0),(3,4))'::path @> '(2,1)'::point, '[(0,0),(3,0),(3,4)]'::path @> '(2,1)'::point", 2) == .Some("t"))
+    assert(gt_text("SELECT '[(0,0),(1,1)]'::lseg <@ '((0,0),(2,2))'::box, '[(0,0),(4,4)]'::lseg ?# '((1,1),(2,2))'::box, '((0,0),(3,0),(3,4))'::path @> '(2,1)'::point, '[(0,0),(3,0),(3,4)]'::path @> '(2,1)'::point", 3) == .Some("f"))
+    assert(gt_text("SELECT ARRAY['(1,2)'::point, '(3,4)'::point], ARRAY['(0,0),(1,1)'::box, '(2,2),(3,3)'::box]", 0) == .Some("{\"(1,2)\",\"(3,4)\"}"))
+    assert(gt_text("SELECT ARRAY['(1,2)'::point, '(3,4)'::point], ARRAY['(0,0),(1,1)'::box, '(2,2),(3,3)'::box]", 1) == .Some("{(1,1),(0,0);(3,3),(2,2)}"))
+    let db = Database.new()
+    let rows = gt_rows(execute_statement(mut db, "SELECT typname, typtype, typcategory, typdelim FROM pg_type WHERE typname IN ('point','box','path','int4multirange') ORDER BY typname", gt_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[0][0]) == .Some("box"))
+    assert(value_text(rows.rows[0][3]) == .Some(";"))
+    assert(value_text(rows.rows[1][0]) == .Some("int4multirange"))
+    assert(value_text(rows.rows[1][1]) == .Some("m"))
+    assert(value_text(rows.rows[2][0]) == .Some("path"))
+    assert(value_text(rows.rows[3][0]) == .Some("point"))
+    assert(value_text(rows.rows[3][2]) == .Some("G"))
+}
+
+test "geometry DML arrays copy and checkpoint recovery" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE geo_items (id int PRIMARY KEY, p point, b box, c circle, pa path)", gt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO geo_items VALUES (1, '(1,2)', '(0,0),(3,4)', '<(1,2),3>', '((0,0),(1,1))'), (2, '(3,4)', '(1,1),(2,2)', '<(0,0),1>', '[(0,0),(1,1)]'), (3, NULL, NULL, NULL, NULL)", gt_params())?
+    let filtered = gt_rows(execute_statement(mut db, "SELECT id FROM geo_items WHERE b @> '(1,1)'::point ORDER BY id", gt_params())?)
+    assert(filtered.rows.len() == 2 && value_text(filtered.rows[0][0]) == .Some("1") && value_text(filtered.rows[1][0]) == .Some("2"))
+    let circle_filtered = gt_rows(execute_statement(mut db, "SELECT id FROM geo_items WHERE c && '<(3,2),2>'::circle ORDER BY id", gt_params())?)
+    assert(circle_filtered.rows.len() == 1 && value_text(circle_filtered.rows[0][0]) == .Some("1"))
+    let updated = gt_rows(execute_statement(mut db, "UPDATE geo_items SET p = p + '(1,1)'::point WHERE id = 1 RETURNING p", gt_params())?)
+    assert(value_text(updated.rows[0][0]) == .Some("(2,3)"))
+    let arrays = gt_rows(execute_statement(mut db, "SELECT ARRAY['(1,2)'::point, '(3,4)'::point], ARRAY['(0,0),(1,1)'::box]", gt_params())?)
+    assert(value_text(arrays.rows[0][0]) == .Some("{\"(1,2)\",\"(3,4)\"}"))
+    assert(value_text(arrays.rows[0][1]) == .Some("{(1,1),(0,0)}"))
+    let _ = execute_statement(mut db, "DROP TABLE geo_items", gt_params())?
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE geo_persist (id int PRIMARY KEY, p point, b box, m int4multirange)", gt_params())?
+        let _ = pdb.execute("INSERT INTO geo_persist VALUES (1, '(1,2)', '(0,0),(3,4)', '{[1,3),[5,7)}')", gt_params())?
+        let wal_recovered = PersistentDb.open(dir)?
+        assert(wal_recovered.db.tables.len() == 1 && wal_recovered.db.tables[0].rows.len() == 1)
+        let _ = pdb.execute("CHECKPOINT", gt_params())?
+        let _ = pdb.execute("INSERT INTO geo_persist VALUES (2, '(3,4)', '(1,1),(2,2)', '{}')", gt_params())?
+        let reopened = PersistentDb.open(dir)?
+        let result = gt_rows(execute_statement(mut clone_database(reopened.db), "SELECT id, p, b, m FROM geo_persist ORDER BY id", gt_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][1]) == .Some("(1,2)"))
+        assert(value_text(result.rows[0][2]) == .Some("(3,4),(0,0)"))
+        assert(value_text(result.rows[0][3]) == .Some("{[1,3),[5,7)}"))
+        assert(value_text(result.rows[1][1]) == .Some("(3,4)"))
+        assert(value_text(result.rows[1][3]) == .Some("{}"))
+    }
+}

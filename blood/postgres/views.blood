@@ -1,0 +1,2323 @@
+namespace postgres.sql
+
+pub struct ViewColumnMap {
+    pub name: str
+    pub expression: Vec<Token>
+    pub base_column: str
+}
+
+pub struct ViewCheckCondition {
+    pub view_name: str
+    pub where_tokens: Vec<Token>
+    pub check_option: u8
+}
+
+pub struct ViewShape {
+    pub updatable: bool
+    pub reason: str
+    pub base_table: str
+    pub columns: Vec<ViewColumnMap>
+    pub visibility_where: Vec<Token>
+    pub checks: Vec<ViewCheckCondition>
+    pub column_defaults: Vec<(str, Value)>
+}
+
+fn view_name_token(name: str, pos: u64) -> Token {
+    if is_plain_sql_ident(name) {
+        Token { kind: .Ident(name.clone()), start: pos, end: pos }
+    } else {
+        Token { kind: .QuotedIdent(name.clone()), start: pos, end: pos }
+    }
+}
+
+fn view_push_relation(mut out: Vec<Token>, relation: str, pos: u64) {
+    let schema = object_schema(relation)
+    let base = object_basename(relation)
+    if schema != "public" {
+        out.push(view_name_token(schema, pos))
+        out.push(Token { kind: .Symbol(46), start: pos, end: pos })
+    }
+    out.push(view_name_token(base, pos))
+}
+
+fn view_value_tokens(value: view Value) -> Vec<Token> {
+    let sql = ""
+    append_sql_literal(mut sql, value)
+    let tokens = lex(sql) catch {
+        _ => {
+            let out = Vec.new<Token>()
+            out.push(Token { kind: .Ident("null"), start: 0, end: 0 })
+            return out
+        },
+    }
+    let out = Vec.new<Token>()
+    for i in 0..tokens.len() {
+        if tokens[i].kind != .End {
+            out.push(clone_token(tokens[i]))
+        }
+    }
+    if out.len() == 0 {
+        out.push(Token { kind: .Ident("null"), start: 0, end: 0 })
+    }
+    out
+}
+
+fn view_column_defs(db: view Database, view_index: u64, xid: u64, snapshot: Snapshot) -> Vec<ColumnDef> {
+    let view = db.views[view_index]
+    let infos = cat_view_columns(db, view, xid, snapshot)
+    let out = Vec.with_capacity<ColumnDef>(infos.len())
+    for i in 0..infos.len() {
+        let info = infos[i]
+        let mut_name = info.name.clone()
+        if i < view.columns.len() {
+            mut_name = view.columns[i].clone()
+        }
+        let column = function_column(mut_name, info.type_oid, info.type_size)
+        column.typmod = info.type_modifier
+        out.push(column)
+    }
+    out
+}
+
+fn view_column_default(view: view ViewDef, column_name: str) -> Option<Value> {
+    for i in 0..view.column_defaults.len() {
+        if view.column_defaults[i].0 == column_name {
+            return .Some(view.column_defaults[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn view_shape_failure(reason: str) -> ViewShape {
+    ViewShape {
+        updatable: false
+        reason: reason.clone()
+        base_table: "".clone()
+        columns: Vec.new<ViewColumnMap>()
+        visibility_where: Vec.new<Token>()
+        checks: Vec.new<ViewCheckCondition>()
+        column_defaults: Vec.new<(str, Value)>()
+    }
+}
+
+fn view_qualifier_matches(relation: str, alias: str, prefix: str) -> bool {
+    if alias != "" && prefix == alias {
+        return true
+    }
+    relation_qualifier_matches(relation, prefix)
+}
+
+fn view_is_simple_column_ref(tokens: [Token], start: u64, end: u64, base_relation: str, base_alias: str, base_is_view: bool) -> Option<str> {
+    if end == start + 1 {
+        match tokens[start].kind {
+            .Ident(name) => return .Some(name.clone()),
+            .QuotedIdent(name) => return .Some(name.clone()),
+            _ => return .None,
+        }
+    }
+    if end == start + 3 && tokens[start + 1].kind == .Symbol(46) {
+        let qualifier = match tokens[start].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => return .None,
+        }
+        let column = match tokens[start + 2].kind {
+            .Ident(name) => name.clone(),
+            .QuotedIdent(name) => name.clone(),
+            _ => return .None,
+        }
+        let _ = base_is_view
+        if view_qualifier_matches(base_relation, base_alias, qualifier) {
+            return .Some(column)
+        }
+    }
+    .None
+}
+
+fn view_strip_qualifiers(tokens: [Token], start: u64, end: u64, base_relation: str, base_alias: str) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let i = start
+    while i < end {
+        let token = tokens[i]
+        if i + 2 < end && tokens[i + 1].kind == .Symbol(46) {
+            let qualifier = match token.kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if qualifier != "" && view_qualifier_matches(base_relation, base_alias, qualifier) {
+                out.push(clone_token(tokens[i + 2]))
+                i += 3
+                continue
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+fn view_rewrite_over_base(tokens: [Token], start: u64, end: u64, base_relation: str, base_alias: str, base_is_view: bool, inner: view ViewShape) -> Vec<Token> fails { SqlError } {
+    if !base_is_view {
+        return view_strip_qualifiers(tokens, start, end, base_relation, base_alias)
+    }
+    let out = Vec.new<Token>()
+    let i = start
+    while i < end {
+        let token = tokens[i]
+        if i + 2 < end && tokens[i + 1].kind == .Symbol(46) {
+            let qualifier = match token.kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if qualifier != "" && view_qualifier_matches(base_relation, base_alias, qualifier) {
+                let col_name = match tokens[i + 2].kind {
+                    .Ident(name) => name.clone(),
+                    .QuotedIdent(name) => name.clone(),
+                    _ => "".clone(),
+                }
+                let mut_found: Option<u64> = .None
+                for c in 0..inner.columns.len() {
+                    if inner.columns[c].name == col_name {
+                        mut_found = .Some(c)
+                    }
+                }
+                match mut_found {
+                    .Some(index) => {
+                        out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                        for k in 0..inner.columns[index].expression.len() {
+                            out.push(clone_token(inner.columns[index].expression[k]))
+                        }
+                        out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                        i += 3
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let mut_ident = fn_token_word(token)
+        match mut_ident {
+            .Some(name) => {
+                let next_is_call = i + 1 < end && tokens[i + 1].kind == .Symbol(40)
+                let prev_is_cast = i >= start + 2 && tokens[i - 1].kind == .Symbol(58) && tokens[i - 2].kind == .Symbol(58)
+                let prev_is_dot = i > start && tokens[i - 1].kind == .Symbol(46)
+                let prev_is_as = i > start && tokens[i - 1].kind is .Ident(prev_word) && prev_word == "as"
+                if !next_is_call && !prev_is_cast && !prev_is_dot && !prev_is_as {
+                    let mut_found: Option<u64> = .None
+                    for c in 0..inner.columns.len() {
+                        if inner.columns[c].name == name {
+                            mut_found = .Some(c)
+                        }
+                    }
+                    match mut_found {
+                        .Some(index) => {
+                            out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                            for k in 0..inner.columns[index].expression.len() {
+                                out.push(clone_token(inner.columns[index].expression[k]))
+                            }
+                            out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                            i += 1
+                            continue
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+fn view_and_tokens(left: [Token], right: [Token]) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    if left.len() == 0 {
+        for i in 0..right.len() {
+            out.push(clone_token(right[i]))
+        }
+        return out
+    }
+    if right.len() == 0 {
+        for i in 0..left.len() {
+            out.push(clone_token(left[i]))
+        }
+        return out
+    }
+    out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+    for i in 0..left.len() {
+        out.push(clone_token(left[i]))
+    }
+    out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+    out.push(Token { kind: .Ident("and"), start: 0, end: 0 })
+    out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+    for i in 0..right.len() {
+        out.push(clone_token(right[i]))
+    }
+    out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+    out
+}
+
+fn view_tokens_contain_word(tokens: [Token], start: u64, end: u64, word: str) -> bool {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == word {
+                return true
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn view_has_top_level_call(tokens: [Token], start: u64, end: u64, names: [str]) -> bool {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                    for n in names {
+                        if name == n {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn view_has_set_operator(tokens: [Token], start: u64, end: u64) -> bool {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && (name == "union" || name == "intersect" || name == "except") {
+                    return true
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn view_has_window(tokens: [Token], start: u64, end: u64) -> bool {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == "over" {
+                return true
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn view_has_srf(tokens: [Token], start: u64, end: u64) -> bool {
+    let names: [str; 12] = ["generate_series", "unnest", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_object_keys", "jsonb_path_query", "regexp_matches", "regexp_split_to_table", "pg_ls_dir", "string_to_table"]
+    view_has_top_level_call(tokens, start, end, names)
+}
+
+fn view_has_aggregate(tokens: [Token], start: u64, end: u64) -> bool {
+    let names: [str; 20] = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "bit_and", "bit_or", "stddev", "stddev_pop", "variance", "var_pop"]
+    view_has_top_level_call(tokens, start, end, names)
+}
+
+fn view_clause_keyword(word: str) -> bool {
+    word == "where" || word == "group" || word == "having" || word == "order" || word == "limit" || word == "offset" || word == "fetch" || word == "union" || word == "intersect" || word == "except" || word == "window"
+}
+
+fn build_view_shape(db: view Database, view_name: str, xid: u64, snapshot: Snapshot) -> ViewShape fails { SqlError } {
+    let view_index = match find_view(db, view_name) {
+        .Some(index) => index,
+        .None => return view_shape_failure("Views that do not select from a single table or view are not automatically updatable."),
+    }
+    let view = db.views[view_index]
+    let tokens = view.source_tokens
+    if tokens.len() == 0 {
+        tokens = view.tokens
+    }
+    let mut_end = tokens.len()
+    if mut_end > 0 && tokens[mut_end - 1].kind == .End {
+        mut_end -= 1
+    }
+    let end = mut_end
+    if end == 0 || tokens[0].kind != .Ident("select") {
+        return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+    }
+    if view_has_set_operator(tokens, 1, end) {
+        return view_shape_failure("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.")
+    }
+    // Locate top-level clauses.
+    let from_index: Option<u64> = .None
+    let where_index: Option<u64> = .None
+    let group_index: Option<u64> = .None
+    let having_index: Option<u64> = .None
+    let limit_index: Option<u64> = .None
+    let offset_index: Option<u64> = .None
+    let fetch_index: Option<u64> = .None
+    let order_index: Option<u64> = .None
+    let distinct = false
+    let depth: u64 = 0
+    let i: u64 = 1
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .End => break,
+            .Ident(word) => {
+                if depth == 0 {
+                    if word == "distinct" && i < 3 {
+                        distinct = true
+                    } else if word == "from" && from_index is .None {
+                        from_index = .Some(i)
+                    } else if word == "where" && from_index is .Some(_) && where_index is .None {
+                        where_index = .Some(i)
+                    } else if word == "group" && group_index is .None {
+                        group_index = .Some(i)
+                    } else if word == "having" && having_index is .None {
+                        having_index = .Some(i)
+                    } else if word == "limit" && limit_index is .None {
+                        limit_index = .Some(i)
+                    } else if word == "offset" && offset_index is .None {
+                        offset_index = .Some(i)
+                    } else if word == "fetch" && fetch_index is .None {
+                        fetch_index = .Some(i)
+                    } else if word == "order" && order_index is .None {
+                        order_index = .Some(i)
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if distinct {
+        return view_shape_failure("Views containing DISTINCT are not automatically updatable.")
+    }
+    if group_index is .Some(_) || having_index is .Some(_) {
+        return view_shape_failure("Views containing GROUP BY are not automatically updatable.")
+    }
+    if limit_index is .Some(_) || offset_index is .Some(_) || fetch_index is .Some(_) {
+        return view_shape_failure("Views containing LIMIT or OFFSET are not automatically updatable.")
+    }
+    let from_pos = match from_index {
+        .Some(index) => index,
+        .None => return view_shape_failure("Views that do not select from a single table or view are not automatically updatable."),
+    }
+    let select_start: u64 = 1
+    if tokens[1].kind is .Ident(first_word) && (first_word == "distinct" || first_word == "all") {
+        select_start = 2
+        if tokens[2].kind == .Ident("on") && tokens[3].kind == .Symbol(40) {
+            let close = find_matching_paren(tokens, 3)?
+            select_start = close + 1
+        }
+    }
+    let select_end = from_pos
+    if view_has_window(tokens, select_start, select_end) {
+        return view_shape_failure("Views that return window functions are not automatically updatable.")
+    }
+    if view_has_srf(tokens, select_start, select_end) {
+        return view_shape_failure("Views that return set-returning functions are not automatically updatable.")
+    }
+    if view_has_aggregate(tokens, select_start, select_end) {
+        return view_shape_failure("Views that return aggregate functions are not automatically updatable.")
+    }
+    // Clause end positions.
+    let clauses = Vec.new<u64>()
+    clauses.push(end)
+    if where_index is .Some(index) { clauses.push(index) }
+    if group_index is .Some(index) { clauses.push(index) }
+    if having_index is .Some(index) { clauses.push(index) }
+    if order_index is .Some(index) { clauses.push(index) }
+    if limit_index is .Some(index) { clauses.push(index) }
+    if offset_index is .Some(index) { clauses.push(index) }
+    if fetch_index is .Some(index) { clauses.push(index) }
+    let from_end = end
+    for c in 0..clauses.len() {
+        if clauses[c] > from_pos && clauses[c] < from_end {
+            from_end = clauses[c]
+        }
+    }
+    // Parse FROM clause: single relation with optional alias.
+    let from_at = from_pos + 1
+    if from_at >= from_end || tokens[from_at].kind == .Symbol(40) {
+        return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+    }
+    if tokens[from_at].kind == .Ident("lateral") {
+        return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+    }
+    let parsed_rel = read_qualified_name_parts(tokens, from_at)?
+    let schema_raw = parsed_rel.0
+    let raw_name = parsed_rel.1
+    let after_rel = parsed_rel.2
+    if after_rel > from_end {
+        return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+    }
+    let base_key = match resolve_relation_lookup(db, schema_raw, raw_name) {
+        .Some(key) => key,
+        .None => return view_shape_failure("Views that do not select from a single table or view are not automatically updatable."),
+    }
+    let mut_cursor = after_rel
+    let mut_base_alias = "".clone()
+    if mut_cursor < from_end {
+        if tokens[mut_cursor].kind == .Ident("as") {
+            if mut_cursor + 1 < from_end {
+                let (alias, after_alias) = read_name(tokens, mut_cursor + 1)?
+                mut_base_alias = alias
+                mut_cursor = after_alias
+            }
+        } else if tokens[mut_cursor].kind is .Ident(_) || tokens[mut_cursor].kind is .QuotedIdent(_) {
+            let word = match tokens[mut_cursor].kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if word != "where" && word != "group" && word != "order" && word != "limit" && word != "offset" && word != "having" {
+                mut_base_alias = word
+                mut_cursor += 1
+            }
+        }
+    }
+    // Optional FROM column alias list.
+    let from_alias_columns = Vec.new<str>()
+    if mut_cursor < from_end && tokens[mut_cursor].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_cursor)?
+        let c = mut_cursor + 1
+        while c < close {
+            let (col_alias, after_alias) = read_name(tokens, c)?
+            from_alias_columns.push(col_alias)
+            c = after_alias
+            if tokens[c].kind == .Symbol(44) {
+                c += 1
+            }
+        }
+        mut_cursor = close + 1
+    }
+    if mut_cursor < from_end {
+        // JOIN, comma, or other extra source.
+        return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+    }
+    let mut_base_is_table = find_table(db.tables, base_key) is .Some(_)
+    let mut_inner_shape = ViewShape {
+        updatable: true
+        reason: "".clone()
+        base_table: base_key.clone()
+        columns: Vec.new<ViewColumnMap>()
+        visibility_where: Vec.new<Token>()
+        checks: Vec.new<ViewCheckCondition>()
+        column_defaults: Vec.new<(str, Value)>()
+    }
+    if !mut_base_is_table {
+        if find_view(db, base_key) is .None {
+            return view_shape_failure("Views that do not select from a single table or view are not automatically updatable.")
+        }
+        mut_inner_shape = build_view_shape(db, base_key, xid, snapshot)?
+        if !mut_inner_shape.updatable {
+            return view_shape_failure(mut_inner_shape.reason.clone())
+        }
+        for c in 0..mut_inner_shape.columns.len() {
+            if c < from_alias_columns.len() {
+                mut_inner_shape.columns[c].name = from_alias_columns[c].clone()
+            }
+        }
+    }
+    let base_table = if mut_base_is_table { base_key.clone() } else { mut_inner_shape.base_table.clone() }
+    let base_columns = Vec.new<ColumnDef>()
+    if mut_base_is_table {
+        let table_index = find_table(db.tables, base_key) ?? 0
+        for c in 0..db.tables[table_index].columns.len() {
+            base_columns.push(clone_column_def(db.tables[table_index].columns[c]))
+        }
+    } else {
+        for c in 0..mut_inner_shape.columns.len() {
+            let col = function_column(mut_inner_shape.columns[c].name.clone(), 25, -1)
+            base_columns.push(col)
+        }
+    }
+    // Compute actual output names for fallback.
+    let actual_columns = cat_view_columns(db, view, xid, snapshot)
+    // Split select list items.
+    let item_starts = Vec.new<u64>()
+    let item_ends = Vec.new<u64>()
+    let item_start = select_start
+    let depth2: u64 = 0
+    let cursor = select_start
+    while cursor < select_end {
+        match tokens[cursor].kind {
+            .Symbol(40) | .Symbol(91) => depth2 += 1,
+            .Symbol(41) | .Symbol(93) => if depth2 > 0 { depth2 -= 1 },
+            .Symbol(44) => if depth2 == 0 {
+                item_starts.push(item_start)
+                item_ends.push(cursor)
+                item_start = cursor + 1
+            },
+            _ => (),
+        }
+        cursor += 1
+    }
+    if item_start < select_end {
+        item_starts.push(item_start)
+        item_ends.push(select_end)
+    }
+    let shape_columns = Vec.new<ViewColumnMap>()
+    for item in 0..item_starts.len() {
+        let start = item_starts[item]
+        let finish = item_ends[item]
+        // Star expansion.
+        let mut_star = false
+        if finish == start + 1 && tokens[start].kind == .Symbol(42) {
+            mut_star = true
+        } else if finish == start + 3 && tokens[start + 1].kind == .Symbol(46) && tokens[start + 2].kind == .Symbol(42) {
+            let qualifier = match tokens[start].kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if view_qualifier_matches(base_key, mut_base_alias, qualifier) {
+                mut_star = true
+            }
+        }
+        if mut_star {
+            if mut_base_is_table {
+                let table_index = find_table(db.tables, base_key) ?? 0
+                for c in 0..db.tables[table_index].columns.len() {
+                    let col_name = db.tables[table_index].columns[c].name.clone()
+                    let expr = Vec.new<Token>()
+                    expr.push(view_name_token(col_name.clone(), 0))
+                    let mut_name = col_name.clone()
+                    if shape_columns.len() < from_alias_columns.len() {
+                        mut_name = from_alias_columns[shape_columns.len()].clone()
+                    }
+                    shape_columns.push(ViewColumnMap { name: mut_name, expression: expr, base_column: col_name })
+                }
+            } else {
+                for c in 0..mut_inner_shape.columns.len() {
+                    let inner_col = mut_inner_shape.columns[c]
+                    let mut_name = inner_col.name.clone()
+                    if shape_columns.len() < from_alias_columns.len() {
+                        mut_name = from_alias_columns[shape_columns.len()].clone()
+                    }
+                    shape_columns.push(ViewColumnMap { name: mut_name, expression: inner_col.expression.clone(), base_column: inner_col.base_column.clone() })
+                }
+            }
+            continue
+        }
+        // Split alias.
+        let expr_end = finish
+        let alias = "".clone()
+        let scan = start
+        let d3: u64 = 0
+        let as_pos: Option<u64> = .None
+        while scan < finish {
+            match tokens[scan].kind {
+                .Symbol(40) | .Symbol(91) => d3 += 1,
+                .Symbol(41) | .Symbol(93) => if d3 > 0 { d3 -= 1 },
+                .Ident(word) => if d3 == 0 && word == "as" {
+                    as_pos = .Some(scan)
+                },
+                _ => (),
+            }
+            scan += 1
+        }
+        if as_pos is .Some(pos) && pos + 2 == finish {
+            let (alias_name, _) = read_name(tokens, pos + 1)?
+            alias = alias_name
+            expr_end = pos
+        } else if finish > start + 1 && (tokens[finish - 1].kind is .Ident(_) || tokens[finish - 1].kind is .QuotedIdent(_)) {
+            let prev = tokens[finish - 2]
+            let prev_ok = match prev.kind {
+                .Ident(_) => true,
+                .QuotedIdent(_) => true,
+                .Int(_) => true,
+                .Float(_) => true,
+                .String(_) => true,
+                .Symbol(byte) => byte == 41 || byte == 93 || byte == 39,
+                _ => false,
+            }
+            if prev_ok {
+                let word = match tokens[finish - 1].kind {
+                    .Ident(name) => name.clone(),
+                    .QuotedIdent(name) => name.clone(),
+                    _ => "".clone(),
+                }
+                if word != "end" && word != "null" && word != "true" && word != "false" {
+                    alias = word
+                    expr_end = finish - 1
+                }
+            }
+        }
+        let simple = view_is_simple_column_ref(tokens, start, expr_end, base_key, mut_base_alias, !mut_base_is_table)
+        let mut_base_column = "".clone()
+        let mut_expr = Vec.new<Token>()
+        let mut_default_name = "?column?".clone()
+        if simple is .Some(col_name) {
+            if mut_base_is_table {
+                let table_index = find_table(db.tables, base_key) ?? 0
+                let mut_actual_name = col_name.clone()
+                for c in 0..from_alias_columns.len() {
+                    if from_alias_columns[c] == col_name && c < db.tables[table_index].columns.len() {
+                        mut_actual_name = db.tables[table_index].columns[c].name.clone()
+                    }
+                }
+                match find_column(db.tables[table_index].columns, mut_actual_name) {
+                    .Some(_) => {
+                        mut_base_column = mut_actual_name.clone()
+                        mut_expr.push(view_name_token(mut_actual_name.clone(), 0))
+                        mut_default_name = col_name.clone()
+                    },
+                    .None => {
+                        // treat as expression
+                        mut_expr = view_rewrite_over_base(tokens, start, expr_end, base_key, mut_base_alias, false, mut_inner_shape)?
+                    },
+                }
+            } else {
+                let mut_found: Option<u64> = .None
+                for c in 0..mut_inner_shape.columns.len() {
+                    if mut_inner_shape.columns[c].name == col_name {
+                        mut_found = .Some(c)
+                    }
+                }
+                match mut_found {
+                    .Some(index) => {
+                        mut_base_column = mut_inner_shape.columns[index].base_column.clone()
+                        for k in 0..mut_inner_shape.columns[index].expression.len() {
+                            mut_expr.push(clone_token(mut_inner_shape.columns[index].expression[k]))
+                        }
+                        mut_default_name = mut_inner_shape.columns[index].name.clone()
+                    },
+                    .None => {
+                        mut_expr = view_rewrite_over_base(tokens, start, expr_end, base_key, mut_base_alias, true, mut_inner_shape)?
+                    },
+                }
+            }
+        } else {
+            mut_expr = view_rewrite_over_base(tokens, start, expr_end, base_key, mut_base_alias, !mut_base_is_table, mut_inner_shape)?
+        }
+        let mut_name = if alias != "" {
+            alias.clone()
+        } else if shape_columns.len() < from_alias_columns.len() {
+            from_alias_columns[shape_columns.len()].clone()
+        } else if shape_columns.len() < view.columns.len() {
+            view.columns[shape_columns.len()].clone()
+        } else if shape_columns.len() < actual_columns.len() {
+            actual_columns[shape_columns.len()].name.clone()
+        } else {
+            mut_default_name
+        }
+        shape_columns.push(ViewColumnMap { name: mut_name, expression: mut_expr, base_column: mut_base_column })
+    }
+    // Apply view column alias list names if present (overrides computed names for first N).
+    for c in 0..shape_columns.len() {
+        if c < view.columns.len() {
+            shape_columns[c].name = view.columns[c].clone()
+        }
+    }
+    // WHERE clause.
+    let own_where = Vec.new<Token>()
+    if where_index is .Some(wpos) {
+        let wend = end
+        if group_index is .Some(index) && index > wpos && index < wend { wend = index }
+        if having_index is .Some(index) && index > wpos && index < wend { wend = index }
+        if order_index is .Some(index) && index > wpos && index < wend { wend = index }
+        if limit_index is .Some(index) && index > wpos && index < wend { wend = index }
+        if offset_index is .Some(index) && index > wpos && index < wend { wend = index }
+        if fetch_index is .Some(index) && index > wpos && index < wend { wend = index }
+        own_where = view_rewrite_over_base(tokens, wpos + 1, wend, base_key, mut_base_alias, !mut_base_is_table, mut_inner_shape)?
+    }
+    let visibility = Vec.new<Token>()
+    if mut_base_is_table {
+        visibility = clone_token_vec(own_where)
+    } else {
+        let mut_inner_vis = Vec.new<Token>()
+        for k in 0..mut_inner_shape.visibility_where.len() {
+            mut_inner_vis.push(clone_token(mut_inner_shape.visibility_where[k]))
+        }
+        visibility = view_and_tokens(mut_inner_vis, own_where)
+    }
+    let checks = Vec.new<ViewCheckCondition>()
+    checks.push(ViewCheckCondition { view_name: object_basename(view.name), where_tokens: clone_token_vec(own_where), check_option: view.check_option })
+    if !mut_base_is_table {
+        for k in 0..mut_inner_shape.checks.len() {
+            let inner_check = mut_inner_shape.checks[k]
+            checks.push(ViewCheckCondition { view_name: inner_check.view_name.clone(), where_tokens: clone_token_vec(inner_check.where_tokens), check_option: inner_check.check_option })
+        }
+    }
+    let defaults = Vec.new<(str, Value)>()
+    for d in 0..view.column_defaults.len() {
+        defaults.push((view.column_defaults[d].0.clone(), clone_value(view.column_defaults[d].1)))
+    }
+    ViewShape {
+        updatable: true
+        reason: "".clone()
+        base_table
+        columns: shape_columns
+        visibility_where: visibility
+        checks
+        column_defaults: defaults
+    }
+}
+
+fn view_shape_column_index(shape: view ViewShape, name: str) -> Option<u64> {
+    for i in 0..shape.columns.len() {
+        if shape.columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn view_check_option_error(view_name: str) -> () fails { SqlError } {
+    let message = "new row violates check option for view \"${view_name}\""
+    fail .Runtime { code: "44000", message }
+}
+
+fn view_validate_check_options(db: view Database, shape: view ViewShape, base_table: str, base_row: [Value], params: [Option<Value>]) -> () fails { SqlError } {
+    let mut_force_inner = false
+    let mut_must = Vec.with_capacity<bool>(shape.checks.len())
+    for k in 0..shape.checks.len() {
+        let option = shape.checks[k].check_option
+        let must_check = mut_force_inner || option != 0
+        if option == 2 {
+            mut_force_inner = true
+        }
+        mut_must.push(must_check)
+    }
+    let count = shape.checks.len()
+    let mut_k = count
+    while mut_k > 0 {
+        mut_k -= 1
+        if !mut_must[mut_k] {
+            continue
+        }
+        let check = shape.checks[mut_k]
+        if check.where_tokens.len() == 0 {
+            continue
+        }
+        let table_index = match find_table(db.tables, base_table) {
+            .Some(index) => index,
+            .None => continue,
+        }
+        let source = table_row_source(db.tables[table_index])
+        source.db = source_db(db)
+        let predicate = Vec.new<Token>()
+        for w in 0..check.where_tokens.len() {
+            predicate.push(clone_token(check.where_tokens[w]))
+        }
+        let wlen = predicate.len()
+        let wpos = if wlen > 0 { predicate[wlen - 1].end } else { 0 }
+        predicate.push(Token { kind: .End, start: wpos, end: wpos })
+        let ok = row_matches_tokens(db, predicate, params, source, base_row)?
+        if !ok {
+            view_check_option_error(check.view_name)?
+        }
+    }
+}
+
+fn view_project_base_row(db: view Database, shape: view ViewShape, base_table: str, base_row: [Value], params: [Option<Value>]) -> Vec<Vec<Value>> fails { SqlError } {
+    let table_index = match find_table(db.tables, base_table) {
+        .Some(index) => index,
+        .None => return Vec.new<Vec<Value>>(),
+    }
+    let source = table_row_source(db.tables[table_index])
+    source.db = source_db(db)
+    let view_row = Vec.new<Value>()
+    for c in 0..shape.columns.len() {
+        let expr = shape.columns[c].expression
+        if expr.len() == 0 {
+            view_row.push(Value.Null)
+        } else {
+            let expr_tokens = Vec.with_capacity<Token>(expr.len() + 1)
+            for e in 0..expr.len() {
+                expr_tokens.push(clone_token(expr[e]))
+            }
+            let epos = expr[expr.len() - 1].end
+            expr_tokens.push(Token { kind: .End, start: epos, end: epos })
+            let evaluated = eval_correlated_expr(db, expr_tokens, 0, params, source, base_row)?
+            view_row.push(evaluated.0)
+        }
+    }
+    let out = Vec.new<Vec<Value>>()
+    out.push(view_row)
+    out
+}
+
+fn view_rewrite_statement_expr(shape: view ViewShape, view_name: str, view_alias: str, tokens: [Token], start: u64, end: u64) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let i = start
+    while i < end {
+        let token = tokens[i]
+        if i + 2 < end && tokens[i + 1].kind == .Symbol(46) {
+            let qualifier = match token.kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "".clone(),
+            }
+            if qualifier != "" && view_qualifier_matches(view_name, view_alias, qualifier) {
+                let col_name = match tokens[i + 2].kind {
+                    .Ident(name) => name.clone(),
+                    .QuotedIdent(name) => name.clone(),
+                    _ => "".clone(),
+                }
+                match view_shape_column_index(shape, col_name) {
+                    .Some(index) => {
+                        out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                        for k in 0..shape.columns[index].expression.len() {
+                            out.push(clone_token(shape.columns[index].expression[k]))
+                        }
+                        out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                        i += 3
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let mut_ident = fn_token_word(token)
+        match mut_ident {
+            .Some(name) => {
+                let next_is_call = i + 1 < end && tokens[i + 1].kind == .Symbol(40)
+                let prev_is_cast = i >= start + 2 && tokens[i - 1].kind == .Symbol(58) && tokens[i - 2].kind == .Symbol(58)
+                let prev_is_dot = i > start && tokens[i - 1].kind == .Symbol(46)
+                let prev_is_as = i > start && tokens[i - 1].kind is .Ident(prev_word) && prev_word == "as"
+                if !next_is_call && !prev_is_cast && !prev_is_dot && !prev_is_as {
+                    match view_shape_column_index(shape, name) {
+                        .Some(index) => {
+                            out.push(Token { kind: .Symbol(40), start: token.start, end: token.start })
+                            for k in 0..shape.columns[index].expression.len() {
+                                out.push(clone_token(shape.columns[index].expression[k]))
+                            }
+                            out.push(Token { kind: .Symbol(41), start: token.end, end: token.end })
+                            i += 1
+                            continue
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+fn view_eval_insert_input(mut db: Database, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> (Vec<str>, bool, bool, Vec<Vec<Value>>, u64, bool) fails { SqlError } {
+    let at = after_name
+    let mut_overriding = false
+    if tokens[at].kind == .Ident("overriding") && tokens[at + 1].kind == .Ident("system") && tokens[at + 2].kind == .Ident("value") {
+        mut_overriding = true
+    }
+    let mut_cursor = at
+    if mut_overriding {
+        mut_cursor += 3
+    }
+    let target_columns = Vec.new<str>()
+    let explicit_columns = tokens[mut_cursor].kind == .Symbol(40)
+    if explicit_columns {
+        mut_cursor += 1
+        loop {
+            let (column_name, next) = read_name(tokens, mut_cursor)?
+            target_columns.push(column_name)
+            mut_cursor = next
+            if tokens[mut_cursor].kind == .Symbol(44) {
+                mut_cursor += 1
+                continue
+            }
+            if tokens[mut_cursor].kind == .Symbol(41) {
+                mut_cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[mut_cursor].start }
+        }
+    }
+    if !mut_overriding && tokens[mut_cursor].kind == .Ident("overriding") && tokens[mut_cursor + 1].kind == .Ident("system") && tokens[mut_cursor + 2].kind == .Ident("value") {
+        mut_overriding = true
+        mut_cursor += 3
+    }
+    let input_rows = Vec.new<Vec<Value>>()
+    let default_values = false
+    if tokens[mut_cursor].kind == .Ident("default") && tokens[mut_cursor + 1].kind == .Ident("values") {
+        if explicit_columns {
+            fail .Syntax { message: "DEFAULT VALUES cannot be used with a column list", position: tokens[mut_cursor].start }
+        }
+        default_values = true
+        mut_cursor += 2
+        input_rows.push(Vec.new<Value>())
+    } else if tokens[mut_cursor].kind == .Ident("select") || tokens[mut_cursor].kind == .Ident("with") || tokens[mut_cursor].kind == .Ident("values") {
+        let mut_query_end = tokens.len() - 1
+        // Stop at top-level RETURNING.
+        let mut_depth: u64 = 0
+        let mut_scan = mut_cursor
+        let mut_returning_pos: u64 = 0
+        while mut_scan < tokens.len() {
+            match tokens[mut_scan].kind {
+                .Symbol(40) | .Symbol(91) => mut_depth += 1,
+                .Symbol(41) | .Symbol(93) => if mut_depth > 0 { mut_depth -= 1 },
+                .Symbol(59) => if mut_depth == 0 {
+                    mut_query_end = mut_scan
+                    break
+                },
+                .Ident(word) => if mut_depth == 0 && word == "returning" {
+                    mut_returning_pos = mut_scan
+                    mut_query_end = mut_scan
+                    break
+                },
+                .End => {
+                    mut_query_end = mut_scan
+                    break
+                },
+                _ => (),
+            }
+            mut_scan += 1
+        }
+        let query_tokens = clone_token_range(tokens, mut_cursor, mut_query_end)
+        let result = execute_subquery_tokens(mut db, query_tokens, params, xid, snapshot)?
+        match result {
+            .Rows(set) => {
+                for i in 0..set.rows.len() {
+                    input_rows.push(clone_row_values(set.rows[i]))
+                }
+            },
+            .Command(_) => fail .Unsupported { feature: "INSERT SELECT result", position: tokens[mut_cursor].start },
+        }
+        if mut_returning_pos != 0 {
+            mut_cursor = mut_returning_pos
+        } else {
+            mut_cursor = mut_query_end
+        }
+    } else if tokens[mut_cursor].kind == .Ident("values") {
+        mut_cursor += 1
+        let empty_source = empty_group_source()
+        empty_source.db = source_db(db)
+        let empty_row = Vec.new<Value>()
+        loop {
+            if tokens[mut_cursor].kind != .Symbol(40) {
+                fail .Syntax { message: "expected opening parenthesis", position: tokens[mut_cursor].start }
+            }
+            mut_cursor += 1
+            let values = Vec.new<Value>()
+            loop {
+                let (value, next) = eval_correlated_expr(db, tokens, mut_cursor, params, empty_source, empty_row)?
+                values.push(value)
+                mut_cursor = next
+                if tokens[mut_cursor].kind == .Symbol(44) {
+                    mut_cursor += 1
+                    continue
+                }
+                if tokens[mut_cursor].kind == .Symbol(41) {
+                    mut_cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[mut_cursor].start }
+            }
+            input_rows.push(values)
+            if tokens[mut_cursor].kind == .Symbol(44) {
+                mut_cursor += 1
+                continue
+            }
+            break
+        }
+    } else {
+        fail .Syntax { message: "expected VALUES, DEFAULT VALUES, or SELECT", position: tokens[mut_cursor].start }
+    }
+    (target_columns, explicit_columns, default_values, input_rows, mut_cursor, mut_overriding)
+}
+
+fn view_map_insert_row(db: view Database, view: view ViewDef, view_columns: [ColumnDef], target_columns: [str], explicit_columns: bool, input_row: [Value]) -> Vec<Value> fails { SqlError } {
+    let row = Vec.with_capacity<Value>(view_columns.len())
+    for i in 0..view_columns.len() {
+        match view_column_default(view, view_columns[i].name.clone()) {
+            .Some(value) => row.push(clone_value(value)),
+            .None => row.push(Value.Null),
+        }
+    }
+    if explicit_columns {
+        if input_row.len() != target_columns.len() {
+            fail .Runtime { code: "42601", message: "INSERT has mismatched target columns" }
+        }
+        for i in 0..input_row.len() {
+            let col_index = match find_column(view_columns, target_columns[i]) {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${target_columns[i]}\" of relation \"${view.name}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            let column = view_columns[col_index]
+            let converted = if input_row[i] is .Null { Value.Null } else { coerce_value(clone_value(input_row[i]), column.type_oid)? }
+            let _ = std.mem.replace(mut row[col_index], converted)
+        }
+    } else {
+        if input_row.len() != view_columns.len() {
+            fail .Runtime { code: "42601", message: "INSERT has wrong number of expressions" }
+        }
+        for i in 0..input_row.len() {
+            let column = view_columns[i]
+            let converted = if input_row[i] is .Null { Value.Null } else { coerce_value(clone_value(input_row[i]), column.type_oid)? }
+            let _ = std.mem.replace(mut row[i], converted)
+        }
+    }
+    row
+}
+
+fn view_build_base_insert(shape: view ViewShape, base_table: str, target_columns: [str], rows: Vec<Vec<Value>>) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    out.push(Token { kind: .Ident("insert"), start: 0, end: 0 })
+    out.push(Token { kind: .Ident("into"), start: 0, end: 0 })
+    view_push_relation(mut out, base_table, 0)
+    if target_columns.len() == 0 {
+        out.push(Token { kind: .Ident("default"), start: 0, end: 0 })
+        out.push(Token { kind: .Ident("values"), start: 0, end: 0 })
+    } else {
+        out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+        for i in 0..target_columns.len() {
+            if i > 0 {
+                out.push(Token { kind: .Symbol(44), start: 0, end: 0 })
+            }
+            out.push(view_name_token(target_columns[i].clone(), 0))
+        }
+        out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+        out.push(Token { kind: .Ident("values"), start: 0, end: 0 })
+        for r in 0..rows.len() {
+            if r > 0 {
+                out.push(Token { kind: .Symbol(44), start: 0, end: 0 })
+            }
+            out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+            for c in 0..rows[r].len() {
+                if c > 0 {
+                    out.push(Token { kind: .Symbol(44), start: 0, end: 0 })
+                }
+                let literal = view_value_tokens(rows[r][c])
+                for k in 0..literal.len() {
+                    out.push(clone_token(literal[k]))
+                }
+            }
+            out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+        }
+    }
+    out.push(Token { kind: .Ident("returning"), start: 0, end: 0 })
+    out.push(Token { kind: .Symbol(42), start: 0, end: 0 })
+    out.push(Token { kind: .End, start: 0, end: 0 })
+    let _ = shape
+    out
+}
+
+fn view_build_base_update(shape: view ViewShape, base_table: str, assignments: Vec<(str, Vec<Token>)>, user_where: Vec<Token>) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    out.push(Token { kind: .Ident("update"), start: 0, end: 0 })
+    view_push_relation(mut out, base_table, 0)
+    out.push(Token { kind: .Ident("set"), start: 0, end: 0 })
+    for i in 0..assignments.len() {
+        if i > 0 {
+            out.push(Token { kind: .Symbol(44), start: 0, end: 0 })
+        }
+        out.push(view_name_token(assignments[i].0.clone(), 0))
+        out.push(Token { kind: .Symbol(61), start: 0, end: 0 })
+        out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+        for k in 0..assignments[i].1.len() {
+            out.push(clone_token(assignments[i].1[k]))
+        }
+        out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+    }
+    let combined = view_and_tokens(shape.visibility_where, user_where)
+    if combined.len() > 0 {
+        out.push(Token { kind: .Ident("where"), start: 0, end: 0 })
+        out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+        for k in 0..combined.len() {
+            out.push(clone_token(combined[k]))
+        }
+        out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+    }
+    out.push(Token { kind: .Ident("returning"), start: 0, end: 0 })
+    out.push(Token { kind: .Symbol(42), start: 0, end: 0 })
+    out.push(Token { kind: .End, start: 0, end: 0 })
+    out
+}
+
+fn view_build_base_delete(shape: view ViewShape, base_table: str, user_where: Vec<Token>) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    out.push(Token { kind: .Ident("delete"), start: 0, end: 0 })
+    out.push(Token { kind: .Ident("from"), start: 0, end: 0 })
+    view_push_relation(mut out, base_table, 0)
+    let combined = view_and_tokens(shape.visibility_where, user_where)
+    if combined.len() > 0 {
+        out.push(Token { kind: .Ident("where"), start: 0, end: 0 })
+        out.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+        for k in 0..combined.len() {
+            out.push(clone_token(combined[k]))
+        }
+        out.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+    }
+    out.push(Token { kind: .Ident("returning"), start: 0, end: 0 })
+    out.push(Token { kind: .Symbol(42), start: 0, end: 0 })
+    out.push(Token { kind: .End, start: 0, end: 0 })
+    out
+}
+
+fn view_dml_rows(move result: StatementResult) -> Vec<Vec<Value>> {
+    match move result {
+        .Rows(set) => {
+            let out = Vec.with_capacity<Vec<Value>>(set.rows.len())
+            for i in 0..set.rows.len() {
+                out.push(clone_row_values(set.rows[i]))
+            }
+            out
+        },
+        .Command(_) => Vec.new<Vec<Value>>(),
+    }
+}
+
+fn view_dml_count(move result: StatementResult) -> u64 {
+    match move result {
+        .Rows(set) => set.rows.len(),
+        .Command(tag) => {
+            let last = ""
+            let start: u64 = 0
+            let mut_i: u64 = 0
+            while mut_i < tag.len() {
+                if tag.byte(mut_i) == 32 {
+                    start = mut_i + 1
+                }
+                mut_i += 1
+            }
+            let _ = last
+            let digits = ""
+            let mut_j = start
+            while mut_j < tag.len() {
+                let b = tag.byte(mut_j)
+                if b >= 48 && b <= 57 {
+                    digits.push_byte(b)
+                }
+                mut_j += 1
+            }
+            let number = std.num.parse_i64(digits) catch {
+                _ => return 0
+            }
+            number.to_u64()
+        },
+    }
+}
+
+fn view_non_updatable_error(event_name: str, view_name: str, reason: str) -> () fails { SqlError } {
+    let message = "cannot ${event_name} view \"${object_basename(view_name)}\""
+    let _ = reason
+    fail .Runtime { code: "55000", message }
+}
+
+fn view_column_not_updatable_error(event_name: str, column_name: str, view_name: str) -> () fails { SqlError } {
+    let message = "cannot ${event_name} column \"${column_name}\" of view \"${object_basename(view_name)}\""
+    fail .Runtime { code: "0A000", message }
+}
+
+pub fn execute_view_insert_statement(mut db: Database, view_index: u64, view_name: str, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let view = db.views[view_index].clone()
+    require_relation_privilege(db, view_name, PRIV_INSERT)?
+    let parsed = view_eval_insert_input(mut db, tokens, after_name, params, xid, snapshot)?
+    let target_columns = parsed.0
+    let explicit_columns = parsed.1
+    let default_values = parsed.2
+    let input_rows = parsed.3
+    let mut_at = parsed.4
+    let _overriding = parsed.5
+    let view_columns = view_column_defs(db, view_index, xid, snapshot)
+    let returning_at: u64 = if tokens[mut_at].kind == .Ident("returning") { mut_at } else { 0 }
+    let parsed_returning = parse_returning_clause(tokens, mut_at, view_columns)?
+    let returning = parsed_returning.0
+    mut_at = parsed_returning.1
+    finish_statement(tokens, mut_at)?
+    if returning is .Some(_) {
+        require_relation_privilege(db, view_name, PRIV_SELECT)?
+    }
+    let mut_rule_returned = Vec.new<Vec<Value>>()
+    let mut_keep = Vec.with_capacity<bool>(input_rows.len())
+    for i in 0..input_rows.len() {
+        mut_keep.push(true)
+    }
+    // User rules on the view take precedence over triggers and auto-update.
+    if table_has_rules(db, view_name, 3) {
+        rule_validate_returning(db, view_name, 3, tokens, returning_at, view_columns)?
+        let null_row = trigger_null_row(view_columns)
+        for i in 0..input_rows.len() {
+            let new_view_row = view_map_insert_row(db, view, view_columns, target_columns, explicit_columns, input_rows[i])?
+            let outcome = rule_apply_row(mut db, view_name, 3, null_row, new_view_row, tokens, returning_at, params, xid, snapshot)?
+            for r in 0..outcome.returned.len() {
+                mut_rule_returned.push(clone_row_values(outcome.returned[r]))
+            }
+            if outcome.suppress {
+                mut_keep[i] = false
+            }
+        }
+    }
+    let mut_total_affected: u64 = 0
+    let mut_trigger_returned = Vec.new<Vec<Value>>()
+    let mut_used_trigger = false
+    if view_has_instead_trigger(db, view_name, "INSERT") {
+        mut_used_trigger = true
+        let old_null_row = trigger_null_row(view_columns)
+        let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "INSERT")?
+        for i in 0..input_rows.len() {
+            if !mut_keep[i] {
+                continue
+            }
+            let row = view_map_insert_row(db, view, view_columns, target_columns, explicit_columns, input_rows[i])?
+            let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "INSERT", view_columns, old_null_row, row)?
+            if !outcome.skip {
+                mut_total_affected += 1
+                mut_trigger_returned.push(clone_row_values(outcome.new_values))
+            }
+        }
+        let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "INSERT")?
+    }
+    if !mut_used_trigger {
+        let mut_has_kept = false
+        for i in 0..mut_keep.len() {
+            if mut_keep[i] {
+                mut_has_kept = true
+            }
+        }
+        if mut_has_kept {
+            let shape = build_view_shape(db, view_name, xid, snapshot)?
+            if !shape.updatable {
+                if table_has_rules(db, view_name, 3) {
+                    // Rules existed but none matched and no trigger: report updatability error.
+                }
+                view_non_updatable_error("insert into", view_name, shape.reason.clone())?
+            }
+            let base_table = shape.base_table.clone()
+            let mut_base_targets = Vec.new<str>()
+            let mut_row_indices = Vec.new<u64>()
+            if explicit_columns {
+                for t in 0..target_columns.len() {
+                    let col_index = match view_shape_column_index(shape, target_columns[t]) {
+                        .Some(index) => index,
+                        .None => {
+                            let message = "column \"${target_columns[t]}\" of relation \"${object_basename(view_name)}\" does not exist"
+                            fail .Runtime { code: "42703", message }
+                        },
+                    }
+                    if shape.columns[col_index].base_column == "" {
+                        view_column_not_updatable_error("insert into", target_columns[t], view_name)?
+                    }
+                    mut_base_targets.push(shape.columns[col_index].base_column.clone())
+                    mut_row_indices.push(t)
+                }
+                // View column defaults for omitted columns.
+                for c in 0..shape.columns.len() {
+                    if shape.columns[c].base_column == "" {
+                        continue
+                    }
+                    let col_name = shape.columns[c].name.clone()
+                    let mut_provided = false
+                    for t in 0..target_columns.len() {
+                        if target_columns[t] == col_name {
+                            mut_provided = true
+                        }
+                    }
+                    if mut_provided {
+                        continue
+                    }
+                    let mut_already = false
+                    for t in 0..mut_base_targets.len() {
+                        if mut_base_targets[t] == shape.columns[c].base_column {
+                            mut_already = true
+                        }
+                    }
+                    if mut_already {
+                        continue
+                    }
+                    match view_column_default(view, col_name) {
+                        .Some(default_value) => {
+                            mut_base_targets.push(shape.columns[c].base_column.clone())
+                            let _ = default_value
+                        },
+                        .None => (),
+                    }
+                }
+            } else {
+                for c in 0..shape.columns.len() {
+                    if shape.columns[c].base_column == "" {
+                        view_column_not_updatable_error("insert into", shape.columns[c].name.clone(), view_name)?
+                    }
+                    mut_base_targets.push(shape.columns[c].base_column.clone())
+                }
+            }
+            // Build rows aligned with mut_base_targets.
+            let base_rows = Vec.new<Vec<Value>>()
+            // Number of trailing default columns appended above.
+            let mut_provided_count = mut_row_indices.len()
+            if explicit_columns {
+                mut_provided_count = target_columns.len()
+            } else {
+                mut_provided_count = shape.columns.len()
+            }
+            let default_cols = Vec.new<Value>()
+            if explicit_columns {
+                for c in 0..shape.columns.len() {
+                    if shape.columns[c].base_column == "" {
+                        continue
+                    }
+                    let col_name = shape.columns[c].name.clone()
+                    let mut_provided = false
+                    for t in 0..target_columns.len() {
+                        if target_columns[t] == col_name {
+                            mut_provided = true
+                        }
+                    }
+                    if mut_provided {
+                        continue
+                    }
+                    match view_column_default(view, col_name) {
+                        .Some(default_value) => default_cols.push(default_value),
+                        .None => (),
+                    }
+                }
+            }
+            // Deduplicate default_cols: only those added to mut_base_targets (match by recomputation).
+            let mut_default_values = Vec.new<Value>()
+            if explicit_columns {
+                for c in 0..shape.columns.len() {
+                    if shape.columns[c].base_column == "" {
+                        continue
+                    }
+                    let col_name = shape.columns[c].name.clone()
+                    let mut_provided = false
+                    for t in 0..target_columns.len() {
+                        if target_columns[t] == col_name {
+                            mut_provided = true
+                        }
+                    }
+                    if mut_provided {
+                        continue
+                    }
+                    let mut_already = false
+                    for t in 0..mut_provided_count {
+                        if mut_base_targets[t] == shape.columns[c].base_column {
+                            mut_already = true
+                        }
+                    }
+                    if mut_already {
+                        continue
+                    }
+                    match view_column_default(view, col_name) {
+                        .Some(default_value) => mut_default_values.push(default_value),
+                        .None => (),
+                    }
+                }
+            }
+            for i in 0..input_rows.len() {
+                if !mut_keep[i] {
+                    continue
+                }
+                let row = Vec.new<Value>()
+                if explicit_columns {
+                    if input_rows[i].len() != target_columns.len() {
+                        fail .Runtime { code: "42601", message: "INSERT has mismatched target columns" }
+                    }
+                    for t in 0..target_columns.len() {
+                        row.push(clone_value(input_rows[i][t]))
+                    }
+                } else {
+                    if input_rows[i].len() != shape.columns.len() {
+                        fail .Runtime { code: "42601", message: "INSERT has wrong number of expressions" }
+                    }
+                    for t in 0..input_rows[i].len() {
+                        row.push(clone_value(input_rows[i][t]))
+                    }
+                }
+                for d in 0..mut_default_values.len() {
+                    row.push(clone_value(mut_default_values[d]))
+                }
+                base_rows.push(row)
+            }
+            let _ = default_values
+            let _ = mut_row_indices
+            let base_tokens = view_build_base_insert(shape, base_table.clone(), mut_base_targets, base_rows)
+            let base_result = execute_with_xid(mut db, base_tokens, "", params, xid, snapshot)?
+            let inserted_base_rows = view_dml_rows(move base_result)
+            mut_total_affected = inserted_base_rows.len()
+            for r in 0..inserted_base_rows.len() {
+                view_validate_check_options(db, shape, base_table.clone(), inserted_base_rows[r], params)?
+            }
+            if returning is .Some(spec) {
+                let view_rows = Vec.new<Vec<Value>>()
+                for r in 0..inserted_base_rows.len() {
+                    let projected = view_project_base_row(db, shape, base_table.clone(), inserted_base_rows[r], params)?
+                    for p in 0..projected.len() {
+                        view_rows.push(clone_row_values(projected[p]))
+                    }
+                }
+                let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, view_rows)?
+                for r in 0..mut_rule_returned.len() {
+                    mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+                }
+                return .Rows(mut_result)
+            }
+        }
+    }
+    if returning is .Some(spec) {
+        let mut_return_rows = Vec.new<Vec<Value>>()
+        if mut_used_trigger {
+            for r in 0..mut_trigger_returned.len() {
+                mut_return_rows.push(clone_row_values(mut_trigger_returned[r]))
+            }
+        }
+        let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, mut_return_rows)?
+        for r in 0..mut_rule_returned.len() {
+            mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+        }
+        return .Rows(mut_result)
+    }
+    let tag = "INSERT 0 ${mut_total_affected}"
+    .Command(tag)
+}
+
+fn view_source_for(view_name: str, view_alias: str, view_columns: [ColumnDef], db: view Database) -> JoinSourceData {
+    let cols = Vec.with_capacity<ColumnDef>(view_columns.len())
+    for i in 0..view_columns.len() {
+        cols.push(clone_column_def(view_columns[i]))
+    }
+    let source = JoinSourceData {
+        table: view_name.clone()
+        alias: view_alias.clone()
+        columns: cols
+        rows: Vec.new<Vec<Value>>()
+        extra_table: "".clone()
+        extra_alias: "".clone()
+        extra_columns: Vec.new<ColumnDef>()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: source_db(db)
+    }
+    source
+}
+
+fn view_row_matches(db: Database, tokens: [Token], where_start: u64, where_end: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value]) -> bool fails { SqlError } {
+    if where_start == 0 || where_end <= where_start {
+        return true
+    }
+    let predicate = clone_token_range(tokens, where_start, where_end)
+    row_matches_tokens(db, predicate, params, source, row)?
+}
+
+struct ViewAssignment {
+    pub column: u64
+    pub start: u64
+    pub end: u64
+}
+
+fn view_parse_update_assignments(tokens: [Token], start: u64, view_name: str, view_columns: [ColumnDef]) -> (Vec<ViewAssignment>, u64) fails { SqlError } {
+    let at = start
+    if tokens[at].kind != .Ident("set") {
+        fail .Syntax { message: "expected SET", position: tokens[at].start }
+    }
+    at += 1
+    let assignments = Vec.new<ViewAssignment>()
+    loop {
+        let (column_name, next) = read_name(tokens, at)?
+        at = next
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in SET", position: tokens[at].start }
+        }
+        at += 1
+        let rhs_end = find_update_assignment_end(tokens, at)
+        if rhs_end == at {
+            fail .Syntax { message: "expected expression in SET", position: tokens[at].start }
+        }
+        let column = match find_column(view_columns, column_name) {
+            .Some(index) => index,
+            .None => fail .Runtime { code: "42703", message: "column \"${column_name}\" of relation \"${object_basename(view_name)}\" does not exist" },
+        }
+        for previous in assignments {
+            if previous.column == column {
+                fail .Syntax { message: "multiple assignments to same column \"${column_name}\"", position: tokens[at].start }
+            }
+        }
+        assignments.push(ViewAssignment { column, start: at, end: rhs_end })
+        at = rhs_end
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    (assignments, at)
+}
+
+pub fn execute_view_update_statement(mut db: Database, view_index: u64, view_name: str, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let view = db.views[view_index].clone()
+    require_relation_privilege(db, view_name, PRIV_UPDATE)?
+    let mut_at = after_name
+    let mut_alias = "".clone()
+    if tokens[mut_at].kind == .Ident("as") {
+        let (alias, after_alias) = read_name(tokens, mut_at + 1)?
+        mut_alias = alias
+        mut_at = after_alias
+    } else if tokens[mut_at].kind is .Ident(candidate) && candidate != "set" {
+        let (alias, after_alias) = read_name(tokens, mut_at)?
+        mut_alias = alias
+        mut_at = after_alias
+    }
+    let view_columns = view_column_defs(db, view_index, xid, snapshot)
+    let parsed_assignments = view_parse_update_assignments(tokens, mut_at, view_name, view_columns)?
+    let assignments = parsed_assignments.0
+    mut_at = parsed_assignments.1
+    if tokens[mut_at].kind == .Ident("from") {
+        fail .Unsupported { feature: "UPDATE view FROM", position: tokens[mut_at].start }
+    }
+    let where_start: u64 = if tokens[mut_at].kind == .Ident("where") { mut_at + 1 } else { 0 }
+    let mut_where_end: u64 = 0
+    if where_start != 0 {
+        mut_where_end = find_predicate_end(tokens, where_start)
+        mut_at = mut_where_end
+    }
+    let returning_at: u64 = if tokens[mut_at].kind == .Ident("returning") { mut_at } else { 0 }
+    let parsed_returning = parse_returning_clause(tokens, mut_at, view_columns)?
+    let returning = parsed_returning.0
+    mut_at = parsed_returning.1
+    finish_statement(tokens, mut_at)?
+    if where_start != 0 || returning is .Some(_) {
+        require_relation_privilege(db, view_name, PRIV_SELECT)?
+    }
+    let has_rules = table_has_rules(db, view_name, 2)
+    if returning_at != 0 && has_rules {
+        rule_validate_returning(db, view_name, 2, tokens, returning_at, view_columns)?
+    }
+    let mut_rule_returned = Vec.new<Vec<Value>>()
+    let mut_suppressed_count: u64 = 0
+    let mut_remaining_old = Vec.new<Vec<Value>>()
+    let mut_remaining_new = Vec.new<Vec<Value>>()
+    let mut_rules_processed = false
+    let mut_has_trigger = view_has_instead_trigger(db, view_name, "UPDATE")
+    if has_rules || mut_has_trigger {
+        let data = view_result_data(db, view_index, params, xid, snapshot)?
+        let data_columns = data.0
+        let view_rows = data.1
+        let source = view_source_for(view_name, mut_alias.clone(), data_columns, db)
+        let mut_trigger_rows = Vec.new<Vec<Value>>()
+        for ri in 0..view_rows.len() {
+            let old_row = clone_row_values(view_rows[ri])
+            if !view_row_matches(db, tokens, where_start, mut_where_end, params, source, old_row)? {
+                continue
+            }
+            let new_row = clone_row_values(old_row)
+            for a in 0..assignments.len() {
+                let assignment = assignments[a]
+                let evaluated = eval_correlated_expr(db, tokens, assignment.start, params, source, old_row)?
+                if evaluated.1 != assignment.end {
+                    fail .Unsupported { feature: "update assignment expression", position: tokens[evaluated.1].start }
+                }
+                let column = data_columns[assignment.column]
+                let converted = if evaluated.0 is .Null { Value.Null } else { coerce_value(evaluated.0, column.type_oid)? }
+                let _ = std.mem.replace(mut new_row[assignment.column], converted)
+            }
+            let mut_keep_row = true
+            if has_rules {
+                mut_rules_processed = true
+                let outcome = rule_apply_row(mut db, view_name, 2, old_row, new_row, tokens, returning_at, params, xid, snapshot)?
+                for r in 0..outcome.returned.len() {
+                    mut_rule_returned.push(clone_row_values(outcome.returned[r]))
+                }
+                if outcome.suppress {
+                    mut_keep_row = false
+                    mut_suppressed_count += 1
+                }
+            }
+            if mut_keep_row {
+                mut_trigger_rows.push(clone_row_values(old_row))
+                mut_remaining_old.push(clone_row_values(old_row))
+                mut_remaining_new.push(clone_row_values(new_row))
+            }
+        }
+        if mut_has_trigger {
+            let old_null_row = trigger_null_row(data_columns)
+            let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "UPDATE")?
+            let mut_returned = Vec.new<Vec<Value>>()
+            let mut_affected: u64 = 0
+            for ri in 0..mut_trigger_rows.len() {
+                let old_row = clone_row_values(mut_trigger_rows[ri])
+                let mut_new_row = clone_row_values(old_row)
+                for a in 0..assignments.len() {
+                    let assignment = assignments[a]
+                    let evaluated = eval_correlated_expr(db, tokens, assignment.start, params, source, old_row)?
+                    let column = data_columns[assignment.column]
+                    let converted = if evaluated.0 is .Null { Value.Null } else { coerce_value(evaluated.0, column.type_oid)? }
+                    let _ = std.mem.replace(mut mut_new_row[assignment.column], converted)
+                }
+                let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "UPDATE", data_columns, old_row, mut_new_row)?
+                if !outcome.skip {
+                    mut_affected += 1
+                    mut_returned.push(clone_row_values(outcome.new_values))
+                }
+            }
+            let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "UPDATE")?
+            if returning is .Some(spec) {
+                let mut_result = build_returning_result(db, tokens, params, view_name, data_columns, spec, mut_returned)?
+                for r in 0..mut_rule_returned.len() {
+                    mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+                }
+                return .Rows(mut_result)
+            }
+            let tag = "UPDATE ${mut_affected}"
+            return .Command(tag)
+        }
+        if mut_rules_processed && mut_suppressed_count > 0 && mut_remaining_old.len() == 0 {
+            if returning is .Some(spec) {
+                let empty_rows = Vec.new<Vec<Value>>()
+                let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, empty_rows)?
+                for r in 0..mut_rule_returned.len() {
+                    mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+                }
+                return .Rows(mut_result)
+            }
+            let tag = "UPDATE ${mut_suppressed_count}"
+            return .Command(tag)
+        }
+    }
+    let shape = build_view_shape(db, view_name, xid, snapshot)?
+    if !shape.updatable {
+        view_non_updatable_error("update", view_name, shape.reason.clone())?
+    }
+    let base_table = shape.base_table.clone()
+    if mut_suppressed_count > 0 {
+        // Mixed conditional INSTEAD rules: update only the remaining view rows.
+        let mut_affected: u64 = 0
+        let mut_all_base_rows = Vec.new<Vec<Value>>()
+        for ri in 0..mut_remaining_old.len() {
+            let old_view_row = mut_remaining_old[ri]
+            let new_view_row = mut_remaining_new[ri]
+            let mut_base_assignments = Vec.new<(str, Vec<Token>)>()
+            for a in 0..assignments.len() {
+                let assignment = assignments[a]
+                if shape.columns[assignment.column].base_column == "" {
+                    view_column_not_updatable_error("update", shape.columns[assignment.column].name.clone(), view_name)?
+                }
+                let mut_rhs = Vec.new<Token>()
+                let mut_lit = view_value_tokens(new_view_row[assignment.column])
+                for k in 0..mut_lit.len() {
+                    mut_rhs.push(clone_token(mut_lit[k]))
+                }
+                mut_base_assignments.push((shape.columns[assignment.column].base_column.clone(), mut_rhs))
+            }
+            // Restrict to the base row matching the old view row's mapped columns.
+            let mut_row_cond = Vec.new<Token>()
+            let mut_first = true
+            for c in 0..shape.columns.len() {
+                if shape.columns[c].base_column == "" {
+                    continue
+                }
+                if !mut_first {
+                    mut_row_cond.push(Token { kind: .Ident("and"), start: 0, end: 0 })
+                }
+                mut_first = false
+                mut_row_cond.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+                mut_row_cond.push(view_name_token(shape.columns[c].base_column.clone(), 0))
+                mut_row_cond.push(Token { kind: .Symbol(61), start: 0, end: 0 })
+                let lit = view_value_tokens(old_view_row[c])
+                for k in 0..lit.len() {
+                    mut_row_cond.push(clone_token(lit[k]))
+                }
+                mut_row_cond.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+            }
+            let combined_where = view_and_tokens(mut_row_cond, shape.visibility_where)
+            let base_tokens = view_build_base_update(shape, base_table.clone(), mut_base_assignments, combined_where)
+            let base_result = execute_with_xid(mut db, base_tokens, "", params, xid, snapshot)?
+            let rows = view_dml_rows(move base_result)
+            mut_affected += rows.len()
+            for r in 0..rows.len() {
+                view_validate_check_options(db, shape, base_table.clone(), rows[r], params)?
+                mut_all_base_rows.push(clone_row_values(rows[r]))
+            }
+        }
+        if returning is .Some(spec) {
+            let view_rows = Vec.new<Vec<Value>>()
+            for r in 0..mut_all_base_rows.len() {
+                let projected = view_project_base_row(db, shape, base_table.clone(), mut_all_base_rows[r], params)?
+                for p in 0..projected.len() {
+                    view_rows.push(clone_row_values(projected[p]))
+                }
+            }
+            let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, view_rows)?
+            for r in 0..mut_rule_returned.len() {
+                mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+            }
+            return .Rows(mut_result)
+        }
+        let tag = "UPDATE ${mut_affected}"
+        return .Command(tag)
+    }
+    let mut_base_assignments = Vec.new<(str, Vec<Token>)>()
+    for a in 0..assignments.len() {
+        let assignment = assignments[a]
+        if shape.columns[assignment.column].base_column == "" {
+            view_column_not_updatable_error("update", shape.columns[assignment.column].name.clone(), view_name)?
+        }
+        let rhs_base = view_rewrite_statement_expr(shape, view_name, mut_alias.clone(), tokens, assignment.start, assignment.end)
+        mut_base_assignments.push((shape.columns[assignment.column].base_column.clone(), rhs_base))
+    }
+    let mut_user_where = Vec.new<Token>()
+    if where_start != 0 {
+        mut_user_where = view_rewrite_statement_expr(shape, view_name, mut_alias.clone(), tokens, where_start, mut_where_end)
+    }
+    let base_tokens = view_build_base_update(shape, base_table.clone(), mut_base_assignments, mut_user_where)
+    let base_result = execute_with_xid(mut db, base_tokens, "", params, xid, snapshot)?
+    let updated_base_rows = view_dml_rows(move base_result)
+    for r in 0..updated_base_rows.len() {
+        view_validate_check_options(db, shape, base_table.clone(), updated_base_rows[r], params)?
+    }
+    if returning is .Some(spec) {
+        let view_rows = Vec.new<Vec<Value>>()
+        for r in 0..updated_base_rows.len() {
+            let projected = view_project_base_row(db, shape, base_table.clone(), updated_base_rows[r], params)?
+            for p in 0..projected.len() {
+                view_rows.push(clone_row_values(projected[p]))
+            }
+        }
+        let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, view_rows)?
+        for r in 0..mut_rule_returned.len() {
+            mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+        }
+        return .Rows(mut_result)
+    }
+    let tag = "UPDATE ${updated_base_rows.len()}"
+    .Command(tag)
+}
+
+pub fn execute_view_delete_statement(mut db: Database, view_index: u64, view_name: str, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let view = db.views[view_index].clone()
+    require_relation_privilege(db, view_name, PRIV_DELETE)?
+    let mut_at = after_name
+    let mut_alias = "".clone()
+    if tokens[mut_at].kind == .Ident("as") {
+        let (alias, after_alias) = read_name(tokens, mut_at + 1)?
+        mut_alias = alias
+        mut_at = after_alias
+    } else if tokens[mut_at].kind is .Ident(candidate) && candidate != "where" && candidate != "returning" && candidate != "using" {
+        let (alias, after_alias) = read_name(tokens, mut_at)?
+        mut_alias = alias
+        mut_at = after_alias
+    }
+    if tokens[mut_at].kind == .Ident("using") {
+        fail .Unsupported { feature: "DELETE view USING", position: tokens[mut_at].start }
+    }
+    let where_start: u64 = if tokens[mut_at].kind == .Ident("where") { mut_at + 1 } else { 0 }
+    let mut_where_end: u64 = 0
+    if where_start != 0 {
+        mut_where_end = find_predicate_end(tokens, where_start)
+        mut_at = mut_where_end
+    }
+    let view_columns = view_column_defs(db, view_index, xid, snapshot)
+    let returning_at: u64 = if tokens[mut_at].kind == .Ident("returning") { mut_at } else { 0 }
+    let parsed_returning = parse_returning_clause(tokens, mut_at, view_columns)?
+    let returning = parsed_returning.0
+    mut_at = parsed_returning.1
+    finish_statement(tokens, mut_at)?
+    if where_start != 0 || returning is .Some(_) {
+        require_relation_privilege(db, view_name, PRIV_SELECT)?
+    }
+    let has_rules = table_has_rules(db, view_name, 4)
+    if returning_at != 0 && has_rules {
+        rule_validate_returning(db, view_name, 4, tokens, returning_at, view_columns)?
+    }
+    let mut_rule_returned = Vec.new<Vec<Value>>()
+    let mut_suppressed_count: u64 = 0
+    let mut_remaining_rows = Vec.new<Vec<Value>>()
+    let mut_rules_processed = false
+    let mut_has_trigger = view_has_instead_trigger(db, view_name, "DELETE")
+    if has_rules || mut_has_trigger {
+        let data = view_result_data(db, view_index, params, xid, snapshot)?
+        let data_columns = data.0
+        let view_rows = data.1
+        let source = view_source_for(view_name, mut_alias.clone(), data_columns, db)
+        let mut_trigger_rows = Vec.new<Vec<Value>>()
+        for ri in 0..view_rows.len() {
+            let old_row = clone_row_values(view_rows[ri])
+            if !view_row_matches(db, tokens, where_start, mut_where_end, params, source, old_row)? {
+                continue
+            }
+            let mut_keep_row = true
+            if has_rules {
+                mut_rules_processed = true
+                let outcome = rule_apply_row(mut db, view_name, 4, old_row, Vec.new<Value>(), tokens, returning_at, params, xid, snapshot)?
+                for r in 0..outcome.returned.len() {
+                    mut_rule_returned.push(clone_row_values(outcome.returned[r]))
+                }
+                if outcome.suppress {
+                    mut_keep_row = false
+                    mut_suppressed_count += 1
+                }
+            }
+            if mut_keep_row {
+                mut_trigger_rows.push(clone_row_values(old_row))
+                mut_remaining_rows.push(clone_row_values(old_row))
+            }
+        }
+        if mut_has_trigger {
+            let null_new_row = trigger_null_row(data_columns)
+            let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "DELETE")?
+            let mut_returned = Vec.new<Vec<Value>>()
+            let mut_affected: u64 = 0
+            for ri in 0..mut_trigger_rows.len() {
+                let old_row = clone_row_values(mut_trigger_rows[ri])
+                let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "DELETE", data_columns, old_row, null_new_row)?
+                if !outcome.skip {
+                    mut_affected += 1
+                    mut_returned.push(clone_row_values(old_row))
+                }
+            }
+            let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "DELETE")?
+            if returning is .Some(spec) {
+                let mut_result = build_returning_result(db, tokens, params, view_name, data_columns, spec, mut_returned)?
+                for r in 0..mut_rule_returned.len() {
+                    mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+                }
+                return .Rows(mut_result)
+            }
+            let tag = "DELETE ${mut_affected}"
+            return .Command(tag)
+        }
+        if mut_rules_processed && mut_suppressed_count > 0 && mut_remaining_rows.len() == 0 {
+            if returning is .Some(spec) {
+                let empty_rows = Vec.new<Vec<Value>>()
+                let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, empty_rows)?
+                for r in 0..mut_rule_returned.len() {
+                    mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+                }
+                return .Rows(mut_result)
+            }
+            let tag = "DELETE ${mut_suppressed_count}"
+            return .Command(tag)
+        }
+    }
+    let shape = build_view_shape(db, view_name, xid, snapshot)?
+    if !shape.updatable {
+        view_non_updatable_error("delete from", view_name, shape.reason.clone())?
+    }
+    let base_table = shape.base_table.clone()
+    if mut_suppressed_count > 0 {
+        let mut_affected: u64 = 0
+        let mut_all_base_rows = Vec.new<Vec<Value>>()
+        for ri in 0..mut_remaining_rows.len() {
+            let old_view_row = mut_remaining_rows[ri]
+            let mut_row_cond = Vec.new<Token>()
+            let mut_first = true
+            for c in 0..shape.columns.len() {
+                if shape.columns[c].base_column == "" {
+                    continue
+                }
+                if !mut_first {
+                    mut_row_cond.push(Token { kind: .Ident("and"), start: 0, end: 0 })
+                }
+                mut_first = false
+                mut_row_cond.push(Token { kind: .Symbol(40), start: 0, end: 0 })
+                mut_row_cond.push(view_name_token(shape.columns[c].base_column.clone(), 0))
+                mut_row_cond.push(Token { kind: .Symbol(61), start: 0, end: 0 })
+                let lit = view_value_tokens(old_view_row[c])
+                for k in 0..lit.len() {
+                    mut_row_cond.push(clone_token(lit[k]))
+                }
+                mut_row_cond.push(Token { kind: .Symbol(41), start: 0, end: 0 })
+            }
+            let combined_where = view_and_tokens(mut_row_cond, shape.visibility_where)
+            let base_tokens = view_build_base_delete(shape, base_table.clone(), combined_where)
+            let base_result = execute_with_xid(mut db, base_tokens, "", params, xid, snapshot)?
+            let rows = view_dml_rows(move base_result)
+            mut_affected += rows.len()
+            for r in 0..rows.len() {
+                mut_all_base_rows.push(clone_row_values(rows[r]))
+            }
+        }
+        if returning is .Some(spec) {
+            let view_rows = Vec.new<Vec<Value>>()
+            for r in 0..mut_all_base_rows.len() {
+                let projected = view_project_base_row(db, shape, base_table.clone(), mut_all_base_rows[r], params)?
+                for p in 0..projected.len() {
+                    view_rows.push(clone_row_values(projected[p]))
+                }
+            }
+            let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, view_rows)?
+            for r in 0..mut_rule_returned.len() {
+                mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+            }
+            return .Rows(mut_result)
+        }
+        let tag = "DELETE ${mut_affected}"
+        return .Command(tag)
+    }
+    let mut_user_where = Vec.new<Token>()
+    if where_start != 0 {
+        mut_user_where = view_rewrite_statement_expr(shape, view_name, mut_alias.clone(), tokens, where_start, mut_where_end)
+    }
+    let base_tokens = view_build_base_delete(shape, base_table.clone(), mut_user_where)
+    let base_result = execute_with_xid(mut db, base_tokens, "", params, xid, snapshot)?
+    let deleted_base_rows = view_dml_rows(move base_result)
+    if returning is .Some(spec) {
+        let view_rows = Vec.new<Vec<Value>>()
+        for r in 0..deleted_base_rows.len() {
+            let projected = view_project_base_row(db, shape, base_table.clone(), deleted_base_rows[r], params)?
+            for p in 0..projected.len() {
+                view_rows.push(clone_row_values(projected[p]))
+            }
+        }
+        let mut_result = build_returning_result(db, tokens, params, view_name, view_columns, spec, view_rows)?
+        for r in 0..mut_rule_returned.len() {
+            mut_result.rows.push(clone_row_values(mut_rule_returned[r]))
+        }
+        return .Rows(mut_result)
+    }
+    let tag = "DELETE ${deleted_base_rows.len()}"
+    .Command(tag)
+}
+
+pub fn parse_view_with_options(tokens: [Token], at: u64) -> (bool, bool, u8, bool, bool, u64) fails { SqlError } {
+    let mut_barrier = false
+    let mut_invoker = false
+    let mut_check_option: u8 = 0
+    let mut_barrier_set = false
+    let mut_invoker_set = false
+    let mut_cursor = at
+    if tokens[mut_cursor].kind == .Ident("with") && tokens[mut_cursor + 1].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_cursor + 1)?
+        let mut_scan = mut_cursor + 2
+        while mut_scan < close {
+            let (option_name, after_name) = read_name(tokens, mut_scan)?
+            let mut_lowered = std.text.ascii_lower_str(option_name)
+            mut_scan = after_name
+            let mut_value = "true".clone()
+            if tokens[mut_scan].kind == .Symbol(61) {
+                mut_scan += 1
+                match tokens[mut_scan].kind {
+                    .Ident(word) => {
+                        mut_value = std.text.ascii_lower_str(word)
+                        mut_scan += 1
+                    },
+                    .String(text) => {
+                        mut_value = std.text.ascii_lower_str(text)
+                        mut_scan += 1
+                    },
+                    _ => fail .Syntax { message: "expected option value", position: tokens[mut_scan].start },
+                }
+            }
+            let mut_bool = mut_value == "true" || mut_value == "on" || mut_value == "1"
+            if mut_lowered == "security_barrier" {
+                mut_barrier = mut_bool
+                mut_barrier_set = true
+            } else if mut_lowered == "security_invoker" {
+                mut_invoker = mut_bool
+                mut_invoker_set = true
+            } else if mut_lowered == "check_option" {
+                if mut_value == "local" {
+                    mut_check_option = 1
+                } else if mut_value == "cascaded" {
+                    mut_check_option = 2
+                } else if mut_value == "none" {
+                    mut_check_option = 0
+                } else {
+                    let message = "invalid value for enum option \"check_option\": \"${mut_value}\""
+                    fail .Runtime { code: "22023", message }
+                }
+            }
+            if tokens[mut_scan].kind == .Symbol(44) {
+                mut_scan += 1
+                continue
+            }
+            break
+        }
+        mut_cursor = close + 1
+    }
+    (mut_barrier, mut_invoker, mut_check_option, mut_barrier_set, mut_invoker_set, mut_cursor)
+}
+
+pub fn strip_view_check_option(tokens: [Token]) -> (Vec<Token>, u8) {
+    let mut_end = tokens.len()
+    while mut_end > 0 && tokens[mut_end - 1].kind == .End {
+        mut_end -= 1
+    }
+    let mut_check: u8 = 0
+    let mut_new_end = mut_end
+    if mut_end >= 3 {
+        let last = tokens[mut_end - 1]
+        let prev = tokens[mut_end - 2]
+        let prev2 = tokens[mut_end - 3]
+        let last_opt = last.kind is .Ident(word) && word == "option"
+        let prev_check = prev.kind is .Ident(word2) && word2 == "check"
+        if last_opt && prev_check {
+            if prev2.kind is .Ident(word3) && word3 == "with" {
+                mut_check = 2
+                mut_new_end = mut_end - 3
+            } else if mut_end >= 4 && prev2.kind is .Ident(modeword) && (modeword == "local" || modeword == "cascaded") {
+                let prev3 = tokens[mut_end - 4]
+                if prev3.kind is .Ident(w3) && w3 == "with" {
+                    mut_check = if modeword == "local" { 1 } else { 2 }
+                    mut_new_end = mut_end - 4
+                }
+            }
+        }
+    }
+    let out = Vec.new<Token>()
+    for i in 0..mut_new_end {
+        out.push(clone_token(tokens[i]))
+    }
+    let end_pos = if mut_new_end > 0 { tokens[mut_new_end - 1].end } else { 0 }
+    out.push(Token { kind: .End, start: end_pos, end: end_pos })
+    (out, mut_check)
+}
+
+pub fn execute_alter_view_statement(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+    let mut_at = after_name
+    if schema_raw != "" {
+        let resolved_schema = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+    }
+    let view_name = match resolve_relation_lookup(db, schema_raw, raw_name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let view_index = match find_view(db, view_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "\"${display}\" is not a view"
+            fail .Runtime { code: "42809", message }
+        },
+    }
+    let action = match tokens[mut_at].kind {
+        .Ident(word) => std.text.ascii_lower_str(word),
+        _ => fail .Syntax { message: "expected ALTER VIEW action", position: tokens[mut_at].start },
+    }
+    if action == "owner" {
+        return execute_alter_view_owner(mut db, tokens)?
+    }
+    if action == "set" || action == "reset" {
+        if tokens[mut_at + 1].kind != .Symbol(40) {
+            fail .Unsupported { feature: "ALTER VIEW SET action", position: tokens[mut_at].start }
+        }
+        let close = find_matching_paren(tokens, mut_at + 1)?
+        let mut_scan = mut_at + 2
+        while mut_scan < close {
+            let (option_name, after_opt) = read_name(tokens, mut_scan)?
+            let lowered = std.text.ascii_lower_str(option_name)
+            mut_scan = after_opt
+            let mut_value = if action == "reset" { "false".clone() } else { "true".clone() }
+            if tokens[mut_scan].kind == .Symbol(61) {
+                mut_scan += 1
+                match tokens[mut_scan].kind {
+                    .Ident(word) => {
+                        mut_value = std.text.ascii_lower_str(word)
+                        mut_scan += 1
+                    },
+                    .String(text) => {
+                        mut_value = std.text.ascii_lower_str(text)
+                        mut_scan += 1
+                    },
+                    _ => fail .Syntax { message: "expected option value", position: tokens[mut_scan].start },
+                }
+            }
+            if lowered == "security_barrier" {
+                db.views[view_index].security_barrier = action != "reset" && (mut_value == "true" || mut_value == "on" || mut_value == "1")
+                db.views[view_index].security_barrier_set = action != "reset"
+            } else if lowered == "security_invoker" {
+                db.views[view_index].security_invoker = action != "reset" && (mut_value == "true" || mut_value == "on" || mut_value == "1")
+                db.views[view_index].security_invoker_set = action != "reset"
+            } else if lowered == "check_option" {
+                if action == "reset" || mut_value == "none" {
+                    db.views[view_index].check_option = 0
+                } else if mut_value == "local" {
+                    db.views[view_index].check_option = 1
+                } else if mut_value == "cascaded" {
+                    db.views[view_index].check_option = 2
+                } else {
+                    let message = "invalid value for enum option \"check_option\": \"${mut_value}\""
+                    fail .Runtime { code: "22023", message }
+                }
+            }
+            if tokens[mut_scan].kind == .Symbol(44) {
+                mut_scan += 1
+                continue
+            }
+            break
+        }
+        finish_statement(tokens, close + 1)?
+        db.last_statement_wrote = true
+        return .Command("ALTER VIEW")
+    }
+    if action == "rename" {
+        if tokens[mut_at + 1].kind == .Ident("to") {
+            let (new_raw, after_new) = read_name(tokens, mut_at + 2)?
+            finish_statement(tokens, after_new)?
+            let old_schema = object_schema(view_name)
+            let new_key = qualify_in_schema(old_schema, new_raw)
+            if relation_exists(db, new_key) {
+                let message = "relation \"${new_raw}\" already exists"
+                fail .Runtime { code: "42P07", message }
+            }
+            for v in 0..db.views.len() {
+                if db.views[v].name == view_name {
+                    db.views[v].name = new_key.clone()
+                }
+                let rewritten = rename_view_relation_refs(db, db.views[v].tokens, view_name, new_key)?
+                match rewritten {
+                    .Some(value) => db.views[v].tokens = value,
+                    .None => (),
+                }
+                let rewritten_source = rename_view_relation_refs(db, db.views[v].source_tokens, view_name, new_key)?
+                match rewritten_source {
+                    .Some(value) => db.views[v].source_tokens = value,
+                    .None => (),
+                }
+            }
+            for r in 0..db.rules.len() {
+                if db.rules[r].table == view_name {
+                    db.rules[r].table = new_key.clone()
+                }
+            }
+            rename_object_acls(mut db, ACL_VIEW, view_name, new_key)
+            comment_rename_relation(mut db, view_name, new_key)
+            db.last_statement_wrote = true
+            return .Command("ALTER VIEW")
+        }
+        if tokens[mut_at + 1].kind == .Ident("column") {
+            let (old_col, after_old) = read_name(tokens, mut_at + 2)?
+            if tokens[after_old].kind != .Ident("to") {
+                fail .Syntax { message: "expected TO in RENAME COLUMN", position: tokens[after_old].start }
+            }
+            let (new_col, after_new) = read_name(tokens, after_old + 1)?
+            finish_statement(tokens, after_new)?
+            let view_columns = view_column_defs(db, view_index, xid, snapshot)
+            let mut_old_index: Option<u64> = .None
+            for c in 0..view_columns.len() {
+                if view_columns[c].name == old_col {
+                    mut_old_index = .Some(c)
+                }
+            }
+            let old_index = match mut_old_index {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${old_col}\" does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            for c in 0..view_columns.len() {
+                if view_columns[c].name == new_col {
+                    let message = "column \"${new_col}\" of relation \"${raw_name}\" already exists"
+                    fail .Runtime { code: "42701", message }
+                }
+            }
+            let names = Vec.with_capacity<str>(view_columns.len())
+            for c in 0..view_columns.len() {
+                if c == old_index {
+                    names.push(new_col.clone())
+                } else {
+                    names.push(view_columns[c].name.clone())
+                }
+            }
+            db.views[view_index].columns = names
+            for d in 0..db.views[view_index].column_defaults.len() {
+                if db.views[view_index].column_defaults[d].0 == old_col {
+                    db.views[view_index].column_defaults[d].0 = new_col.clone()
+                }
+            }
+            comment_rename_column(mut db, view_name, old_col, new_col)
+            db.last_statement_wrote = true
+            return .Command("ALTER VIEW")
+        }
+        fail .Syntax { message: "expected TO or COLUMN after RENAME", position: tokens[mut_at + 1].start }
+    }
+    if action == "alter" {
+        let mut_scan = mut_at + 1
+        if tokens[mut_scan].kind == .Ident("column") {
+            mut_scan += 1
+        }
+        let (col_name, after_col) = read_name(tokens, mut_scan)?
+        mut_scan = after_col
+        let view_columns = view_column_defs(db, view_index, xid, snapshot)
+        let mut_col_index: Option<u64> = .None
+        for c in 0..view_columns.len() {
+            if view_columns[c].name == col_name {
+                mut_col_index = .Some(c)
+            }
+        }
+        let col_index = match mut_col_index {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${col_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if tokens[mut_scan].kind == .Ident("set") && tokens[mut_scan + 1].kind == .Ident("default") {
+            let expr_start = mut_scan + 2
+            let empty_source = empty_group_source()
+            empty_source.db = source_db(db)
+            let empty_row = Vec.new<Value>()
+            let evaluated = eval_correlated_expr(db, tokens, expr_start, params, empty_source, empty_row)?
+            finish_statement(tokens, evaluated.1)?
+            let column = view_columns[col_index]
+            let mut_value = evaluated.0
+            if !(mut_value is .Null) {
+                mut_value = coerce_value(mut_value, column.type_oid)?
+            }
+            let kept = Vec.new<(str, Value)>()
+            for d in 0..db.views[view_index].column_defaults.len() {
+                let entry = db.views[view_index].column_defaults[d]
+                if entry.0 == col_name {
+                    continue
+                }
+                kept.push((entry.0.clone(), clone_value(entry.1)))
+            }
+            kept.push((col_name.clone(), clone_value(mut_value)))
+            db.views[view_index].column_defaults = kept
+            db.last_statement_wrote = true
+            return .Command("ALTER VIEW")
+        }
+        if tokens[mut_scan].kind == .Ident("drop") && tokens[mut_scan + 1].kind == .Ident("default") {
+            finish_statement(tokens, mut_scan + 2)?
+            let kept = Vec.new<(str, Value)>()
+            for d in 0..db.views[view_index].column_defaults.len() {
+                let entry = db.views[view_index].column_defaults[d]
+                if entry.0 == col_name {
+                    continue
+                }
+                kept.push((entry.0.clone(), clone_value(entry.1)))
+            }
+            db.views[view_index].column_defaults = kept
+            db.last_statement_wrote = true
+            return .Command("ALTER VIEW")
+        }
+        fail .Unsupported { feature: "ALTER VIEW ALTER COLUMN action", position: tokens[mut_scan].start }
+    }
+    fail .Unsupported { feature: "ALTER VIEW action", position: tokens[mut_at].start }
+}

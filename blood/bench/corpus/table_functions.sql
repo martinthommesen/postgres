@@ -1,0 +1,17 @@
+SELECT generate_series(1,5);
+SELECT generate_series(1,5,2);
+SELECT generate_series(5,1,-1);
+SELECT generate_series(1,0);
+SELECT generate_series(5,1);
+SELECT generate_series(1,3) AS n, unnest(ARRAY['a','b']) AS s;
+SELECT * FROM unnest('{1,2,3}'::int[]);
+SELECT * FROM unnest(ARRAY[10,20], ARRAY['a','b']);
+SELECT * FROM unnest(ARRAY[1,2,3], ARRAY['a','b']);
+SELECT * FROM unnest('{}'::int[]);
+SELECT * FROM generate_series(1,5);
+SELECT * FROM generate_series(1,5) AS g;
+SELECT * FROM generate_series(1,5) AS g(x);
+SELECT * FROM generate_series(1,5) AS g(x) WHERE x > 2 ORDER BY x DESC;
+SELECT * FROM unnest('{10,20}'::int[]) AS u(v) WHERE v > 10;
+SELECT x FROM generate_series(1,5) AS g(x) ORDER BY x DESC LIMIT 2;
+SELECT * FROM generate_series(1,5,2) AS g(x) OFFSET 1 LIMIT 1;

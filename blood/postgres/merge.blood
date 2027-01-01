@@ -1,0 +1,1106 @@
+namespace postgres.sql
+
+struct MergeAssignment {
+    column: u64
+    start: u64
+    end: u64
+}
+
+struct MergeClause {
+    kind: u8
+    has_condition: bool
+    cond_start: u64
+    cond_end: u64
+    action: u8
+    assignments: Vec<MergeAssignment>
+    insert_has_columns: bool
+    insert_columns: Vec<u64>
+    insert_starts: Vec<u64>
+    insert_ends: Vec<u64>
+    insert_default_values: bool
+}
+
+struct MergeReturnItem {
+    kind: u8
+    column: u64
+    expr_start: u64
+    expr_end: u64
+    label: str
+}
+
+struct MergeSpec {
+    target_only: bool
+    target_name: str
+    target_alias: str
+    target_table_index: u64
+    source_is_derived: bool
+    source_tokens: Vec<Token>
+    source_name: str
+    source_alias: str
+    source_column_aliases: Vec<str>
+    on_start: u64
+    on_end: u64
+    clauses: Vec<MergeClause>
+    returning: Vec<MergeReturnItem>
+    has_returning: bool
+    returning_deferred: bool
+    returning_start: u64
+    returning_end: u64
+}
+
+fn merge_token_keyword(tokens: [Token], at: u64, word: str) -> bool {
+    if at >= tokens.len() {
+        return false
+    }
+    match tokens[at].kind {
+        .Ident(name) => name == word,
+        _ => false,
+    }
+}
+
+fn merge_alias_keyword(name: str) -> bool {
+    name == "using" || name == "on" || name == "when" || name == "returning" || name == "as" || name == "where"
+}
+
+fn parse_merge_optional_alias(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("as") {
+        let parsed = read_name(tokens, at + 1)?
+        return (parsed.0, parsed.1)
+    }
+    if tokens[at].kind is .Ident(name) {
+        if !merge_alias_keyword(name) {
+            return (name.clone(), at + 1)
+        }
+    }
+    if tokens[at].kind is .QuotedIdent(name) {
+        return (name.clone(), at + 1)
+    }
+    ("", at)
+}
+
+fn find_merge_on_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(59) => if depth == 0 && bracket_depth == 0 && case_depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 && bracket_depth == 0 {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth > 0 {
+                        case_depth -= 1
+                    }
+                } else if case_depth == 0 && name == "when" {
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn find_merge_condition_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(59) => if depth == 0 && bracket_depth == 0 && case_depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 && bracket_depth == 0 {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth > 0 {
+                        case_depth -= 1
+                    }
+                } else if case_depth == 0 && name == "then" {
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn find_merge_assignment_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(44) => if depth == 0 && bracket_depth == 0 && case_depth == 0 { break },
+            .Symbol(59) => if depth == 0 && bracket_depth == 0 && case_depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 && bracket_depth == 0 {
+                if name == "case" {
+                    case_depth += 1
+                } else if name == "end" {
+                    if case_depth > 0 {
+                        case_depth -= 1
+                    }
+                } else if case_depth == 0 && (name == "when" || name == "returning") {
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn find_merge_return_item_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(44) => if depth == 0 && bracket_depth == 0 { break },
+            .Symbol(59) => if depth == 0 && bracket_depth == 0 { break },
+            .Ident(name) => if depth == 0 && bracket_depth == 0 && name == "as" { break },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn parse_merge_assignments(tokens: [Token], cursor_start: u64, target_name: str, target_columns: [ColumnDef]) -> (Vec<MergeAssignment>, u64) fails { SqlError } {
+    let assignments = Vec.new<MergeAssignment>()
+    let cursor = cursor_start
+    loop {
+        let parsed_col = read_name(tokens, cursor)?
+        let col_name = parsed_col.0
+        let column_index = match find_column(target_columns, col_name) {
+            .Some(index) => index,
+            .None => {
+                let message = "column \"${col_name}\" of relation \"${target_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if target_columns[column_index].generated_tokens is .Some(_) {
+            let message = "cannot update generated column \"${col_name}\""
+            fail .Runtime { code: "428C9", message }
+        }
+        for existing in assignments {
+            if existing.column == column_index {
+                let message = "multiple assignments to same column \"${col_name}\""
+                fail .Runtime { code: "42601", message }
+            }
+        }
+        let after_name = parsed_col.1
+        if tokens[after_name].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in MERGE UPDATE SET", position: tokens[after_name].start }
+        }
+        let rhs_start = after_name + 1
+        let rhs_end = find_merge_assignment_end(tokens, rhs_start)
+        if rhs_end <= rhs_start {
+            fail .Syntax { message: "expected expression in MERGE UPDATE SET", position: tokens[rhs_start].start }
+        }
+        assignments.push(MergeAssignment { column: column_index, start: rhs_start, end: rhs_end })
+        cursor = rhs_end
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (assignments, cursor)
+}
+
+fn parse_merge_insert(tokens: [Token], cursor_start: u64, target_columns: [ColumnDef]) -> (MergeClause, u64) fails { SqlError } {
+    let clause = MergeClause {
+        kind: 0
+        has_condition: false
+        cond_start: 0
+        cond_end: 0
+        action: 2
+        assignments: Vec.new<MergeAssignment>()
+        insert_has_columns: false
+        insert_columns: Vec.new<u64>()
+        insert_starts: Vec.new<u64>()
+        insert_ends: Vec.new<u64>()
+        insert_default_values: false
+    }
+    let cursor = cursor_start
+    if tokens[cursor].kind == .Symbol(40) {
+        clause.insert_has_columns = true
+        cursor += 1
+        loop {
+            let parsed_col = read_name(tokens, cursor)?
+            let col_name = parsed_col.0
+            let column_index = match find_column(target_columns, col_name) {
+                .Some(index) => index,
+                .None => {
+                    let message = "column \"${col_name}\" of relation target does not exist"
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+            for existing in clause.insert_columns {
+                if existing == column_index {
+                    let message = "column \"${col_name}\" specified more than once"
+                    fail .Runtime { code: "42701", message }
+                }
+            }
+            clause.insert_columns.push(column_index)
+            cursor = parsed_col.1
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                cursor += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in MERGE INSERT column list", position: tokens[cursor].start }
+        }
+    }
+    if merge_token_keyword(tokens, cursor, "default") && merge_token_keyword(tokens, cursor + 1, "values") {
+        if clause.insert_has_columns {
+            fail .Syntax { message: "DEFAULT VALUES cannot be used with a column list", position: tokens[cursor].start }
+        }
+        clause.insert_default_values = true
+        return (clause, cursor + 2)
+    }
+    if !merge_token_keyword(tokens, cursor, "values") {
+        fail .Syntax { message: "expected VALUES in MERGE INSERT", position: tokens[cursor].start }
+    }
+    cursor += 1
+    if tokens[cursor].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after VALUES", position: tokens[cursor].start }
+    }
+    let close = find_matching_paren(tokens, cursor)?
+    let ranges = split_token_ranges(tokens, cursor + 1, close)?
+    if ranges.len() == 0 {
+        fail .Syntax { message: "expected expression in MERGE INSERT", position: tokens[close].start }
+    }
+    if clause.insert_has_columns {
+        if clause.insert_columns.len() > ranges.len() {
+            fail .Runtime { code: "42601", message: "INSERT has more target columns than expressions" }
+        }
+        if clause.insert_columns.len() < ranges.len() {
+            fail .Runtime { code: "42601", message: "INSERT has more expressions than target columns" }
+        }
+    } else if target_columns.len() != ranges.len() {
+        if target_columns.len() > ranges.len() {
+            fail .Runtime { code: "42601", message: "INSERT has more target columns than expressions" }
+        }
+        fail .Runtime { code: "42601", message: "INSERT has more expressions than target columns" }
+    }
+    for r in ranges {
+        clause.insert_starts.push(r.0)
+        clause.insert_ends.push(r.1)
+    }
+    (clause, close + 1)
+}
+
+fn parse_merge_returning(tokens: [Token], cursor_start: u64, target_columns: [ColumnDef], source_columns: [ColumnDef], target_qualifier: str, source_qualifier: str, target_name: str) -> (Vec<MergeReturnItem>, u64) fails { SqlError } {
+    let items = Vec.new<MergeReturnItem>()
+    let cursor = cursor_start
+    loop {
+        let item_start = cursor
+        if tokens[cursor].kind == .Symbol(42) {
+            items.push(MergeReturnItem { kind: 5, column: 0, expr_start: 0, expr_end: 0, label: "" })
+            cursor += 1
+        } else {
+            let qualified_star = false
+            let qualified_name = ""
+            if (tokens[cursor].kind is .Ident(_) || tokens[cursor].kind is .QuotedIdent(_)) && tokens[cursor + 1].kind == .Symbol(46) {
+                if tokens[cursor + 2].kind == .Symbol(42) {
+                    let parsed = read_name(tokens, cursor)?
+                    qualified_name = parsed.0
+                    qualified_star = true
+                    cursor = parsed.1 + 2
+                }
+            }
+            if qualified_star {
+                if qualified_name == target_qualifier {
+                    items.push(MergeReturnItem { kind: 3, column: 0, expr_start: 0, expr_end: 0, label: "" })
+                } else if qualified_name == source_qualifier {
+                    items.push(MergeReturnItem { kind: 4, column: 0, expr_start: 0, expr_end: 0, label: "" })
+                } else {
+                    fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${qualified_name}\"" }
+                }
+            } else {
+                let item_end = find_merge_return_item_end(tokens, item_start)
+                if item_end <= item_start {
+                    fail .Syntax { message: "expected RETURNING expression", position: tokens[item_start].start }
+                }
+                let mut_label = "?column?"
+                let after_expr = item_end
+                if tokens[item_end].kind == .Ident("as") {
+                    let parsed_label = read_name(tokens, item_end + 1)?
+                    mut_label = parsed_label.0
+                    cursor = parsed_label.1
+                } else {
+                    cursor = item_end
+                }
+                let is_simple = item_end == item_start + 1 && (tokens[item_start].kind is .Ident(_) || tokens[item_start].kind is .QuotedIdent(_))
+                if is_simple {
+                    let parsed_name = read_name(tokens, item_start)?
+                    let col_name = parsed_name.0
+                    let target_index = find_column(target_columns, col_name)
+                    let source_index = find_column(source_columns, col_name)
+                    if target_index is .Some(ti) && source_index is .Some(si) {
+                        fail .Runtime { code: "42702", message: "column reference \"${col_name}\" is ambiguous" }
+                    }
+                    if target_index is .Some(ti) {
+                        let label = if mut_label == "?column?" { col_name.clone() } else { mut_label.clone() }
+                        items.push(MergeReturnItem { kind: 0, column: ti, expr_start: 0, expr_end: 0, label })
+                    } else if source_index is .Some(si) {
+                        let label = if mut_label == "?column?" { col_name.clone() } else { mut_label.clone() }
+                        items.push(MergeReturnItem { kind: 1, column: si, expr_start: 0, expr_end: 0, label })
+                    } else {
+                        fail .Runtime { code: "42703", message: "column \"${col_name}\" does not exist" }
+                    }
+                } else {
+                    let qualified = item_end == item_start + 3 && tokens[item_start + 1].kind == .Symbol(46) && (tokens[item_start].kind is .Ident(_) || tokens[item_start].kind is .QuotedIdent(_)) && (tokens[item_start + 2].kind is .Ident(_) || tokens[item_start + 2].kind is .QuotedIdent(_))
+                    if qualified {
+                        let first = read_name(tokens, item_start)?
+                        let second = read_name(tokens, item_start + 2)?
+                        if first.0 == target_qualifier {
+                            let ti = match find_column(target_columns, second.0) {
+                                .Some(index) => index,
+                                .None => fail .Runtime { code: "42703", message: "column \"${first.0}.${second.0}\" does not exist" },
+                            }
+                            let label = if mut_label == "?column?" { second.0.clone() } else { mut_label.clone() }
+                            items.push(MergeReturnItem { kind: 0, column: ti, expr_start: 0, expr_end: 0, label })
+                        } else if first.0 == source_qualifier {
+                            let si = match find_column(source_columns, second.0) {
+                                .Some(index) => index,
+                                .None => fail .Runtime { code: "42703", message: "column \"${first.0}.${second.0}\" does not exist" },
+                            }
+                            let label = if mut_label == "?column?" { second.0.clone() } else { mut_label.clone() }
+                            items.push(MergeReturnItem { kind: 1, column: si, expr_start: 0, expr_end: 0, label })
+                        } else {
+                            fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${first.0}\"" }
+                        }
+                    } else {
+                        items.push(MergeReturnItem { kind: 2, column: 0, expr_start: item_start, expr_end: item_end, label: mut_label })
+                    }
+                }
+            }
+        }
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (items, cursor)
+}
+
+fn parse_merge_statement(db: Database, tokens: [Token]) -> MergeSpec fails { SqlError } {
+    let mut_cursor: u64 = 1
+    if tokens[mut_cursor].kind != .Ident("into") {
+        fail .Syntax { message: "expected INTO", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let target_only = tokens[mut_cursor].kind == .Ident("only")
+    if target_only {
+        mut_cursor += 1
+    }
+    let parsed_target = read_name(tokens, mut_cursor)?
+    let target_name = parsed_target.0
+    mut_cursor = parsed_target.1
+    let target_table_index = match find_table(db.tables, target_name) {
+        .Some(index) => index,
+        .None => fail .Runtime { code: "42P01", message: "relation \"${target_name}\" does not exist" },
+    }
+    let parsed_target_alias = parse_merge_optional_alias(tokens, mut_cursor)?
+    let target_alias = parsed_target_alias.0
+    mut_cursor = parsed_target_alias.1
+    if tokens[mut_cursor].kind != .Ident("using") {
+        fail .Syntax { message: "expected USING", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let source_is_derived = false
+    let source_tokens = Vec.new<Token>()
+    let source_name = ""
+    let source_alias = ""
+    let source_column_aliases = Vec.new<str>()
+    if tokens[mut_cursor].kind == .Symbol(40) && starts_row_query(tokens[mut_cursor + 1]) {
+        source_is_derived = true
+        let close = find_matching_paren(tokens, mut_cursor)?
+        source_tokens = copy_subquery_tokens(tokens, mut_cursor, close)
+        mut_cursor = close + 1
+        let parsed_source_alias = parse_merge_optional_alias(tokens, mut_cursor)?
+        source_alias = parsed_source_alias.0
+        mut_cursor = parsed_source_alias.1
+        if tokens[mut_cursor].kind == .Symbol(40) {
+            mut_cursor += 1
+            loop {
+                let parsed_col_alias = read_name(tokens, mut_cursor)?
+                source_column_aliases.push(parsed_col_alias.0)
+                mut_cursor = parsed_col_alias.1
+                if tokens[mut_cursor].kind == .Symbol(44) {
+                    mut_cursor += 1
+                    continue
+                }
+                if tokens[mut_cursor].kind == .Symbol(41) {
+                    mut_cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in MERGE source column aliases", position: tokens[mut_cursor].start }
+            }
+        }
+    } else {
+        let parsed_source = read_name(tokens, mut_cursor)?
+        source_name = parsed_source.0
+        mut_cursor = parsed_source.1
+        let found_source = find_table(db.tables, source_name)
+        if found_source is .None {
+            fail .Runtime { code: "42P01", message: "relation \"${source_name}\" does not exist" }
+        }
+        let parsed_source_alias = parse_merge_optional_alias(tokens, mut_cursor)?
+        source_alias = parsed_source_alias.0
+        mut_cursor = parsed_source_alias.1
+    }
+    if tokens[mut_cursor].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let on_start = mut_cursor
+    let on_end = find_merge_on_end(tokens, on_start)
+    if on_end <= on_start {
+        fail .Syntax { message: "expected join condition in MERGE", position: tokens[on_start].start }
+    }
+    mut_cursor = on_end
+    let target_columns = db.tables[target_table_index].columns
+    let clauses = Vec.new<MergeClause>()
+    let matched_unconditional = false
+    let target_unconditional = false
+    let source_unconditional = false
+    while tokens[mut_cursor].kind == .Ident("when") {
+        let when_position = tokens[mut_cursor].start
+        mut_cursor += 1
+        let kind: u8 = 0
+        if tokens[mut_cursor].kind == .Ident("matched") {
+            kind = 0
+            mut_cursor += 1
+        } else if tokens[mut_cursor].kind == .Ident("not") && tokens[mut_cursor + 1].kind == .Ident("matched") {
+            kind = 1
+            mut_cursor += 2
+            if tokens[mut_cursor].kind == .Ident("by") {
+                mut_cursor += 1
+                if tokens[mut_cursor].kind == .Ident("source") {
+                    kind = 2
+                    mut_cursor += 1
+                } else if tokens[mut_cursor].kind == .Ident("target") {
+                    kind = 1
+                    mut_cursor += 1
+                } else {
+                    fail .Syntax { message: "expected TARGET or SOURCE after BY", position: tokens[mut_cursor].start }
+                }
+            }
+        } else {
+            fail .Syntax { message: "expected MATCHED in WHEN clause", position: tokens[mut_cursor].start }
+        }
+        let has_condition = false
+        let cond_start: u64 = 0
+        let cond_end: u64 = 0
+        if tokens[mut_cursor].kind == .Ident("and") {
+            has_condition = true
+            cond_start = mut_cursor + 1
+            cond_end = find_merge_condition_end(tokens, cond_start)
+            if cond_end <= cond_start {
+                fail .Syntax { message: "expected condition after AND", position: tokens[cond_start].start }
+            }
+            mut_cursor = cond_end
+        }
+        if tokens[mut_cursor].kind != .Ident("then") {
+            fail .Syntax { message: "expected THEN", position: tokens[mut_cursor].start }
+        }
+        mut_cursor += 1
+        let action_token = mut_cursor
+        let clause = MergeClause {
+            kind
+            has_condition
+            cond_start
+            cond_end
+            action: 3
+            assignments: Vec.new<MergeAssignment>()
+            insert_has_columns: false
+            insert_columns: Vec.new<u64>()
+            insert_starts: Vec.new<u64>()
+            insert_ends: Vec.new<u64>()
+            insert_default_values: false
+        }
+        if tokens[mut_cursor].kind == .Ident("update") {
+            if kind == 1 {
+                fail .Syntax { message: "syntax error at or near \"UPDATE\"", position: tokens[mut_cursor].start }
+            }
+            mut_cursor += 1
+            if tokens[mut_cursor].kind != .Ident("set") {
+                fail .Syntax { message: "expected SET", position: tokens[mut_cursor].start }
+            }
+            mut_cursor += 1
+            let parsed_assignments = parse_merge_assignments(tokens, mut_cursor, target_name, target_columns)?
+            clause.action = 0
+            clause.assignments = parsed_assignments.0
+            mut_cursor = parsed_assignments.1
+        } else if tokens[mut_cursor].kind == .Ident("delete") {
+            if kind == 1 {
+                fail .Syntax { message: "syntax error at or near \"DELETE\"", position: tokens[mut_cursor].start }
+            }
+            clause.action = 1
+            mut_cursor += 1
+        } else if tokens[mut_cursor].kind == .Ident("insert") {
+            if kind == 2 {
+                fail .Syntax { message: "syntax error at or near \"INSERT\"", position: tokens[mut_cursor].start }
+            }
+            mut_cursor += 1
+            let parsed_insert = parse_merge_insert(tokens, mut_cursor, target_columns)?
+            clause.action = 2
+            clause.insert_has_columns = parsed_insert.0.insert_has_columns
+            clause.insert_columns = parsed_insert.0.insert_columns
+            clause.insert_starts = parsed_insert.0.insert_starts
+            clause.insert_ends = parsed_insert.0.insert_ends
+            clause.insert_default_values = parsed_insert.0.insert_default_values
+            mut_cursor = parsed_insert.1
+        } else if tokens[mut_cursor].kind == .Ident("do") && tokens[mut_cursor + 1].kind == .Ident("nothing") {
+            clause.action = 3
+            mut_cursor += 2
+        } else {
+            fail .Syntax { message: "expected UPDATE, DELETE, INSERT, or DO NOTHING", position: tokens[mut_cursor].start }
+        }
+        if !has_condition {
+            if kind == 0 && matched_unconditional {
+                fail .Runtime { code: "42601", message: "unreachable WHEN clause specified after unconditional WHEN clause" }
+            }
+            if kind == 1 && target_unconditional {
+                fail .Runtime { code: "42601", message: "unreachable WHEN clause specified after unconditional WHEN clause" }
+            }
+            if kind == 2 && source_unconditional {
+                fail .Runtime { code: "42601", message: "unreachable WHEN clause specified after unconditional WHEN clause" }
+            }
+            if kind == 0 { matched_unconditional = true }
+            if kind == 1 { target_unconditional = true }
+            if kind == 2 { source_unconditional = true }
+        }
+        clauses.push(clause)
+    }
+    if clauses.len() == 0 {
+        let position = tokens[mut_cursor].start
+        fail .Syntax { message: "syntax error at or near \";\"", position }
+    }
+    let has_returning = tokens[mut_cursor].kind == .Ident("returning")
+    let returning = Vec.new<MergeReturnItem>()
+    let returning_deferred = false
+    let returning_start: u64 = 0
+    let returning_end: u64 = 0
+    if has_returning {
+        if source_is_derived {
+            returning_deferred = true
+            returning_start = mut_cursor + 1
+            let end_cursor = returning_start
+            while tokens[end_cursor].kind != .End && tokens[end_cursor].kind != .Symbol(59) {
+                end_cursor += 1
+            }
+            returning_end = end_cursor
+            mut_cursor = end_cursor
+        } else {
+            let target_qualifier = if target_alias != "" { target_alias.clone() } else { target_name.clone() }
+            let source_qualifier = if source_alias != "" { source_alias.clone() } else { source_name.clone() }
+            let source_columns = Vec.new<ColumnDef>()
+            match find_table(db.tables, source_name) {
+                .Some(index) => {
+                    for column in db.tables[index].columns {
+                        source_columns.push(clone_column_def(column))
+                    }
+                },
+                .None => (),
+            }
+            let parsed_returning = parse_merge_returning(tokens, mut_cursor + 1, target_columns, source_columns, target_qualifier, source_qualifier, target_name)?
+            returning = parsed_returning.0
+            mut_cursor = parsed_returning.1
+        }
+    }
+    finish_statement(tokens, mut_cursor)?
+    MergeSpec {
+        target_only
+        target_name
+        target_alias
+        target_table_index
+        source_is_derived
+        source_tokens
+        source_name
+        source_alias
+        source_column_aliases
+        on_start
+        on_end
+        clauses
+        returning
+        has_returning
+        returning_deferred
+        returning_start
+        returning_end
+    }
+}
+
+fn merge_condition_true(db: Database, xid: u64, snapshot: view Snapshot, tokens: [Token], clause: view MergeClause, params: [Option<Value>], source: view JoinSourceData, combined: [Value]) -> bool fails { SqlError } {
+    if !clause.has_condition {
+        return true
+    }
+    let result = eval_predicate_range(db, tokens, clause.cond_start, clause.cond_end, params, xid, snapshot, source, combined)?
+    result is .Some(true)
+}
+
+fn select_merge_clause(db: Database, xid: u64, snapshot: view Snapshot, tokens: [Token], clauses: [MergeClause], kind: u8, params: [Option<Value>], source: view JoinSourceData, combined: [Value]) -> Option<u64> fails { SqlError } {
+    for i in 0..clauses.len() {
+        let clause = clauses[i]
+        if clause.kind != kind {
+            continue
+        }
+        if merge_condition_true(db, xid, snapshot, tokens, clause, params, source, combined)? {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn merge_apply_update(mut db: Database, target_index: u64, row_index: u64, row_id: u64, target_columns: [ColumnDef], tokens: [Token], params: [Option<Value>], assignments: [MergeAssignment], combined_source: view JoinSourceData, combined_row: [Value], snapshot: view Snapshot, xid: u64, root_index: u64, route_updates: bool) -> Vec<Value> fails { SqlError } {
+    if db.tables[target_index].rows[row_index].xmax != 0 && db.tables[target_index].rows[row_index].xmax != xid {
+        fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
+    }
+    let table_name = db.tables[target_index].name.clone()
+    let _ = acquire_row_lock(mut db, xid, table_name, row_id, LOCK_UPDATE, LOCK_WAIT_BLOCK)?
+    let old_values = clone_row_values(db.tables[target_index].rows[row_index].values)
+    let row = clone_row_values(old_values)
+    for assignment in assignments {
+        let evaluated = eval_expr_range(db, tokens, assignment.start, assignment.end, params, xid, snapshot, combined_source, combined_row)?
+        let target_column = target_columns[assignment.column]
+        let converted = apply_numeric_typmod(coerce_value(evaluated, target_column.type_oid)?, target_column.typmod)?
+        let _ = std.mem.replace(mut row[assignment.column], converted)
+    }
+    let final_row = compute_generated_columns(db, db.tables[target_index], row)?
+    let mut_destination = target_index
+    if route_updates {
+        match find_partition_for_row(db, root_index, final_row) {
+            .Some(partition_index) => mut_destination = partition_index,
+            .None => {
+                let root_name = db.tables[root_index].name.clone()
+                let message = "no partition of relation \"${root_name}\" found for row"
+                fail .Runtime { code: "23514", message }
+            },
+        }
+    }
+    if mut_destination != target_index {
+        validate_constraints(db, mut_destination, final_row, .None, xid, snapshot)?
+    } else {
+        validate_constraints(db, target_index, final_row, .Some(row_index), xid, snapshot)?
+    }
+    check_parent_update(db, target_index, old_values, final_row, snapshot, xid)?
+    let old_xmax = db.tables[target_index].rows[row_index].xmax
+    record_row_xmax(mut db, xid, target_index, row_id, old_xmax)
+    db.tables[target_index].rows[row_index].xmax = xid
+    record_new_row(mut db, xid, mut_destination, row_id)
+    let new_index = db.tables[mut_destination].rows.len()
+    let stored = clone_row_values(final_row)
+    let ctx = catalog_context(db)
+    add_row_to_indexes(ctx, mut db.tables[mut_destination], new_index, stored)?
+    db.tables[mut_destination].rows.push(RowVersion { xmin: xid, xmax: 0, row_id, values: stored })
+    final_row
+}
+
+fn merge_apply_delete(mut db: Database, target_index: u64, row_index: u64, row_id: u64, old_values: [Value], snapshot: view Snapshot, xid: u64) -> () fails { SqlError } {
+    if db.tables[target_index].rows[row_index].xmax != 0 && db.tables[target_index].rows[row_index].xmax != xid {
+        fail .Runtime { code: "40001", message: "could not serialize access due to concurrent update" }
+    }
+    let table_name = db.tables[target_index].name.clone()
+    let _ = acquire_row_lock(mut db, xid, table_name, row_id, LOCK_UPDATE, LOCK_WAIT_BLOCK)?
+    apply_parent_delete(mut db, target_index, old_values, snapshot, xid, 0)?
+    let old_xmax = db.tables[target_index].rows[row_index].xmax
+    record_row_xmax(mut db, xid, target_index, row_id, old_xmax)
+    db.tables[target_index].rows[row_index].xmax = xid
+}
+
+fn merge_build_insert_row(mut db: Database, target_index: u64, clause: view MergeClause, target_columns: [ColumnDef], tokens: [Token], params: [Option<Value>], combined_source: view JoinSourceData, combined_row: [Value], snapshot: view Snapshot, xid: u64) -> Vec<Value> fails { SqlError } {
+    let row = Vec.with_capacity<Value>(target_columns.len())
+    for column in target_columns {
+        if column.default_value is .Some(default_value) {
+            row.push(clone_value(default_value))
+        } else {
+            row.push(Value.Null)
+        }
+    }
+    if !clause.insert_default_values {
+        for k in 0..clause.insert_starts.len() {
+            let column_index = if clause.insert_has_columns { clause.insert_columns[k] } else { k }
+            let target_column = target_columns[column_index]
+            let evaluated = eval_expr_range(db, tokens, clause.insert_starts[k], clause.insert_ends[k], params, xid, snapshot, combined_source, combined_row)?
+            if target_column.generated_tokens is .Some(_) && !(evaluated is .Null) {
+                let message = "cannot insert a non-DEFAULT value into column \"${target_column.name}\""
+                fail .Runtime { code: "428C9", message }
+            }
+            let converted = apply_numeric_typmod(coerce_value(evaluated, target_column.type_oid)?, target_column.typmod)?
+            let _ = std.mem.replace(mut row[column_index], converted)
+        }
+    }
+    let with_identity = apply_identity_defaults(mut db, target_index, row, false)?
+    let final_row = compute_generated_columns(db, db.tables[target_index], with_identity)?
+    let mut_destination = target_index
+    if table_is_partitioned(db.tables[target_index]) {
+        match find_partition_for_row(db, target_index, final_row) {
+            .Some(partition_index) => mut_destination = partition_index,
+            .None => {
+                let root_name = db.tables[target_index].name.clone()
+                let message = "no partition of relation \"${root_name}\" found for row"
+                fail .Runtime { code: "23514", message }
+            },
+        }
+    }
+    validate_constraints(db, mut_destination, final_row, .None, xid, snapshot)?
+    let new_index = db.tables[mut_destination].rows.len()
+    let row_id = allocate_row_id(mut db)
+    record_new_row(mut db, xid, mut_destination, row_id)
+    let stored = clone_row_values(final_row)
+    let ctx = catalog_context(db)
+    add_row_to_indexes(ctx, mut db.tables[mut_destination], new_index, stored)?
+    db.tables[mut_destination].rows.push(RowVersion { xmin: xid, xmax: 0, row_id, values: stored })
+    final_row
+}
+
+fn merge_build_returning_result(db: Database, xid: u64, snapshot: view Snapshot, tokens: [Token], params: [Option<Value>], spec: view MergeSpec, target_columns: [ColumnDef], source_columns: [ColumnDef], merge_source: view JoinSourceData, returned: [Vec<Value>]) -> ResultSet fails { SqlError } {
+    let flat = Vec.new<MergeReturnItem>()
+    for item in spec.returning {
+        if item.kind == 0 || item.kind == 1 || item.kind == 2 {
+            flat.push(MergeReturnItem { kind: item.kind, column: item.column, expr_start: item.expr_start, expr_end: item.expr_end, label: item.label.clone() })
+        } else if item.kind == 3 {
+            for i in 0..target_columns.len() {
+                flat.push(MergeReturnItem { kind: 0, column: i, expr_start: 0, expr_end: 0, label: target_columns[i].name.clone() })
+            }
+        } else if item.kind == 4 {
+            for i in 0..source_columns.len() {
+                flat.push(MergeReturnItem { kind: 1, column: i, expr_start: 0, expr_end: 0, label: source_columns[i].name.clone() })
+            }
+        } else if item.kind == 5 {
+            for i in 0..source_columns.len() {
+                flat.push(MergeReturnItem { kind: 1, column: i, expr_start: 0, expr_end: 0, label: source_columns[i].name.clone() })
+            }
+            for i in 0..target_columns.len() {
+                flat.push(MergeReturnItem { kind: 0, column: i, expr_start: 0, expr_end: 0, label: target_columns[i].name.clone() })
+            }
+        }
+    }
+    let columns = Vec.with_capacity<ResultColumnInfo>(flat.len())
+    for item in flat {
+        if item.kind == 0 {
+            let column = target_columns[item.column]
+            columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
+        } else if item.kind == 1 {
+            let column = source_columns[item.column]
+            columns.push(ResultColumnInfo { name: item.label.clone(), type_oid: column.type_oid, type_size: column.type_size, type_modifier: column.typmod })
+        } else {
+            columns.push(projection_info(tokens, item.expr_start, item.expr_end, item.label.clone(), params, merge_source)?)
+        }
+    }
+    let rows = Vec.with_capacity<Vec<Value>>(returned.len())
+    for r in 0..returned.len() {
+        let combined = returned[r]
+        let output = Vec.with_capacity<Value>(flat.len())
+        for item in flat {
+            if item.kind == 0 {
+                output.push(clone_value(combined[item.column]))
+            } else if item.kind == 1 {
+                output.push(clone_value(combined[target_columns.len() + item.column]))
+            } else {
+                let evaluated = eval_expr_range(db, tokens, item.expr_start, item.expr_end, params, xid, snapshot, merge_source, combined)?
+                output.push(evaluated)
+            }
+        }
+        rows.push(output)
+    }
+    ResultSet { columns, rows }
+}
+
+pub fn execute_merge(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let spec = parse_merge_statement(db, tokens)?
+    let target_index = spec.target_table_index
+    let target_name = spec.target_name
+    let target_alias = spec.target_alias
+    acquire_table_lock(mut db, xid, target_name, TABLE_LOCK_ROW_EXCLUSIVE, LOCK_WAIT_BLOCK)?
+    let target_columns = Vec.new<ColumnDef>()
+    for column in db.tables[target_index].columns {
+        target_columns.push(clone_column_def(column))
+    }
+    let target_row_indices = Vec.new<u64>()
+    let target_table_indices = Vec.new<u64>()
+    let target_rows = Vec.new<Vec<Value>>()
+    let family = table_family_indices(db, target_index, !spec.target_only)
+    for fi in 0..family.len() {
+        let member_index = family[fi]
+        let mapping = match parent_column_map(db, target_index, member_index) {
+            .Some(found) => found,
+            .None => {
+                let identity = Vec.with_capacity<u64>(db.tables[target_index].columns.len())
+                for ci in 0..db.tables[target_index].columns.len() {
+                    identity.push(ci)
+                }
+                identity
+            },
+        }
+        for i in 0..db.tables[member_index].rows.len() {
+            let row = db.tables[member_index].rows[i]
+            if row_visible(db, row, snapshot, xid) {
+                target_row_indices.push(i)
+                target_table_indices.push(member_index)
+                target_rows.push(mapped_row_from_child(row.values, mapping))
+            }
+        }
+    }
+    let source_columns = Vec.new<ColumnDef>()
+    let source_rows = Vec.new<Vec<Value>>()
+    let source_table = ""
+    if spec.source_is_derived {
+        let result = execute_subquery_tokens_view(db, spec.source_tokens, params, xid, snapshot)?
+        let derived = derived_query_rows(move result, spec.source_column_aliases)?
+        source_columns = derived.0
+        source_rows = derived.1
+        source_table = if spec.source_alias != "" { spec.source_alias.clone() } else { "" }
+    } else {
+        let source_index = match find_table(db.tables, spec.source_name) {
+            .Some(index) => index,
+            .None => fail .Runtime { code: "42P01", message: "relation \"${spec.source_name}\" does not exist" },
+        }
+        for column in db.tables[source_index].columns {
+            source_columns.push(clone_column_def(column))
+        }
+        for i in 0..db.tables[source_index].rows.len() {
+            let row = db.tables[source_index].rows[i]
+            if row_visible(db, row, snapshot, xid) {
+                source_rows.push(clone_row_values(row.values))
+            }
+        }
+        source_table = spec.source_name.clone()
+    }
+    if spec.has_returning && spec.returning_deferred {
+        let target_qualifier = if spec.target_alias != "" { spec.target_alias.clone() } else { spec.target_name.clone() }
+        let source_qualifier = if spec.source_alias != "" { spec.source_alias.clone() } else { spec.source_name.clone() }
+        let parsed_returning = parse_merge_returning(tokens, spec.returning_start, target_columns, source_columns, target_qualifier, source_qualifier, spec.target_name)?
+        spec.returning = parsed_returning.0
+    }
+    let source_alias = spec.source_alias
+    let merge_columns = Vec.new<ColumnDef>()
+    for column in target_columns {
+        merge_columns.push(clone_column_def(column))
+    }
+    for column in source_columns {
+        merge_columns.push(clone_column_def(column))
+    }
+    let merge_bindings = Vec.new<SourceBinding>()
+    merge_bindings.push(SourceBinding { table: target_name.clone(), alias: target_alias.clone(), start: 0, count: target_columns.len(), base: true, nullable: false, derived: false })
+    let source_binding_table = if source_table != "" { source_table.clone() } else { source_alias.clone() }
+    let source_is_base = source_table != ""
+    merge_bindings.push(SourceBinding { table: source_binding_table, alias: source_alias.clone(), start: target_columns.len(), count: source_columns.len(), base: source_is_base, nullable: false, derived: !source_is_base })
+    let merge_source = JoinSourceData {
+        table: target_name.clone()
+        alias: target_alias.clone()
+        columns: merge_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+        sources: merge_bindings
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: source_db(db)
+    }
+    let target_matched = Vec.filled<bool>(target_rows.len(), false)
+    let source_matched = Vec.filled<bool>(source_rows.len(), false)
+    let target_modified = Vec.filled<bool>(target_rows.len(), false)
+    let returned = Vec.new<Vec<Value>>()
+    let affected: u64 = 0
+    for ti in 0..target_rows.len() {
+        let target_row = target_rows[ti]
+        let matched_sources = Vec.new<u64>()
+        for sj in 0..source_rows.len() {
+            let source_row = source_rows[sj]
+            let combined = Vec.with_capacity<Value>(target_row.len() + source_row.len())
+            for value in target_row {
+                combined.push(clone_value(value))
+            }
+            for value in source_row {
+                combined.push(clone_value(value))
+            }
+            let evaluated = eval_predicate_range(db, tokens, spec.on_start, spec.on_end, params, xid, snapshot, merge_source, combined)?
+            if evaluated is .Some(true) {
+                matched_sources.push(sj)
+                source_matched[sj] = true
+            }
+        }
+        if matched_sources.len() > 0 {
+            target_matched[ti] = true
+            for sj in matched_sources {
+                let source_row = source_rows[sj]
+                let combined = Vec.with_capacity<Value>(target_row.len() + source_row.len())
+                for value in target_row {
+                    combined.push(clone_value(value))
+                }
+                for value in source_row {
+                    combined.push(clone_value(value))
+                }
+                let chosen = select_merge_clause(db, xid, snapshot, tokens, spec.clauses, 0, params, merge_source, combined)?
+                if chosen is .Some(ci) {
+                    let clause = spec.clauses[ci]
+                    if clause.action == 0 {
+                        if target_modified[ti] {
+                            fail .Runtime { code: "21000", message: "MERGE command cannot affect row a second time" }
+                        }
+                        let row_index = target_row_indices[ti]
+                        let actual_index = target_table_indices[ti]
+                        let row_id = db.tables[actual_index].rows[row_index].row_id
+                        let final_row = merge_apply_update(mut db, actual_index, row_index, row_id, target_columns, tokens, params, clause.assignments, merge_source, combined, snapshot, xid, target_index, table_is_partitioned(db.tables[target_index]))?
+                        target_modified[ti] = true
+                        affected += 1
+                        let ret = Vec.with_capacity<Value>(target_columns.len() + source_columns.len())
+                        for value in final_row {
+                            ret.push(clone_value(value))
+                        }
+                        for value in source_row {
+                            ret.push(clone_value(value))
+                        }
+                        returned.push(ret)
+                    } else if clause.action == 1 {
+                        if target_modified[ti] {
+                            fail .Runtime { code: "21000", message: "MERGE command cannot affect row a second time" }
+                        }
+                        let row_index = target_row_indices[ti]
+                        let actual_index = target_table_indices[ti]
+                        let row_id = db.tables[actual_index].rows[row_index].row_id
+                        let old_values = clone_row_values(db.tables[actual_index].rows[row_index].values)
+                        merge_apply_delete(mut db, actual_index, row_index, row_id, old_values, snapshot, xid)?
+                        target_modified[ti] = true
+                        affected += 1
+                        let ret = Vec.with_capacity<Value>(target_columns.len() + source_columns.len())
+                        for value in old_values {
+                            ret.push(clone_value(value))
+                        }
+                        for value in source_row {
+                            ret.push(clone_value(value))
+                        }
+                        returned.push(ret)
+                    }
+                }
+            }
+        }
+    }
+    for sj in 0..source_rows.len() {
+        if source_matched[sj] {
+            continue
+        }
+        let source_row = source_rows[sj]
+        let combined = Vec.with_capacity<Value>(target_columns.len() + source_row.len())
+        for _ in 0..target_columns.len() {
+            combined.push(Value.Null)
+        }
+        for value in source_row {
+            combined.push(clone_value(value))
+        }
+        let chosen = select_merge_clause(db, xid, snapshot, tokens, spec.clauses, 1, params, merge_source, combined)?
+        if chosen is .Some(ci) {
+            let clause = spec.clauses[ci]
+            if clause.action == 2 {
+                let final_row = merge_build_insert_row(mut db, target_index, clause, target_columns, tokens, params, merge_source, combined, snapshot, xid)?
+                affected += 1
+                let ret = Vec.with_capacity<Value>(target_columns.len() + source_columns.len())
+                for value in final_row {
+                    ret.push(clone_value(value))
+                }
+                for value in source_row {
+                    ret.push(clone_value(value))
+                }
+                returned.push(ret)
+            }
+        }
+    }
+    let null_source = Vec.filled<Value>(source_columns.len(), Value.Null)
+    for ti in 0..target_rows.len() {
+        if target_matched[ti] {
+            continue
+        }
+        let target_row = target_rows[ti]
+        let combined = Vec.with_capacity<Value>(target_row.len() + null_source.len())
+        for value in target_row {
+            combined.push(clone_value(value))
+        }
+        for value in null_source {
+            combined.push(clone_value(value))
+        }
+        let chosen = select_merge_clause(db, xid, snapshot, tokens, spec.clauses, 2, params, merge_source, combined)?
+        if chosen is .Some(ci) {
+            let clause = spec.clauses[ci]
+            if clause.action == 0 {
+                if target_modified[ti] {
+                    fail .Runtime { code: "21000", message: "MERGE command cannot affect row a second time" }
+                }
+                let row_index = target_row_indices[ti]
+                let actual_index = target_table_indices[ti]
+                let row_id = db.tables[actual_index].rows[row_index].row_id
+                let final_row = merge_apply_update(mut db, actual_index, row_index, row_id, target_columns, tokens, params, clause.assignments, merge_source, combined, snapshot, xid, target_index, table_is_partitioned(db.tables[target_index]))?
+                target_modified[ti] = true
+                affected += 1
+                let ret = Vec.with_capacity<Value>(target_columns.len() + source_columns.len())
+                for value in final_row {
+                    ret.push(clone_value(value))
+                }
+                for value in null_source {
+                    ret.push(clone_value(value))
+                }
+                returned.push(ret)
+            } else if clause.action == 1 {
+                if target_modified[ti] {
+                    fail .Runtime { code: "21000", message: "MERGE command cannot affect row a second time" }
+                }
+                let row_index = target_row_indices[ti]
+                let actual_index = target_table_indices[ti]
+                let row_id = db.tables[actual_index].rows[row_index].row_id
+                let old_values = clone_row_values(db.tables[actual_index].rows[row_index].values)
+                merge_apply_delete(mut db, actual_index, row_index, row_id, old_values, snapshot, xid)?
+                target_modified[ti] = true
+                affected += 1
+                let ret = Vec.with_capacity<Value>(target_columns.len() + source_columns.len())
+                for value in old_values {
+                    ret.push(clone_value(value))
+                }
+                for value in null_source {
+                    ret.push(clone_value(value))
+                }
+                returned.push(ret)
+            }
+        }
+    }
+    if spec.has_returning {
+        let result = merge_build_returning_result(db, xid, snapshot, tokens, params, spec, target_columns, source_columns, merge_source, returned)?
+        return .Rows(result)
+    }
+    .Command("MERGE ${affected}")
+}

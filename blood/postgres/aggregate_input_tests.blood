@@ -1,0 +1,32 @@
+namespace postgres.sql
+
+test "aggregate arguments use the input row after FILTER and before DISTINCT" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pieces (n int, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pieces VALUES (0, 'A'), (1, 'a'), (3, NULL)", empty_params())?
+    let result = require_rows(execute_statement(mut db, "SELECT count(1), count(NULL), count(DISTINCT lower(label)), sum(12 / n) FILTER (WHERE n <> 0), sum(n::bigint * 2), max(n + 1) FROM pieces", empty_params())?)
+    assert(result.rows[0][0] is .Int(3))
+    assert(result.rows[0][1] is .Int(0))
+    assert(result.rows[0][2] is .Int(1))
+    assert(result.rows[0][3] is .Int(16))
+    assert(result.rows[0][4] is .Numeric("8") && result.columns[4].type_oid == 1700)
+    assert(result.rows[0][5] is .Int(4))
+    let empty = require_rows(execute_statement(mut db, "SELECT sum(n + 1), avg(n * 2), array_agg(upper(label) ORDER BY n) FROM pieces WHERE false", empty_params())?)
+    assert(empty.columns[0].type_oid == 20 && empty.rows[0][0] is .Null)
+    assert(empty.columns[1].type_oid == 1700 && empty.rows[0][1] is .Null)
+    assert(empty.columns[2].type_oid == 1009 && empty.rows[0][2] is .Null)
+    assert((try execute_statement(mut db, "SELECT sum(n + min(n)) FROM pieces", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT count(missing) FROM pieces WHERE false", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+}
+
+test "aggregate arguments see joined columns and keep parameters separate" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE a (id int, price int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE b (id int, qty int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO a VALUES (1, 7), (2, 3)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO b VALUES (1, 2), (1, 4), (2, 2)", empty_params())?
+    let params = [Option.Some(Value.Int(2))].to_vec()
+    let result = require_rows(execute_statement(mut db, "SELECT a.id, sum(a.price * b.qty + $1), count(CASE WHEN b.qty > 2 THEN 1 END) FROM a JOIN b ON a.id = b.id GROUP BY a.id HAVING sum(a.price * b.qty) > 10", params)?)
+    assert(result.rows.len() == 1)
+    assert(result.rows[0][0] is .Int(1) && result.rows[0][1] is .Int(46) && result.rows[0][2] is .Int(1))
+}

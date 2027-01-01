@@ -1,0 +1,141 @@
+namespace postgres.protocol
+
+fn require_fields(payload: [u8]) -> Vec<ErrorField> {
+    decode_error_fields(payload) catch {
+        _ => {
+            assert(false)
+            Vec.new<ErrorField>()
+        }
+    }
+}
+
+test "error response encodes fields in protocol order and round trips" {
+    let payload = encode_error_fields([
+        ErrorField { code: FIELD_SEVERITY, value: "ERROR" },
+        ErrorField { code: FIELD_VERBOSITY, value: "ERROR" },
+        ErrorField { code: FIELD_SQLSTATE, value: "42601" },
+        ErrorField { code: FIELD_MESSAGE, value: "syntax error" },
+        ErrorField { code: FIELD_POSITION, value: "8" },
+    ]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(payload, [
+        83, 69, 82, 82, 79, 82, 0,
+        86, 69, 82, 82, 79, 82, 0,
+        67, 52, 50, 54, 48, 49, 0,
+        77, 115, 121, 110, 116, 97, 120, 32, 101, 114, 114, 111, 114, 0,
+        80, 56, 0, 0,
+    ]))
+    let fields = require_fields(payload)
+    assert(fields.len() == 5)
+    assert(fields[2].code == FIELD_SQLSTATE)
+    assert(fields[2].value == "42601")
+    assert(fields[4].value == "8")
+}
+
+test "error field codec rejects embedded NUL, bad codes, and missing terminator" {
+    let nul = ErrorField { code: FIELD_MESSAGE, value: "a\0b" }
+    assert((try encode_error_fields([nul])) is .Err(.InvalidMessage))
+    let zero_code = ErrorField { code: 0, value: "x" }
+    assert((try encode_error_fields([zero_code])) is .Err(.InvalidMessage))
+    assert((try decode_error_fields([77, 120, 0])) is .Err(.MissingTerminator))
+    assert((try decode_error_fields([77, 120, 0, 0, 1])) is .Err(.InvalidMessage))
+}
+
+test "authentication payloads match v3 wire layouts" {
+    assert(std.bytes.eq(encode_authentication_ok(), [0, 0, 0, 0]))
+    assert(std.bytes.eq(encode_authentication_cleartext_password(), [0, 0, 0, 3]))
+    let md5 = encode_authentication_md5_password([1, 2, 3, 4]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(md5, [0, 0, 0, 5, 1, 2, 3, 4]))
+    let sasl = encode_authentication_sasl(["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(sasl.len() == 38)
+    assert(std.bytes.load_u32_be(sasl, 0) == AUTH_SASL)
+    assert(sasl[37] == 0)
+    assert(std.bytes.eq(encode_authentication_sasl_continue([7, 8]), [0, 0, 0, 11, 7, 8]))
+    assert(std.bytes.eq(encode_authentication_sasl_final([9]), [0, 0, 0, 12, 9]))
+}
+
+test "parameter status, backend key data, and ready status" {
+    let status = encode_parameter_status("server_version", "20devel") catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(status, [
+        115, 101, 114, 118, 101, 114, 95, 118, 101, 114, 115, 105, 111, 110, 0,
+        50, 48, 100, 101, 118, 101, 108, 0,
+    ]))
+    assert(std.bytes.eq(encode_backend_key_data(1234, 0xdeadbeef), [0, 0, 4, 210, 222, 173, 190, 239]))
+    let ready = encode_ready_for_query(73)?
+    assert(std.bytes.eq(ready, [73]))
+    assert((try encode_ready_for_query(88)) is .Err(.InvalidMessage))
+}
+
+test "row description encodes all eighteen fixed metadata bytes" {
+    let payload = encode_row_description([
+        Column {
+            name: "answer"
+            table_oid: 0
+            column_id: 0
+            type_oid: 23
+            type_size: 4
+            type_modifier: -1
+            format: 0
+        },
+    ]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(payload.len() == 27)
+    assert(std.bytes.load_u16_be(payload, 0) == 1)
+    assert(std.bytes.load_u32_be(payload, 15) == 23)
+    assert(std.bytes.load_u16_be(payload, 19) == 4)
+    assert(std.bytes.load_u32_be(payload, 21) == 0xffffffff)
+    assert(std.bytes.load_u16_be(payload, 25) == 0)
+}
+
+test "data row encodes text values and null as minus one length" {
+    let payload = encode_data_row([.Some("42"), .None, .Some("")]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(payload, [
+        0, 3,
+        0, 0, 0, 2, 52, 50,
+        255, 255, 255, 255,
+        0, 0, 0, 0,
+    ]))
+}
+
+test "complete and empty responses carry empty payloads" {
+    assert(encode_parse_complete().is_empty())
+    assert(encode_bind_complete().is_empty())
+    assert(encode_close_complete().is_empty())
+    assert(encode_no_data().is_empty())
+    assert(encode_empty_query_response().is_empty())
+    let tag = encode_command_complete("SELECT 1") catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(tag, [83, 69, 76, 69, 67, 84, 32, 49, 0]))
+}

@@ -1,0 +1,143 @@
+namespace postgres.sql
+
+test "advanced row constructors comparisons and null semantics" {
+    let db = Database.new()
+    let row = require_rows(execute_statement(mut db, "SELECT ROW(1,2) = ROW(1,2), ROW(1,2) = ROW(1,3), ROW(1,NULL) = ROW(1,NULL), ROW(NULL,1) = ROW(NULL,2), ROW(NULL,1) <> ROW(NULL,2), ROW(1,NULL) IS NULL, ROW(1,2) IS NOT NULL, ROW(1,2) IS DISTINCT FROM ROW(1,NULL), ROW(1,NULL) IS NOT DISTINCT FROM ROW(1,NULL)", empty_params())?)
+    assert(row.rows.len() == 1)
+    assert(row.rows[0][0] is .Bool(true))
+    assert(row.rows[0][1] is .Bool(false))
+    assert(row.rows[0][2] is .Null)
+    assert(row.rows[0][3] is .Bool(false))
+    assert(row.rows[0][4] is .Bool(true))
+    assert(row.rows[0][5] is .Bool(false))
+    assert(row.rows[0][6] is .Bool(true))
+    assert(row.rows[0][7] is .Bool(true))
+    assert(row.rows[0][8] is .Bool(true))
+    let ordered = require_rows(execute_statement(mut db, "SELECT ROW(1,2) < ROW(1,3), ROW(1,NULL) < ROW(1,2), ROW(1,2) < ROW(2,NULL), ROW(2,1) < ROW(1,NULL)", empty_params())?)
+    assert(ordered.rows[0][0] is .Bool(true))
+    assert(ordered.rows[0][1] is .Null)
+    assert(ordered.rows[0][2] is .Bool(true))
+    assert(ordered.rows[0][3] is .Bool(false))
+    let fields = require_rows(execute_statement(mut db, "SELECT (ROW(1,'x')).f1, (ROW(1,'x')).f2", empty_params())?)
+    assert(fields.rows[0][0] is .Int(1) && fields.rows[0][1] is .Text("x"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE adv_rn (a int, b text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_rn VALUES (1,'x'),(1,'y'),(2,'x'),(NULL,'z'),(NULL,NULL)", empty_params())?
+    let in_rows = require_rows(execute_statement(mut db, "SELECT a,b FROM adv_rn WHERE (a,b) IN ((1,'y'),(2,'x')) ORDER BY a NULLS LAST,b NULLS LAST", empty_params())?)
+    assert(in_rows.rows.len() == 2)
+    let not_in = require_rows(execute_statement(mut db, "SELECT a,b FROM adv_rn WHERE (a,b) NOT IN ((1,'y'),(2,'x')) ORDER BY a NULLS LAST,b NULLS LAST", empty_params())?)
+    assert(not_in.rows.len() == 2)
+    assert(value_text(not_in.rows[0][0]) == .Some("1") && value_text(not_in.rows[0][1]) == .Some("x"))
+    let null_in = require_rows(execute_statement(mut db, "SELECT a,b FROM adv_rn WHERE (a,b) NOT IN ((1,'y'),(2,'x'),(1,NULL)) ORDER BY a NULLS LAST,b NULLS LAST", empty_params())?)
+    assert(null_in.rows.len() == 0)
+    let sub = require_rows(execute_statement(mut db, "SELECT a,b FROM adv_rn WHERE (a,b) = ANY (SELECT a,b FROM adv_rn WHERE a = 1) ORDER BY a NULLS LAST,b NULLS LAST", empty_params())?)
+    assert(sub.rows.len() == 2)
+}
+
+test "advanced ORDER BY USING FETCH WITH TIES and parenthesized set operations" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE adv_ord (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_ord VALUES (1,1),(2,2),(3,2),(4,3),(5,NULL)", empty_params())?
+    let ties = require_rows(execute_statement(mut db, "SELECT v FROM adv_ord ORDER BY v USING > NULLS LAST FETCH FIRST 2 ROWS WITH TIES", empty_params())?)
+    assert(ties.rows.len() == 3)
+    assert(value_text(ties.rows[0][0]) == .Some("3"))
+    assert(value_text(ties.rows[1][0]) == .Some("2"))
+    assert(value_text(ties.rows[2][0]) == .Some("2"))
+    let using_asc = require_rows(execute_statement(mut db, "SELECT v FROM adv_ord ORDER BY v USING < NULLS FIRST LIMIT 2", empty_params())?)
+    assert(using_asc.rows.len() == 2)
+    assert(using_asc.rows[0][0] is .Null && value_text(using_asc.rows[1][0]) == .Some("1"))
+    let using_desc = require_rows(execute_statement(mut db, "SELECT v FROM adv_ord ORDER BY v USING > LIMIT 2", empty_params())?)
+    assert(using_desc.rows[0][0] is .Null && value_text(using_desc.rows[1][0]) == .Some("3"))
+    let asc_ties = require_rows(execute_statement(mut db, "SELECT v FROM adv_ord ORDER BY v NULLS LAST FETCH FIRST 2 ROWS WITH TIES", empty_params())?)
+    assert(asc_ties.rows.len() == 3 && value_text(asc_ties.rows[0][0]) == .Some("1") && value_text(asc_ties.rows[2][0]) == .Some("2"))
+
+    let set_ops = require_rows(execute_statement(mut db, "(SELECT 1 AS x UNION SELECT 2) EXCEPT (SELECT 2) ORDER BY x", empty_params())?)
+    assert(set_ops.rows.len() == 1 && set_ops.rows[0][0] is .Int(1))
+    let paren_order = require_rows(execute_statement(mut db, "(SELECT 1 AS x UNION ALL SELECT 2) ORDER BY x DESC LIMIT 1", empty_params())?)
+    assert(paren_order.rows.len() == 1 && paren_order.rows[0][0] is .Int(2))
+    let intersect = require_rows(execute_statement(mut db, "(SELECT 1 AS x UNION ALL SELECT 2) INTERSECT SELECT 2 ORDER BY x", empty_params())?)
+    assert(intersect.rows.len() == 1 && intersect.rows[0][0] is .Int(2))
+}
+
+test "advanced parenthesized join aliases recursive CTEs and DML RETURNING" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE adv_ja (id int, a text)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE adv_jb (id int, b text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_ja VALUES (1,'a1'),(2,'a2'),(3,'a3')", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_jb VALUES (1,'b1'),(2,'b2'),(4,'b4')", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT x.a, x.b FROM (adv_ja JOIN adv_jb ON adv_ja.id=adv_jb.id) x ORDER BY x.a", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[0][0]) == .Some("a1") && value_text(joined.rows[0][1]) == .Some("b1"))
+    let left_join = require_rows(execute_statement(mut db, "SELECT x.a, x.b FROM (adv_ja LEFT JOIN adv_jb ON adv_ja.id=adv_jb.id) x ORDER BY x.a", empty_params())?)
+    assert(left_join.rows.len() == 3 && left_join.rows[2][1] is .Null)
+
+    let search = require_rows(execute_statement(mut db, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) SEARCH BREADTH FIRST BY n SET ord SELECT n FROM t ORDER BY ord", empty_params())?)
+    assert(search.rows.len() == 3)
+    assert(value_text(search.rows[0][0]) == .Some("1") && value_text(search.rows[2][0]) == .Some("3"))
+    let cycle = require_rows(execute_statement(mut db, "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<3) SEARCH DEPTH FIRST BY n SET ord CYCLE n SET cyc USING pth SELECT n, cyc FROM t ORDER BY n", empty_params())?)
+    assert(cycle.rows.len() == 3)
+    assert(cycle.rows[0][1] is .Bool(false) && cycle.rows[2][1] is .Bool(false))
+
+    let _ = execute_statement(mut db, "CREATE TABLE adv_d (id int primary key, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE adv_e (id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_d VALUES (1,10),(2,20)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_e VALUES (1,100),(2,200)", empty_params())?
+    let updated = require_rows(execute_statement(mut db, "WITH c AS (SELECT id,w FROM adv_e) UPDATE adv_d SET v = c.w FROM c WHERE adv_d.id=c.id RETURNING adv_d.id, adv_d.v", empty_params())?)
+    assert(updated.rows.len() == 2)
+    let state = require_rows(execute_statement(mut db, "SELECT id,v FROM adv_d ORDER BY id", empty_params())?)
+    assert(value_text(state.rows[0][1]) == .Some("100") && value_text(state.rows[1][1]) == .Some("200"))
+    let inserted = require_rows(execute_statement(mut db, "WITH ins AS (INSERT INTO adv_d VALUES (3,300) RETURNING id,v) SELECT id,v FROM ins", empty_params())?)
+    assert(inserted.rows.len() == 1 && value_text(inserted.rows[0][1]) == .Some("300"))
+    let deleted = require_rows(execute_statement(mut db, "WITH del AS (DELETE FROM adv_d WHERE id=3 RETURNING id,v) INSERT INTO adv_e VALUES (3,7) RETURNING id,w", empty_params())?)
+    assert(deleted.rows.len() == 1 && value_text(deleted.rows[0][0]) == .Some("3"))
+    let count = require_rows(execute_statement(mut db, "SELECT count(*) FROM adv_d", empty_params())?)
+    assert(value_text(count.rows[0][0]) == .Some("2"))
+}
+
+test "advanced string_agg group by distinct and window aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE adv_agg (g text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_agg VALUES ('a',1),('a',1),('b',2),('b',3)", empty_params())?
+    let all = require_rows(execute_statement(mut db, "SELECT string_agg(v::text, ',' ORDER BY v), string_agg(DISTINCT v::text, ',' ORDER BY v), string_agg(v::text, ',') FILTER (WHERE v > 1) FROM adv_agg", empty_params())?)
+    assert(value_text(all.rows[0][0]) == .Some("1,1,2,3"))
+    assert(value_text(all.rows[0][1]) == .Some("1,2,3"))
+    assert(value_text(all.rows[0][2]) == .Some("2,3"))
+    let grouped = require_rows(execute_statement(mut db, "SELECT g, string_agg(v::text, ',' ORDER BY v DESC) FROM adv_agg GROUP BY g ORDER BY g", empty_params())?)
+    assert(value_text(grouped.rows[0][1]) == .Some("1,1") && value_text(grouped.rows[1][1]) == .Some("3,2"))
+    let windowed = require_rows(execute_statement(mut db, "SELECT v, string_agg(v::text, ',') OVER (ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM adv_agg ORDER BY v", empty_params())?)
+    assert(windowed.rows.len() == 4)
+    assert(value_text(windowed.rows[3][1]) == .Some("1,1,2,3"))
+    let distinct_sets = require_rows(execute_statement(mut db, "SELECT g, count(*) FROM adv_agg GROUP BY DISTINCT GROUPING SETS ((g),(g),()) ORDER BY grouping(g), g NULLS LAST", empty_params())?)
+    assert(distinct_sets.rows.len() == 3)
+    assert(value_text(distinct_sets.rows[2][1]) == .Some("4"))
+    let rollup = require_rows(execute_statement(mut db, "SELECT g, v, count(*) FROM adv_agg GROUP BY DISTINCT ROLLUP (g,v) ORDER BY grouping(g,v), g NULLS LAST, v NULLS LAST", empty_params())?)
+    assert(rollup.rows.len() == 6)
+}
+
+test "advanced planner explain shapes semi joins index scans and prepared plans" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE adv_ep (id int primary key, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE adv_es1 (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE adv_es2 (id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_ep VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_es1 VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO adv_es2 VALUES (1,100),(3,300)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE adv_ep", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE adv_es1", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE adv_es2", empty_params())?
+    let semi = require_rows(execute_statement(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM adv_es1 WHERE id IN (SELECT id FROM adv_es2)", empty_params())?)
+    assert(value_text(semi.rows[0][0]) == .Some("Hash Semi Join"))
+    let unique = require_rows(execute_statement(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM adv_ep WHERE id IN (SELECT id FROM adv_ep WHERE id < 3)", empty_params())?)
+    assert(value_text(unique.rows[0][0]) == .Some("Hash Join"))
+    let anti = require_rows(execute_statement(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM adv_es1 WHERE NOT EXISTS (SELECT 1 FROM adv_es2 WHERE adv_es2.id = adv_es1.id)", empty_params())?)
+    assert(value_text(anti.rows[0][0]) == .Some("Hash Anti Join"))
+    let folded = require_rows(execute_statement(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM adv_ep WHERE id = 1 + 2", empty_params())?)
+    let folded_text = value_text(folded.rows[1][0]) ?? ""
+    assert(folded_text.contains("(id = 3)"))
+    let _ = execute_statement(mut db, "SET enable_seqscan = off", empty_params())?
+    let backward = require_rows(execute_statement(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM adv_ep ORDER BY id USING >", empty_params())?)
+    let backward_text = value_text(backward.rows[0][0]) ?? ""
+    assert(backward_text.contains("Index Scan Backward"))
+    let _ = execute_statement(mut db, "RESET enable_seqscan", empty_params())?
+
+}

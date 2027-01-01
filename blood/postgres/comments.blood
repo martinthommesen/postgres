@@ -1,0 +1,937 @@
+namespace postgres.sql
+
+const COMMENT_TABLE: u8 = 1
+const COMMENT_COLUMN: u8 = 2
+const COMMENT_VIEW: u8 = 3
+const COMMENT_MATVIEW: u8 = 4
+const COMMENT_INDEX: u8 = 5
+const COMMENT_SCHEMA: u8 = 6
+const COMMENT_DATABASE: u8 = 7
+const COMMENT_ROLE: u8 = 8
+const COMMENT_FUNCTION: u8 = 9
+const COMMENT_PROCEDURE: u8 = 10
+const COMMENT_TRIGGER: u8 = 11
+const COMMENT_CONSTRAINT: u8 = 12
+const COMMENT_SEQUENCE: u8 = 13
+const COMMENT_TYPE: u8 = 14
+const COMMENT_DOMAIN: u8 = 15
+const COMMENT_EXTENSION: u8 = 16
+const COMMENT_POLICY: u8 = 17
+const COMMENT_RULE: u8 = 18
+const COMMENT_PUBLICATION: u8 = 19
+const COMMENT_TABLESPACE: u8 = 20
+
+pub struct CommentEntry {
+    pub kind: u8
+    pub object_name: str
+    pub subname: str
+    pub text: str
+}
+
+fn comment_require_owner(db: view Database, kind_label: str, name: str, owner: u64) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) || user_oid == owner {
+        return
+    }
+    let message = "must be owner of ${kind_label} ${name}"
+    fail .Runtime { code: "42501", message }
+}
+
+fn comment_relation_exists_kind(db: view Database, key: str) -> u8 {
+    if find_table(db.tables, key) is .Some(index) {
+        if relation_is_matview(db.tables[index]) {
+            return COMMENT_MATVIEW
+        }
+        return COMMENT_TABLE
+    }
+    if find_view(db, key) is .Some(_) {
+        return COMMENT_VIEW
+    }
+    if find_sequence(db, key) is .Some(_) {
+        return COMMENT_SEQUENCE
+    }
+    COMMENT_TABLE
+}
+
+fn comment_column_exists(db: view Database, key: str, column_name: str) -> bool {
+    if find_table(db.tables, key) is .Some(index) {
+        return find_column(db.tables[index].columns, column_name) is .Some(_)
+    }
+    if find_view(db, key) is .Some(index) {
+        let view = db.views[index]
+        let empty_params = Vec.new<Option<Value>>()
+        let columns = cat_view_columns(db, view, db.current_xid, make_snapshot(db, db.current_xid))
+        let _ = empty_params
+        for c in 0..columns.len() {
+            if columns[c].name == column_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn comment_index_owner(db: view Database, index_name: str) -> Option<u64> {
+    for t in 0..db.tables.len() {
+        let table = db.tables[t]
+        for i in 0..table.indexes.len() {
+            if table.indexes[i].name == index_name {
+                return .Some(table.owner)
+            }
+        }
+        for i in 0..table.composite_uniques.len() {
+            if table.composite_uniques[i].name == index_name {
+                return .Some(table.owner)
+            }
+        }
+    }
+    .None
+}
+
+fn comment_find_constraint(db: view Database, table_index: u64, name: str) -> Option<str> {
+    let table = db.tables[table_index]
+    let actual = resolve_constraint_alias(table, name)
+    let index = build_catalog_index(db)
+    for entry in index.constraints {
+        if entry.table_index == table_index && (entry.name == name || entry.name == actual) {
+            return .Some(entry.name.clone())
+        }
+    }
+    .None
+}
+
+fn comment_find_policy(db: view Database, table_index: u64, name: str) -> bool {
+    let table = db.tables[table_index]
+    for p in 0..table.policies.len() {
+        if table.policies[p].name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn comment_find_rule(db: view Database, table_key: str, name: str) -> bool {
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].name == name {
+            return true
+        }
+    }
+    if name == "_RETURN" && find_view(db, table_key) is .Some(_) {
+        return true
+    }
+    false
+}
+
+fn comment_remove_entry(mut db: Database, kind: u8, object_name: str, subname: str) {
+    let kept = Vec.new<CommentEntry>()
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if entry.kind == kind && entry.object_name == object_name && entry.subname == subname {
+            continue
+        }
+        kept.push(entry.clone())
+    }
+    db.comments = kept
+}
+
+fn comment_remove_object(mut db: Database, kind: u8, object_name: str) {
+    let kept = Vec.new<CommentEntry>()
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if entry.kind == kind && entry.object_name == object_name {
+            continue
+        }
+        kept.push(entry.clone())
+    }
+    db.comments = kept
+}
+
+fn comment_remove_relation(mut db: Database, object_name: str) {
+    let kept = Vec.new<CommentEntry>()
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if (entry.kind == COMMENT_TABLE || entry.kind == COMMENT_VIEW || entry.kind == COMMENT_MATVIEW || entry.kind == COMMENT_COLUMN || entry.kind == COMMENT_TRIGGER || entry.kind == COMMENT_CONSTRAINT || entry.kind == COMMENT_POLICY || entry.kind == COMMENT_RULE) && entry.object_name == object_name {
+            continue
+        }
+        kept.push(entry.clone())
+    }
+    db.comments = kept
+}
+
+fn comment_rename_relation(mut db: Database, old_name: str, new_name: str) {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if (entry.kind == COMMENT_TABLE || entry.kind == COMMENT_VIEW || entry.kind == COMMENT_MATVIEW || entry.kind == COMMENT_COLUMN || entry.kind == COMMENT_TRIGGER || entry.kind == COMMENT_CONSTRAINT || entry.kind == COMMENT_POLICY || entry.kind == COMMENT_RULE) && entry.object_name == old_name {
+            db.comments[i].object_name = new_name.clone()
+        }
+    }
+}
+
+fn comment_rename_column(mut db: Database, relation: str, old_name: str, new_name: str) {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if entry.kind == COMMENT_COLUMN && entry.object_name == relation && entry.subname == old_name {
+            db.comments[i].subname = new_name.clone()
+        }
+    }
+}
+
+fn comment_set(mut db: Database, kind: u8, object_name: str, subname: str, text: Option<str>) {
+    comment_remove_entry(mut db, kind, object_name.clone(), subname.clone())
+    let owned = text.clone()
+    match owned {
+        .Some(value) => db.comments.push(CommentEntry { kind, object_name: object_name.clone(), subname: subname.clone(), text: value.clone() }),
+        .None => (),
+    }
+}
+
+fn comment_read_relation_target(mut db: Database, tokens: [Token], at: u64, expect_kind: u8) -> (str, str, u64) fails { SqlError } {
+    let (schema_raw, raw_name, after) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+    if schema_raw != "" {
+        let resolved_schema = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+    }
+    let key = match resolve_relation_lookup(db, schema_raw, raw_name) {
+        .Some(value) => value,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let actual_kind = comment_relation_exists_kind(db, key)
+    if expect_kind == COMMENT_TABLE && actual_kind == COMMENT_MATVIEW {
+        let message = "\"${display}\" is not a table"
+        fail .Runtime { code: "42809", message }
+    }
+    if expect_kind == COMMENT_MATVIEW && actual_kind != COMMENT_MATVIEW {
+        let message = "\"${display}\" is not a materialized view"
+        fail .Runtime { code: "42809", message }
+    }
+    if expect_kind == COMMENT_VIEW && actual_kind != COMMENT_VIEW {
+        let message = "\"${display}\" is not a view"
+        fail .Runtime { code: "42809", message }
+    }
+    if expect_kind == COMMENT_SEQUENCE && actual_kind != COMMENT_SEQUENCE {
+        let message = "\"${display}\" is not a sequence"
+        fail .Runtime { code: "42809", message }
+    }
+    (key, display, after)
+}
+
+fn comment_read_is_text(tokens: [Token], at: u64) -> (Option<str>, u64) fails { SqlError } {
+    let cursor = at
+    if tokens[cursor].kind != .Ident("is") {
+        fail .Syntax { message: "expected IS", position: tokens[cursor].start }
+    }
+    cursor += 1
+    match tokens[cursor].kind {
+        .String(text) => (.Some(text.clone()), cursor + 1),
+        .Ident(word) => {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "null" {
+                return (.None, cursor + 1)
+            }
+            fail .Syntax { message: "expected string literal or NULL", position: tokens[cursor].start }
+        },
+        _ => fail .Syntax { message: "expected string literal or NULL", position: tokens[cursor].start },
+    }
+}
+
+pub fn execute_comment(mut db: Database, tokens: [Token], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in COMMENT", position: tokens[at].start }
+    }
+    at += 1
+    let kind_word = match tokens[at].kind {
+        .Ident(word) => std.text.ascii_lower_str(word),
+        _ => fail .Syntax { message: "expected object type after COMMENT ON", position: tokens[at].start },
+    }
+    at += 1
+    if kind_word == "materialized" {
+        if tokens[at].kind != .Ident("view") {
+            fail .Syntax { message: "expected VIEW after MATERIALIZED", position: tokens[at].start }
+        }
+        at += 1
+    }
+    let mut_kind: u8 = 0
+    if kind_word == "table" {
+        mut_kind = COMMENT_TABLE
+    } else if kind_word == "column" {
+        mut_kind = COMMENT_COLUMN
+    } else if kind_word == "view" {
+        mut_kind = COMMENT_VIEW
+    } else if kind_word == "materialized" {
+        mut_kind = COMMENT_MATVIEW
+    } else if kind_word == "index" {
+        mut_kind = COMMENT_INDEX
+    } else if kind_word == "schema" {
+        mut_kind = COMMENT_SCHEMA
+    } else if kind_word == "database" {
+        mut_kind = COMMENT_DATABASE
+    } else if kind_word == "role" || kind_word == "user" || kind_word == "group" {
+        mut_kind = COMMENT_ROLE
+    } else if kind_word == "function" {
+        mut_kind = COMMENT_FUNCTION
+    } else if kind_word == "procedure" {
+        mut_kind = COMMENT_PROCEDURE
+    } else if kind_word == "trigger" {
+        mut_kind = COMMENT_TRIGGER
+    } else if kind_word == "constraint" {
+        mut_kind = COMMENT_CONSTRAINT
+    } else if kind_word == "sequence" {
+        mut_kind = COMMENT_SEQUENCE
+    } else if kind_word == "type" {
+        mut_kind = COMMENT_TYPE
+    } else if kind_word == "domain" {
+        mut_kind = COMMENT_DOMAIN
+    } else if kind_word == "extension" {
+        mut_kind = COMMENT_EXTENSION
+    } else if kind_word == "policy" {
+        mut_kind = COMMENT_POLICY
+    } else if kind_word == "rule" {
+        mut_kind = COMMENT_RULE
+    } else if kind_word == "publication" {
+        mut_kind = COMMENT_PUBLICATION
+    } else if kind_word == "tablespace" {
+        mut_kind = COMMENT_TABLESPACE
+    } else {
+        fail .Unsupported { feature: "COMMENT ON ${kind_word}", position: tokens[at - 1].start }
+    }
+
+    let object_name = ""
+    let subname = ""
+    let owner_oid = current_user_oid(db)
+    let owner_label = kind_word.clone()
+
+    if mut_kind == COMMENT_TABLE || mut_kind == COMMENT_VIEW || mut_kind == COMMENT_MATVIEW || mut_kind == COMMENT_SEQUENCE {
+        let (target_key, _target_display, after_target) = comment_read_relation_target(mut db, tokens, at, mut_kind)?
+        object_name = target_key.clone()
+        at = after_target
+        if find_table(db.tables, object_name) is .Some(index) {
+            owner_oid = db.tables[index].owner
+        } else if find_view(db, object_name) is .Some(index) {
+            owner_oid = db.views[index].owner
+        }
+    } else if mut_kind == COMMENT_COLUMN {
+        let (first, after_first) = read_name(tokens, at)?
+        let mut_schema = ""
+        let mut_table = first.clone()
+        let mut_column = ""
+        at = after_first
+        if tokens[at].kind == .Symbol(46) {
+            let (second, after_second) = read_name(tokens, at + 1)?
+            at = after_second
+            if tokens[at].kind == .Symbol(46) {
+                let (third, after_third) = read_name(tokens, at + 1)?
+                mut_schema = first.clone()
+                mut_table = second.clone()
+                mut_column = third.clone()
+                at = after_third
+            } else {
+                mut_table = first.clone()
+                mut_column = second.clone()
+            }
+        } else {
+            fail .Syntax { message: "expected column name", position: tokens[at].start }
+        }
+        let display = if mut_schema == "" { mut_table.clone() } else { "${mut_schema}.${mut_table}" }
+        let key = match resolve_relation_lookup(db, mut_schema, mut_table) {
+            .Some(value) => value.clone(),
+            .None => {
+                let message = "relation \"${display}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        if !comment_column_exists(db, key, mut_column) {
+            let message = "column \"${mut_column}\" of relation \"${display}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+        object_name = key.clone()
+        subname = mut_column.clone()
+        if find_table(db.tables, object_name) is .Some(index) {
+            owner_oid = db.tables[index].owner
+        } else if find_view(db, object_name) is .Some(index) {
+            owner_oid = db.views[index].owner
+        }
+    } else if mut_kind == COMMENT_INDEX {
+        let (schema_raw, raw_name, after) = read_qualified_name_parts(tokens, at)?
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        at = after
+        match comment_index_owner(db, raw_name) {
+            .Some(owner) => owner_oid = owner,
+            .None => {
+                let message = "relation \"${display}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        object_name = raw_name.clone()
+    } else if mut_kind == COMMENT_SCHEMA {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        if !schema_exists(db, raw_name) && raw_name != "public" && raw_name != "pg_catalog" && raw_name != "information_schema" {
+            let message = "schema \"${raw_name}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        object_name = raw_name.clone()
+        owner_oid = CAT_BOOTSTRAP_SUPERUSER
+        if raw_name == "public" {
+            owner_oid = CAT_DATABASE_OWNER
+        }
+    } else if mut_kind == COMMENT_DATABASE {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        if raw_name != "postgres" {
+            let message = "database \"${raw_name}\" does not exist"
+            fail .Runtime { code: "3D000", message }
+        }
+        object_name = raw_name.clone()
+        owner_oid = CAT_BOOTSTRAP_SUPERUSER
+    } else if mut_kind == COMMENT_ROLE {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        match role_oid_by_name(db, raw_name) {
+            .Some(oid) => {
+                object_name = raw_name.clone()
+                owner_oid = oid
+            },
+            .None => {
+                let message = "role \"${raw_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        if !role_is_superuser(db, current_user_oid(db)) {
+            let message = "must be superuser to comment on roles"
+            fail .Runtime { code: "42501", message }
+        }
+    } else if mut_kind == COMMENT_FUNCTION || mut_kind == COMMENT_PROCEDURE {
+        let (schema_raw, raw_name, after) = read_qualified_name_parts(tokens, at)?
+        at = after
+        let mut_arg_count: Option<u64> = .None
+        if tokens[at].kind == .Symbol(40) {
+            let close = find_matching_paren(tokens, at)?
+            let mut_args: u64 = 0
+            let mut_cursor = at + 1
+            let mut_has_any = false
+            while mut_cursor < close {
+                if tokens[mut_cursor].kind == .Symbol(44) {
+                    mut_args += 1
+                    mut_cursor += 1
+                    continue
+                }
+                mut_has_any = true
+                if tokens[mut_cursor].kind == .Ident("in") || tokens[mut_cursor].kind == .Ident("out") || tokens[mut_cursor].kind == .Ident("inout") {
+                    mut_cursor += 1
+                    continue
+                }
+                if tokens[mut_cursor].kind is .Ident(_) || tokens[mut_cursor].kind is .QuotedIdent(_) {
+                    mut_cursor += 1
+                    continue
+                }
+                mut_cursor += 1
+            }
+            if mut_has_any {
+                mut_args += 1
+            }
+            mut_arg_count = .Some(mut_args)
+            at = close + 1
+        }
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        let target_kind: u8 = if mut_kind == COMMENT_PROCEDURE { 1 } else { 0 }
+        let found = for i in 0..db.functions.len() {
+            if db.functions[i].name == raw_name && db.functions[i].kind == target_kind {
+                let wanted: u64 = match mut_arg_count {
+                    .Some(count) => count,
+                    .None => db.functions[i].args.len()
+                }
+                if db.functions[i].args.len() == wanted {
+                    break Option.Some(i)
+                }
+            }
+        } else {
+            Option.None
+        }
+        match found {
+            .Some(index) => {
+                object_name = raw_name.clone().clone()
+                let sig = ""
+                for a in 0..db.functions[index].args.len() {
+                    if a > 0 {
+                        sig.push(",")
+                    }
+                    sig.push(format_type_name(db.functions[index].args[a].type_oid, -1))
+                }
+                subname = sig.clone()
+                owner_oid = current_user_oid(db)
+            },
+            .None => {
+                let message = "${kind_word} ${display} does not exist"
+                fail .Runtime { code: "42883", message }
+            },
+        }
+    } else if mut_kind == COMMENT_TRIGGER || mut_kind == COMMENT_POLICY || mut_kind == COMMENT_RULE || mut_kind == COMMENT_CONSTRAINT {
+        let (sub_raw, after_sub) = read_name(tokens, at)?
+        at = after_sub
+        if tokens[at].kind != .Ident("on") {
+            fail .Syntax { message: "expected ON", position: tokens[at].start }
+        }
+        at += 1
+        let (schema_raw, raw_name, after_rel) = read_qualified_name_parts(tokens, at)?
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        at = after_rel
+        let key = match resolve_relation_lookup(db, schema_raw, raw_name) {
+            .Some(value) => value.clone(),
+            .None => {
+                let message = "relation \"${display}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+        object_name = key.clone()
+        subname = sub_raw.clone()
+        if find_table(db.tables, key) is .Some(index) {
+            owner_oid = db.tables[index].owner
+        } else if find_view(db, key) is .Some(index) {
+            owner_oid = db.views[index].owner
+        }
+        if mut_kind == COMMENT_TRIGGER {
+            match find_trigger_index(db, key, sub_raw) {
+                .Some(index) => owner_oid = current_user_oid(db),
+                .None => {
+                    let message = "trigger \"${sub_raw}\" for table \"${display}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        } else if mut_kind == COMMENT_POLICY {
+            if find_table(db.tables, key) is .None {
+                let message = "relation \"${display}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            }
+            let table_index = find_table(db.tables, key) ?? 0
+            if !comment_find_policy(db, table_index, sub_raw) {
+                let message = "policy \"${sub_raw}\" for table \"${display}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+        } else if mut_kind == COMMENT_RULE {
+            if !comment_find_rule(db, key, sub_raw) {
+                let message = "rule \"${sub_raw}\" for relation \"${display}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+        } else if mut_kind == COMMENT_CONSTRAINT {
+            if find_table(db.tables, key) is .None {
+                let message = "relation \"${display}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            }
+            let table_index = find_table(db.tables, key) ?? 0
+            match comment_find_constraint(db, table_index, sub_raw) {
+                .Some(actual) => subname = actual.clone(),
+                .None => {
+                    let message = "constraint \"${sub_raw}\" for table \"${display}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        }
+    } else if mut_kind == COMMENT_TYPE || mut_kind == COMMENT_DOMAIN {
+        let (schema_raw, raw_name, after) = read_qualified_name_parts(tokens, at)?
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        at = after
+        if mut_kind == COMMENT_TYPE && schema_raw == "" && user_type_index_by_name(db.types, raw_name) is .None {
+            let builtin_oid = type_oid_for(raw_name, tokens[at - 1].start) catch {
+                _ => fail .Runtime { code: "42704", message: "type \"${display}\" does not exist" },
+            }
+            let _ = builtin_oid
+            object_name = raw_name.clone()
+        } else {
+            match user_type_index_by_name(db.types, raw_name) {
+                .Some(index) => {
+                    if mut_kind == COMMENT_DOMAIN && db.types[index].kind != 4 {
+                        let message = "\"${display}\" is not a domain"
+                        fail .Runtime { code: "42809", message }
+                    }
+                    object_name = db.types[index].name.clone()
+                    owner_oid = CAT_BOOTSTRAP_SUPERUSER
+                },
+                .None => {
+                    let message = "type \"${display}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        }
+    } else if mut_kind == COMMENT_EXTENSION {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        if raw_name != "plpgsql" {
+            let message = "extension \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        object_name = raw_name.clone()
+        owner_oid = CAT_BOOTSTRAP_SUPERUSER
+    } else if mut_kind == COMMENT_PUBLICATION {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        let mut_found = false
+        for i in 0..db.publications.len() {
+            if db.publications[i].name == raw_name {
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            let message = "publication \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        object_name = raw_name.clone()
+        owner_oid = CAT_BOOTSTRAP_SUPERUSER
+    } else if mut_kind == COMMENT_TABLESPACE {
+        let (raw_name, after) = read_name(tokens, at)?
+        at = after
+        if raw_name != "pg_default" && raw_name != "pg_global" {
+            let message = "tablespace \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        object_name = raw_name.clone()
+        owner_oid = CAT_BOOTSTRAP_SUPERUSER
+    }
+
+    let (text_value, after_text) = comment_read_is_text(tokens, at)?
+    at = after_text
+    finish_statement(tokens, at)?
+
+    if mut_kind != COMMENT_ROLE {
+        comment_require_owner(db, owner_label, object_name.clone(), owner_oid)?
+    }
+    comment_set(mut db, mut_kind, object_name, subname, text_value)
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("COMMENT")
+}
+
+pub fn cleanup_orphan_catalog_entries(mut db: Database) {
+    let kept_rules = Vec.new<RuleDef>()
+    for r in 0..db.rules.len() {
+        if relation_exists(db, db.rules[r].table) {
+            kept_rules.push(db.rules[r].clone())
+        }
+    }
+    db.rules = kept_rules
+    let kept_triggers = Vec.new<TriggerDef>()
+    for tg in 0..db.triggers.len() {
+        if relation_exists(db, db.triggers[tg].table) {
+            kept_triggers.push(db.triggers[tg].clone())
+        }
+    }
+    db.triggers = kept_triggers
+    let kept_of = Vec.new<(str, str)>()
+    for ot in 0..db.table_of_types.len() {
+        if relation_exists(db, db.table_of_types[ot].0) {
+            kept_of.push((db.table_of_types[ot].0.clone(), db.table_of_types[ot].1.clone()))
+        }
+    }
+    db.table_of_types = kept_of
+    let kept_comments = Vec.new<CommentEntry>()
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone()) is .Some(_) {
+            kept_comments.push(entry.clone())
+        }
+    }
+    db.comments = kept_comments
+}
+
+fn comment_clean_db(db: view Database) -> Database {
+    let clean = clone_database(db)
+    let kept = Vec.new<Table>()
+    for i in 0..clean.tables.len() {
+        let table = clean.tables[i]
+        if is_pg_catalog_relation(table.name) || is_information_schema_relation(table.name) {
+            continue
+        }
+        kept.push(table.clone())
+    }
+    clean.tables = kept
+    clean
+}
+
+pub fn comment_rule_identity(db: view Database, kind: u8, object_name: str, subname: str) -> Option<(u64, u64, u64)> {
+    let clean = comment_clean_db(db)
+    let db = clean
+    let index = build_catalog_index(db)
+    if kind == COMMENT_TABLE || kind == COMMENT_MATVIEW {
+        for t in 0..db.tables.len() {
+            if db.tables[t].name == object_name {
+                return .Some((index.table_oids[t], CAT_SYS_PG_CLASS, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_VIEW {
+        for v in 0..db.views.len() {
+            if db.views[v].name == object_name {
+                return .Some((index.view_oids[v], CAT_SYS_PG_CLASS, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_COLUMN {
+        if find_table(db.tables, object_name) is .Some(t) {
+            match find_column(db.tables[t].columns, subname) {
+                .Some(column) => return .Some((index.table_oids[t], CAT_SYS_PG_CLASS, column + 1)),
+                .None => return .None,
+            }
+        }
+        if find_view(db, object_name) is .Some(v) {
+            let columns = cat_view_columns(db, db.views[v], db.current_xid, make_snapshot(db, db.current_xid))
+            for c in 0..columns.len() {
+                if columns[c].name == subname {
+                    return .Some((index.view_oids[v], CAT_SYS_PG_CLASS, c + 1))
+                }
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_INDEX {
+        for entry in index.indexes {
+            if entry.name == object_name {
+                return .Some((entry.oid, CAT_SYS_PG_CLASS, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_SEQUENCE {
+        for s in 0..db.sequences.len() {
+            if db.sequences[s].name == object_name {
+                return .Some((index.sequence_oids[s], CAT_SYS_PG_CLASS, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_SCHEMA {
+        if object_name == "public" {
+            return .Some((CAT_PUBLIC_NS, CAT_SYS_PG_NAMESPACE, 0))
+        }
+        if object_name == "pg_catalog" {
+            return .Some((CAT_PG_CATALOG_NS, CAT_SYS_PG_NAMESPACE, 0))
+        }
+        if object_name == "information_schema" {
+            return .Some((CAT_INFORMATION_SCHEMA_NS, CAT_SYS_PG_NAMESPACE, 0))
+        }
+        for i in 0..db.schemas.len() {
+            if db.schemas[i].name == object_name {
+                return .Some((CAT_FIRST_USER_OID + i, CAT_SYS_PG_NAMESPACE, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_DATABASE {
+        if object_name == "postgres" {
+            return .Some((5, CAT_SYS_PG_DATABASE, 0))
+        }
+        return .None
+    }
+    if kind == COMMENT_ROLE {
+        match role_oid_by_name(db, object_name) {
+            .Some(oid) => return .Some((oid, CAT_SYS_PG_AUTHID, 0)),
+            .None => return .None,
+        }
+    }
+    if kind == COMMENT_FUNCTION || kind == COMMENT_PROCEDURE {
+        let target_kind: u8 = if kind == COMMENT_PROCEDURE { 1 } else { 0 }
+        for i in 0..db.functions.len() {
+            if db.functions[i].name == object_name && db.functions[i].kind == target_kind {
+                return .Some((db.functions[i].oid, CAT_SYS_PG_PROC, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_TRIGGER {
+        match find_trigger_index(db, object_name, subname) {
+            .Some(i) => return .Some((db.triggers[i].oid, CAT_SYS_PG_TRIGGER, 0)),
+            .None => return .None,
+        }
+    }
+    if kind == COMMENT_CONSTRAINT {
+        if find_table(db.tables, object_name) is .Some(t) {
+            for entry in index.constraints {
+                if entry.table_index == t && entry.name == subname {
+                    return .Some((entry.oid, CAT_SYS_PG_CONSTRAINT, 0))
+                }
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_POLICY {
+        if find_table(db.tables, object_name) is .Some(t) {
+            let counter: u64 = 1
+            for ti in 0..db.tables.len() {
+                let table = db.tables[ti]
+                for pi in 0..table.policies.len() {
+                    if ti == t && table.policies[pi].name == subname {
+                        return .Some((30000 + counter, CAT_SYS_PG_POLICY, 0))
+                    }
+                    counter += 1
+                }
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_RULE {
+        match rule_oid_lookup(db, object_name, subname) {
+            .Some(oid) => return .Some((oid, CAT_SYS_PG_REWRITE, 0)),
+            .None => return .None,
+        }
+    }
+    if kind == COMMENT_TYPE || kind == COMMENT_DOMAIN {
+        match user_type_index_by_name(db.types, object_name) {
+            .Some(i) => return .Some((db.types[i].oid.to_u64(), CAT_SYS_PG_TYPE, 0)),
+            .None => {
+                let builtin = type_oid_for(object_name, 0) catch {
+                    _ => return .None,
+                }
+                return .Some((builtin.to_u64(), CAT_SYS_PG_TYPE, 0))
+            },
+        }
+    }
+    if kind == COMMENT_EXTENSION {
+        for i in 0..db.extensions.len() {
+            if db.extensions[i].name == object_name {
+                return .Some((db.extensions[i].oid, CAT_SYS_PG_EXTENSION, 0))
+            }
+        }
+        if object_name == "plpgsql" {
+            return .Some((13500, CAT_SYS_PG_EXTENSION, 0))
+        }
+        return .None
+    }
+    if kind == COMMENT_PUBLICATION {
+        for i in 0..db.publications.len() {
+            if db.publications[i].name == object_name {
+                return .Some((20000 + i, CAT_SYS_PG_PUBLICATION, 0))
+            }
+        }
+        return .None
+    }
+    if kind == COMMENT_TABLESPACE {
+        if object_name == "pg_default" {
+            return .Some((CAT_PG_DEFAULT_TABLESPACE, CAT_SYS_PG_TABLESPACE, 0))
+        }
+        if object_name == "pg_global" {
+            return .Some((CAT_PG_GLOBAL_TABLESPACE, CAT_SYS_PG_TABLESPACE, 0))
+        }
+        return .None
+    }
+    .None
+}
+
+fn comment_kind_is_shared(kind: u8) -> bool {
+    kind == COMMENT_DATABASE || kind == COMMENT_ROLE || kind == COMMENT_TABLESPACE
+}
+
+pub fn comment_description_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if comment_kind_is_shared(entry.kind) {
+            continue
+        }
+        let identity = comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone())
+        match identity {
+            .Some(value) => rows.push([Value.Int(value.0.to_i64()), Value.Int(value.1.to_i64()), Value.Int(value.2.to_i64()), Value.Text(entry.text.clone())].to_vec()),
+            .None => (),
+        }
+    }
+    rows
+}
+
+pub fn comment_shared_description_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    let mut_has_database = false
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if !comment_kind_is_shared(entry.kind) {
+            continue
+        }
+        if entry.kind == COMMENT_DATABASE && entry.object_name == "postgres" {
+            mut_has_database = true
+        }
+        let identity = comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone())
+        match identity {
+            .Some(value) => rows.push([Value.Int(value.0.to_i64()), Value.Int(value.1.to_i64()), Value.Text(entry.text.clone())].to_vec()),
+            .None => (),
+        }
+    }
+    if !mut_has_database {
+        rows.push([Value.Int(5), Value.Int(CAT_SYS_PG_DATABASE.to_i64()), Value.Text("default administrative connection database".clone())].to_vec())
+    }
+    rows
+}
+
+pub fn comment_lookup_shared(db: view Database, oid: u64, classoid: u64) -> Option<str> {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if !comment_kind_is_shared(entry.kind) {
+            continue
+        }
+        let identity = comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone())
+        match identity {
+            .Some(value) => {
+                if value.0 == oid && value.1 == classoid && value.2 == 0 {
+                    return .Some(entry.text.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    if oid == 5 && classoid == CAT_SYS_PG_DATABASE {
+        return .Some("default administrative connection database".clone())
+    }
+    .None
+}
+
+pub fn comment_lookup_object(db: view Database, oid: u64, classoid: u64) -> Option<str> {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if comment_kind_is_shared(entry.kind) {
+            continue
+        }
+        let identity = comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone())
+        match identity {
+            .Some(value) => {
+                if value.0 == oid && value.1 == classoid && value.2 == 0 {
+                    return .Some(entry.text.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn comment_lookup_column(db: view Database, table_oid: u64, attnum: u64) -> Option<str> {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if entry.kind != COMMENT_COLUMN {
+            continue
+        }
+        let identity = comment_rule_identity(db, entry.kind, entry.object_name.clone(), entry.subname.clone())
+        match identity {
+            .Some(value) => {
+                if value.0 == table_oid && value.1 == CAT_SYS_PG_CLASS && value.2 == attnum {
+                    return .Some(entry.text.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn comment_rename_type(mut db: Database, old_name: str, new_name: str) {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if (entry.kind == COMMENT_TYPE || entry.kind == COMMENT_DOMAIN) && entry.object_name == old_name {
+            db.comments[i].object_name = new_name.clone()
+        }
+    }
+}

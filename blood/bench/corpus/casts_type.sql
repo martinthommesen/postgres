@@ -1,0 +1,17 @@
+SELECT '42'::int;
+SELECT '-7'::bigint;
+SELECT 'true'::boolean, 'f'::bool;
+SELECT '2.5'::double precision;
+SELECT '2024-01-02'::date;
+SELECT '12:30:00'::time;
+SELECT '2024-01-02 03:04:05'::timestamp;
+SELECT '1 day 2 hours'::interval;
+SELECT '1.20'::numeric;
+SELECT '\xdeadbeef'::bytea;
+SELECT '{"b":2,"a":1}'::jsonb;
+SELECT '{1,2,3}'::int[];
+SELECT 42::text, true::text, 1.5::text, DATE '2024-01-02'::text, INTERVAL '2 hours'::text, ARRAY[1,2]::text;
+CREATE TABLE diff_casts (a int, b boolean, c double precision, d date, tags int[]);
+INSERT INTO diff_casts VALUES ('7', 'true', '2.5', '2024-01-02', '{1,2}');
+SELECT a, b, c, d, tags FROM diff_casts;
+SELECT a FROM diff_casts WHERE d = '2024-01-02'::date AND tags = '{1,2}'::int[];

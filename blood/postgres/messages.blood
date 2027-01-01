@@ -1,0 +1,340 @@
+namespace postgres.protocol
+
+// Backend and frontend message tags from src/include/libpq/protocol.h.
+pub const MSG_AUTHENTICATION: u8 = 82
+pub const MSG_BACKEND_KEY_DATA: u8 = 75
+pub const MSG_BIND: u8 = 66
+pub const MSG_BIND_COMPLETE: u8 = 50
+pub const MSG_CLOSE: u8 = 67
+pub const MSG_CLOSE_COMPLETE: u8 = 51
+pub const MSG_COMMAND_COMPLETE: u8 = 67
+pub const MSG_COPY_DATA: u8 = 100
+pub const MSG_COPY_DONE: u8 = 99
+pub const MSG_COPY_FAIL: u8 = 102
+pub const MSG_COPY_IN_RESPONSE: u8 = 71
+pub const MSG_COPY_OUT_RESPONSE: u8 = 72
+pub const MSG_COPY_BOTH_RESPONSE: u8 = 87
+pub const MSG_DATA_ROW: u8 = 68
+pub const MSG_DESCRIBE: u8 = 68
+pub const MSG_EMPTY_QUERY_RESPONSE: u8 = 73
+pub const MSG_ERROR_RESPONSE: u8 = 69
+pub const MSG_EXECUTE: u8 = 69
+pub const MSG_FLUSH: u8 = 72
+pub const MSG_FUNCTION_CALL: u8 = 70
+pub const MSG_NEGOTIATE_PROTOCOL_VERSION: u8 = 118
+pub const MSG_NOTIFICATION_RESPONSE: u8 = 65
+pub const MSG_NO_DATA: u8 = 110
+pub const MSG_NOTICE_RESPONSE: u8 = 78
+pub const MSG_PARAMETER_DESCRIPTION: u8 = 116
+pub const MSG_PARAMETER_STATUS: u8 = 83
+pub const MSG_PARSE: u8 = 80
+pub const MSG_PARSE_COMPLETE: u8 = 49
+pub const MSG_PORTAL_SUSPENDED: u8 = 115
+pub const MSG_QUERY: u8 = 81
+pub const MSG_READY_FOR_QUERY: u8 = 90
+pub const MSG_ROW_DESCRIPTION: u8 = 84
+pub const MSG_SYNC: u8 = 83
+pub const MSG_TERMINATE: u8 = 88
+
+// ErrorResponse and NoticeResponse field codes.
+pub const FIELD_SEVERITY: u8 = 83
+pub const FIELD_VERBOSITY: u8 = 86
+pub const FIELD_SQLSTATE: u8 = 67
+pub const FIELD_MESSAGE: u8 = 77
+pub const FIELD_DETAIL: u8 = 68
+pub const FIELD_HINT: u8 = 72
+pub const FIELD_POSITION: u8 = 80
+pub const FIELD_INTERNAL_POSITION: u8 = 112
+pub const FIELD_INTERNAL_QUERY: u8 = 113
+pub const FIELD_WHERE: u8 = 87
+pub const FIELD_SCHEMA: u8 = 115
+pub const FIELD_TABLE: u8 = 116
+pub const FIELD_COLUMN: u8 = 99
+pub const FIELD_DATA_TYPE: u8 = 100
+pub const FIELD_CONSTRAINT: u8 = 110
+pub const FIELD_FILE: u8 = 70
+pub const FIELD_LINE: u8 = 76
+pub const FIELD_ROUTINE: u8 = 82
+
+pub const AUTH_OK: u32 = 0
+pub const AUTH_PASSWORD: u32 = 3
+pub const AUTH_MD5: u32 = 5
+pub const AUTH_SASL: u32 = 10
+pub const AUTH_SASL_CONTINUE: u32 = 11
+pub const AUTH_SASL_FINAL: u32 = 12
+
+pub struct ErrorField {
+    pub code: u8
+    pub value: str
+}
+
+pub struct Column {
+    pub name: str
+    pub table_oid: u32
+    pub column_id: i16
+    pub type_oid: u32
+    pub type_size: i16
+    pub type_modifier: i32
+    pub format: i16
+}
+
+pub fn encode_error_fields(fields: [ErrorField]) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for field in fields {
+        if field.code == 0 || has_nul(field.value) {
+            fail .InvalidMessage
+        }
+        out.push_byte(field.code)
+        out.push_str(field.value)
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    out.into_vec()
+}
+
+pub fn decode_error_fields(payload: [u8]) -> Vec<ErrorField> fails { ProtocolError } {
+    let at: u64 = 0
+    let fields = Vec.new<ErrorField>()
+    loop {
+        if at >= payload.len() {
+            fail .MissingTerminator
+        }
+        let code = payload[at]
+        at += 1
+        if code == 0 {
+            break
+        }
+        let end = std.bytes.find_byte(payload, at, payload.len(), 0)
+        if end == payload.len() {
+            fail .MissingTerminator
+        }
+        let value = decode_utf8_field(payload[at..end])?
+        fields.push(ErrorField { code, value })
+        at = end + 1
+    }
+    if at != payload.len() {
+        fail .InvalidMessage
+    }
+    fields
+}
+
+pub fn encode_negotiate_protocol_version(protocol: u32, unrecognized: [str]) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(protocol)
+    out.push_u32_be(unrecognized.len().to_u32())
+    for option in unrecognized {
+        if has_nul(option) {
+            fail .InvalidMessage
+        }
+        out.push_str(option)
+        out.push_byte(0)
+    }
+    out.into_vec()
+}
+
+pub fn encode_copy_response(overall_format: u8, column_formats: [u16]) -> Vec<u8> fails { ProtocolError } {
+    if column_formats.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(3 + column_formats.len() * 2)
+    out.push_byte(overall_format)
+    out.push_u16_be(column_formats.len().to_u16())
+    for format in column_formats {
+        out.push_u16_be(format)
+    }
+    out.into_vec()
+}
+
+pub fn encode_parameter_description(oids: [u32]) -> Vec<u8> fails { ProtocolError } {
+    if oids.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + oids.len() * 4)
+    out.push_u16_be(oids.len().to_u16())
+    for oid in oids {
+        out.push_u32_be(oid)
+    }
+    out.into_vec()
+}
+
+pub fn encode_authentication_ok() -> Vec<u8> {
+    encode_auth_code(AUTH_OK)
+}
+
+pub fn encode_authentication_cleartext_password() -> Vec<u8> {
+    encode_auth_code(AUTH_PASSWORD)
+}
+
+pub fn encode_authentication_md5_password(salt: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if salt.len() != 4 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_be(AUTH_MD5)
+    out.push_bytes(salt)
+    out.into_vec()
+}
+
+pub fn encode_authentication_sasl(mechanisms: [str]) -> Vec<u8> fails { ProtocolError } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(AUTH_SASL)
+    for mechanism in mechanisms {
+        if has_nul(mechanism) || mechanism.is_empty() {
+            fail .InvalidMessage
+        }
+        out.push_str(mechanism)
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    out.into_vec()
+}
+
+pub fn encode_authentication_sasl_continue(data: [u8]) -> Vec<u8> {
+    encode_auth_bytes(AUTH_SASL_CONTINUE, data)
+}
+
+pub fn encode_authentication_sasl_final(data: [u8]) -> Vec<u8> {
+    encode_auth_bytes(AUTH_SASL_FINAL, data)
+}
+
+pub fn encode_parameter_status(name: str, value: str) -> Vec<u8> fails { ProtocolError } {
+    if has_nul(name) || has_nul(value) || name.is_empty() {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() + value.len() + 2)
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_str(value)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+pub fn encode_backend_key_data(backend_pid: u32, secret: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_be(backend_pid)
+    out.push_u32_be(secret)
+    out.into_vec()
+}
+
+pub fn encode_ready_for_query(status: u8) -> Vec<u8> fails { ProtocolError } {
+    if status != 73 && status != 84 && status != 69 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(status)
+    out.into_vec()
+}
+
+pub fn encode_command_complete(tag: str) -> Vec<u8> fails { ProtocolError } {
+    if has_nul(tag) {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(tag.len() + 1)
+    out.push_str(tag)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+pub fn encode_row_description(columns: [Column]) -> Vec<u8> fails { ProtocolError } {
+    if columns.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(32 + columns.len() * 24)
+    out.push_u16_be(columns.len().to_u16())
+    for column in columns {
+        if has_nul(column.name) {
+            fail .InvalidMessage
+        }
+        out.push_str(column.name)
+        out.push_byte(0)
+        out.push_u32_be(column.table_oid)
+        out.push_u16_be(std.i16.to_u16(column.column_id))
+        out.push_u32_be(column.type_oid)
+        out.push_u16_be(std.i16.to_u16(column.type_size))
+        out.push_u32_be(std.i32.to_u32(column.type_modifier))
+        out.push_u16_be(std.i16.to_u16(column.format))
+    }
+    out.into_vec()
+}
+
+pub fn encode_data_row(values: [Option<str>]) -> Vec<u8> fails { ProtocolError } {
+    if values.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u16_be(values.len().to_u16())
+    for value in values {
+        if value is .Some(text) {
+            if has_nul(text) {
+                fail .InvalidMessage
+            }
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        } else {
+            out.push_u32_be(0xffffffff)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn encode_empty_query_response() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn encode_parse_complete() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn encode_bind_complete() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn encode_close_complete() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn encode_no_data() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn encode_notification_response(backend_pid: u32, channel: str, payload: str) -> Vec<u8> fails { ProtocolError } {
+    if has_nul(channel) || has_nul(payload) {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + channel.len() + payload.len())
+    out.push_u32_be(backend_pid)
+    out.push_str(channel)
+    out.push_byte(0)
+    out.push_str(payload)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+fn encode_auth_code(code: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_be(code)
+    out.into_vec()
+}
+
+fn encode_auth_bytes(code: u32, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + data.len())
+    out.push_u32_be(code)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn decode_utf8_field(bytes: [u8]) -> str fails { ProtocolError } {
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .InvalidUtf8,
+    }
+}

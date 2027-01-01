@@ -1,0 +1,218 @@
+namespace postgres.sql
+
+pub fn builtin_conversions() -> Vec<ConversionDef> {
+    let out = Vec.new<ConversionDef>()
+    out.push(ConversionDef { oid: 4519, name: "utf8_to_iso_8859_1", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 6, to_encoding: 8, proc_oid: 0, proc_name: "utf8_to_iso8859_1", is_default: true })
+    out.push(ConversionDef { oid: 4520, name: "iso_8859_1_to_utf8", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 8, to_encoding: 6, proc_oid: 0, proc_name: "iso8859_1_to_utf8", is_default: true })
+    out.push(ConversionDef { oid: 4521, name: "utf8_to_ascii", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 6, to_encoding: 0, proc_oid: 0, proc_name: "utf8_to_ascii", is_default: true })
+    out.push(ConversionDef { oid: 4522, name: "ascii_to_utf8", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 0, to_encoding: 6, proc_oid: 0, proc_name: "ascii_to_utf8", is_default: true })
+    out.push(ConversionDef { oid: 4523, name: "utf8_to_win1252", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 6, to_encoding: 24, proc_oid: 0, proc_name: "utf8_to_win1252", is_default: true })
+    out.push(ConversionDef { oid: 4524, name: "win1252_to_utf8", owner: CAT_BOOTSTRAP_SUPERUSER, for_encoding: 24, to_encoding: 6, proc_oid: 0, proc_name: "win1252_to_utf8", is_default: true })
+    out
+}
+
+pub fn all_conversions(db: view Database) -> Vec<ConversionDef> {
+    let out = Vec.new<ConversionDef>()
+    let builtins = builtin_conversions()
+    for entry in move builtins {
+        out.push(entry)
+    }
+    for i in 0..db.conversions.len() {
+        out.push(db.conversions[i].clone())
+    }
+    out
+}
+
+pub fn pg_conversion_columns() -> Vec<ColumnDef> {
+    cat_cols_named([
+        "oid", "conname", "connamespace", "conowner", "conforencoding", "contoencoding", "conproc", "condefault",
+    ], [
+        CAT_OID, CAT_NAME, CAT_OID, CAT_OID, CAT_INT4, CAT_INT4, CAT_REGPROC, CAT_BOOL,
+    ])
+}
+
+pub fn pg_conversion_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for entry in all_conversions(db) {
+        let is_builtin = entry.oid < 50000
+        let ns_oid = if is_builtin {
+            CAT_PG_CATALOG_NS
+        } else {
+            schema_oid_for_name(db, object_schema(entry.name))
+        }
+        rows.push(cat_row([
+            cat_oid(entry.oid), cat_name(object_basename(entry.name)), cat_oid(ns_oid), cat_oid(entry.owner),
+            cat_int(entry.for_encoding.to_u64()), cat_int(entry.to_encoding.to_u64()),
+            cat_text(entry.proc_name.clone()), cat_bool(entry.is_default),
+        ]))
+    }
+    rows
+}
+
+fn find_conversion_index(db: view Database, schema: str, name: str) -> Option<u64> {
+    for i in 0..db.conversions.len() {
+        if object_schema(db.conversions[i].name) == schema && object_basename(db.conversions[i].name) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn execute_create_conversion(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let is_default = false
+    if tokens[at].kind == .Ident("default") {
+        is_default = true
+        at += 1
+    }
+    if tokens[at].kind != .Ident("conversion") {
+        fail .Syntax { message: "expected CONVERSION", position: tokens[at].start }
+    }
+    at += 1
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let schema = if schema_raw != "" {
+        let resolved = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        resolved
+    } else {
+        let schemas = search_path_schemas(db)
+        if schemas.len() > 0 { schemas[0].clone() } else { "public".clone() }
+    }
+    require_schema_privilege(db, schema, PRIV_CREATE)?
+    if tokens[at].kind != .Ident("for") {
+        fail .Syntax { message: "expected FOR", position: tokens[at].start }
+    }
+    at += 1
+    let src_name = match tokens[at].kind {
+        .String(text) => text.clone(),
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected source encoding", position: tokens[at].start },
+    }
+    at += 1
+    if tokens[at].kind != .Ident("to") {
+        fail .Syntax { message: "expected TO", position: tokens[at].start }
+    }
+    at += 1
+    let dest_name = match tokens[at].kind {
+        .String(text) => text.clone(),
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected destination encoding", position: tokens[at].start },
+    }
+    at += 1
+    if tokens[at].kind != .Ident("from") {
+        fail .Syntax { message: "expected FROM", position: tokens[at].start }
+    }
+    at += 1
+    let (proc_schema, proc_name, after_proc) = read_qualified_name_parts(tokens, at)?
+    finish_statement(tokens, after_proc)?
+    let src_code = match encoding_code_for_name(src_name.clone()) {
+        .Some(code) => code,
+        .None => {
+            let message = "invalid value for parameter \"client_encoding\": \"${src_name}\""
+            fail .Runtime { code: "22023", message }
+        },
+    }
+    let dest_code = match encoding_code_for_name(dest_name.clone()) {
+        .Some(code) => code,
+        .None => {
+            let message = "invalid value for parameter \"client_encoding\": \"${dest_name}\""
+            fail .Runtime { code: "22023", message }
+        },
+    }
+    if find_conversion_index(db, schema, raw_name.clone()) is .Some(_) {
+        let message = "conversion \"${raw_name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let proc_oid: u64 = 0
+    let found_proc = find_user_function(db, proc_name.clone(), 5)
+    let found_six = find_user_function(db, proc_name.clone(), 6)
+    if found_proc is .Some(index) {
+        proc_oid = db.functions[index].oid
+    } else if found_six is .Some(index) {
+        proc_oid = db.functions[index].oid
+    } else {
+        let found_proc_one = find_user_function(db, proc_name.clone(), 1)
+        if found_proc_one is .Some(index) {
+            proc_oid = db.functions[index].oid
+        } else {
+            let builtin_proc = false
+            for entry in builtin_conversions() {
+                if entry.proc_name == proc_name {
+                    builtin_proc = true
+                    break
+                }
+            }
+            if !builtin_proc {
+                let message = "function ${proc_name} does not exist"
+                fail .Runtime { code: "42883", message }
+            }
+        }
+    }
+    let oid = db.next_conversion_oid
+    db.next_conversion_oid += 1
+    db.conversions.push(ConversionDef {
+        oid
+        name: qualify_in_schema(schema, raw_name)
+        owner: current_user_oid(db)
+        for_encoding: src_code
+        to_encoding: dest_code
+        proc_oid
+        proc_name: if proc_schema == "" { proc_name } else { "${proc_schema}.${proc_name}" }
+        is_default
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE CONVERSION")
+}
+
+fn execute_drop_conversion(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let names = Vec.new<(str, str)>()
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+        names.push((schema_raw, raw_name))
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for pair in names {
+        let schema_raw = pair.0
+        let raw_name = pair.1
+        let schema = if schema_raw == "" { "public".clone() } else { resolve_schema_alias(db, schema_raw) }
+        match find_conversion_index(db, schema, raw_name.clone()) {
+            .Some(index) => {
+                let user_oid = current_user_oid(db)
+                if !role_is_superuser(db, user_oid) && user_oid != db.conversions[index].owner {
+                    let message = "must be owner of conversion ${raw_name}"
+                    fail .Runtime { code: "42501", message }
+                }
+                let _ = std.Vec.try_remove(mut db.conversions, index)
+                db.last_statement_wrote = true
+                db.last_statement_temp = false
+            },
+            .None => {
+                if !if_exists {
+                    let message = "conversion \"${raw_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                }
+            },
+        }
+    }
+    .Command("DROP CONVERSION")
+}

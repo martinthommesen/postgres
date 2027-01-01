@@ -1,0 +1,227 @@
+namespace postgres.sql
+
+fn prepared_sql_expect_int(value: view Option<Value>, expected: i64) {
+    match value {
+        .Some(.Int(number)) => assert(number == expected),
+        _ => assert(false),
+    }
+}
+
+fn prepared_sql_expect_float(value: view Option<Value>, expected: f64) {
+    match value {
+        .Some(.Float(number)) => assert(number == expected),
+        _ => assert(false),
+    }
+}
+
+fn prepared_sql_expect_text(value: view Option<Value>, expected: str) {
+    match value {
+        .Some(.Text(text)) => assert(text == expected),
+        _ => assert(false),
+    }
+}
+
+fn prepared_sql_expect_array(value: view Option<Value>) {
+    match value {
+        .Some(.Array(elements, element_oid)) => {
+            assert(elements.len() == 2)
+            assert(element_oid == 23)
+            assert(elements[0] is .Int(1) && elements[1] is .Int(2))
+        },
+        _ => assert(false),
+    }
+}
+
+test "ordinary queries return none without parsing" {
+    assert(parse_prepared_sql("")? is .None)
+    assert(parse_prepared_sql("SELECT 1")? is .None)
+    assert(parse_prepared_sql("  /* comment */ select $1::int")? is .None)
+    assert(parse_prepared_sql("-- prepare p AS SELECT 1\nSELECT 2")? is .None)
+    assert(parse_prepared_sql("INSERT INTO t VALUES (1)")? is .None)
+    assert(parse_prepared_sql("prepared")? is .None)
+    assert(parse_prepared_sql("/* only comment */")? is .None)
+}
+
+test "parses PREPARE with case folding and query text" {
+    match parse_prepared_sql("/* lead */ PREPARE AddOne AS SELECT $1 + 1;")? {
+        .Some(.Prepare { name, query, param_types }) => {
+            assert(name == "addone")
+            assert(query == "SELECT $1 + 1")
+            assert(param_types.is_empty())
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("prepare \"Mixed Name\" ( int [] , double precision ) AS SELECT $1, $2")? {
+        .Some(.Prepare { name, query, param_types }) => {
+            assert(name == "Mixed Name")
+            assert(query == "SELECT $1, $2")
+            assert(param_types == [1007u32, 701u32])
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("PREPARE p(double precision, numeric(10, 2), int[]) AS SELECT $1, $2, $3")? {
+        .Some(.Prepare { param_types, .. }) => assert(param_types == [701u32, 1700u32, 1007u32]),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("PREPARE p AS SELECT $1")? {
+        .Some(.Prepare { param_types, .. }) => assert(param_types.is_empty()),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("PREPARE p AS (SELECT 1)")? {
+        .Some(.Prepare { query, .. }) => assert(query == "(SELECT 1)"),
+        _ => assert(false),
+    }
+}
+
+test "PREPARE explicit types work for catalog statements and arrays" {
+    match parse_prepared_sql("PREPARE p(int[], double precision) AS INSERT INTO t VALUES ($1, $2)")? {
+        .Some(.Prepare { name, query, param_types }) => {
+            assert(name == "p")
+            assert(query == "INSERT INTO t VALUES ($1, $2)")
+            assert(param_types == [1007u32, 701u32])
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("PREPARE p AS SELECT id FROM t WHERE id = $1")? {
+        .Some(.Prepare { query, param_types, .. }) => {
+            assert(query == "SELECT id FROM t WHERE id = $1")
+            assert(param_types.is_empty())
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("PREPARE p AS WITH q AS (SELECT 1) SELECT * FROM q")? {
+        .Some(.Prepare { query, param_types, .. }) => {
+            assert(query == "WITH q AS (SELECT 1) SELECT * FROM q")
+            assert(param_types.is_empty())
+        },
+        _ => assert(false),
+    }
+}
+
+test "parses EXECUTE arguments and evaluates assignment coercions" {
+    match parse_prepared_sql("EXECUTE \"Plan\" (1 + 2, 'abc', NULL)")? {
+        .Some(.Execute { name, args }) => {
+            assert(name == "Plan")
+            let evaluated = evaluate_execute_args(args, [23u32, 25u32, 23u32], Vec.new<Option<Value>>())?
+            assert(evaluated.len() == 3)
+            prepared_sql_expect_int(evaluated[0], 3)
+            prepared_sql_expect_text(evaluated[1], "abc")
+            assert(evaluated[2] is .None)
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("execute Plan")? {
+        .Some(.Execute { name, args }) => {
+            assert(name == "plan")
+            assert(args.is_empty())
+            assert(evaluate_execute_args(args, [], Vec.new<Option<Value>>())?.is_empty())
+        },
+        _ => assert(false),
+    }
+    match parse_prepared_sql("EXECUTE p('42', 7, ARRAY[1, 2])")? {
+        .Some(.Execute { args, .. }) => {
+            let evaluated = evaluate_execute_args(args, [23u32, 701u32, 1007u32], Vec.new<Option<Value>>())?
+            prepared_sql_expect_int(evaluated[0], 42)
+            prepared_sql_expect_float(evaluated[1], 7.0)
+            prepared_sql_expect_array(evaluated[2])
+        },
+        _ => assert(false),
+    }
+}
+
+test "EXECUTE arguments substitute caller parameters and reject wrong arity" {
+    match parse_prepared_sql("EXECUTE p($1::int, $2, $3)")? {
+        .Some(.Execute { args, .. }) => {
+            let params = Vec.new<Option<Value>>()
+            params.push(.Some(Value.Int(5)))
+            params.push(.None)
+            params.push(.Some(Value.Text("7")))
+            let evaluated = evaluate_execute_args(args, [23u32, 25u32, 23u32], params)?
+            prepared_sql_expect_int(evaluated[0], 5)
+            assert(evaluated[1] is .None)
+            prepared_sql_expect_int(evaluated[2], 7)
+        },
+        _ => assert(false),
+    }
+    let too_few = lex("1, 2")?
+    assert((try evaluate_execute_args(too_few, [23u32], Vec.new<Option<Value>>())) is .Err(.Runtime { code: "42601", .. }))
+    let too_many = lex("1")?
+    assert((try evaluate_execute_args(too_many, [23u32, 23u32], Vec.new<Option<Value>>())) is .Err(.Runtime { code: "42601", .. }))
+    let no_args = lex("")?
+    assert((try evaluate_execute_args(no_args, [23u32], Vec.new<Option<Value>>())) is .Err(.Runtime { code: "42601", .. }))
+    let malformed = lex("1,")?
+    assert((try evaluate_execute_args(malformed, [23u32], Vec.new<Option<Value>>())) is .Err(.Syntax { .. }))
+    let bad_expression = lex("1 +")?
+    assert((try evaluate_execute_args(bad_expression, [23u32], Vec.new<Option<Value>>())) is .Err(.Syntax { .. }))
+    let bad_value = lex("'abc'")?
+    assert((try evaluate_execute_args(bad_value, [23u32], Vec.new<Option<Value>>())) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "parses DEALLOCATE variants and distinguishes quoted all" {
+    match parse_prepared_sql("DEALLOCATE p")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("p")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE \"Mixed\";")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("Mixed")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE prepare")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE;")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE prepare")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE ALL")? {
+        .Some(.Deallocate { name }) => assert(name.is_none()),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("deallocate prepare all")? {
+        .Some(.Deallocate { name }) => assert(name.is_none()),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE \"all\"")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("all")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE \"ALL\"")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("ALL")),
+        _ => assert(false),
+    }
+}
+
+test "malformed prepared statements fail with syntax or catalog errors" {
+    assert((try parse_prepared_sql("PREPARE")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS ;")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p() AS SELECT 1")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p(int,) AS SELECT 1")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p(int AS SELECT 1")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS SELECT 1; SELECT 2")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p(missing_type) AS SELECT $1")) is .Err(.Runtime { code: "42704", .. }))
+    assert((try parse_prepared_sql("PREPARE p AS BEGIN")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS EXECUTE q")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS CREATE TABLE t (id int)")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS ALTER TABLE t ADD COLUMN n int")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS DROP TABLE t")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS COMMIT")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS ROLLBACK")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("PREPARE p AS (BEGIN)")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE p()")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE p(1,)")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE p(,1)")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE p(1")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE p 1")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("EXECUTE Mixed Name(1)")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("DEALLOCATE")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("DEALLOCATE PREPARE ALL extra")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("DEALLOCATE p extra")) is .Err(.Syntax { .. }))
+}

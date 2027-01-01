@@ -1,0 +1,2855 @@
+namespace postgres.protocol
+
+pub fn replication_identify_frames(database: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    replication_identify_frames_at(database, "0/0")?
+}
+
+pub fn replication_identify_frames_at(database: str, xlogpos: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let columns = [
+        Column { name: "systemid", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "timeline", table_oid: 0, column_id: 0, type_oid: 23, type_size: 4, type_modifier: -1, format: 0 },
+        Column { name: "xlogpos", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "dbname", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+    ]
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, encode_row_description(columns)?))
+    let values = [Option.Some("blood"), Option.Some("1"), Option.Some(xlogpos.clone()), Option.Some(database.clone())]
+    frames.push(encode_frame(MSG_DATA_ROW, encode_data_row(values)?))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("IDENTIFY_SYSTEM")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+fn parse_hex_digit(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 {
+        return .Some((byte - 48).to_u64())
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some((byte - 55).to_u64())
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some((byte - 87).to_u64())
+    }
+    .None
+}
+
+fn parse_hex_range(text: str, start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..end {
+        let digit = parse_hex_digit(text.byte(i))?
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+pub fn parse_lsn_text(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == 47 {
+            let start = i
+            while start > 0 && parse_hex_digit(text.byte(start - 1)) is .Some(_) {
+                start -= 1
+            }
+            let end = i + 1
+            while end < text.len() && parse_hex_digit(text.byte(end)) is .Some(_) {
+                end += 1
+            }
+            if start < i && end > i + 1 {
+                let high = parse_hex_range(text, start, i)?
+                let low = parse_hex_range(text, i + 1, end)?
+                return .Some(high * 4_294_967_296 + low)
+            }
+        }
+    }
+    .None
+}
+
+fn format_hex_width(value: u64, width: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let divisor: u64 = 1
+    for _ in 0..width - 1 {
+        divisor *= 16
+    }
+    let remaining = value
+    for _ in 0..width {
+        let digit = remaining / divisor
+        remaining = remaining % divisor
+        let index = digit
+        out.push(digits[index..index + 1])
+        if divisor > 1 {
+            divisor /= 16
+        }
+    }
+    out
+}
+
+pub fn format_lsn(lsn: u64) -> str {
+    let high = lsn / 4_294_967_296
+    let low = lsn % 4_294_967_296
+    let high_raw = format_hex_width(high, 8)
+    let high_trimmed = ""
+    let started = false
+    for i in 0..high_raw.len() {
+        if !started && high_raw.byte(i) == 48 && i + 1 < high_raw.len() {
+            continue
+        }
+        started = true
+        high_trimmed.push(high_raw[i..i + 1])
+    }
+    let out = high_trimmed
+    out.push("/")
+    out.push(format_hex_width(low, 8))
+    out
+}
+
+pub fn replication_create_slot_frames(slot_name: str, consistent_point: str, snapshot_name: Option<str>, output_plugin: Option<str>) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let columns = [
+        Column { name: "slot_name", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "consistent_point", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "snapshot_name", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+        Column { name: "output_plugin", table_oid: 0, column_id: 0, type_oid: 25, type_size: -1, type_modifier: -1, format: 0 },
+    ]
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_ROW_DESCRIPTION, encode_row_description(columns)?))
+    let snapshot_copy: Option<str> = match snapshot_name {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    let plugin_copy: Option<str> = match output_plugin {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    let values = [Option.Some(slot_name.clone()), Option.Some(consistent_point.clone()), snapshot_copy, plugin_copy]
+    frames.push(encode_frame(MSG_DATA_ROW, encode_data_row(values)?))
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("CREATE_REPLICATION_SLOT")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn replication_drop_slot_frames() -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("DROP_REPLICATION_SLOT")?))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn replication_error_frames(move code: str, move message: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(error_response(code, message, 0)?)
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub struct CreateSlotCommand {
+    pub name: str
+    pub temporary: bool
+    pub logical: bool
+    pub plugin: str
+}
+
+pub fn parse_create_replication_slot(sql: str) -> Option<CreateSlotCommand> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    let temporary = false
+    let logical = false
+    let plugin = ""
+    let i: u64 = 2
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Ident(raw) => {
+                let word = std.text.ascii_lower_str(raw)
+                if word == "temporary" {
+                    temporary = true
+                } else if word == "logical" {
+                    logical = true
+                    if i + 1 < tokens.len() {
+                        let next = tokens[i + 1].kind
+                        match next {
+                            .Ident(value) => plugin = value.clone(),
+                            .QuotedIdent(value) => plugin = value.clone(),
+                            .String(value) => plugin = value.clone(),
+                            _ => (),
+                        }
+                        i += 1
+                    }
+                } else if word == "physical" {
+                    logical = false
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    if logical && plugin == "" {
+        return .None
+    }
+    .Some(CreateSlotCommand { name, temporary, logical, plugin })
+}
+
+pub fn parse_drop_replication_slot(sql: str) -> Option<str> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    .Some(name)
+}
+
+pub struct StartReplicationCommand {
+    pub slot: str
+    pub logical: bool
+    pub publications: Vec<str>
+    pub from_lsn: u64
+    pub proto_version: u64
+    pub binary: bool
+    pub streaming: str
+    pub messages: bool
+    pub two_phase: bool
+    pub origin: str
+    pub proto_version_given: bool
+    pub publication_names_given: bool
+    pub options_given: bool
+    pub option_error: str
+}
+
+pub struct PgOutputConfig {
+    pub publications: Vec<str>
+    pub proto_version: u64
+    pub binary: bool
+    pub streaming: str
+    pub messages: bool
+    pub two_phase: bool
+    pub origin: str
+}
+
+pub fn PgOutputConfig.new() -> PgOutputConfig {
+    PgOutputConfig {
+        publications: Vec.new<str>()
+        proto_version: 1
+        binary: false
+        streaming: "off"
+        messages: false
+        two_phase: false
+        origin: "any"
+    }
+}
+
+fn parse_pg_bool(value: str) -> Option<bool> {
+    let lowered = std.text.ascii_lower_str(value.trim())
+    if lowered == "true" || lowered == "on" || lowered == "yes" || lowered == "1" {
+        return .Some(true)
+    }
+    if lowered == "false" || lowered == "off" || lowered == "no" || lowered == "0" {
+        return .Some(false)
+    }
+    .None
+}
+
+fn replication_option_value(token: view postgres.sql.Token) -> Option<str> {
+    match token.kind {
+        .String(text) => .Some(text.clone()),
+        .Ident(text) => .Some(text.clone()),
+        .QuotedIdent(text) => .Some(text.clone()),
+        .Int(number) => .Some(std.text.show(number)),
+        _ => .None,
+    }
+}
+
+fn publication_names_syntax_valid(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return false
+    }
+    let in_quotes = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        if i == trimmed.len() || (trimmed.byte(i) == 44 && !in_quotes) {
+            if trimmed[start..i].trim().len() == 0 {
+                return false
+            }
+            start = i + 1
+        } else if trimmed.byte(i) == 34 {
+            if in_quotes && i + 1 < trimmed.len() && trimmed.byte(i + 1) == 34 {
+                i += 2
+                continue
+            }
+            in_quotes = !in_quotes
+        }
+        i += 1
+    }
+    !in_quotes
+}
+
+fn push_publication_piece(mut out: Vec<str>, raw: str) {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return
+    }
+    if trimmed.len() >= 2 && trimmed.byte(0) == 34 && trimmed.byte(trimmed.len() - 1) == 34 {
+        let inner = trimmed[1..trimmed.len() - 1].clone()
+        out.push(inner.replace("\"\"", "\""))
+    } else {
+        out.push(trimmed.clone())
+    }
+}
+
+fn split_publication_names(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    let in_quotes = false
+    while i <= text.len() {
+        if i == text.len() {
+            push_publication_piece(mut out, text[start..i])
+            break
+        }
+        let byte = text.byte(i)
+        if byte == 34 {
+            if in_quotes && i + 1 < text.len() && text.byte(i + 1) == 34 {
+                i += 2
+                continue
+            }
+            in_quotes = !in_quotes
+        } else if byte == 44 && !in_quotes {
+            push_publication_piece(mut out, text[start..i])
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn parse_start_replication(sql: str) -> Option<StartReplicationCommand> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    let slot = ""
+    let logical = false
+    let publications = Vec.new<str>()
+    let proto_version: u64 = 1
+    let binary = false
+    let streaming = "off"
+    let messages = false
+    let two_phase = false
+    let origin = "any"
+    let proto_version_given = false
+    let publication_names_given = false
+    let options_given = false
+    let option_error = ""
+    let binary_given = false
+    let streaming_given = false
+    let messages_given = false
+    let two_phase_given = false
+    let origin_given = false
+    let option_index: u64 = tokens.len()
+    for k in 1..tokens.len() {
+        if tokens[k].kind == .Symbol(40) {
+            option_index = k
+            break
+        }
+    }
+    let i: u64 = 1
+    while i < option_index {
+        match tokens[i].kind {
+            .Ident(raw) => {
+                let word = std.text.ascii_lower_str(raw)
+                if word == "slot" && i + 1 < option_index {
+                    let next = tokens[i + 1].kind
+                    match next {
+                        .Ident(value) => slot = value.clone(),
+                        .QuotedIdent(value) => slot = value.clone(),
+                        _ => (),
+                    }
+                    i += 1
+                } else if word == "logical" {
+                    logical = true
+                } else if word == "physical" {
+                    logical = false
+                } else if word == "publication_names" && i + 1 < option_index {
+                    publication_names_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    if !publication_names_syntax_valid(value) {
+                        option_error = "invalid publication_names syntax"
+                    } else {
+                        let names = split_publication_names(value)
+                        for j in 0..names.len() {
+                            publications.push(names[j].clone())
+                        }
+                    }
+                    i += 1
+                } else if word == "proto_version" && i + 1 < option_index {
+                    proto_version_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    let version = std.num.parse_u64(value) catch {
+                        std.Malformed { .. } => 0,
+                        std.Overflow => 0,
+                    }
+                    if version == 0 {
+                        option_error = "invalid proto_version"
+                    } else {
+                        proto_version = version
+                    }
+                    i += 1
+                } else if word == "binary" && i + 1 < option_index {
+                    if binary_given { option_error = "conflicting or redundant options" }
+                    binary_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    match parse_pg_bool(value) {
+                        .Some(flag) => binary = flag,
+                        .None => option_error = "invalid boolean value for binary",
+                    }
+                    i += 1
+                } else if word == "streaming" && i + 1 < option_index {
+                    if streaming_given { option_error = "conflicting or redundant options" }
+                    streaming_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    let mode = std.text.ascii_lower_str(value.trim())
+                    if mode == "off" || mode == "false" || mode == "0" {
+                        streaming = "off"
+                    } else if mode == "on" || mode == "true" || mode == "1" {
+                        streaming = "on"
+                    } else if mode == "parallel" {
+                        streaming = "parallel"
+                    } else {
+                        option_error = "invalid streaming mode: \"${value}\""
+                    }
+                    i += 1
+                } else if word == "messages" && i + 1 < option_index {
+                    if messages_given { option_error = "conflicting or redundant options" }
+                    messages_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    match parse_pg_bool(value) {
+                        .Some(flag) => messages = flag,
+                        .None => option_error = "invalid boolean value for messages",
+                    }
+                    i += 1
+                } else if word == "two_phase" && i + 1 < option_index {
+                    if two_phase_given { option_error = "conflicting or redundant options" }
+                    two_phase_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    match parse_pg_bool(value) {
+                        .Some(flag) => two_phase = flag,
+                        .None => option_error = "invalid boolean value for two_phase",
+                    }
+                    i += 1
+                } else if word == "origin" && i + 1 < option_index {
+                    if origin_given { option_error = "conflicting or redundant options" }
+                    origin_given = true
+                    options_given = true
+                    let value = match replication_option_value(tokens[i + 1]) {
+                        .Some(text) => text,
+                        .None => "",
+                    }
+                    let lowered = std.text.ascii_lower_str(value.trim())
+                    if lowered == "none" || lowered == "any" {
+                        origin = lowered
+                    } else {
+                        option_error = "unrecognized origin value: \"${value}\""
+                    }
+                    i += 1
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        i += 1
+    }
+    let option_cursor: u64 = option_index
+    if option_index < tokens.len() {
+        options_given = true
+        option_cursor = option_index + 1
+        if option_cursor < tokens.len() && tokens[option_cursor].kind == .Symbol(41) {
+            option_cursor += 1
+        } else {
+            loop {
+                if option_cursor >= tokens.len() {
+                    option_error = "syntax error in START_REPLICATION options"
+                    break
+                }
+                let key = match tokens[option_cursor].kind {
+                    .Ident(raw) => std.text.ascii_lower_str(raw),
+                    _ => {
+                        option_error = "syntax error in START_REPLICATION options"
+                        break
+                    },
+                }
+                option_cursor += 1
+                if option_cursor >= tokens.len() {
+                    option_error = "option \"${key}\" requires a value"
+                    break
+                }
+                let value = match replication_option_value(tokens[option_cursor]) {
+                    .Some(text) => text,
+                    .None => {
+                        option_error = "option \"${key}\" requires a value"
+                        break
+                    },
+                }
+                option_cursor += 1
+                if key == "proto_version" {
+                    if proto_version_given {
+                        option_error = "conflicting or redundant options"
+                    }
+                    proto_version_given = true
+                    let version = std.num.parse_u64(value) catch {
+                        std.Malformed { .. } => 0,
+                        std.Overflow => 0,
+                    }
+                    if version == 0 {
+                        option_error = "invalid proto_version"
+                    } else {
+                        proto_version = version
+                    }
+                } else if key == "publication_names" {
+                    if publication_names_given {
+                        option_error = "conflicting or redundant options"
+                    }
+                    publication_names_given = true
+                    if !publication_names_syntax_valid(value) {
+                        option_error = "invalid publication_names syntax"
+                    } else {
+                        let names = split_publication_names(value)
+                        for j in 0..names.len() {
+                            publications.push(names[j].clone())
+                        }
+                    }
+                } else if key == "binary" {
+                    if binary_given { option_error = "conflicting or redundant options" }
+                    binary_given = true
+                    match parse_pg_bool(value) {
+                        .Some(flag) => binary = flag,
+                        .None => option_error = "invalid boolean value for binary",
+                    }
+                } else if key == "messages" {
+                    if messages_given { option_error = "conflicting or redundant options" }
+                    messages_given = true
+                    match parse_pg_bool(value) {
+                        .Some(flag) => messages = flag,
+                        .None => option_error = "invalid boolean value for messages",
+                    }
+                } else if key == "streaming" {
+                    if streaming_given { option_error = "conflicting or redundant options" }
+                    streaming_given = true
+                    let mode = std.text.ascii_lower_str(value.trim())
+                    if mode == "off" || mode == "false" || mode == "0" {
+                        streaming = "off"
+                    } else if mode == "on" || mode == "true" || mode == "1" {
+                        streaming = "on"
+                    } else if mode == "parallel" {
+                        streaming = "parallel"
+                    } else {
+                        option_error = "invalid streaming mode: \"${value}\""
+                    }
+                } else if key == "two_phase" {
+                    if two_phase_given { option_error = "conflicting or redundant options" }
+                    two_phase_given = true
+                    match parse_pg_bool(value) {
+                        .Some(flag) => two_phase = flag,
+                        .None => option_error = "invalid boolean value for two_phase",
+                    }
+                } else if key == "origin" {
+                    if origin_given { option_error = "conflicting or redundant options" }
+                    origin_given = true
+                    let lowered = std.text.ascii_lower_str(value.trim())
+                    if lowered == "none" || lowered == "any" {
+                        origin = lowered
+                    } else {
+                        option_error = "unrecognized origin value: \"${value}\""
+                    }
+                } else {
+                    option_error = "unrecognized pgoutput option: ${key}"
+                    break
+                }
+                if option_cursor < tokens.len() && tokens[option_cursor].kind == .Symbol(44) {
+                    option_cursor += 1
+                    continue
+                }
+                if option_cursor < tokens.len() && tokens[option_cursor].kind == .Symbol(41) {
+                    option_cursor += 1
+                    break
+                }
+                option_error = "expected comma or ) in START_REPLICATION options"
+                break
+            }
+        }
+        if option_error == "" {
+            let trailing_ok = option_cursor >= tokens.len() || tokens[option_cursor].kind == .End || (tokens[option_cursor].kind == .Symbol(59) && (option_cursor + 1 >= tokens.len() || tokens[option_cursor + 1].kind == .End))
+            if !trailing_ok {
+                option_error = "unexpected trailing tokens in START_REPLICATION"
+            }
+        }
+    }
+    let lsn_source = if option_index < tokens.len() {
+        sql[0..tokens[option_index].start]
+    } else {
+        sql
+    }
+    let from_lsn = match parse_lsn_text(lsn_source) {
+        .Some(value) => value,
+        .None => 0,
+    }
+    .Some(StartReplicationCommand { slot, logical, publications, from_lsn, proto_version, binary, streaming, messages, two_phase, origin, proto_version_given, publication_names_given, options_given, option_error })
+}
+
+pub fn pgoutput_option_error(command: view StartReplicationCommand) -> Option<str> {
+    if !command.logical {
+        return .None
+    }
+    if command.option_error != "" {
+        return .Some(command.option_error.clone())
+    }
+    if command.options_given {
+        if !command.proto_version_given {
+            return .Some("option \"proto_version\" missing")
+        }
+        if !command.publication_names_given {
+            return .Some("option \"publication_names\" missing")
+        }
+    }
+    if command.proto_version > 4 {
+        return .Some("client sent proto_version=${command.proto_version} but server only supports protocol 4 or lower")
+    }
+    if command.proto_version < 1 {
+        return .Some("client sent proto_version=${command.proto_version} but server only supports protocol 1 or higher")
+    }
+    if command.streaming == "on" && command.proto_version < 2 {
+        return .Some("requested proto_version=${command.proto_version} does not support streaming, need 2 or higher")
+    }
+    if command.streaming == "parallel" && command.proto_version < 4 {
+        return .Some("requested proto_version=${command.proto_version} does not support parallel streaming, need 4 or higher")
+    }
+    if command.two_phase && command.proto_version < 3 {
+        return .Some("requested proto_version=${command.proto_version} does not support two-phase commit, need 3 or higher")
+    }
+    .None
+}
+
+pub fn pgoutput_config_from_command(command: view StartReplicationCommand) -> Option<PgOutputConfig> {
+    if pgoutput_option_error(command) is .Some(_) {
+        return .None
+    }
+    let publications = Vec.with_capacity<str>(command.publications.len())
+    for i in 0..command.publications.len() {
+        publications.push(command.publications[i].clone())
+    }
+    .Some(PgOutputConfig {
+        publications
+        proto_version: command.proto_version
+        binary: command.binary
+        streaming: command.streaming.clone()
+        messages: command.messages
+        two_phase: command.two_phase
+        origin: command.origin.clone()
+    })
+}
+
+struct DecodedInsert {
+    pub table_index: u64
+    pub rows: Vec<Vec<postgres.sql.Value>>
+}
+
+struct DecodedOperation {
+    pub kind: u8
+    pub table_index: u64
+    pub rows: Vec<Vec<postgres.sql.Value>>
+    pub old_rows: Vec<Vec<postgres.sql.Value>>
+    pub insert_rows: Vec<Vec<postgres.sql.Value>>
+    pub tables: Vec<u64>
+    pub cascade: bool
+    pub restart_seqs: bool
+}
+
+fn replication_find_table(db: postgres.sql.Database, name: str) -> Option<u64> {
+    for i in 0..db.tables.len() {
+        if db.tables[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn replication_find_column(columns: [postgres.sql.ColumnDef], name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn replication_top_level_keyword(tokens: [postgres.sql.Token], start: u64, target: str) -> Option<u64> {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() && tokens[i].kind != .End {
+        if tokens[i].kind == .Symbol(40) {
+            depth += 1
+        } else if tokens[i].kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 0 && tokens[i].kind is .Ident(raw) {
+            if std.text.ascii_lower_str(raw) == target {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn replication_sql_slice(sql: str, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    sql[start..end].trim().clone()
+}
+
+fn replication_default_row(columns: [postgres.sql.ColumnDef]) -> Vec<postgres.sql.Value> {
+    let row = Vec.with_capacity<postgres.sql.Value>(columns.len())
+    for i in 0..columns.len() {
+        let column = columns[i]
+        if column.default_value is .Some(default_value) {
+            row.push(postgres.sql.clone_value(default_value))
+        } else {
+            row.push(.Null)
+        }
+    }
+    row
+}
+
+fn clone_replication_index_entry(entry: view postgres.sql.IndexEntry) -> postgres.sql.IndexEntry {
+    postgres.sql.IndexEntry {
+        key: postgres.sql.clone_value(entry.key)
+        row: entry.row
+    }
+}
+
+fn clone_replication_tokens(tokens: [postgres.sql.Token]) -> Vec<postgres.sql.Token> {
+    let out = Vec.with_capacity<postgres.sql.Token>(tokens.len())
+    for i in 0..tokens.len() {
+        out.push(postgres.sql.clone_token(tokens[i]))
+    }
+    out
+}
+
+fn clone_replication_index(index: view postgres.sql.Index) -> postgres.sql.Index {
+    let entries = Vec.with_capacity<postgres.sql.IndexEntry>(index.entries.len())
+    for i in 0..index.entries.len() {
+        entries.push(clone_replication_index_entry(index.entries[i]))
+    }
+    postgres.sql.Index {
+        name: index.name.clone()
+        column: index.column
+        unique: index.unique
+        implicit: index.implicit
+        has_where: index.has_where
+        where_tokens: clone_replication_tokens(index.where_tokens)
+        entries
+        method: index.method.clone()
+    }
+}
+
+fn clone_replication_composite(composite: view postgres.sql.CompositeUnique) -> postgres.sql.CompositeUnique {
+    let columns = Vec.with_capacity<u64>(composite.columns.len())
+    for i in 0..composite.columns.len() {
+        columns.push(composite.columns[i])
+    }
+    postgres.sql.CompositeUnique {
+        name: composite.name.clone()
+        columns
+        primary: composite.primary
+    }
+}
+
+fn clone_replication_table_foreign_key(fk: view postgres.sql.TableForeignKey) -> postgres.sql.TableForeignKey {
+    let columns = Vec.with_capacity<u64>(fk.columns.len())
+    for i in 0..fk.columns.len() {
+        columns.push(fk.columns[i])
+    }
+    let ref_columns = Vec.with_capacity<u64>(fk.ref_columns.len())
+    for i in 0..fk.ref_columns.len() {
+        ref_columns.push(fk.ref_columns[i])
+    }
+    postgres.sql.TableForeignKey {
+        name: fk.name.clone()
+        columns
+        ref_table: fk.ref_table.clone()
+        ref_columns
+        on_delete: fk.on_delete
+        on_update: fk.on_update
+        validated: fk.validated
+    }
+}
+
+fn clone_replication_row_version(row: view postgres.sql.RowVersion) -> postgres.sql.RowVersion {
+    postgres.sql.RowVersion {
+        xmin: row.xmin
+        xmax: row.xmax
+        row_id: row.row_id
+        values: clone_replication_row(row.values)
+    }
+}
+
+fn clone_replication_table(table: view postgres.sql.Table) -> postgres.sql.Table {
+    let rows = Vec.with_capacity<postgres.sql.RowVersion>(table.rows.len())
+    for i in 0..table.rows.len() {
+        rows.push(clone_replication_row_version(table.rows[i]))
+    }
+    let indexes = Vec.with_capacity<postgres.sql.Index>(table.indexes.len())
+    for i in 0..table.indexes.len() {
+        indexes.push(clone_replication_index(table.indexes[i]))
+    }
+    let composite_uniques = Vec.with_capacity<postgres.sql.CompositeUnique>(table.composite_uniques.len())
+    for i in 0..table.composite_uniques.len() {
+        composite_uniques.push(clone_replication_composite(table.composite_uniques[i]))
+    }
+    let foreign_keys = Vec.with_capacity<postgres.sql.TableForeignKey>(table.foreign_keys.len())
+    for i in 0..table.foreign_keys.len() {
+        foreign_keys.push(clone_replication_table_foreign_key(table.foreign_keys[i]))
+    }
+    let checks = Vec.with_capacity<postgres.sql.CheckConstraint>(table.checks.len())
+    for i in 0..table.checks.len() {
+        checks.push(postgres.sql.CheckConstraint {
+            name: table.checks[i].name.clone()
+            tokens: clone_replication_tokens(table.checks[i].tokens)
+            validated: table.checks[i].validated
+        })
+    }
+    let exclusion_constraints = Vec.with_capacity<postgres.sql.ExclusionConstraint>(table.exclusion_constraints.len())
+    for i in 0..table.exclusion_constraints.len() {
+        let exclusion = table.exclusion_constraints[i]
+        let columns = Vec.with_capacity<u64>(exclusion.columns.len())
+        for k in 0..exclusion.columns.len() {
+            columns.push(exclusion.columns[k])
+        }
+        exclusion_constraints.push(postgres.sql.ExclusionConstraint {
+            name: exclusion.name.clone()
+            columns
+            where_tokens: clone_replication_tokens(exclusion.where_tokens)
+            has_where: exclusion.has_where
+            validated: exclusion.validated
+        })
+    }
+    postgres.sql.Table {
+        name: table.name.clone()
+        columns: clone_replication_columns(table.columns)
+        rows
+        indexes
+        composite_uniques
+        foreign_keys
+        checks
+        exclusion_constraints
+        replica_identity: table.replica_identity
+        replica_identity_index: table.replica_identity_index.clone()
+        persistence: table.persistence
+        on_commit: table.on_commit
+        relkind: table.relkind
+        matview_sql: table.matview_sql.clone()
+        matview_tokens: clone_replication_tokens(table.matview_tokens)
+        populated: table.populated
+        owner: table.owner
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<postgres.sql.Policy>()
+        stats: .None
+        parents: table.parents.clone()
+        partition_strategy: table.partition_strategy
+        partition_columns: table.partition_columns.clone()
+        partition_bound: clone_replication_partition_bound(table.partition_bound)
+    }
+}
+
+fn clone_replication_endpoint(endpoint: view postgres.sql.PartitionEndpoint) -> postgres.sql.PartitionEndpoint {
+    postgres.sql.PartitionEndpoint { kind: endpoint.kind, value: postgres.sql.clone_value(endpoint.value) }
+}
+
+fn clone_replication_endpoints(values: [postgres.sql.PartitionEndpoint]) -> Vec<postgres.sql.PartitionEndpoint> {
+    let out = Vec.with_capacity<postgres.sql.PartitionEndpoint>(values.len())
+    for i in 0..values.len() {
+        out.push(clone_replication_endpoint(values[i]))
+    }
+    out
+}
+
+fn clone_replication_partition_bound(bound: Option<postgres.sql.PartitionBound>) -> Option<postgres.sql.PartitionBound> {
+    match bound {
+        .Some(value) => {
+            let lists = Vec.with_capacity<Vec<postgres.sql.PartitionEndpoint>>(value.list_values.len())
+            for i in 0..value.list_values.len() {
+                lists.push(clone_replication_endpoints(value.list_values[i]))
+            }
+            .Some(postgres.sql.PartitionBound {
+                kind: value.kind
+                range_lower: clone_replication_endpoints(value.range_lower)
+                range_upper: clone_replication_endpoints(value.range_upper)
+                list_values: lists
+                hash_modulus: value.hash_modulus
+                hash_remainder: value.hash_remainder
+            })
+        },
+        .None => .None,
+    }
+}
+
+fn clone_replication_database(db: view postgres.sql.Database) -> postgres.sql.Database {
+    let out = postgres.sql.Database.new()
+    for i in 0..db.tables.len() {
+        out.tables.push(clone_replication_table(db.tables[i]))
+    }
+    for i in 0..db.views.len() {
+        let view = db.views[i]
+        out.views.push(postgres.sql.ViewDef {
+            name: view.name.clone()
+            columns: view.columns.clone()
+            tokens: view.tokens.clone()
+            source_tokens: view.source_tokens.clone()
+            sql: view.sql.clone()
+            owner: view.owner
+            security_barrier: view.security_barrier
+            security_invoker: view.security_invoker
+            security_barrier_set: view.security_barrier_set
+            security_invoker_set: view.security_invoker_set
+            check_option: view.check_option
+            column_defaults: view.column_defaults.clone()
+        })
+    }
+    for i in 0..db.publications.len() {
+        let publication = db.publications[i]
+        let tables = Vec.with_capacity<postgres.sql.PublicationTable>(publication.tables.len())
+        for j in 0..publication.tables.len() {
+            let entry = publication.tables[j]
+            let columns = Vec.with_capacity<str>(entry.columns.len())
+            for k in 0..entry.columns.len() {
+                columns.push(entry.columns[k].clone())
+            }
+            tables.push(postgres.sql.PublicationTable { name: entry.name.clone(), columns, filter: entry.filter.clone() })
+        }
+        out.publications.push(postgres.sql.Publication { name: publication.name.clone(), all_tables: publication.all_tables, tables, publish_generated_columns: publication.publish_generated_columns })
+    }
+    out.schemas = db.schemas.clone()
+    out.sequences = db.sequences.clone()
+    out.sequence_states = db.sequence_states.clone()
+    out.session_states = db.session_states.clone()
+    out.session_key = db.session_key
+    out.types = db.types.clone()
+    out.casts = db.casts.clone()
+    out.operators = db.operators.clone()
+    out.opclasses = db.opclasses.clone()
+    out.next_type_oid = db.next_type_oid
+    out.next_xid = db.next_xid
+    out.tx_status = db.tx_status.clone()
+    out.gucs = db.gucs.clone()
+    out.comments = db.comments.clone()
+    out.rules = db.rules.clone()
+    out.table_of_types = db.table_of_types.clone()
+    out.rule_depth = db.rule_depth
+    out
+}
+
+fn replication_same_key(table: postgres.sql.Table, left: [postgres.sql.Value], right: [postgres.sql.Value]) -> bool {
+    let has_key = false
+    for i in 0..table.columns.len() {
+        if !table.columns[i].primary_key {
+            continue
+        }
+        has_key = true
+        let same = if left[i] is .Null && right[i] is .Null {
+            true
+        } else if left[i] is .Null || right[i] is .Null {
+            false
+        } else {
+            postgres.sql.compare_values(left[i], 0, right[i])
+        }
+        if !same {
+            return false
+        }
+    }
+    has_key
+}
+
+fn decode_dml_via_clone(db: view postgres.sql.Database, record: view postgres.sql.WalRecord, kind: u8, table_index: u64) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
+    let clone = clone_replication_database(db)
+    let statement_xid = clone.next_xid
+    let _ = postgres.sql.execute_statement(mut clone, record.sql, record.params)?
+    let table = clone.tables[table_index]
+    let old_rows = Vec.new<Vec<postgres.sql.Value>>()
+    let new_rows = Vec.new<Vec<postgres.sql.Value>>()
+    for i in 0..table.rows.len() {
+        let row = table.rows[i]
+        if row.xmax == statement_xid && row.xmin != statement_xid {
+            old_rows.push(clone_replication_row(row.values))
+        }
+        if row.xmin == statement_xid {
+            new_rows.push(clone_replication_row(row.values))
+        }
+    }
+    if kind == 2 {
+        if old_rows.len() != new_rows.len() {
+            return .None
+        }
+        return .Some(DecodedOperation { kind: 2, table_index, rows: new_rows, old_rows, insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+    }
+    if kind == 3 {
+        return .Some(DecodedOperation { kind: 3, table_index, rows: old_rows, old_rows: Vec.new<Vec<postgres.sql.Value>>(), insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+    }
+    if old_rows.len() == 0 {
+        return .Some(DecodedOperation { kind: 1, table_index, rows: new_rows, old_rows: Vec.new<Vec<postgres.sql.Value>>(), insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+    }
+    let update_old = Vec.new<Vec<postgres.sql.Value>>()
+    let update_new = Vec.new<Vec<postgres.sql.Value>>()
+    let inserted = Vec.new<Vec<postgres.sql.Value>>()
+    let used_old = Vec.filled<bool>(old_rows.len(), false)
+    for i in 0..new_rows.len() {
+        let candidate = new_rows[i]
+        let matched: Option<u64> = .None
+        for j in 0..old_rows.len() {
+            if !used_old[j] && replication_same_key(table, old_rows[j], candidate) {
+                matched = .Some(j)
+                break
+            }
+        }
+        match matched {
+            .Some(j) => {
+                used_old[j] = true
+                update_old.push(clone_replication_row(old_rows[j]))
+                update_new.push(clone_replication_row(candidate))
+            },
+            .None => inserted.push(clone_replication_row(candidate)),
+        }
+    }
+    if update_new.len() == 0 && new_rows.len() >= old_rows.len() {
+        for j in 0..old_rows.len() {
+            update_old.push(clone_replication_row(old_rows[j]))
+            update_new.push(clone_replication_row(new_rows[j]))
+        }
+        while inserted.len() > 0 {
+            let _ = std.Vec.try_remove(mut inserted, inserted.len() - 1)
+        }
+        for j in old_rows.len()..new_rows.len() {
+            inserted.push(clone_replication_row(new_rows[j]))
+        }
+    }
+    if update_new.len() == 0 {
+        return .Some(DecodedOperation { kind: 1, table_index, rows: inserted, old_rows: Vec.new<Vec<postgres.sql.Value>>(), insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+    }
+    if inserted.len() == 0 {
+        return .Some(DecodedOperation { kind: 2, table_index, rows: update_new, old_rows: update_old, insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+    }
+    .Some(DecodedOperation { kind: 6, table_index, rows: update_new, old_rows: update_old, insert_rows: inserted, tables: Vec.new<u64>(), cascade: false, restart_seqs: false })
+}
+
+fn decode_insert_record(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedInsert> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() < 3 {
+        return .None
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(raw) => std.text.ascii_lower_str(raw),
+        _ => return .None,
+    }
+    if keyword != "insert" {
+        return .None
+    }
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("into") {
+        return .None
+    }
+    at += 1
+    let table_name = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    at += 1
+    let table_index = match replication_find_table(db, table_name) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let columns = clone_replication_columns(db.tables[table_index].columns)
+    let target_columns = Vec.new<u64>()
+    let explicit = tokens[at].kind == .Symbol(40)
+    if explicit {
+        at += 1
+        loop {
+            let column_name = match tokens[at].kind {
+                .Ident(value) => value.clone(),
+                .QuotedIdent(value) => value.clone(),
+                _ => return .None,
+            }
+            let found = replication_find_column(columns, column_name)
+            let column_index = match found {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            target_columns.push(column_index)
+            at += 1
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            return .None
+        }
+    }
+    let rows = Vec.new<Vec<postgres.sql.Value>>()
+    if tokens[at].kind == .Ident("default") && at + 1 < tokens.len() && tokens[at + 1].kind == .Ident("values") {
+        rows.push(replication_default_row(columns))
+        return .Some(DecodedInsert { table_index, rows })
+    }
+    if tokens[at].kind == .Ident("select") || tokens[at].kind == .Ident("with") {
+        let end_index = match replication_top_level_keyword(tokens, at, "returning") {
+            .Some(index) => index,
+            .None => tokens.len() - 1,
+        }
+        let select_sql = replication_sql_slice(record.sql, tokens[at].start, tokens[end_index].start)
+        if select_sql == "" {
+            return .None
+        }
+        let result = postgres.sql.execute_statement(mut db, select_sql, record.params)?
+        let selected = match result {
+            .Rows(set) => set.rows,
+            _ => return .None,
+        }
+        for source_row in selected {
+            let row = replication_default_row(columns)
+            if explicit {
+                if source_row.len() != target_columns.len() {
+                    return .None
+                }
+                for i in 0..source_row.len() {
+                    let target = target_columns[i]
+                    let _ = std.mem.replace(mut row[target], postgres.sql.clone_value(source_row[i]))
+                }
+            } else {
+                if source_row.len() != columns.len() {
+                    return .None
+                }
+                for i in 0..source_row.len() {
+                    let _ = std.mem.replace(mut row[i], postgres.sql.clone_value(source_row[i]))
+                }
+            }
+            rows.push(row)
+        }
+        return .Some(DecodedInsert { table_index, rows })
+    }
+    if tokens[at].kind != .Ident("values") {
+        return .None
+    }
+    at += 1
+    loop {
+        if tokens[at].kind != .Symbol(40) {
+            return .None
+        }
+        at += 1
+        let values = Vec.new<postgres.sql.Value>()
+        let default_flags = Vec.new<bool>()
+        loop {
+            let is_default = tokens[at].kind == .Ident("default") && at + 1 < tokens.len() && (tokens[at + 1].kind == .Symbol(44) || tokens[at + 1].kind == .Symbol(41))
+            if is_default {
+                values.push(.Null)
+                default_flags.push(true)
+                at += 1
+            } else {
+                let (value, next) = postgres.sql.eval_expression(tokens, at, record.params)?
+                values.push(value)
+                default_flags.push(false)
+                at = next
+            }
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            return .None
+        }
+        let row = replication_default_row(columns)
+        if explicit {
+            if values.len() != target_columns.len() {
+                return .None
+            }
+            for i in 0..values.len() {
+                if !default_flags[i] {
+                    let target = target_columns[i]
+                    let _ = std.mem.replace(mut row[target], postgres.sql.clone_value(values[i]))
+                }
+            }
+        } else {
+            if values.len() != columns.len() {
+                return .None
+            }
+            for i in 0..values.len() {
+                if !default_flags[i] {
+                    let _ = std.mem.replace(mut row[i], postgres.sql.clone_value(values[i]))
+                }
+            }
+        }
+        rows.push(row)
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    .Some(DecodedInsert { table_index, rows })
+}
+
+fn replication_token_name(token: view postgres.sql.Token) -> Option<str> {
+    match token.kind {
+        .Ident(value) => .Some(value.clone()),
+        .QuotedIdent(value) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn clone_replication_row(values: [postgres.sql.Value]) -> Vec<postgres.sql.Value> {
+    let out = Vec.with_capacity<postgres.sql.Value>(values.len())
+    for i in 0..values.len() {
+        out.push(postgres.sql.clone_value(values[i]))
+    }
+    out
+}
+
+fn decode_update_record(db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() < 4 || tokens[0].kind != .Ident("update") {
+        return .None
+    }
+    let table_index = match replication_statement_table_index(db, tokens, 1) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    decode_dml_via_clone(db, record, 2, table_index)?
+}
+
+fn decode_delete_record(db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() < 3 || tokens[0].kind != .Ident("delete") || tokens[1].kind != .Ident("from") {
+        return .None
+    }
+    let table_index = match replication_statement_table_index(db, tokens, 2) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    decode_dml_via_clone(db, record, 3, table_index)?
+}
+
+fn expand_replication_truncate_cascade(db: postgres.sql.Database, mut tables: Vec<u64>) {
+    let scan: u64 = 0
+    while scan < tables.len() {
+        let target_index = tables[scan]
+        let target_name = db.tables[target_index].name.clone()
+        for other in 0..db.tables.len() {
+            if other == target_index {
+                continue
+            }
+            let references = for column_index in 0..db.tables[other].columns.len() {
+                if db.tables[other].columns[column_index].references is .Some(reference) && reference.table == target_name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !references {
+                references = for fk_index in 0..db.tables[other].foreign_keys.len() {
+                    if db.tables[other].foreign_keys[fk_index].ref_table == target_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !references {
+                continue
+            }
+            let already = for k in 0..tables.len() {
+                if tables[k] == other {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already {
+                tables.push(other)
+            }
+        }
+        scan += 1
+    }
+}
+
+fn decode_truncate_record(db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Option<DecodedOperation> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() < 2 {
+        return .None
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(raw) => std.text.ascii_lower_str(raw),
+        _ => return .None,
+    }
+    if keyword != "truncate" {
+        return .None
+    }
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("table") {
+        at += 1
+    }
+    let tables = Vec.new<u64>()
+    loop {
+        if tokens[at].kind == .Ident("only") {
+            at += 1
+        }
+        let table_name = match replication_token_name(tokens[at]) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let found = replication_find_table(db, table_name)
+        let table_index = match found {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        tables.push(table_index)
+        at += 1
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tables.len() == 0 {
+        return .None
+    }
+    let cascade = false
+    let restart_seqs = false
+    while at < tokens.len() && tokens[at].kind != .End && tokens[at].kind != .Symbol(59) {
+        if tokens[at].kind is .Ident(raw) {
+            let word = std.text.ascii_lower_str(raw)
+            if word == "cascade" {
+                cascade = true
+            } else if word == "restrict" {
+                cascade = false
+            } else if word == "restart" && at + 1 < tokens.len() && tokens[at + 1].kind == .Ident("identity") {
+                restart_seqs = true
+                at += 1
+            } else if word == "continue" && at + 1 < tokens.len() && tokens[at + 1].kind == .Ident("identity") {
+                restart_seqs = false
+                at += 1
+            }
+        }
+        at += 1
+    }
+    if cascade {
+        expand_replication_truncate_cascade(db, mut tables)
+    }
+    .Some(DecodedOperation { kind: 4, table_index: tables[0], rows: Vec.new<Vec<postgres.sql.Value>>(), old_rows: Vec.new<Vec<postgres.sql.Value>>(), insert_rows: Vec.new<Vec<postgres.sql.Value>>(), tables, cascade, restart_seqs })
+}
+
+fn replication_statement_table_index(db: view postgres.sql.Database, tokens: [postgres.sql.Token], at: u64) -> Option<u64> {
+    let name = match replication_token_name(tokens[at]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    replication_find_table(db, name)
+}
+
+fn operation_from_table_changes(table: postgres.sql.Table, table_index: u64, old_ids: [u64], old_rows: [Vec<postgres.sql.Value>], new_ids: [u64], new_rows: [Vec<postgres.sql.Value>]) -> Vec<DecodedOperation> {
+    let update_old = Vec.new<Vec<postgres.sql.Value>>()
+    let update_new = Vec.new<Vec<postgres.sql.Value>>()
+    let inserts = Vec.new<Vec<postgres.sql.Value>>()
+    let deletes = Vec.new<Vec<postgres.sql.Value>>()
+    let used_new = Vec.filled<bool>(new_ids.len(), false)
+    for i in 0..old_ids.len() {
+        let matched: Option<u64> = .None
+        for j in 0..new_ids.len() {
+            if !used_new[j] && new_ids[j] == old_ids[i] {
+                matched = .Some(j)
+                break
+            }
+        }
+        match matched {
+            .Some(j) => {
+                used_new[j] = true
+                update_old.push(clone_replication_row(old_rows[i]))
+                update_new.push(clone_replication_row(new_rows[j]))
+            },
+            .None => deletes.push(clone_replication_row(old_rows[i])),
+        }
+    }
+    for j in 0..new_ids.len() {
+        if !used_new[j] {
+            inserts.push(clone_replication_row(new_rows[j]))
+        }
+    }
+    let ops = Vec.new<DecodedOperation>()
+    if update_new.len() > 0 {
+        let kind: u8 = if inserts.len() > 0 { 6 } else { 2 }
+        ops.push(DecodedOperation {
+            kind
+            table_index
+            rows: update_new
+            old_rows: update_old
+            insert_rows: inserts
+            tables: Vec.new<u64>()
+            cascade: false
+            restart_seqs: false
+        })
+    } else if inserts.len() > 0 {
+        ops.push(DecodedOperation {
+            kind: 1
+            table_index
+            rows: inserts
+            old_rows: Vec.new<Vec<postgres.sql.Value>>()
+            insert_rows: Vec.new<Vec<postgres.sql.Value>>()
+            tables: Vec.new<u64>()
+            cascade: false
+            restart_seqs: false
+        })
+    }
+    if deletes.len() > 0 {
+        ops.push(DecodedOperation {
+            kind: 3
+            table_index
+            rows: deletes
+            old_rows: Vec.new<Vec<postgres.sql.Value>>()
+            insert_rows: Vec.new<Vec<postgres.sql.Value>>()
+            tables: Vec.new<u64>()
+            cascade: false
+            restart_seqs: false
+        })
+    }
+    ops
+}
+
+fn decode_statement_via_clone(db: view postgres.sql.Database, record: view postgres.sql.WalRecord) -> Vec<DecodedOperation> fails { postgres.sql.SqlError } {
+    let clone = clone_replication_database(db)
+    let statement_xid = clone.next_xid
+    let _ = postgres.sql.execute_statement(mut clone, record.sql, record.params)?
+    let ops = Vec.new<DecodedOperation>()
+    for table_index in 0..clone.tables.len() {
+        let table = clone.tables[table_index]
+        let old_ids = Vec.new<u64>()
+        let old_rows = Vec.new<Vec<postgres.sql.Value>>()
+        let new_ids = Vec.new<u64>()
+        let new_rows = Vec.new<Vec<postgres.sql.Value>>()
+        for i in 0..table.rows.len() {
+            let row = table.rows[i]
+            if row.xmax == statement_xid && row.xmin != statement_xid {
+                old_ids.push(row.row_id)
+                old_rows.push(clone_replication_row(row.values))
+            }
+            if row.xmin == statement_xid {
+                new_ids.push(row.row_id)
+                new_rows.push(clone_replication_row(row.values))
+            }
+        }
+        if old_rows.len() > 0 || new_rows.len() > 0 {
+            let table_ops = operation_from_table_changes(table, table_index, old_ids, old_rows, new_ids, new_rows)
+            for op in move table_ops {
+                ops.push(op)
+            }
+        }
+    }
+    ops
+}
+
+fn decode_operations(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> Vec<DecodedOperation> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(record.sql)?
+    if tokens.len() == 0 {
+        return Vec.new<DecodedOperation>()
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(raw) => std.text.ascii_lower_str(raw),
+        _ => return Vec.new<DecodedOperation>(),
+    }
+    if keyword == "insert" {
+        let table_index = match replication_statement_table_index(db, tokens, 2) {
+            .Some(value) => value,
+            .None => return decode_statement_via_clone(db, record)?,
+        }
+        let has_on_conflict = false
+        let depth: u64 = 0
+        for i in 1..tokens.len() {
+            if tokens[i].kind == .Symbol(40) {
+                depth += 1
+            } else if tokens[i].kind == .Symbol(41) {
+                if depth > 0 {
+                    depth -= 1
+                }
+            } else if depth == 0 && tokens[i].kind == .Ident("on") && i + 1 < tokens.len() && tokens[i + 1].kind == .Ident("conflict") {
+                has_on_conflict = true
+            }
+        }
+        if !has_on_conflict && !postgres.sql.table_has_generated_columns(db.tables[table_index]) {
+            let decoded = decode_insert_record(mut db, record)?
+            match decoded {
+                .Some(insert_event) => {
+                    let ops = Vec.new<DecodedOperation>()
+                    ops.push(DecodedOperation {
+                        kind: 1
+                        table_index: insert_event.table_index
+                        rows: insert_event.rows
+                        old_rows: Vec.new<Vec<postgres.sql.Value>>()
+                        insert_rows: Vec.new<Vec<postgres.sql.Value>>()
+                        tables: Vec.new<u64>()
+                        cascade: false
+                        restart_seqs: false
+                    })
+                    return ops
+                },
+                .None => return decode_statement_via_clone(db, record)?,
+            }
+        }
+        return decode_statement_via_clone(db, record)?
+    }
+    if keyword == "update" || keyword == "delete" || keyword == "with" || keyword == "merge" {
+        return decode_statement_via_clone(db, record)?
+    }
+    if keyword == "truncate" {
+        let ops = Vec.new<DecodedOperation>()
+        match decode_truncate_record(db, record)? {
+            .Some(operation) => ops.push(operation),
+            .None => (),
+        }
+        return ops
+    }
+    Vec.new<DecodedOperation>()
+}
+
+fn pgoutput_begin_payload(lsn: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(21)
+    out.push_byte(66)
+    out.push_u64_be(lsn)
+    out.push_u64_be(0)
+    out.push_u32_be(lsn.to_u32())
+    out.into_vec()
+}
+
+fn pgoutput_begin_payload_with_xid(final_lsn: u64, xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(21)
+    out.push_byte(66)
+    out.push_u64_be(final_lsn)
+    out.push_u64_be(0)
+    out.push_u32_be(xid.to_u32())
+    out.into_vec()
+}
+
+fn pgoutput_commit_payload(lsn: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(29)
+    out.push_byte(67)
+    out.push_byte(0)
+    out.push_u64_be(lsn)
+    out.push_u64_be(lsn + 1)
+    out.push_u64_be(0)
+    out.into_vec()
+}
+
+fn pgoutput_stream_start_payload(xid: u64, first_segment: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_byte(83)
+    out.push_u32_be(xid.to_u32())
+    out.push_byte(if first_segment { 1 } else { 0 })
+    out.into_vec()
+}
+
+fn pgoutput_stream_stop_payload() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(69)
+    out.into_vec()
+}
+
+fn pgoutput_stream_commit_payload(xid: u64, commit_lsn: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(29)
+    out.push_byte(99)
+    out.push_u32_be(xid.to_u32())
+    out.push_byte(0)
+    out.push_u64_be(commit_lsn)
+    out.push_u64_be(commit_lsn + 1)
+    out.push_u64_be(0)
+    out.into_vec()
+}
+
+fn pgoutput_stream_abort_payload(xid: u64, subxid: u64, abort_lsn: u64, abort_time: u64, include_info: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(if include_info { 25 } else { 9 })
+    out.push_byte(65)
+    out.push_u32_be(xid.to_u32())
+    out.push_u32_be(subxid.to_u32())
+    if include_info {
+        out.push_u64_be(abort_lsn)
+        out.push_u64_be(abort_time)
+    }
+    out.into_vec()
+}
+
+fn pgoutput_relation_payload_with_xid(relation_id: u32, table: postgres.sql.Table, column_indices: [u64], xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(82)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(relation_id)
+    out.push_str("public")
+    out.push_byte(0)
+    out.push_str(table.name)
+    out.push_byte(0)
+    let replident: u8 = if table.replica_identity == 1 {
+        110
+    } else if table.replica_identity == 2 {
+        102
+    } else if table.replica_identity == 3 {
+        105
+    } else {
+        100
+    }
+    out.push_byte(replident)
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        let column = table.columns[column_index]
+        let is_identity = postgres.sql.column_is_replica_identity(table, column_index)
+        out.push_byte(if is_identity { 1 } else { 0 })
+        out.push_str(column.name)
+        out.push_byte(0)
+        out.push_u32_be(column.type_oid)
+        out.push_u32_be(std.i32.to_u32(column.typmod))
+    }
+    out.into_vec()
+}
+
+fn pgoutput_relation_payload(relation_id: u32, table: postgres.sql.Table, column_indices: [u64]) -> Vec<u8> {
+    pgoutput_relation_payload_with_xid(relation_id, table, column_indices, 0)
+}
+
+pub fn pgoutput_type_payload(oid: u32, nspname: str, name: str, xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte(89)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(oid)
+    out.push_str(nspname)
+    out.push_byte(0)
+    out.push_str(name)
+    out.push_byte(0)
+    out.into_vec()
+}
+
+fn pgoutput_try_binary(value: view postgres.sql.Value, type_oid: u32) -> Option<Vec<u8>> {
+    let encoded = binary_result_value(value, type_oid) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return .None,
+    }
+    .Some(encoded)
+}
+
+fn pgoutput_push_value_ex(mut out: std.bytes.Bytes, value: view postgres.sql.Value, type_oid: u32, binary: bool) {
+    if value is .Null {
+        out.push_byte(110)
+        return
+    }
+    if binary {
+        match pgoutput_try_binary(value, type_oid) {
+            .Some(encoded) => {
+                out.push_byte(98)
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+                return
+            },
+            .None => (),
+        }
+    }
+    out.push_byte(116)
+    let text = match postgres.sql.value_text(value) {
+        .Some(rendered) => rendered,
+        .None => "",
+    }
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+}
+
+fn pgoutput_push_value(mut out: std.bytes.Bytes, value: view postgres.sql.Value) {
+    pgoutput_push_value_ex(mut out, value, 0, false)
+}
+
+fn pgoutput_push_tuple(mut out: std.bytes.Bytes, row: [postgres.sql.Value], column_indices: [u64]) {
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        pgoutput_push_value(mut out, row[column_indices[i]])
+    }
+}
+
+fn pgoutput_push_tuple_ex(mut out: std.bytes.Bytes, row: [postgres.sql.Value], column_indices: [u64], table: postgres.sql.Table, binary: bool) {
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        pgoutput_push_value_ex(mut out, row[column_index], table.columns[column_index].type_oid, binary)
+    }
+}
+
+fn pgoutput_push_key_tuple_ex(mut out: std.bytes.Bytes, row: [postgres.sql.Value], column_indices: [u64], table: postgres.sql.Table, binary: bool) {
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        if postgres.sql.column_is_replica_identity(table, column_index) {
+            pgoutput_push_value_ex(mut out, row[column_index], table.columns[column_index].type_oid, binary)
+        } else {
+            out.push_byte(110)
+        }
+    }
+}
+
+fn pgoutput_push_old_tuple_ex(mut out: std.bytes.Bytes, row: [postgres.sql.Value], column_indices: [u64], table: postgres.sql.Table, binary: bool) {
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        pgoutput_push_value_ex(mut out, row[column_index], table.columns[column_index].type_oid, binary)
+    }
+}
+
+fn pgoutput_insert_payload(relation_id: u32, row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(73)
+    out.push_u32_be(relation_id)
+    out.push_byte(78)
+    pgoutput_push_tuple(mut out, row, column_indices)
+    out.into_vec()
+}
+
+fn pgoutput_insert_payload_ex(relation_id: u32, row: [postgres.sql.Value], column_indices: [u64], table: postgres.sql.Table, binary: bool, xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(73)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(relation_id)
+    out.push_byte(78)
+    pgoutput_push_tuple_ex(mut out, row, column_indices, table, binary)
+    out.into_vec()
+}
+
+fn pgoutput_update_payload(relation_id: u32, row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(85)
+    out.push_u32_be(relation_id)
+    out.push_byte(78)
+    pgoutput_push_tuple(mut out, row, column_indices)
+    out.into_vec()
+}
+
+priv fn pgoutput_update_payload_ex(relation_id: u32, old_row: [postgres.sql.Value], new_row: [postgres.sql.Value], column_indices: [u64], table: postgres.sql.Table, binary: bool, xid: u64, include_old_tuple: bool, old_tuple_full: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte(85)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(relation_id)
+    if include_old_tuple {
+        if old_tuple_full {
+            out.push_byte(79)
+            pgoutput_push_old_tuple_ex(mut out, old_row, column_indices, table, binary)
+        } else {
+            out.push_byte(75)
+            pgoutput_push_key_tuple_ex(mut out, old_row, column_indices, table, binary)
+        }
+    }
+    out.push_byte(78)
+    pgoutput_push_tuple_ex(mut out, new_row, column_indices, table, binary)
+    out.into_vec()
+}
+
+fn pgoutput_delete_payload(relation_id: u32, table: postgres.sql.Table, old_row: [postgres.sql.Value], column_indices: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(68)
+    out.push_u32_be(relation_id)
+    out.push_byte(75)
+    out.push_u16_be(column_indices.len().to_u16())
+    for i in 0..column_indices.len() {
+        let column_index = column_indices[i]
+        if table.columns[column_index].primary_key {
+            pgoutput_push_value(mut out, old_row[column_index])
+        } else {
+            out.push_byte(110)
+        }
+    }
+    out.into_vec()
+}
+
+fn pgoutput_delete_payload_ex(relation_id: u32, table: postgres.sql.Table, old_row: [postgres.sql.Value], column_indices: [u64], binary: bool, xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(68)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(relation_id)
+    if table.replica_identity == 2 {
+        out.push_byte(79)
+        pgoutput_push_old_tuple_ex(mut out, old_row, column_indices, table, binary)
+    } else {
+        out.push_byte(75)
+        pgoutput_push_key_tuple_ex(mut out, old_row, column_indices, table, binary)
+    }
+    out.into_vec()
+}
+
+fn pgoutput_truncate_payload(relation_ids: [u32]) -> Vec<u8> {
+    pgoutput_truncate_payload_ex(relation_ids, false, false, 0)
+}
+
+priv fn pgoutput_truncate_payload_ex(relation_ids: [u32], cascade: bool, restart_seqs: bool, xid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(84)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_u32_be(relation_ids.len().to_u32())
+    let flags: u8 = (if cascade { 1 } else { 0 }) | (if restart_seqs { 2 } else { 0 })
+    out.push_byte(flags)
+    for i in 0..relation_ids.len() {
+        out.push_u32_be(relation_ids[i])
+    }
+    out.into_vec()
+}
+
+pub fn pgoutput_message_payload(xid: u64, transactional: bool, lsn: u64, prefix: str, content: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + prefix.len() + content.len())
+    out.push_byte(77)
+    if xid != 0 {
+        out.push_u32_be(xid.to_u32())
+    }
+    out.push_byte(if transactional { 1 } else { 0 })
+    out.push_u64_be(lsn)
+    out.push_str(prefix)
+    out.push_byte(0)
+    out.push_u32_be(content.len().to_u32())
+    out.push_bytes(content)
+    out.into_vec()
+}
+
+fn logical_xlog_frame(lsn: u64, data: Vec<u8>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(32 + data.len())
+    payload.push_byte(119)
+    payload.push_u64_be(lsn)
+    payload.push_u64_be(lsn + 1)
+    payload.push_u64_be(0)
+    payload.push_bytes(data)
+    encode_frame(MSG_COPY_DATA, payload.into_vec())
+}
+
+fn all_column_indices(columns: [postgres.sql.ColumnDef]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(columns.len())
+    for i in 0..columns.len() {
+        out.push(i)
+    }
+    out
+}
+
+fn publication_allows_table(db: view postgres.sql.Database, publications: [str], table_name: str) -> bool {
+    if publications.len() == 0 {
+        return true
+    }
+    for p in 0..publications.len() {
+        for i in 0..db.publications.len() {
+            let publication = db.publications[i]
+            if publication.name == publications[p] {
+                if publication.all_tables {
+                    return true
+                }
+                for t in 0..publication.tables.len() {
+                    if publication.tables[t].name == table_name {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn publication_column_indices(publication_db: view postgres.sql.Database, publications: [str], table_name: str, table: postgres.sql.Table) -> Vec<u64> {
+    let include = Vec.filled<bool>(table.columns.len(), false)
+    if publications.len() == 0 {
+        for i in 0..table.columns.len() {
+            if table.columns[i].generated_tokens is .None {
+                include[i] = true
+            }
+        }
+    } else {
+        let covered = false
+        for p in 0..publications.len() {
+            for i in 0..publication_db.publications.len() {
+                let publication = publication_db.publications[i]
+                if publication.name != publications[p] {
+                    continue
+                }
+                if publication.all_tables {
+                    covered = true
+                    for c in 0..table.columns.len() {
+                        if table.columns[c].generated_tokens is .None || publication.publish_generated_columns == 1 {
+                            include[c] = true
+                        }
+                    }
+                } else {
+                    for t in 0..publication.tables.len() {
+                        let entry = publication.tables[t]
+                        if entry.name != table_name {
+                            continue
+                        }
+                        covered = true
+                        if entry.columns.len() == 0 {
+                            for c in 0..table.columns.len() {
+                                if table.columns[c].generated_tokens is .None || publication.publish_generated_columns == 1 {
+                                    include[c] = true
+                                }
+                            }
+                        } else {
+                            for c in 0..entry.columns.len() {
+                                let name = entry.columns[c]
+                                for k in 0..table.columns.len() {
+                                    if table.columns[k].name == name {
+                                        include[k] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !covered {
+            return Vec.new<u64>()
+        }
+    }
+    let result = Vec.new<u64>()
+    for i in 0..include.len() {
+        if include[i] {
+            result.push(i)
+        }
+    }
+    result
+}
+
+fn replication_quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    let out = "\""
+    out.push(escaped)
+    out.push("\"")
+    out
+}
+
+fn clone_replication_option_value(value: Option<postgres.sql.Value>) -> Option<postgres.sql.Value> {
+    match value {
+        .Some(inner) => .Some(postgres.sql.clone_value(inner)),
+        .None => .None,
+    }
+}
+
+fn clone_replication_foreign_key(reference: view postgres.sql.ForeignKeyRef) -> postgres.sql.ForeignKeyRef {
+    postgres.sql.ForeignKeyRef {
+        name: reference.name.clone()
+        table: reference.table.clone()
+        column: reference.column.clone()
+        on_delete: reference.on_delete
+        on_update: reference.on_update
+    }
+}
+
+fn clone_replication_column(column: view postgres.sql.ColumnDef) -> postgres.sql.ColumnDef {
+    let references: Option<postgres.sql.ForeignKeyRef> = match column.references {
+        .Some(reference) => .Some(clone_replication_foreign_key(reference)),
+        .None => .None,
+    }
+    let generated_tokens: Option<Vec<postgres.sql.Token>> = match column.generated_tokens {
+        .Some(tokens) => .Some(clone_replication_tokens(tokens)),
+        .None => .None,
+    }
+    let default_tokens: Option<Vec<postgres.sql.Token>> = match column.default_tokens {
+        .Some(tokens) => .Some(clone_replication_tokens(tokens)),
+        .None => .None,
+    }
+    postgres.sql.ColumnDef {
+        name: column.name.clone()
+        type_oid: column.type_oid
+        type_size: column.type_size
+        typmod: column.typmod
+        collation_oid: column.collation_oid
+        nullable: column.nullable
+        unique: column.unique
+        primary_key: column.primary_key
+        default_value: clone_replication_option_value(column.default_value)
+        default_tokens: .None
+        references
+        identity: column.identity
+        identity_next: column.identity_next
+        generated_tokens
+        system: column.system
+    }
+}
+
+fn single_row_database(table: postgres.sql.Table, row: [postgres.sql.Value]) -> Option<postgres.sql.Database> {
+    let db = postgres.sql.Database.new()
+    let columns = Vec.with_capacity<postgres.sql.ColumnDef>(table.columns.len())
+    for i in 0..table.columns.len() {
+        columns.push(clone_replication_column(table.columns[i]))
+    }
+    let rows = Vec.with_capacity<postgres.sql.RowVersion>(1)
+    rows.push(postgres.sql.RowVersion { xmin: 1, xmax: 0, row_id: 1, values: clone_replication_row(row) })
+    db.tables.push(postgres.sql.Table {
+        name: table.name.clone()
+        columns
+        rows
+        indexes: Vec.new<postgres.sql.Index>()
+        composite_uniques: Vec.new<postgres.sql.CompositeUnique>()
+        foreign_keys: Vec.new<postgres.sql.TableForeignKey>()
+        checks: Vec.new<postgres.sql.CheckConstraint>()
+        exclusion_constraints: Vec.new<postgres.sql.ExclusionConstraint>()
+        replica_identity: table.replica_identity
+        replica_identity_index: table.replica_identity_index.clone()
+        persistence: table.persistence
+        on_commit: 0
+        relkind: table.relkind
+        matview_sql: table.matview_sql.clone()
+        matview_tokens: clone_replication_tokens(table.matview_tokens)
+        populated: table.populated
+        owner: table.owner
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<postgres.sql.Policy>()
+        stats: .None
+        parents: Vec.new<str>()
+        partition_strategy: 0
+        partition_columns: Vec.new<u64>()
+        partition_bound: .None
+    })
+    let tx = postgres.sql.begin_transaction(mut db)
+    postgres.sql.commit_transaction(mut db, tx) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return .None,
+    }
+    .Some(db)
+}
+
+fn clone_replication_columns(columns: [postgres.sql.ColumnDef]) -> Vec<postgres.sql.ColumnDef> {
+    let out = Vec.with_capacity<postgres.sql.ColumnDef>(columns.len())
+    for i in 0..columns.len() {
+        out.push(clone_replication_column(columns[i]))
+    }
+    out
+}
+
+fn row_matches_filter(table: postgres.sql.Table, row: [postgres.sql.Value], filter_sql: str) -> bool {
+    // Evaluate the publication expression with the SQL executor so it shares
+    // PostgreSQL's NULL and expression semantics instead of a partial parser.
+    let db = match single_row_database(table, row) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let select_sql = "SELECT 1 FROM "
+    select_sql.push(replication_quote_ident(table.name))
+    select_sql.push(" WHERE ")
+    select_sql.push(filter_sql)
+    let result = postgres.sql.execute_statement(mut db, select_sql, Vec.new<Option<postgres.sql.Value>>()) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    match result {
+        .Rows(set) => set.rows.len() > 0,
+        .Command(_) => false,
+    }
+}
+
+fn row_matches_publications(publication_db: view postgres.sql.Database, publications: [str], table_name: str, table: postgres.sql.Table, row: [postgres.sql.Value]) -> bool {
+    if publications.len() == 0 {
+        return true
+    }
+    for p in 0..publications.len() {
+        for i in 0..publication_db.publications.len() {
+            let publication = publication_db.publications[i]
+            if publication.name == publications[p] {
+                if publication.all_tables {
+                    return true
+                }
+                for t in 0..publication.tables.len() {
+                    let entry = publication.tables[t]
+                    if entry.name == table_name {
+                        if entry.filter == "" || row_matches_filter(table, row, entry.filter) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn table_has_replica_identity(table: postgres.sql.Table) -> bool {
+    postgres.sql.table_has_replica_identity(table)
+}
+
+fn update_key_changed(table: postgres.sql.Table, old_row: [postgres.sql.Value], new_row: [postgres.sql.Value]) -> bool {
+    let identity_columns = postgres.sql.table_replica_identity_columns(table)
+    for k in 0..identity_columns.len() {
+        let i = identity_columns[k]
+        let same = if old_row[i] is .Null && new_row[i] is .Null {
+            true
+        } else if old_row[i] is .Null || new_row[i] is .Null {
+            false
+        } else {
+            postgres.sql.compare_values(old_row[i], 0, new_row[i])
+        }
+        if !same {
+            return true
+        }
+    }
+    false
+}
+
+fn operation_has_published_tables(db: view postgres.sql.Database, publication_db: view postgres.sql.Database, operation: view DecodedOperation, config: view PgOutputConfig) -> bool {
+    let publications = config.publications
+    if operation.kind == 4 {
+        for i in 0..operation.tables.len() {
+            let table_index = operation.tables[i]
+            if publication_allows_table(publication_db, publications, db.tables[table_index].name) {
+                return true
+            }
+        }
+        return false
+    }
+    let table = db.tables[operation.table_index]
+    if !publication_allows_table(publication_db, publications, table.name) {
+        return false
+    }
+    if (operation.kind == 2 || operation.kind == 3) && !table_has_replica_identity(table) {
+        return false
+    }
+    if operation.kind == 2 || operation.kind == 6 {
+        if table_has_replica_identity(table) {
+            for i in 0..operation.rows.len() {
+                let new_row = operation.rows[i]
+                let old_row = if i < operation.old_rows.len() { operation.old_rows[i] } else { new_row }
+                let old_matches = row_matches_publications(publication_db, publications, table.name, table, old_row)
+                let new_matches = row_matches_publications(publication_db, publications, table.name, table, new_row)
+                if old_matches || new_matches {
+                    return true
+                }
+            }
+        }
+        if operation.kind == 2 {
+            return false
+        }
+        for i in 0..operation.insert_rows.len() {
+            if row_matches_publications(publication_db, publications, table.name, table, operation.insert_rows[i]) {
+                return true
+            }
+        }
+        return false
+    }
+    for i in 0..operation.rows.len() {
+        if row_matches_publications(publication_db, publications, table.name, table, operation.rows[i]) {
+            return true
+        }
+    }
+    false
+}
+
+fn append_logical_operation(mut frames: Vec<Vec<u8>>, operation: view DecodedOperation, lsn: u64, db: postgres.sql.Database, publication_db: view postgres.sql.Database, config: view PgOutputConfig, xid: u64) {
+    let publications = config.publications
+    let binary = config.binary
+    if operation.kind == 4 {
+        let relation_ids = Vec.new<u32>()
+        for i in 0..operation.tables.len() {
+            let table_index = operation.tables[i]
+            let table = db.tables[table_index]
+            if !publication_allows_table(publication_db, publications, table.name) {
+                continue
+            }
+            let column_indices = publication_column_indices(publication_db, publications, table.name, table)
+            let relation_id = (table_index + 1).to_u32()
+            relation_ids.push(relation_id)
+            frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload_with_xid(relation_id, table, column_indices, xid)))
+        }
+        if relation_ids.len() > 0 {
+            frames.push(logical_xlog_frame(lsn, pgoutput_truncate_payload_ex(relation_ids, operation.cascade, operation.restart_seqs, xid)))
+        }
+    } else {
+        let table_index = operation.table_index
+        let relation_id = (table_index + 1).to_u32()
+        let table = db.tables[table_index]
+        let column_indices = publication_column_indices(publication_db, publications, table.name, table)
+        frames.push(logical_xlog_frame(lsn, pgoutput_relation_payload_with_xid(relation_id, table, column_indices, xid)))
+        if operation.kind == 1 {
+            for i in 0..operation.rows.len() {
+                let row = operation.rows[i]
+                if row_matches_publications(publication_db, publications, table.name, table, row) {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload_ex(relation_id, row, column_indices, table, binary, xid)))
+                }
+            }
+        } else if operation.kind == 2 || operation.kind == 6 {
+            if table_has_replica_identity(table) {
+                for i in 0..operation.rows.len() {
+                    let new_row = operation.rows[i]
+                    let old_row = if i < operation.old_rows.len() { operation.old_rows[i] } else { new_row }
+                    let old_matches = row_matches_publications(publication_db, publications, table.name, table, old_row)
+                    let new_matches = row_matches_publications(publication_db, publications, table.name, table, new_row)
+                    if old_matches && new_matches {
+                        let old_tuple_full = table.replica_identity == 2
+                        let include_old_tuple = old_tuple_full || update_key_changed(table, old_row, new_row)
+                        frames.push(logical_xlog_frame(lsn, pgoutput_update_payload_ex(relation_id, old_row, new_row, column_indices, table, binary, xid, include_old_tuple, old_tuple_full)))
+                    } else if old_matches && !new_matches {
+                        frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload_ex(relation_id, table, old_row, column_indices, binary, xid)))
+                    } else if !old_matches && new_matches {
+                        frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload_ex(relation_id, new_row, column_indices, table, binary, xid)))
+                    }
+                }
+            }
+            if operation.kind == 6 {
+                for i in 0..operation.insert_rows.len() {
+                    let row = operation.insert_rows[i]
+                    if row_matches_publications(publication_db, publications, table.name, table, row) {
+                        frames.push(logical_xlog_frame(lsn, pgoutput_insert_payload_ex(relation_id, row, column_indices, table, binary, xid)))
+                    }
+                }
+            }
+        } else if operation.kind == 3 {
+            if !table_has_replica_identity(table) {
+                return
+            }
+            for i in 0..operation.rows.len() {
+                let row = operation.rows[i]
+                if row_matches_publications(publication_db, publications, table.name, table, row) {
+                    frames.push(logical_xlog_frame(lsn, pgoutput_delete_payload_ex(relation_id, table, row, column_indices, binary, xid)))
+                }
+            }
+        }
+    }
+}
+
+fn replay_wal_record(mut db: postgres.sql.Database, record: view postgres.sql.WalRecord) -> bool {
+    if record.sql == postgres.sql.LOGICAL_MESSAGE_SQL {
+        return true
+    }
+    if std.text.ascii_lower_str(record.sql.trim()) == "abort" {
+        let _ = postgres.sql.execute_statement(mut db, "ROLLBACK", Vec.new<Option<postgres.sql.Value>>()) catch {
+            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+        }
+        return true
+    }
+    let _ = postgres.sql.execute_statement(mut db, record.sql, record.params) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    true
+}
+
+fn logical_message_record(record: view postgres.sql.WalRecord) -> Option<(bool, str, Vec<u8>)> {
+    if record.sql != postgres.sql.LOGICAL_MESSAGE_SQL || record.params.len() < 3 {
+        return .None
+    }
+    let transactional = match record.params[0] {
+        .Some(value) => match value {
+            .Bool(flag) => flag,
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let prefix = match record.params[1] {
+        .Some(value) => match value {
+            .Text(text) => text.clone(),
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    let content = match record.params[2] {
+        .Some(value) => match value {
+            .Bytea(data) => data.clone(),
+            _ => return .None,
+        },
+        .None => return .None,
+    }
+    .Some((transactional, prefix, content))
+}
+
+fn replication_tx_xid(lsn: u64) -> u64 {
+    (lsn % 4_294_967_295) + 1
+}
+
+fn replication_publication_ddl(sql: str) -> bool {
+    let lowered = std.text.ascii_lower_str(sql.trim())
+    lowered.starts_with("create publication") || lowered.starts_with("drop publication") || lowered.starts_with("alter publication")
+}
+
+fn replication_replay_database(pdb: view postgres.sql.PersistentDb) -> Option<postgres.sql.Database> needs { std.sys.Fs } {
+    let loaded = pdb.replication_base_statements() catch {
+        std.sys.IoError { .. } => return .None,
+        postgres.sql.StorageError.BadHeader => return .None,
+    }
+    let (_, statements) = loaded
+    let db = postgres.sql.Database.new()
+    for i in 0..statements.len() {
+        let _ = postgres.sql.execute_statement(mut db, statements[i], Vec.new<Option<postgres.sql.Value>>()) catch {
+            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return .None,
+        }
+    }
+    .Some(db)
+}
+
+pub fn replication_logical_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let config = PgOutputConfig.new()
+    replication_logical_batch_with_config(pdb, from_lsn, config)?
+}
+
+pub fn replication_logical_batch_filtered(pdb: view postgres.sql.PersistentDb, from_lsn: u64, publications: [str]) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let config = PgOutputConfig.new()
+    for i in 0..publications.len() {
+        config.publications.push(publications[i].clone())
+    }
+    replication_logical_batch_with_config(pdb, from_lsn, config)?
+}
+
+pub fn replication_logical_batch_for_command(pdb: view postgres.sql.PersistentDb, from_lsn: u64, command: view StartReplicationCommand) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let config = match pgoutput_config_from_command(command) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    replication_logical_batch_with_config(pdb, from_lsn, config)?
+}
+
+pub fn replication_logical_batch_with_config(pdb: view postgres.sql.PersistentDb, from_lsn: u64, config: view PgOutputConfig) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let records = pdb.replication_records(1) catch {
+        std.sys.IoError { .. } => fail .InvalidMessage,
+        postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
+    }
+    let frames = Vec.new<Vec<u8>>()
+    let next_lsn = from_lsn
+    let replay_db = match replication_replay_database(pdb) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let in_explicit_tx = false
+    let tx_begin_lsn: u64 = 0
+    let tx_has_changes = false
+    let tx_frame_start: u64 = 0
+    let publication_history = replay_db.publications.len() > 0
+    let streaming_enabled = (config.streaming == "on" && config.proto_version >= 2) || (config.streaming == "parallel" && config.proto_version >= 4)
+    for record in records {
+        let keyword = std.text.ascii_lower_str(record.sql.trim())
+        let before_target = record.lsn < from_lsn
+        if keyword == "begin" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            in_explicit_tx = true
+            tx_begin_lsn = record.lsn
+            tx_has_changes = false
+            tx_frame_start = frames.len()
+            if !before_target {
+                next_lsn = record.lsn + 1
+            }
+            continue
+        }
+        if keyword == "abort" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            if !before_target && in_explicit_tx && tx_has_changes {
+                let tx_xid = replication_tx_xid(tx_begin_lsn)
+                if streaming_enabled {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_stream_stop_payload()))
+                    let include_info = config.streaming == "parallel" && config.proto_version >= 4
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_stream_abort_payload(tx_xid, tx_xid, record.lsn, 0, include_info)))
+                } else {
+                    std.Vec.truncate(mut frames, tx_frame_start)
+                }
+            }
+            in_explicit_tx = false
+            tx_has_changes = false
+            if !before_target {
+                next_lsn = record.lsn + 1
+            }
+            continue
+        }
+        if keyword == "commit" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            if !before_target && in_explicit_tx && tx_has_changes {
+                let tx_xid = replication_tx_xid(tx_begin_lsn)
+                if streaming_enabled {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_stream_stop_payload()))
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_stream_commit_payload(tx_xid, record.lsn)))
+                } else {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
+                }
+            }
+            in_explicit_tx = false
+            tx_has_changes = false
+            if !before_target {
+                next_lsn = record.lsn + 1
+            }
+            continue
+        }
+        if before_target {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            if replication_publication_ddl(record.sql) {
+                publication_history = true
+            }
+            continue
+        }
+        if record.sql == postgres.sql.LOGICAL_MESSAGE_SQL {
+            let message = match logical_message_record(record) {
+                .Some(value) => value,
+                .None => fail .InvalidMessage,
+            }
+            let transactional = message.0
+            let prefix = message.1
+            let content = message.2
+            if config.messages {
+                if transactional && in_explicit_tx {
+                    let tx_xid = replication_tx_xid(tx_begin_lsn)
+                    if !tx_has_changes {
+                        if streaming_enabled {
+                            frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_stream_start_payload(tx_xid, true)))
+                        } else {
+                            frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_begin_payload_with_xid(tx_begin_lsn, tx_xid)))
+                        }
+                        tx_has_changes = true
+                    }
+                    let message_xid = if streaming_enabled { tx_xid } else { 0 }
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_message_payload(message_xid, true, record.lsn, prefix, content)))
+                } else if transactional {
+                    let tx_xid = replication_tx_xid(record.lsn)
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload_with_xid(record.lsn, tx_xid)))
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_message_payload(0, true, record.lsn, prefix, content)))
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
+                } else {
+                    frames.push(logical_xlog_frame(record.lsn, pgoutput_message_payload(0, false, record.lsn, prefix, content)))
+                }
+            }
+            next_lsn = record.lsn + 1
+            continue
+        }
+        let decoded: Vec<DecodedOperation> = decode_operations(mut replay_db, record) catch {
+            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Vec.new<DecodedOperation>(),
+        }
+        let pub_db = if publication_history { replay_db } else { pdb.db }
+        let has_published = false
+        for i in 0..decoded.len() {
+            if operation_has_published_tables(replay_db, pub_db, decoded[i], config) {
+                has_published = true
+                break
+            }
+        }
+        if has_published {
+            if in_explicit_tx {
+                let tx_xid = replication_tx_xid(tx_begin_lsn)
+                if !tx_has_changes {
+                    if streaming_enabled {
+                        frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_stream_start_payload(tx_xid, true)))
+                    } else {
+                        frames.push(logical_xlog_frame(tx_begin_lsn, pgoutput_begin_payload_with_xid(tx_begin_lsn, tx_xid)))
+                    }
+                    tx_has_changes = true
+                }
+                let change_xid = if streaming_enabled { tx_xid } else { 0 }
+                for i in 0..decoded.len() {
+                    if operation_has_published_tables(replay_db, pub_db, decoded[i], config) {
+                        append_logical_operation(mut frames, decoded[i], record.lsn, replay_db, pub_db, config, change_xid)
+                    }
+                }
+            } else {
+                let tx_xid = replication_tx_xid(record.lsn)
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_begin_payload_with_xid(record.lsn, tx_xid)))
+                for i in 0..decoded.len() {
+                    if operation_has_published_tables(replay_db, pub_db, decoded[i], config) {
+                        append_logical_operation(mut frames, decoded[i], record.lsn, replay_db, pub_db, config, 0)
+                    }
+                }
+                frames.push(logical_xlog_frame(record.lsn, pgoutput_commit_payload(record.lsn)))
+            }
+        }
+        if !replay_wal_record(mut replay_db, record) {
+            fail .InvalidMessage
+        }
+        if replication_publication_ddl(record.sql) {
+            publication_history = true
+        }
+        next_lsn = record.lsn + 1
+    }
+    ReplicationBatch { frames, next_lsn }
+}
+
+pub struct ReplicationBatch {
+    pub frames: Vec<Vec<u8>>
+    pub next_lsn: u64
+}
+
+pub fn replication_wal_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let records = pdb.replication_records(from_lsn) catch {
+        std.sys.IoError { .. } => fail .InvalidMessage,
+        postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
+    }
+    let frames = Vec.new<Vec<u8>>()
+    let next_lsn = from_lsn
+    for record in records {
+        let payload = std.bytes.Bytes.with_capacity(32 + record.sql.len())
+        payload.push_byte(119)
+        payload.push_u64_be(record.lsn)
+        payload.push_u64_be(record.lsn + 1)
+        payload.push_u64_be(0)
+        payload.push_bytes(postgres.sql.wal_record_bytes(record))
+        frames.push(encode_frame(MSG_COPY_DATA, payload.into_vec()))
+        next_lsn = record.lsn + 1
+    }
+    ReplicationBatch { frames, next_lsn }
+}
+
+pub fn replication_start_frames(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let batch = replication_wal_batch(pdb, from_lsn)?
+    let frames = Vec.new<Vec<u8>>()
+    let empty_formats = Vec.new<u16>()
+    frames.push(encode_frame(MSG_COPY_BOTH_RESPONSE, encode_copy_response(0, empty_formats)?))
+    for frame in move batch.frames {
+        frames.push(frame)
+    }
+    frames
+}
+
+pub enum LogicalDecodeEvent {
+    Begin(u64, u64)
+    Commit(u64, u64)
+    Insert(u64, u64, str, Vec<postgres.sql.Value>)
+    Update(u64, u64, str, Vec<postgres.sql.Value>, Vec<postgres.sql.Value>)
+    Delete(u64, u64, str, Vec<postgres.sql.Value>)
+    Truncate(u64, u64, Vec<str>, bool, bool)
+    Message(u64, u64, bool, str, Vec<u8>)
+}
+
+fn push_operation_events(mut events: Vec<LogicalDecodeEvent>, operation: view DecodedOperation, lsn: u64, xid: u64, db: postgres.sql.Database) {
+    if operation.kind == 4 {
+        let tables = Vec.with_capacity<str>(operation.tables.len())
+        for i in 0..operation.tables.len() {
+            tables.push(db.tables[operation.tables[i]].name.clone())
+        }
+        events.push(LogicalDecodeEvent.Truncate(lsn, xid, tables, operation.cascade, operation.restart_seqs))
+        return
+    }
+    let table_name = db.tables[operation.table_index].name.clone()
+    if operation.kind == 1 {
+        for i in 0..operation.rows.len() {
+            events.push(LogicalDecodeEvent.Insert(lsn, xid, table_name.clone(), clone_replication_row(operation.rows[i])))
+        }
+    } else if operation.kind == 2 || operation.kind == 6 {
+        for i in 0..operation.rows.len() {
+            let new_row = clone_replication_row(operation.rows[i])
+            let old_row = if i < operation.old_rows.len() { clone_replication_row(operation.old_rows[i]) } else { clone_replication_row(operation.rows[i]) }
+            events.push(LogicalDecodeEvent.Update(lsn, xid, table_name.clone(), old_row, new_row))
+        }
+        if operation.kind == 6 {
+            for i in 0..operation.insert_rows.len() {
+                events.push(LogicalDecodeEvent.Insert(lsn, xid, table_name.clone(), clone_replication_row(operation.insert_rows[i])))
+            }
+        }
+    } else if operation.kind == 3 {
+        for i in 0..operation.rows.len() {
+            events.push(LogicalDecodeEvent.Delete(lsn, xid, table_name.clone(), clone_replication_row(operation.rows[i])))
+        }
+    }
+}
+
+pub fn replication_logical_events(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> Vec<LogicalDecodeEvent> needs { std.sys.Fs } fails { ProtocolError } {
+    let records = pdb.replication_records(1) catch {
+        std.sys.IoError { .. } => fail .InvalidMessage,
+        postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
+    }
+    let events = Vec.new<LogicalDecodeEvent>()
+    let replay_db = match replication_replay_database(pdb) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let in_explicit_tx = false
+    let tx_begin_lsn: u64 = 0
+    let tx_events_start: u64 = 0
+    for record in records {
+        let keyword = std.text.ascii_lower_str(record.sql.trim())
+        let before_target = record.lsn < from_lsn
+        if keyword == "begin" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            in_explicit_tx = true
+            tx_begin_lsn = record.lsn
+            tx_events_start = events.len()
+            if !before_target {
+                events.push(LogicalDecodeEvent.Begin(record.lsn, replication_tx_xid(record.lsn)))
+            }
+            continue
+        }
+        if keyword == "abort" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            if !before_target && in_explicit_tx {
+                std.Vec.truncate(mut events, tx_events_start)
+            }
+            in_explicit_tx = false
+            continue
+        }
+        if keyword == "commit" {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            if !before_target && in_explicit_tx {
+                events.push(LogicalDecodeEvent.Commit(record.lsn, replication_tx_xid(tx_begin_lsn)))
+            }
+            in_explicit_tx = false
+            continue
+        }
+        if before_target {
+            if !replay_wal_record(mut replay_db, record) {
+                fail .InvalidMessage
+            }
+            continue
+        }
+        if record.sql == postgres.sql.LOGICAL_MESSAGE_SQL {
+            let message = match logical_message_record(record) {
+                .Some(value) => value,
+                .None => fail .InvalidMessage,
+            }
+            let transactional = message.0
+            let prefix = message.1
+            let content = message.2
+            if transactional && in_explicit_tx {
+                events.push(LogicalDecodeEvent.Message(record.lsn, replication_tx_xid(tx_begin_lsn), true, prefix, content))
+            } else if transactional {
+                let xid = replication_tx_xid(record.lsn)
+                events.push(LogicalDecodeEvent.Begin(record.lsn, xid))
+                events.push(LogicalDecodeEvent.Message(record.lsn, xid, true, prefix, content))
+                events.push(LogicalDecodeEvent.Commit(record.lsn, xid))
+            } else {
+                events.push(LogicalDecodeEvent.Message(record.lsn, 0, false, prefix, content))
+            }
+            continue
+        }
+        let decoded: Vec<DecodedOperation> = decode_operations(mut replay_db, record) catch {
+            postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Vec.new<DecodedOperation>(),
+        }
+        if decoded.len() > 0 {
+            if in_explicit_tx {
+                let tx_xid = replication_tx_xid(tx_begin_lsn)
+                for i in 0..decoded.len() {
+                    push_operation_events(mut events, decoded[i], record.lsn, tx_xid, replay_db)
+                }
+            } else {
+                let xid = replication_tx_xid(record.lsn)
+                events.push(LogicalDecodeEvent.Begin(record.lsn, xid))
+                for i in 0..decoded.len() {
+                    push_operation_events(mut events, decoded[i], record.lsn, xid, replay_db)
+                }
+                events.push(LogicalDecodeEvent.Commit(record.lsn, xid))
+            }
+        }
+        if !replay_wal_record(mut replay_db, record) {
+            fail .InvalidMessage
+        }
+    }
+    events
+}
+
+fn logical_event_lsn(event: view LogicalDecodeEvent) -> u64 {
+    match event {
+        .Begin(lsn, _) => lsn,
+        .Commit(lsn, _) => lsn,
+        .Insert(lsn, _, _, _) => lsn,
+        .Update(lsn, _, _, _, _) => lsn,
+        .Delete(lsn, _, _, _) => lsn,
+        .Truncate(lsn, _, _, _, _) => lsn,
+        .Message(lsn, _, _, _, _) => lsn,
+    }
+}
+
+fn append_logical_row_text(mut out: str, row: [postgres.sql.Value]) {
+    for i in 0..row.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        if row[i] is .Null {
+            out.push("NULL")
+        } else {
+            match postgres.sql.value_text(row[i]) {
+                .Some(text) => out.push(text),
+                .None => (),
+            }
+        }
+    }
+}
+
+fn append_logical_content_text(mut out: str, content: [u8]) {
+    let hex = "0123456789abcdef"
+    for i in 0..content.len() {
+        let byte = content[i].to_u64()
+        out.push(hex[(byte / 16)..(byte / 16) + 1])
+        out.push(hex[(byte % 16)..(byte % 16) + 1])
+    }
+}
+
+pub fn logical_event_text(event: view LogicalDecodeEvent) -> str {
+    match event {
+        .Begin(lsn, xid) => {
+            let out = "BEGIN "
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Commit(lsn, xid) => {
+            let out = "COMMIT "
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Insert(lsn, xid, table, row) => {
+            let out = "table public."
+            out.push(table)
+            out.push(": INSERT: (")
+            append_logical_row_text(mut out, row)
+            out.push(") lsn=")
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Update(lsn, xid, table, old_row, new_row) => {
+            let out = "table public."
+            out.push(table)
+            out.push(": UPDATE: old=(")
+            append_logical_row_text(mut out, old_row)
+            out.push(") new=(")
+            append_logical_row_text(mut out, new_row)
+            out.push(") lsn=")
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Delete(lsn, xid, table, old_row) => {
+            let out = "table public."
+            out.push(table)
+            out.push(": DELETE: old=(")
+            append_logical_row_text(mut out, old_row)
+            out.push(") lsn=")
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Truncate(lsn, xid, tables, cascade, restart_seqs) => {
+            let out = "table public."
+            for i in 0..tables.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(tables[i])
+            }
+            out.push(": TRUNCATE: cascade=")
+            out.push(if cascade { "true" } else { "false" })
+            out.push(" restart_seqs=")
+            out.push(if restart_seqs { "true" } else { "false" })
+            out.push(" lsn=")
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+        .Message(lsn, xid, transactional, prefix, content) => {
+            let out = "message: transactional="
+            out.push(if transactional { "true" } else { "false" })
+            out.push(" prefix=")
+            out.push(prefix)
+            out.push(" content=")
+            append_logical_content_text(mut out, content)
+            out.push(" lsn=")
+            out.push(std.text.show(lsn))
+            out.push(" xid=")
+            out.push(std.text.show(xid))
+            out
+        },
+    }
+}
+
+pub fn replication_text_batch(pdb: view postgres.sql.PersistentDb, from_lsn: u64) -> ReplicationBatch needs { std.sys.Fs } fails { ProtocolError } {
+    let records = pdb.replication_records(from_lsn) catch {
+        std.sys.IoError { .. } => fail .InvalidMessage,
+        postgres.sql.StorageError.BadHeader => fail .InvalidMessage,
+    }
+    let next_lsn = from_lsn
+    for record in records {
+        next_lsn = record.lsn + 1
+    }
+    let events = replication_logical_events(pdb, from_lsn)?
+    let frames = Vec.new<Vec<u8>>()
+    for event in events {
+        let lsn = logical_event_lsn(event)
+        let line = logical_event_text(event)
+        frames.push(logical_xlog_frame(lsn, std.bytes.of_str(line)))
+    }
+    ReplicationBatch { frames, next_lsn }
+}
+
+@derive(Copy)
+pub struct StandbyStatusUpdate {
+    pub write_lsn: u64
+    pub flush_lsn: u64
+    pub apply_lsn: u64
+    pub reply_requested: bool
+}
+
+pub fn parse_standby_status_update(payload: [u8]) -> Option<StandbyStatusUpdate> {
+    if payload.len() < 34 || payload[0] != 114 {
+        return .None
+    }
+    let write_lsn = std.bytes.load_u64_be(payload, 1)
+    let flush_lsn = std.bytes.load_u64_be(payload, 9)
+    let apply_lsn = std.bytes.load_u64_be(payload, 17)
+    let reply_requested = payload[33] != 0
+    .Some(StandbyStatusUpdate { write_lsn, flush_lsn, apply_lsn, reply_requested })
+}

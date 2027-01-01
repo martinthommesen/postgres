@@ -1,0 +1,12 @@
+CREATE TABLE diff_nullp (id integer PRIMARY KEY, flag boolean, n integer);
+INSERT INTO diff_nullp VALUES (1,true,5),(2,false,10),(3,NULL,15),(4,true,NULL);
+SELECT id FROM diff_nullp WHERE flag IS TRUE ORDER BY id;
+SELECT id FROM diff_nullp WHERE flag IS NOT TRUE ORDER BY id;
+SELECT id FROM diff_nullp WHERE flag IS FALSE ORDER BY id;
+SELECT id FROM diff_nullp WHERE flag IS NOT FALSE ORDER BY id;
+SELECT id FROM diff_nullp WHERE flag IS UNKNOWN ORDER BY id;
+SELECT id FROM diff_nullp WHERE flag IS NOT UNKNOWN ORDER BY id;
+SELECT id FROM diff_nullp WHERE n ISNULL ORDER BY id;
+SELECT id FROM diff_nullp WHERE n NOTNULL ORDER BY id;
+SELECT id FROM diff_nullp WHERE n BETWEEN SYMMETRIC 10 AND 5 ORDER BY id;
+SELECT id FROM diff_nullp WHERE n NOT BETWEEN SYMMETRIC 10 AND 5 ORDER BY id;

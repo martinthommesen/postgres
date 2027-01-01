@@ -1,0 +1,1670 @@
+namespace postgres.sql
+
+// Scalar function evaluation for full text search.
+
+fn fts_function_code(name: str) -> u16 {
+    if name == "to_tsvector" {
+        226
+    } else if name == "to_tsquery" {
+        227
+    } else if name == "plainto_tsquery" {
+        228
+    } else if name == "phraseto_tsquery" {
+        229
+    } else if name == "websearch_to_tsquery" {
+        230
+    } else if name == "setweight" {
+        231
+    } else if name == "strip" {
+        232
+    } else if name == "numnode" {
+        233
+    } else if name == "querytree" {
+        234
+    } else if name == "ts_rank" {
+        235
+    } else if name == "ts_rank_cd" {
+        236
+    } else if name == "ts_headline" {
+        237
+    } else if name == "tsvector_to_array" {
+        238
+    } else if name == "array_to_tsvector" {
+        239
+    } else if name == "json_to_tsvector" {
+        240
+    } else if name == "jsonb_to_tsvector" {
+        241
+    } else if name == "get_current_ts_config" {
+        242
+    } else if name == "ts_parse" {
+        255
+    } else if name == "ts_token_type" {
+        210
+    } else if name == "ts_debug" {
+        157
+    } else {
+        0
+    }
+}
+
+fn fts_function_name(code: u16) -> str {
+    if code == 226 { "to_tsvector" }
+    else if code == 227 { "to_tsquery" }
+    else if code == 228 { "plainto_tsquery" }
+    else if code == 229 { "phraseto_tsquery" }
+    else if code == 230 { "websearch_to_tsquery" }
+    else if code == 231 { "setweight" }
+    else if code == 232 { "strip" }
+    else if code == 233 { "numnode" }
+    else if code == 234 { "querytree" }
+    else if code == 235 { "ts_rank" }
+    else if code == 236 { "ts_rank_cd" }
+    else if code == 237 { "ts_headline" }
+    else if code == 238 { "tsvector_to_array" }
+    else if code == 239 { "array_to_tsvector" }
+    else if code == 240 { "json_to_tsvector" }
+    else if code == 241 { "jsonb_to_tsvector" }
+    else if code == 242 { "get_current_ts_config" }
+    else if code == 255 { "ts_parse" }
+    else if code == 210 { "ts_token_type" }
+    else if code == 157 { "ts_debug" }
+    else { "" }
+}
+
+pub fn fts_is_function_code(code: u16) -> bool {
+    fts_function_name(code) != ""
+}
+
+fn is_fts_function_name(name: str) -> bool {
+    fts_function_code(name) != 0
+}
+
+pub fn fts_constant_expr_name(tokens: [Token], start: u64, end: u64) -> str {
+    if start >= end {
+        return "".clone()
+    }
+    if tokens[start].kind is .Ident(name) && start + 1 < end && tokens[start + 1].kind == .Symbol(40) {
+        if is_fts_function_name(name) {
+            return name.clone()
+        }
+        if name == "length" {
+            let i = start + 2
+            while i < end {
+                if tokens[i].kind is .Ident(word) && (word == "tsvector" || word == "tsquery") {
+                    return "length".clone()
+                }
+                i += 1
+            }
+        }
+    }
+    if tokens[start].kind is .Ident(name) && (name == "tsvector" || name == "tsquery" || name == "regconfig" || name == "regdictionary") && start + 1 < end && tokens[start + 1].kind is .String(_) {
+        return name.clone()
+    }
+    if end == start + 4 && tokens[start + 1].kind == .Symbol(58) && tokens[start + 2].kind == .Symbol(58) && tokens[start + 3].kind is .Ident(last) && (last == "tsvector" || last == "tsquery" || last == "regconfig" || last == "regdictionary") {
+        return last.clone()
+    }
+    "".clone()
+}
+
+pub fn fts_constant_expr_oid(tokens: [Token], start: u64, end: u64) -> u32 {
+    if start < end && tokens[start].kind is .Ident(name) && (name == "ts_rank" || name == "ts_rank_cd") && start + 1 < end && tokens[start + 1].kind == .Symbol(40) {
+        return 700
+    }
+    if start < end && tokens[start].kind is .Ident(name) && name == "get_current_ts_config" && start + 1 < end && tokens[start + 1].kind == .Symbol(40) {
+        return 3734
+    }
+    if end == start + 4 && tokens[start + 1].kind == .Symbol(58) && tokens[start + 2].kind == .Symbol(58) && tokens[start + 3].kind is .Ident(name) {
+        if name == "regconfig" {
+            return 3734
+        }
+        if name == "regdictionary" {
+            return 3769
+        }
+    }
+    0
+}
+
+fn fts_runtime_or_fail_builtin(name: str) -> FtsRuntime fails { SqlError } {
+    match fts_runtime_builtin(name) {
+        .Some(value) => value,
+        .None => {
+            let message = "text search configuration \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+fn fts_runtime_or_fail_db(db: view Database, name: str) -> FtsRuntime fails { SqlError } {
+    match fts_runtime_db(db, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "text search configuration \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+fn fts_arg_text(value: view Value) -> Option<str> {
+    match value {
+        .Text(text) => .Some(text.clone()),
+        .Tsvector(text) => .Some(text.clone()),
+        .Tsquery(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+fn fts_extract_config_args(name: str, args: [Value]) -> (str, Vec<Value>, bool) {
+    // Returns (config_name, remaining args, uses_config). The default
+    // configuration is English.
+    let rest = Vec.new<Value>()
+    if args.len() == 0 {
+        return ("english".clone(), rest, false)
+    }
+    if name == "to_tsvector" || name == "to_tsquery" || name == "plainto_tsquery" || name == "phraseto_tsquery" || name == "websearch_to_tsquery" {
+        if args.len() >= 2 {
+            let cfg = match fts_arg_text(args[0]) {
+                .Some(text) => text,
+                .None => "english".clone(),
+            }
+            let i: u64 = 1
+            while i < args.len() {
+                rest.push(clone_value(args[i]))
+                i += 1
+            }
+            return (cfg, rest, true)
+        }
+        rest.push(clone_value(args[0]))
+        return ("english".clone(), rest, false)
+    }
+    if name == "json_to_tsvector" || name == "jsonb_to_tsvector" {
+        if args.len() >= 3 {
+            let cfg = match fts_arg_text(args[0]) {
+                .Some(text) => text,
+                .None => "english".clone(),
+            }
+            let i: u64 = 1
+            while i < args.len() {
+                rest.push(clone_value(args[i]))
+                i += 1
+            }
+            return (cfg, rest, true)
+        }
+        let i: u64 = 0
+        while i < args.len() {
+            rest.push(clone_value(args[i]))
+            i += 1
+        }
+        return ("english".clone(), rest, false)
+    }
+    if name == "ts_headline" {
+        // (text, query [, options]) or (config, text, query [, options])
+        if args.len() >= 3 && args[2] is .Tsquery(_) {
+            let cfg = match fts_arg_text(args[0]) {
+                .Some(text) => text,
+                .None => "english".clone(),
+            }
+            let i: u64 = 1
+            while i < args.len() {
+                rest.push(clone_value(args[i]))
+                i += 1
+            }
+            return (cfg, rest, true)
+        }
+        let i: u64 = 0
+        while i < args.len() {
+            rest.push(clone_value(args[i]))
+            i += 1
+        }
+        return ("english".clone(), rest, false)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        rest.push(clone_value(args[i]))
+        i += 1
+    }
+    ("english".clone(), rest, false)
+}
+
+fn fts_needs_config(name: str) -> bool {
+    name == "to_tsvector" || name == "to_tsquery" || name == "plainto_tsquery" || name == "phraseto_tsquery" || name == "websearch_to_tsquery" || name == "json_to_tsvector" || name == "json_to_tsvector" || name == "jsonb_to_tsvector" || name == "ts_headline"
+}
+
+pub fn fts_eval_function_builtin(name: str, args: [Value]) -> Value fails { SqlError } {
+    if fts_needs_config(name) {
+        let parsed = fts_extract_config_args(name, args)
+        let runtime = fts_runtime_or_fail_builtin(parsed.0)?
+        return fts_eval_action(name, parsed.1, runtime)?
+    }
+    let runtime = fts_runtime_or_fail_builtin("english")?
+    fts_eval_action(name, args, runtime)?
+}
+
+pub fn fts_eval_function_db(db: view Database, name: str, args: [Value]) -> Value fails { SqlError } {
+    if fts_needs_config(name) {
+        let parsed = fts_extract_config_args(name, args)
+        let runtime = fts_runtime_or_fail_db(db, parsed.0)?
+        return fts_eval_action(name, parsed.1, runtime)?
+    }
+    let runtime = fts_runtime_or_fail_db(db, "english")?
+    fts_eval_action(name, args, runtime)?
+}
+
+fn fts_any_null(args: [Value]) -> bool {
+    for arg in args {
+        if arg is .Null {
+            return true
+        }
+    }
+    false
+}
+
+fn fts_eval_action(name: str, args: [Value], runtime: view FtsRuntime) -> Value fails { SqlError } {
+    if name == "to_tsvector" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Text(text) => .Tsvector(fts_make_tsvector_runtime(runtime, text)),
+            .Json(text) => {
+                let flags = FtsJsonFilter { string: true, numeric: false, boolean: false, key: false }
+                .Tsvector(fts_json_to_tsvector_text(runtime, text, flags)?)
+            },
+            .Jsonb(text) => {
+                let flags = FtsJsonFilter { string: true, numeric: false, boolean: false, key: false }
+                .Tsvector(fts_json_to_tsvector_text(runtime, text, flags)?)
+            },
+            _ => fail .Runtime { code: "42883", message: "function to_tsvector does not exist" },
+        }
+    } else if name == "to_tsquery" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Text(text) => .Tsquery(fts_to_tsquery_runtime(runtime, text)?),
+            _ => fail .Runtime { code: "42883", message: "function to_tsquery does not exist" },
+        }
+    } else if name == "plainto_tsquery" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Text(text) => .Tsquery(fts_plain_or_phrase_query(runtime, text, false)),
+            _ => fail .Runtime { code: "42883", message: "function plainto_tsquery does not exist" },
+        }
+    } else if name == "phraseto_tsquery" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Text(text) => .Tsquery(fts_plain_or_phrase_query(runtime, text, true)),
+            _ => fail .Runtime { code: "42883", message: "function phraseto_tsquery does not exist" },
+        }
+    } else if name == "websearch_to_tsquery" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Text(text) => .Tsquery(fts_websearch_query(runtime, text)?),
+            _ => fail .Runtime { code: "42883", message: "function websearch_to_tsquery does not exist" },
+        }
+    } else if name == "setweight" {
+        if fts_any_null(args) {
+            return Value.Null
+        }
+        if args.len() < 2 {
+            fail .Runtime { code: "42883", message: "function setweight does not exist" }
+        }
+        let vector = match args[0] {
+            .Tsvector(text) => text.clone(),
+            _ => fail .Runtime { code: "42883", message: "function setweight does not exist" },
+        }
+        let letter: u8 = match args[1] {
+            .Text(text) => if text.len() > 0 { text.byte(0) } else { 0 },
+            _ => fail .Runtime { code: "42883", message: "function setweight does not exist" },
+        }
+        if args.len() >= 3 {
+            let lexemes = Vec.new<str>()
+            match args[2] {
+                .Array(elements, _) => {
+                    for element in elements {
+                        match element {
+                            .Text(text) => lexemes.push(text.clone()),
+                            _ => fail .Runtime { code: "42804", message: "setweight lexemes must be text[]" },
+                        }
+                    }
+                },
+                .BoundedArray(elements, _, _) => {
+                    for element in elements {
+                        match element {
+                            .Text(text) => lexemes.push(text.clone()),
+                            _ => fail .Runtime { code: "42804", message: "setweight lexemes must be text[]" },
+                        }
+                    }
+                },
+                _ => fail .Runtime { code: "42883", message: "function setweight does not exist" },
+            }
+            .Tsvector(fts_setweight_lexemes(vector, letter, lexemes)?)
+        } else {
+            .Tsvector(fts_setweight(vector, letter)?)
+        }
+    } else if name == "strip" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Tsvector(text) => .Tsvector(fts_strip(text)?),
+            _ => fail .Runtime { code: "42883", message: "function strip does not exist" },
+        }
+    } else if name == "numnode" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Tsquery(text) => .Int(fts_query_numnode(text)?),
+            _ => fail .Runtime { code: "42883", message: "function numnode does not exist" },
+        }
+    } else if name == "querytree" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Tsquery(text) => .Text(fts_querytree(text)?),
+            _ => fail .Runtime { code: "42883", message: "function querytree does not exist" },
+        }
+    } else if name == "ts_rank" || name == "ts_rank_cd" {
+        return fts_eval_rank(name == "ts_rank_cd", args)?
+    } else if name == "ts_headline" {
+        if args.len() < 2 || args[0] is .Null || args[1] is .Null {
+            return Value.Null
+        }
+        let text = match args[0] {
+            .Text(value) => value.clone(),
+            _ => fail .Runtime { code: "42883", message: "function ts_headline does not exist" },
+        }
+        let query = match args[1] {
+            .Tsquery(value) => value.clone(),
+            _ => fail .Runtime { code: "42883", message: "function ts_headline does not exist" },
+        }
+        let options = if args.len() >= 3 {
+            match args[2] {
+                .Text(value) => value.clone(),
+                .Null => return Value.Null,
+                _ => "".clone(),
+            }
+        } else {
+            "".clone()
+        }
+        .Text(fts_headline(runtime, text, query, options)?)
+    } else if name == "tsvector_to_array" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Tsvector(text) => .Array(fts_vector_to_array(text)?, 25),
+            _ => fail .Runtime { code: "42883", message: "function tsvector_to_array does not exist" },
+        }
+    } else if name == "array_to_tsvector" {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        match args[0] {
+            .Array(elements, _) => fts_array_to_vector(elements)?,
+            .BoundedArray(elements, _, _) => fts_array_to_vector(elements)?,
+            _ => fail .Runtime { code: "42883", message: "function array_to_tsvector does not exist" },
+        }
+    } else if name == "json_to_tsvector" || name == "jsonb_to_tsvector" {
+        if args.len() < 2 || args[0] is .Null || args[1] is .Null {
+            return Value.Null
+        }
+        let json_text = match args[0] {
+            .Json(text) => {
+                if name == "jsonb_to_tsvector" {
+                    match parse_jsonb_text(text) {
+                        .Some(canonical) => canonical,
+                        .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonb" },
+                    }
+                } else {
+                    text.clone()
+                }
+            },
+            .Jsonb(text) => text.clone(),
+            .Text(text) => {
+                if name == "jsonb_to_tsvector" {
+                    match parse_jsonb_text(text) {
+                        .Some(canonical) => canonical,
+                        .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonb" },
+                    }
+                } else {
+                    text.clone()
+                }
+            },
+            _ => fail .Runtime { code: "42883", message: "function ${name} does not exist" },
+        }
+        let flags = fts_parse_json_filter(args[1])?
+        .Tsvector(fts_json_to_tsvector_text(runtime, json_text, flags)?)
+    } else if name == "get_current_ts_config" {
+        .Text("english".clone())
+    } else {
+        fail .Runtime { code: "42883", message: "function ${name} does not exist" }
+    }
+}
+
+fn fts_eval_rank(cd: bool, args: [Value]) -> Value fails { SqlError } {
+    let weights = FtsRankWeights { d: 0.1, c: 0.2, b: 0.4, a: 1.0 }
+    let vector: str = ""
+    let query: str = ""
+    let method: i64 = 0
+    let mut_weights = weights
+    let mut_vector = ""
+    let mut_query = ""
+    let mut_method: i64 = 0
+    let mut_i: u64 = 0
+    if args.len() == 0 {
+        fail .Runtime { code: "42883", message: "function ts_rank does not exist" }
+    }
+    // Locate tsvector/tsquery arguments, allowing weights array first.
+    let rest = Vec.new<Value>()
+    for arg in args {
+        if arg is .Null {
+            return Value.Null
+        }
+        rest.push(clone_value(arg))
+    }
+    let mut_idx: u64 = 0
+    if rest[0] is .Array(_, _) || rest[0] is .BoundedArray(_, _, _) {
+        let values = match rest[0] {
+            .Array(elements, _) => elements,
+            .BoundedArray(elements, _, _) => elements,
+            _ => Vec.new<Value>(),
+        }
+        if values.len() < 4 {
+            fail .Runtime { code: "2202E", message: "array of weight is too short" }
+        }
+        let raw0 = fts_rank_weight_raw(values, 0)
+        let raw1 = fts_rank_weight_raw(values, 1)
+        let raw2 = fts_rank_weight_raw(values, 2)
+        let raw3 = fts_rank_weight_raw(values, 3)
+        if raw0 > 1.0 || raw1 > 1.0 || raw2 > 1.0 || raw3 > 1.0 {
+            fail .Runtime { code: "22023", message: "weight out of range" }
+        }
+        let get = if raw0 < 0.0 { 0.1 } else { raw0 }
+        let get1 = if raw1 < 0.0 { 0.2 } else { raw1 }
+        let get2 = if raw2 < 0.0 { 0.4 } else { raw2 }
+        let get3 = if raw3 < 0.0 { 1.0 } else { raw3 }
+        mut_weights = FtsRankWeights { d: get, c: get1, b: get2, a: get3 }
+        mut_idx = 1
+    }
+    if mut_idx >= rest.len() {
+        fail .Runtime { code: "42883", message: "function ts_rank does not exist" }
+    }
+    match rest[mut_idx] {
+        .Tsvector(text) => mut_vector = text.clone(),
+        _ => fail .Runtime { code: "42883", message: "function ts_rank does not exist" },
+    }
+    mut_idx += 1
+    if mut_idx >= rest.len() {
+        fail .Runtime { code: "42883", message: "function ts_rank does not exist" }
+    }
+    match rest[mut_idx] {
+        .Tsquery(text) => mut_query = text.clone(),
+        _ => fail .Runtime { code: "42883", message: "function ts_rank does not exist" },
+    }
+    mut_idx += 1
+    if mut_idx < rest.len() {
+        match rest[mut_idx] {
+            .Int(number) => mut_method = number,
+            _ => fail .Runtime { code: "42883", message: "function ts_rank does not exist" },
+        }
+    }
+    let vector = mut_vector
+    let query = mut_query
+    let method = mut_method
+    let _ = vector
+    let vec = fts_parse_tsvector(vector)?
+    let parsed = fts_parse_tsquery_literal(query)?
+    let result = if cd {
+        fts_calc_rank_cd(mut_weights, vec, parsed, method)
+    } else {
+        fts_calc_rank(mut_weights, vec, parsed, method)
+    }
+    let rounded: f32 = result.to_f32()
+    .Numeric(fts_format_rank_f32(rounded))
+}
+
+fn fts_format_rank_f32(value: f32) -> str {
+    let raw = std.text.show(value)
+    if raw == "0.0" || raw == "-0.0" {
+        return "0".clone()
+    }
+    if raw.ends_with(".0") {
+        return raw[0..raw.len() - 2].clone()
+    }
+    raw
+}
+
+fn fts_rank_weight_raw(values: [Value], index: u64) -> f64 {
+    match values[index] {
+        .Float(number) => number,
+        .Int(number) => number.to_f64(),
+        .Numeric(text) => std.num.parse_f64(text) catch { _ => -1.0 },
+        .Null => -1.0,
+        _ => -1.0,
+    }
+}
+
+// -- JSON support for json_to_tsvector -------------------------------------
+
+struct FtsJsonFilter {
+    string: bool
+    numeric: bool
+    boolean: bool
+    key: bool
+}
+
+struct FtsJsonState {
+    cursor: i64
+    entries: Vec<FtsLexeme>
+}
+
+fn fts_json_skip_ws(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && fts_is_space(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+fn fts_json_parse_string(text: str, at: u64) -> (str, u64) fails { SqlError } {
+    if at >= text.len() || text.byte(at) != 34 {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+    }
+    let out = ""
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34 {
+            return (out, i + 1)
+        }
+        if b == 92 && i + 1 < text.len() {
+            let e = text.byte(i + 1)
+            if e == 110 {
+                out.push("\n")
+                i += 2
+            } else if e == 116 {
+                out.push("\t")
+                i += 2
+            } else if e == 114 {
+                out.push("\r")
+                i += 2
+            } else if e == 98 {
+                out.push(fts_utf8_char(8))
+                i += 2
+            } else if e == 102 {
+                out.push(fts_utf8_char(12))
+                i += 2
+            } else if e == 34 || e == 92 || e == 47 {
+                out.push(text[i + 1..i + 2])
+                i += 2
+            } else if e == 117 && i + 5 < text.len() {
+                let code = fts_hex4(text, i + 2)
+                out.push(fts_utf8_char(code))
+                i += 6
+            } else {
+                out.push(text[i + 1..i + 2])
+                i += 2
+            }
+        } else {
+            out.push(text[i..i + 1])
+            i += 1
+        }
+    }
+    fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+}
+
+fn fts_utf8_char(code: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    if code < 128 {
+        b.push_byte(code.to_u8())
+    } else if code < 2048 {
+        b.push_byte((192 | (code >> 6)).to_u8())
+        b.push_byte((128 | (code & 63)).to_u8())
+    } else {
+        b.push_byte((224 | (code >> 12)).to_u8())
+        b.push_byte((128 | ((code >> 6) & 63)).to_u8())
+        b.push_byte((128 | (code & 63)).to_u8())
+    }
+    b.into_str() catch { _ => "".clone() }
+}
+
+fn fts_hex4(text: str, at: u64) -> u32 {
+    let value: u32 = 0
+    let i: u64 = 0
+    while i < 4 && at + i < text.len() {
+        let b = text.byte(at + i)
+        let digit: u32 = if b >= 48 && b <= 57 {
+            (b - 48).to_u32()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u32()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u32()
+        } else {
+            0
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    value
+}
+
+fn fts_json_emit_item(runtime: view FtsRuntime, item_text: str, mut state: FtsJsonState) -> () {
+    let tokens = fts_tokenize(item_text)
+    let local_pos: i64 = 0
+    let max_local: i64 = 0
+    let emitted = false
+    for token in tokens {
+        let dict_oids = fts_runtime_dicts_for_token(runtime, token.tokid)
+        if dict_oids.len() == 0 {
+            continue
+        }
+        local_pos += 1
+        if local_pos > max_local {
+            max_local = local_pos
+        }
+        let done = false
+        let d: u64 = 0
+        while d < dict_oids.len() && !done {
+            match fts_runtime_dict_by_oid(runtime, dict_oids[d]) {
+                .Some(dict) => {
+                    let result = fts_lexize_dict(dict, token.text)
+                    if result.recognized {
+                        for lexeme in result.lexemes {
+                            let entry = fts_new_lexeme(lexeme)
+                            fts_add_position(mut entry, state.cursor + local_pos, 0)
+                            state.entries.push(entry)
+                            emitted = true
+                        }
+                        break
+                    }
+                },
+                .None => (),
+            }
+            d += 1
+        }
+    }
+    if emitted {
+        state.cursor = state.cursor + max_local + 1
+    } else if max_local > 0 {
+        state.cursor = state.cursor + max_local
+    }
+}
+
+fn fts_json_parse_value(runtime: view FtsRuntime, text: str, at: u64, flags: view FtsJsonFilter, mut state: FtsJsonState) -> u64 fails { SqlError } {
+    let i = fts_json_skip_ws(text, at)
+    if i >= text.len() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+    }
+    let b = text.byte(i)
+    if b == 123 {
+        i += 1
+        i = fts_json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 125 {
+            return i + 1
+        }
+        while i < text.len() {
+            i = fts_json_skip_ws(text, i)
+            let key_parsed = fts_json_parse_string(text, i)?
+            let key = key_parsed.0
+            i = fts_json_skip_ws(text, key_parsed.1)
+            if i >= text.len() || text.byte(i) != 58 {
+                fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+            }
+            i += 1
+            if flags.key {
+                fts_json_emit_item(runtime, key, mut state)
+            }
+            i = fts_json_parse_value(runtime, text, i, flags, mut state)?
+            i = fts_json_skip_ws(text, i)
+            if i < text.len() && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < text.len() && text.byte(i) == 125 {
+                return i + 1
+            }
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+        }
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+    }
+    if b == 91 {
+        i += 1
+        i = fts_json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 93 {
+            return i + 1
+        }
+        while i < text.len() {
+            i = fts_json_parse_value(runtime, text, i, flags, mut state)?
+            i = fts_json_skip_ws(text, i)
+            if i < text.len() && text.byte(i) == 44 {
+                i += 1
+                continue
+            }
+            if i < text.len() && text.byte(i) == 93 {
+                return i + 1
+            }
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+        }
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+    }
+    if b == 34 {
+        let parsed = fts_json_parse_string(text, i)?
+        if flags.string {
+            fts_json_emit_item(runtime, parsed.0, mut state)
+        }
+        return parsed.1
+    }
+    if fts_starts_with_at(text, i, "true") {
+        if flags.boolean {
+            fts_json_emit_item(runtime, "true", mut state)
+        }
+        return i + 4
+    }
+    if fts_starts_with_at(text, i, "false") {
+        if flags.boolean {
+            fts_json_emit_item(runtime, "false", mut state)
+        }
+        return i + 5
+    }
+    if fts_starts_with_at(text, i, "null") {
+        return i + 4
+    }
+    let start = i
+    while i < text.len() {
+        let c = text.byte(i)
+        if (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i > start {
+        if flags.numeric {
+            fts_json_emit_item(runtime, fts_stem_slice(text, start, i), mut state)
+        }
+        return i
+    }
+    fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+}
+
+fn fts_json_to_tsvector_text(runtime: view FtsRuntime, text: str, flags: view FtsJsonFilter) -> str fails { SqlError } {
+    let state = FtsJsonState { cursor: 0, entries: Vec.new<FtsLexeme>() }
+    let end = fts_json_parse_value(runtime, text, 0, flags, mut state)?
+    let trimmed = fts_json_skip_ws(text, end)
+    if trimmed != text.len() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+    }
+    let merged = fts_merge_lexemes(mut state.entries)
+    fts_format_tsvector(FtsVector { lexemes: merged })
+}
+
+fn fts_parse_json_filter(value: view Value) -> FtsJsonFilter fails { SqlError } {
+    let flags = FtsJsonFilter { string: false, numeric: false, boolean: false, key: false }
+    let elements = match value {
+        .Array(elements, _) => elements,
+        .BoundedArray(elements, _, _) => elements,
+        .Text(text) => {
+            let trimmed = text.trim()
+            if trimmed.len() > 0 && trimmed.byte(0) == 91 {
+                let list = Vec.new<Value>()
+                let i: u64 = 1
+                while i < trimmed.len() {
+                    while i < trimmed.len() && (fts_is_space(trimmed.byte(i)) || trimmed.byte(i) == 44) {
+                        i += 1
+                    }
+                    if i >= trimmed.len() || trimmed.byte(i) == 93 {
+                        break
+                    }
+                    if trimmed.byte(i) != 34 {
+                        fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+                    }
+                    let parsed_string = fts_json_parse_string(trimmed, i)?
+                    list.push(Value.Text(parsed_string.0))
+                    i = parsed_string.1
+                }
+                list
+            } else {
+                match parse_array_text(text, 25) {
+                    .Some(list) => list,
+                    .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
+                }
+            }
+        },
+        _ => fail .Runtime { code: "42883", message: "json_to_tsvector filter must be jsonb" },
+    }
+    let i: u64 = 0
+    while i < elements.len() {
+        match elements[i] {
+            .Text(text) => {
+                let lowered = std.text.ascii_lower_str(text)
+                if lowered == "all" {
+                    flags.string = true
+                    flags.numeric = true
+                    flags.boolean = true
+                    flags.key = true
+                } else if lowered == "string" {
+                    flags.string = true
+                } else if lowered == "numeric" {
+                    flags.numeric = true
+                } else if lowered == "boolean" {
+                    flags.boolean = true
+                } else if lowered == "key" {
+                    flags.key = true
+                } else {
+                    let message = "wrong flag in flag array: \"${text}\""
+                    fail .Runtime { code: "22023", message }
+                }
+            },
+            _ => fail .Runtime { code: "42804", message: "json_to_tsvector filter must contain strings" },
+        }
+        i += 1
+    }
+    flags
+}
+
+// -- ts_headline -----------------------------------------------------------
+
+struct FtsHeadlineOptions {
+    start_sel: str
+    stop_sel: str
+    max_words: i64
+    min_words: i64
+    short_word: i64
+    highlight_all: bool
+    max_fragments: i64
+    fragment_delimiter: str
+}
+
+fn fts_headline_defaults() -> FtsHeadlineOptions {
+    FtsHeadlineOptions {
+        start_sel: "<b>".clone()
+        stop_sel: "</b>".clone()
+        max_words: 35
+        min_words: 15
+        short_word: 3
+        highlight_all: false
+        max_fragments: 0
+        fragment_delimiter: " ... ".clone()
+    }
+}
+
+fn fts_parse_headline_options(raw: str) -> FtsHeadlineOptions fails { SqlError } {
+    let opts = fts_headline_defaults()
+    if raw.trim().len() == 0 {
+        return opts
+    }
+    let parts = raw.split(",")
+    for part in parts {
+        let item = part.trim()
+        if item.len() == 0 {
+            continue
+        }
+        let eq = item.find("=") catch {
+            _ => continue,
+        }
+        let raw_key = fts_stem_slice(item, 0, eq).trim()
+        let key = std.text.ascii_lower_str(raw_key)
+        let raw_value = fts_stem_slice(item, eq + 1, item.len()).trim()
+        let value = if raw_value.len() >= 2 && raw_value.byte(0) == 39 && raw_value.byte(raw_value.len() - 1) == 39 {
+            fts_stem_slice(raw_value, 1, raw_value.len() - 1)
+        } else if raw_value.len() >= 2 && raw_value.byte(0) == 34 && raw_value.byte(raw_value.len() - 1) == 34 {
+            fts_stem_slice(raw_value, 1, raw_value.len() - 1)
+        } else {
+            raw_value
+        }
+        if key == "startsel" {
+            opts.start_sel = value
+        } else if key == "stopsel" {
+            opts.stop_sel = value
+        } else if key == "maxwords" {
+            opts.max_words = std.num.parse_i64(value) catch { _ => fail .Runtime { code: "22023", message: "bad headline option" } }
+        } else if key == "minwords" {
+            opts.min_words = std.num.parse_i64(value) catch { _ => fail .Runtime { code: "22023", message: "bad headline option" } }
+        } else if key == "shortword" {
+            opts.short_word = std.num.parse_i64(value) catch { _ => fail .Runtime { code: "22023", message: "bad headline option" } }
+        } else if key == "maxfragments" {
+            opts.max_fragments = std.num.parse_i64(value) catch { _ => fail .Runtime { code: "22023", message: "bad headline option" } }
+        } else if key == "fragmentdelimiter" {
+            opts.fragment_delimiter = value
+        } else if key == "highlightall" {
+            let lower = std.text.ascii_lower_str(value)
+            opts.highlight_all = lower == "true" || lower == "on" || lower == "1" || lower == "t" || lower == "yes" || lower == "y"
+        } else {
+            let message = "unrecognized headline parameter: \"${raw_key}\""
+            fail .Runtime { code: "22023", message }
+        }
+    }
+    if !opts.highlight_all {
+        if opts.min_words >= opts.max_words {
+            fail .Runtime { code: "22023", message: "MinWords must be less than MaxWords" }
+        }
+        if opts.min_words <= 0 {
+            fail .Runtime { code: "22023", message: "MinWords must be positive" }
+        }
+        if opts.short_word < 0 {
+            fail .Runtime { code: "22023", message: "ShortWord must be >= 0" }
+        }
+        if opts.max_fragments < 0 {
+            fail .Runtime { code: "22023", message: "MaxFragments must be >= 0" }
+        }
+    }
+    opts
+}
+
+fn fts_query_highlight_operands(query: view FtsQuery) -> Vec<FtsOperandRef> {
+    let out = Vec.new<FtsOperandRef>()
+    fts_collect_highlight_operands(query, query.root, mut out)
+    out
+}
+
+fn fts_collect_highlight_operands(query: view FtsQuery, node: u64, mut out: Vec<FtsOperandRef>) -> () {
+    if node == fts_none() || node >= query.nodes.len() {
+        return
+    }
+    let item = query.nodes[node]
+    if item.kind == TSQ_VAL {
+        out.push(FtsOperandRef { node, lexeme: item.lexeme.clone(), prefix: item.prefix, weight: item.weight })
+    } else if item.kind == TSQ_NOT {
+        fts_collect_highlight_operands(query, item.child, mut out)
+    } else if item.kind == TSQ_AND || item.kind == TSQ_OR || item.kind == TSQ_PHRASE {
+        fts_collect_highlight_operands(query, item.left, mut out)
+        fts_collect_highlight_operands(query, item.right, mut out)
+    }
+}
+
+fn fts_lexeme_matches_operands(lexeme: str, operands: [FtsOperandRef]) -> bool {
+    for operand in operands {
+        if lexeme == operand.lexeme || (operand.prefix && lexeme.starts_with(operand.lexeme)) {
+            return true
+        }
+    }
+    false
+}
+
+struct FtsHlWord {
+    start: u64
+    end: u64
+    tokid: u32
+    pos: i64
+    item: bool
+    selected: bool
+    replace: bool
+    skip: bool
+    in_frag: bool
+}
+
+struct FtsHlLoc {
+    positions: Vec<i64>
+    width: i64
+}
+
+struct FtsHlCoverPos {
+    startpos: i64
+    endpos: i64
+    poslen: i64
+    curlen: i64
+    chosen: bool
+    excluded: bool
+}
+
+struct FtsHlCover {
+    found: bool
+    nextpos: i64
+    p: u64
+    q: u64
+}
+
+fn fts_hl_nonword(tokid: u32) -> bool {
+    tokid == 12 || tokid == 13 || tokid == 5 || tokid == 15 || tokid == 16 || tokid == 17
+}
+
+fn fts_hl_noend(tokid: u32) -> bool {
+    fts_hl_nonword(tokid) || tokid == 7 || tokid == 8 || tokid == 20 || tokid == 21 || tokid == 22 || tokid == 14 || tokid == 23
+}
+
+fn fts_hl_interesting(entries: [FtsHlWord], index: i64) -> bool {
+    if index < 0 || index.to_u64() >= entries.len() {
+        return false
+    }
+    let entry = entries[index.to_u64()]
+    entry.item
+}
+
+fn fts_hl_bad_endpoint(entries: [FtsHlWord], index: i64, shortword: i64) -> bool {
+    if index < 0 || index.to_u64() >= entries.len() {
+        return false
+    }
+    let entry = entries[index.to_u64()]
+    let length = (entry.end - entry.start).to_i64()
+    (fts_hl_noend(entry.tokid) || length <= shortword) && !entry.item
+}
+
+fn fts_hl_clone_loc(loc: view FtsHlLoc) -> FtsHlLoc {
+    let positions = Vec.new<i64>()
+    for p in loc.positions {
+        positions.push(p)
+    }
+    FtsHlLoc { positions, width: loc.width }
+}
+
+fn fts_hl_locations(vector: view FtsVector, query: view FtsQuery, node: u64, mut out: Vec<FtsHlLoc>) -> bool {
+    if node == fts_none() || node >= query.nodes.len() {
+        return false
+    }
+    let item = query.nodes[node]
+    if item.kind == TSQ_VAL {
+        let data = fts_phrase_execute(vector, query, node)
+        if data.status == 1 && !data.negate && data.positions.len() > 0 {
+            let positions = Vec.new<i64>()
+            for p in data.positions {
+                positions.push(p)
+            }
+            out.push(FtsHlLoc { positions, width: data.width })
+            return true
+        }
+        return false
+    }
+    if item.kind == TSQ_NOT {
+        let dummy = Vec.new<FtsHlLoc>()
+        let child = fts_hl_locations(vector, query, item.child, mut dummy)
+        return !child
+    }
+    if item.kind == TSQ_AND {
+        let llocs = Vec.new<FtsHlLoc>()
+        if !fts_hl_locations(vector, query, item.left, mut llocs) {
+            return false
+        }
+        let rlocs = Vec.new<FtsHlLoc>()
+        if !fts_hl_locations(vector, query, item.right, mut rlocs) {
+            return false
+        }
+        for loc in llocs {
+            out.push(fts_hl_clone_loc(loc))
+        }
+        for loc in rlocs {
+            out.push(fts_hl_clone_loc(loc))
+        }
+        return true
+    }
+    if item.kind == TSQ_OR {
+        let llocs = Vec.new<FtsHlLoc>()
+        let lmatch = fts_hl_locations(vector, query, item.left, mut llocs)
+        let rlocs = Vec.new<FtsHlLoc>()
+        let rmatch = fts_hl_locations(vector, query, item.right, mut rlocs)
+        if !lmatch && !rmatch {
+            return false
+        }
+        if llocs.len() == 0 {
+            for loc in rlocs {
+                out.push(fts_hl_clone_loc(loc))
+            }
+            return true
+        }
+        if rlocs.len() == 0 {
+            for loc in llocs {
+                out.push(fts_hl_clone_loc(loc))
+            }
+            return true
+        }
+        for li in 0..llocs.len() {
+            for ri in 0..rlocs.len() {
+                let merged = Vec.new<i64>()
+                let _ = fts_phrase_output(llocs[li].positions, rlocs[ri].positions, 7, 0, 0, mut merged)
+                let width = if llocs[li].width > rlocs[ri].width { llocs[li].width } else { rlocs[ri].width }
+                out.push(FtsHlLoc { positions: merged, width })
+            }
+        }
+        return true
+    }
+    if item.kind == TSQ_PHRASE {
+        let data = fts_phrase_execute(vector, query, node)
+        if data.status == 1 {
+            if !data.negate && data.positions.len() > 0 {
+                let positions = Vec.new<i64>()
+                for p in data.positions {
+                    positions.push(p)
+                }
+                out.push(FtsHlLoc { positions, width: data.width })
+            }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+fn fts_hl_range_matches(vector: view FtsVector, query: view FtsQuery, posb: i64, pose: i64) -> bool {
+    let lexemes = Vec.new<FtsLexeme>()
+    for lexeme in vector.lexemes {
+        let positions = Vec.new<FtsPos>()
+        for p in lexeme.positions {
+            if p.pos >= posb && p.pos <= pose {
+                positions.push(FtsPos { pos: p.pos, weight: p.weight })
+            }
+        }
+        if positions.len() > 0 {
+            lexemes.push(FtsLexeme { lexeme: lexeme.lexeme.clone(), has_pos: true, positions })
+        }
+    }
+    let sub = FtsVector { lexemes }
+    fts_query_match_node(sub, query, query.root)
+}
+
+fn fts_hl_cover(entries: [FtsHlWord], vector: view FtsVector, query: view FtsQuery, locations: [FtsHlLoc], start_nextpos: i64) -> FtsHlCover {
+    let pos = start_nextpos
+    let scanning = true
+    while scanning {
+        let pose: i64 = -1
+        let any_missing = false
+        for loc in locations {
+            let first: i64 = -1
+            for p in loc.positions {
+                if p >= pos {
+                    first = p
+                    break
+                }
+            }
+            if first < 0 {
+                any_missing = true
+                break
+            }
+            if first > pose {
+                pose = first
+            }
+        }
+        if any_missing || pose < 0 {
+            return FtsHlCover { found: false, nextpos: pos, p: 0, q: 0 }
+        }
+        let posb: i64 = 2147483646
+        for loc in locations {
+            let last: i64 = -1
+            let k = loc.positions.len()
+            while k > 0 {
+                k -= 1
+                let startp = loc.positions[k] - loc.width
+                if startp <= pose {
+                    last = startp
+                    break
+                }
+            }
+            if last < posb {
+                posb = last
+            }
+        }
+        if posb < pos {
+            posb = pos
+        }
+        if posb <= pose {
+            let idxb: i64 = -1
+            let idxe: i64 = -1
+            let i: u64 = 0
+            while i < entries.len() {
+                let entry = entries[i]
+                if entry.item {
+                    if idxb < 0 && entry.pos >= posb {
+                        idxb = i.to_i64()
+                    }
+                    if entry.pos <= pose {
+                        idxe = i.to_i64()
+                    } else {
+                        break
+                    }
+                }
+                i += 1
+            }
+            if idxb >= 0 && idxe >= idxb {
+                if fts_hl_range_matches(vector, query, posb, pose) {
+                    return FtsHlCover { found: true, nextpos: posb + 1, p: idxb.to_u64(), q: idxe.to_u64() }
+                }
+            }
+        }
+        pos = posb + 1
+        if pos > pose && locations.len() == 0 {
+            return FtsHlCover { found: false, nextpos: pos, p: 0, q: 0 }
+        }
+    }
+    FtsHlCover { found: false, nextpos: pos, p: 0, q: 0 }
+}
+
+fn fts_hl_mark_fragment(mut entries: Vec<FtsHlWord>, highlightall: bool, startpos: u64, endpos: u64) {
+    if entries.len() == 0 || startpos > endpos {
+        return
+    }
+    let last = if endpos >= entries.len() { entries.len() - 1 } else { endpos }
+    let i = startpos
+    while i <= last {
+        if entries[i].item {
+            entries[i].selected = true
+        }
+        if !highlightall {
+            if entries[i].tokid == 13 {
+                entries[i].replace = true
+            } else if entries[i].tokid == 5 || entries[i].tokid == 15 || entries[i].tokid == 16 || entries[i].tokid == 17 {
+                entries[i].skip = true
+            }
+        } else {
+            if entries[i].tokid == 5 || entries[i].tokid == 15 || entries[i].tokid == 16 || entries[i].tokid == 17 {
+                entries[i].skip = true
+            }
+        }
+        entries[i].in_frag = true
+        i += 1
+    }
+}
+
+struct FtsHlNextFragment {
+    startpos: i64
+    endpos: i64
+    curlen: i64
+    poslen: i64
+}
+
+fn fts_hl_get_next_fragment(entries: [FtsHlWord], startpos_in: i64, endpos_in: i64, max_words: i64) -> FtsHlNextFragment {
+    let startpos = startpos_in
+    let endpos = endpos_in
+    let i = startpos
+    while i <= endpos {
+        startpos = i
+        if fts_hl_interesting(entries, i) {
+            break
+        }
+        i += 1
+    }
+    let curlen: i64 = 0
+    let poslen: i64 = 0
+    i = startpos
+    while i <= endpos && curlen < max_words {
+        if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+            curlen += 1
+        }
+        if fts_hl_interesting(entries, i) {
+            poslen += 1
+        }
+        i += 1
+    }
+    if endpos > i {
+        endpos = i
+        i = endpos
+        while i >= startpos {
+            endpos = i
+            if fts_hl_interesting(entries, i) {
+                break
+            }
+            if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                curlen -= 1
+            }
+            i -= 1
+        }
+    }
+    FtsHlNextFragment { startpos, endpos, curlen, poslen }
+}
+
+fn fts_hl_mark_words(mut entries: Vec<FtsHlWord>, vector: view FtsVector, query: view FtsQuery, locations: [FtsHlLoc], highlightall: bool, shortword: i64, min_words: i64, max_words: i64) {
+    let bestb: i64 = -1
+    let beste: i64 = -1
+    let bestlen: i64 = -1
+    let bestcover = false
+    let total = entries.len().to_i64()
+    if !highlightall {
+        let nextpos: i64 = 0
+        let scanning = true
+        while scanning {
+            let cover = fts_hl_cover(entries, vector, query, locations, nextpos)
+            if !cover.found {
+                scanning = false
+                continue
+            }
+            nextpos = cover.nextpos
+            let p = cover.p.to_i64()
+            let q = cover.q.to_i64()
+            let curlen: i64 = 0
+            let poslen: i64 = 0
+            let posb: i64 = p
+            let pose: i64 = p
+            let i: i64 = p
+            while i <= q && curlen < max_words {
+                if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                    curlen += 1
+                }
+                if fts_hl_interesting(entries, i) {
+                    poslen += 1
+                }
+                pose = i
+                i += 1
+            }
+            if curlen < max_words {
+                i -= 1
+                while i < total && curlen < max_words {
+                    if i > q {
+                        if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                            curlen += 1
+                        }
+                        if fts_hl_interesting(entries, i) {
+                            poslen += 1
+                        }
+                    }
+                    pose = i
+                    if fts_hl_bad_endpoint(entries, i, shortword) {
+                        i += 1
+                        continue
+                    }
+                    if curlen >= min_words {
+                        break
+                    }
+                    i += 1
+                }
+                if curlen < min_words {
+                    i = p - 1
+                    while i >= 0 {
+                        if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                            curlen += 1
+                        }
+                        if fts_hl_interesting(entries, i) {
+                            poslen += 1
+                        }
+                        if curlen >= max_words {
+                            break
+                        }
+                        if fts_hl_bad_endpoint(entries, i, shortword) {
+                            i -= 1
+                            continue
+                        }
+                        if curlen >= min_words {
+                            break
+                        }
+                        i -= 1
+                    }
+                    posb = if i >= 0 { i } else { 0 }
+                }
+            } else {
+                if i > q {
+                    i = q
+                }
+                while curlen > min_words {
+                    if !fts_hl_bad_endpoint(entries, i, shortword) {
+                        break
+                    }
+                    if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                        curlen -= 1
+                    }
+                    if fts_hl_interesting(entries, i) {
+                        poslen -= 1
+                    }
+                    pose = i - 1
+                    i -= 1
+                }
+            }
+            let poscover = posb <= p && pose >= q
+            let better = (poscover && !bestcover)
+                || (poscover == bestcover && poslen > bestlen)
+                || (poscover == bestcover && poslen == bestlen && !fts_hl_bad_endpoint(entries, pose, shortword) && fts_hl_bad_endpoint(entries, beste, shortword))
+            if better {
+                bestb = posb
+                beste = pose
+                bestlen = poslen
+                bestcover = poscover
+            }
+        }
+        if bestlen < 0 {
+            let curlen: i64 = 0
+            let pose: i64 = -1
+            let i: i64 = 0
+            while i < total && curlen < min_words {
+                if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                    curlen += 1
+                }
+                pose = i
+                i += 1
+            }
+            bestb = 0
+            beste = pose
+        }
+    } else {
+        bestb = 0
+        beste = total - 1
+    }
+    if beste >= bestb && bestb >= 0 {
+        fts_hl_mark_fragment(mut entries, highlightall, bestb.to_u64(), beste.to_u64())
+    }
+}
+
+fn fts_hl_mark_fragments(mut entries: Vec<FtsHlWord>, vector: view FtsVector, query: view FtsQuery, locations: [FtsHlLoc], highlightall: bool, shortword: i64, min_words: i64, max_words: i64, max_fragments: i64) {
+    let covers = Vec.new<FtsHlCoverPos>()
+    let nextpos: i64 = 0
+    let scanning = true
+    while scanning {
+        let cover = fts_hl_cover(entries, vector, query, locations, nextpos)
+        if !cover.found {
+            scanning = false
+            continue
+        }
+        nextpos = cover.nextpos
+        let startpos = cover.p.to_i64()
+        let endpos = cover.q.to_i64()
+        let fragment_start = startpos
+        let fragment_end = endpos
+        while fragment_start <= fragment_end {
+            let frag = fts_hl_get_next_fragment(entries, fragment_start, fragment_end, max_words)
+            covers.push(FtsHlCoverPos {
+                startpos: frag.startpos
+                endpos: frag.endpos
+                poslen: frag.poslen
+                curlen: frag.curlen
+                chosen: false
+                excluded: false
+            })
+            fragment_start = frag.endpos + 1
+            fragment_end = endpos
+        }
+    }
+    let num_f: i64 = 0
+    let total = entries.len().to_i64()
+    let f: i64 = 0
+    while f < max_fragments {
+        let maxitems: i64 = 0
+        let minwords: i64 = 2147483647
+        let minI: i64 = -1
+        let i: u64 = 0
+        while i < covers.len() {
+            let cov = covers[i]
+            if !cov.chosen && !cov.excluded && (maxitems < cov.poslen || (maxitems == cov.poslen && minwords > cov.curlen)) {
+                maxitems = cov.poslen
+                minwords = cov.curlen
+                minI = i.to_i64()
+            }
+            i += 1
+        }
+        if minI < 0 {
+            break
+        }
+        let chosen_index = minI.to_u64()
+        covers[chosen_index].chosen = true
+        let startpos = covers[chosen_index].startpos
+        let endpos = covers[chosen_index].endpos
+        let curlen = covers[chosen_index].curlen
+        let new_start = startpos
+        let new_end = endpos
+        let new_curlen = curlen
+        if new_curlen < max_words {
+            let maxstretch = (max_words - new_curlen) / 2
+            let stretch: i64 = 0
+            let posmarker = new_start
+            let k = new_start - 1
+            while k >= 0 && stretch < maxstretch && !entries[k.to_u64()].in_frag {
+                if !fts_hl_nonword(entries[k.to_u64()].tokid) {
+                    new_curlen += 1
+                    stretch += 1
+                }
+                posmarker = k
+                k -= 1
+            }
+            k = posmarker
+            while k < new_start && fts_hl_bad_endpoint(entries, k, shortword) {
+                if !fts_hl_nonword(entries[k.to_u64()].tokid) {
+                    new_curlen -= 1
+                }
+                k += 1
+            }
+            new_start = k
+            posmarker = new_end
+            k = new_end + 1
+            while k < total && new_curlen < max_words && !entries[k.to_u64()].in_frag {
+                if !fts_hl_nonword(entries[k.to_u64()].tokid) {
+                    new_curlen += 1
+                }
+                posmarker = k
+                k += 1
+            }
+            k = posmarker
+            while k > new_end && fts_hl_bad_endpoint(entries, k, shortword) {
+                if !fts_hl_nonword(entries[k.to_u64()].tokid) {
+                    new_curlen -= 1
+                }
+                k -= 1
+            }
+            new_end = k
+        }
+        covers[chosen_index].startpos = new_start
+        covers[chosen_index].endpos = new_end
+        covers[chosen_index].curlen = new_curlen
+        fts_hl_mark_fragment(mut entries, highlightall, new_start.to_u64(), new_end.to_u64())
+        num_f += 1
+        let i: u64 = 0
+        while i < covers.len() {
+            if i != chosen_index {
+                let cov = covers[i]
+                if (cov.startpos >= new_start && cov.startpos <= new_end)
+                    || (cov.endpos >= new_start && cov.endpos <= new_end)
+                    || (cov.startpos < new_start && cov.endpos > new_end) {
+                    covers[i].excluded = true
+                }
+            }
+            i += 1
+        }
+        f += 1
+    }
+    if num_f <= 0 {
+        let curlen: i64 = 0
+        let endpos: i64 = -1
+        let i: i64 = 0
+        while i < total && curlen < min_words {
+            if !fts_hl_nonword(entries[i.to_u64()].tokid) {
+                curlen += 1
+            }
+            endpos = i
+            i += 1
+        }
+        if endpos >= 0 {
+            fts_hl_mark_fragment(mut entries, highlightall, 0, endpos.to_u64())
+        }
+    }
+}
+
+fn fts_hl_generate(entries: [FtsHlWord], text: str, opts: view FtsHeadlineOptions) -> str {
+    let out = ""
+    let numfragments: u64 = 0
+    let infrag = false
+    for entry in entries {
+        if entry.in_frag {
+            if !infrag {
+                infrag = true
+                numfragments += 1
+                if numfragments > 1 {
+                    out.push(opts.fragment_delimiter)
+                }
+            }
+            if entry.replace {
+                out.push(" ")
+            } else if !entry.skip {
+                if entry.selected {
+                    out.push(opts.start_sel)
+                }
+                out.push(fts_stem_slice(text, entry.start, entry.end))
+                if entry.selected {
+                    out.push(opts.stop_sel)
+                }
+            }
+        } else {
+            if infrag {
+                infrag = false
+            }
+        }
+    }
+    out
+}
+
+fn fts_headline(runtime: view FtsRuntime, text: str, query_text: str, options_text: str) -> str fails { SqlError } {
+    let opts = fts_parse_headline_options(options_text)?
+    let query = fts_parse_tsquery_literal(query_text)?
+    let operands = fts_query_highlight_operands(query)
+    let vector_text = fts_make_tsvector_runtime(runtime, text)
+    let vector = fts_parse_tsvector(vector_text)?
+    let tokens = fts_tokenize(text)
+    let entries = Vec.new<FtsHlWord>()
+    let cursor: u64 = 0
+    let pos: i64 = 0
+    for token in tokens {
+        let found = text.find_from(token.text, cursor) catch {
+            _ => cursor,
+        }
+        let token_start = found
+        let token_end = token_start + token.text.len()
+        cursor = token_end
+        let dict_oids = fts_runtime_dicts_for_token(runtime, token.tokid)
+        let entry_pos: i64 = 0
+        let item = false
+        if dict_oids.len() > 0 {
+            pos += 1
+            entry_pos = pos
+            let done = false
+            let d: u64 = 0
+            while d < dict_oids.len() && !done {
+                match fts_runtime_dict_by_oid(runtime, dict_oids[d]) {
+                    .Some(dict) => {
+                        let result = fts_lexize_dict(dict, token.text)
+                        if result.recognized {
+                            for lexeme in result.lexemes {
+                                if fts_lexeme_matches_operands(lexeme, operands) {
+                                    item = true
+                                }
+                            }
+                            done = true
+                        }
+                    },
+                    .None => (),
+                }
+                d += 1
+            }
+        }
+        entries.push(FtsHlWord {
+            start: token_start
+            end: token_end
+            tokid: token.tokid
+            pos: entry_pos
+            item
+            selected: false
+            replace: false
+            skip: false
+            in_frag: false
+        })
+    }
+    let locations = Vec.new<FtsHlLoc>()
+    if query.root != fts_none() {
+        let _ = fts_hl_locations(vector, query, query.root, mut locations)
+    }
+    if opts.max_fragments == 0 {
+        fts_hl_mark_words(mut entries, vector, query, locations, opts.highlight_all, opts.short_word, opts.min_words, opts.max_words)
+    } else {
+        fts_hl_mark_fragments(mut entries, vector, query, locations, opts.highlight_all, opts.short_word, opts.min_words, opts.max_words, opts.max_fragments)
+    }
+    fts_hl_generate(entries, text, opts)
+}

@@ -1,0 +1,131 @@
+namespace postgres.sql
+
+fn starts_row_query(token: view Token) -> bool {
+    token.kind == .Ident("select") || token.kind == .Ident("values") || token.kind == .Ident("table")
+}
+
+// Each entry is a half-open token range. Keeping expressions intact lets
+// Parse infer a common type for each column without evaluating any rows.
+fn parse_values_rows(tokens: [Token]) -> (Vec<Vec<(u64, u64)>>, u64) fails { SqlError } {
+    let rows = Vec.new<Vec<(u64, u64)>>()
+    let at: u64 = 1
+    loop {
+        if tokens[at].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after VALUES", position: tokens[at].start }
+        }
+        let close = find_matching_paren(tokens, at)?
+        let row = Vec.new<(u64, u64)>()
+        let start = at + 1
+        let depth: u64 = 0
+        for i in start..close + 1 {
+            if tokens[i].kind == .Ident("default") {
+                fail .Syntax { message: "DEFAULT is not allowed in this context", position: tokens[i].start }
+            }
+            if i == close || (depth == 0 && tokens[i].kind == .Symbol(44)) {
+                if i == start {
+                    fail .Syntax { message: "expected expression in VALUES", position: tokens[i].start }
+                }
+                row.push((start, i))
+                start = i + 1
+            } else if tokens[i].kind == .Symbol(40) || tokens[i].kind == .Symbol(91) {
+                depth += 1
+            } else if tokens[i].kind == .Symbol(41) || tokens[i].kind == .Symbol(93) {
+                if depth == 0 { fail .Syntax { message: "unexpected closing bracket", position: tokens[i].start } }
+                depth -= 1
+            }
+        }
+        if depth != 0 { fail .Syntax { message: "unclosed expression in VALUES", position: tokens[close].start } }
+        if !rows.is_empty() && rows[0].len() != row.len() {
+            fail .Syntax { message: "VALUES lists must all be the same length", position: tokens[at].start }
+        }
+        rows.push(row)
+        at = close + 1
+        if tokens[at].kind != .Symbol(44) { break }
+        at += 1
+    }
+    (rows, at)
+}
+
+// Unknown literals and as-yet unbound parameters must wait for the whole
+// column: the first two rows of VALUES (NULL), ('1'), (2) do not imply text.
+fn values_common_type(types: [u32]) -> u32 fails { SqlError } {
+    let common: u32 = 0
+    for oid in types {
+        if oid != 0 && oid != 705 {
+            common = require_common_type(common, oid, "VALUES")?
+        }
+    }
+    if common == 0 { 25 } else { common }
+}
+
+fn values_columns(tokens: [Token], rows: [Vec<(u64, u64)>], params: [Option<Value>]) -> Vec<ResultColumnInfo> fails { SqlError } {
+    let columns = Vec.with_capacity<ResultColumnInfo>(rows[0].len())
+    let source = empty_group_source()
+    for c in 0..rows[0].len() {
+        let types = Vec.with_capacity<u32>(rows.len())
+        let literals = Vec.new<u64>()
+        let modifier: i32 = -1
+        for r in 0..rows.len() {
+            let (start, end) = rows[r][c]
+            let (first, stop) = pt_trim_parens(tokens, start, end)?
+            if stop == first + 1 && (tokens[first].kind is .String(_) || tokens[first].kind == .Ident("null")) {
+                literals.push(first)
+                types.push(705)
+                modifier = -1
+                continue
+            }
+            if first == stop {
+                fail .Syntax { message: "expected expression in VALUES", position: tokens[first].start }
+            }
+            for i in first..stop {
+                if input_token_is_column(tokens, first, i) {
+                    let (name, _) = read_name(tokens, i)?
+                    if tokens[i + 1].kind == .Symbol(46) {
+                        fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${name}\"" }
+                    }
+                    fail .Runtime { code: "42703", message: "column \"${name}\" does not exist" }
+                }
+            }
+            let expr = pt_clone_range(tokens, first, stop)
+            let info = group_column_info(expr, "", [], [], source, params)?
+            if expression_is_predicate(expr, 0, expr.len() - 1) { info.type_oid = 16 }
+            if r == 0 { modifier = info.type_modifier }
+            else if types[0] != info.type_oid || modifier != info.type_modifier { modifier = -1 }
+            types.push(info.type_oid)
+        }
+        let oid = values_common_type(types)?
+        for pos in literals { check_unknown_literal(tokens, pos, oid)? }
+        columns.push(ResultColumnInfo {
+            name: "column${c + 1}", type_oid: oid, type_size: type_size_for_oid(oid), type_modifier: modifier
+        })
+    }
+    columns
+}
+
+fn execute_values(db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let (ranges, at) = parse_values_rows(tokens)?
+    let columns = values_columns(tokens, ranges, params)?
+    let rows = Vec.with_capacity<Vec<Value>>(ranges.len())
+    let source = empty_group_source()
+    for expressions in ranges {
+        let row = Vec.with_capacity<Value>(columns.len())
+        for c in 0..columns.len() {
+            let (start, end) = expressions[c]
+            let (value, next) = if expression_is_predicate(tokens, start, end) {
+                let (truth, stop) = eval_row_predicate_or(db, tokens, start, params, source, [])?
+                let result: Value = match truth { .Some(flag) => .Bool(flag), .None => .Null }
+                (result, stop)
+            } else {
+                eval_expression_db(db, tokens, start, params)?
+            }
+            if next != end {
+                fail .Syntax { message: "unexpected token in VALUES", position: tokens[next].start }
+            }
+            row.push(coerce_set_value(move value, columns[c].type_oid, columns[c].type_modifier)?)
+        }
+        rows.push(row)
+    }
+    let result = ResultSet { columns, rows }
+    if tokens[at].kind == .End { return .Rows(result) }
+    .Rows(apply_set_trailing_clause(db, tokens, at, params, move result)?)
+}

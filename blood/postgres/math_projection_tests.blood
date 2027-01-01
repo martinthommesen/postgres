@@ -1,0 +1,85 @@
+namespace postgres.sql
+
+fn math_projection_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn math_projection_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn math_projection_assert_oids(columns: [ResultColumnInfo]) {
+    let expected = [701u32, 1700, 701, 701, 701, 701, 23, 1700, 1700, 1700, 1700, 1700, 1700, 1700].to_vec()
+    for i in 0..expected.len() {
+        assert(columns[i].type_oid == expected[i])
+        let size: i16 = if expected[i] == 701 || expected[i] == 1700 { 8 } else { 4 }
+        if expected[i] == 1700 {
+            assert(columns[i].type_size == -1)
+        } else {
+            assert(columns[i].type_size == size)
+        }
+    }
+}
+
+test "table math projections keep PostgreSQL type OIDs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE mp (id int, i int, n numeric)", math_projection_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mp VALUES (1, 2, '1.25'), (2, -3, '-2.50')", math_projection_params())?
+    let rows = math_projection_rows(execute_statement(mut db, "SELECT round(i), round(i,0), trunc(i), ceil(i), floor(i), sign(i), mod(i,2), round(n), round(n,0), trunc(n), ceil(n), floor(n), sign(n), mod(n,2) FROM mp ORDER BY id", math_projection_params())?)
+    assert(rows.rows.len() == 2)
+    math_projection_assert_oids(rows.columns)
+    assert(value_type_oid(rows.rows[0][0]) == 701 && value_text(rows.rows[0][0]) == .Some("2"))
+    assert(rows.rows[0][1] is .Numeric("2"))
+    assert(rows.rows[0][6] is .Int(0))
+    assert(rows.rows[0][7] is .Numeric("1"))
+    assert(rows.rows[0][13] is .Numeric("1.25"))
+}
+
+test "empty table math projections keep PostgreSQL type OIDs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE mp_empty (id int, i int, n numeric)", math_projection_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mp_empty VALUES (1, 2, '1.25')", math_projection_params())?
+    let empty = math_projection_rows(execute_statement(mut db, "SELECT round(i), round(i,0), trunc(i), ceil(i), floor(i), sign(i), mod(i,2), round(n), round(n,0), trunc(n), ceil(n), floor(n), sign(n), mod(n,2) FROM mp_empty WHERE id > 99", math_projection_params())?)
+    assert(empty.rows.len() == 0)
+    math_projection_assert_oids(empty.columns)
+    let _ = execute_statement(mut db, "CREATE TABLE mp_none (id int, i int, n numeric)", math_projection_params())?
+    let none = math_projection_rows(execute_statement(mut db, "SELECT round(i), round(i,0), trunc(i), ceil(i), floor(i), sign(i), mod(i,2), round(n), round(n,0), trunc(n), ceil(n), floor(n), sign(n), mod(n,2) FROM mp_none", math_projection_params())?)
+    assert(none.rows.len() == 0)
+    math_projection_assert_oids(none.columns)
+}
+
+test "parenthesized table math projections keep PostgreSQL type OIDs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE mp_expr (id int, i int, n numeric)", math_projection_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mp_expr VALUES (1, 2, '1.25')", math_projection_params())?
+    let rows = math_projection_rows(execute_statement(mut db, "SELECT (round(i)), (round(i,0)), (trunc(i)), (ceil(i)), (floor(i)), (sign(i)), (mod(i,2)), (round(n)), (round(n,0)), (trunc(n)), (ceil(n)), (floor(n)), (sign(n)), (mod(n,2)) FROM mp_expr WHERE id > 99", math_projection_params())?)
+    assert(rows.rows.len() == 0)
+    math_projection_assert_oids(rows.columns)
+}
+
+test "projection typing never evaluates expressions against fake rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE projection_input (i int, n numeric, b bigint)", [])?
+    let queries = [
+        "SELECT 10 / i, n + NULL, b + 1 FROM projection_input",
+        "SELECT 10 / i, n + NULL, b + 1 FROM (SELECT * FROM projection_input) AS d",
+        "DELETE FROM projection_input RETURNING 10 / i, n + NULL, b + 1"
+    ]
+    for query in queries {
+        let rows = math_projection_rows(execute_statement(mut db, query, [])?)
+        assert(rows.rows.len() == 0)
+        assert(rows.columns[0].type_oid == 23)
+        assert(rows.columns[1].type_oid == 1700)
+        assert(rows.columns[2].type_oid == 20)
+    }
+    let _ = execute_statement(mut db, "INSERT INTO projection_input VALUES (2, NULL, 3)", [])?
+    let result = math_projection_rows(execute_statement(mut db, "SELECT 10 / i, n + 1, b + 1 FROM projection_input", [])?)
+    assert(result.rows[0][0] is .Int(5) && result.rows[0][1] is .Null)
+    assert(result.columns[1].type_oid == 1700 && result.columns[2].type_oid == 20)
+}

@@ -1,0 +1,12 @@
+CREATE TABLE diff_ap (id integer PRIMARY KEY, grp text, n integer, b boolean);
+INSERT INTO diff_ap VALUES (1,'a',1,true),(2,'a',2,false),(3,'a',NULL,NULL),(4,'b',3,true),(5,'b',NULL,NULL),(6,'b',0,false);
+SELECT bool_and(n > 1), bool_or(n > 1), every(n > 1), bool_and(b), bool_or(b) FROM diff_ap;
+SELECT count(n > 1), count(b), count(n > 1 OR n IS NULL), array_agg(n > 1 ORDER BY n) FROM diff_ap;
+SELECT array_agg(n > 1 ORDER BY id DESC), json_agg(n > 1 ORDER BY id), jsonb_agg(n > 1 ORDER BY id) FROM diff_ap;
+SELECT grp, bool_and(n > 1), bool_or(n > 1), count(n > 1), array_agg(n > 1 ORDER BY n) FROM diff_ap GROUP BY grp ORDER BY grp;
+SELECT bool_and(n > 1), bool_or(n > 1), count(n > 1), array_agg(n > 1 ORDER BY n) FROM diff_ap WHERE false;
+SELECT count(*) FILTER (WHERE n > 1), bool_and(n > 1) FILTER (WHERE n IS NOT NULL), array_agg(n > 1 ORDER BY n) FILTER (WHERE n > 0) FROM diff_ap;
+SELECT sum(CASE WHEN n > 1 THEN n ELSE 0 END), count(CASE WHEN n > 1 THEN 1 END), sum(n::bigint * 2), max(n + 1) FROM diff_ap;
+SELECT count(n > 1 AND b), bool_and(n > 1 AND b), bool_or(n < 0 OR b) FROM diff_ap;
+SELECT count(n BETWEEN 1 AND 2), bool_and(n IS NOT NULL), array_agg(n IS NULL ORDER BY id), count(NOT b) FROM diff_ap;
+SELECT count((n > 1)) FILTER (WHERE (n IS NOT NULL AND b)), bool_or((n = 0)) FROM diff_ap;

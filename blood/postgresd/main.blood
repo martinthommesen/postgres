@@ -1,0 +1,1183 @@
+namespace postgresd
+
+const DEFAULT_PORT: u16 = 55432
+const MAX_MESSAGE_LENGTH: u64 = 0x3fffffff
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live } {
+            serve()
+        }
+    }
+}
+
+struct ConnectionArg {
+    shared: std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>
+    version: std.sync.Shared<std.sync.Atomic<u64>>
+    fd: std.os.Fd
+    password: str
+    auth_mode: u8
+    ssl_cert: str
+    ssl_key: str
+}
+
+fn serve() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+    let port = match std.sys.Env.var("BLOOD_PG_PORT") {
+        .Some(text) => std.num.parse_u16(text) ?? DEFAULT_PORT,
+        .None => DEFAULT_PORT,
+    }
+    let data_dir = match std.sys.Env.var("BLOOD_PG_DATA") {
+        .Some(text) => text.clone(),
+        .None => "blood-pgdata",
+    }
+    let password = match std.sys.Env.var("BLOOD_PG_PASSWORD") {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let ssl_cert = match std.sys.Env.var("BLOOD_PG_SSL_CERT") {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let ssl_key = match std.sys.Env.var("BLOOD_PG_SSL_KEY") {
+        .Some(text) => text.clone(),
+        .None => "",
+    }
+    let auth_mode: u8 = if password.is_empty() {
+        0
+    } else {
+        match std.sys.Env.var("BLOOD_PG_AUTH") {
+            .Some(text) => if text == "password" { 1 } else if text == "md5" { 3 } else { 2 },
+            .None => 2,
+        }
+    }
+    let address = std.sys.SocketAddr.unspecified(port)
+    let options = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 64
+        v6_only: .None
+    }
+    let listener = std.sys.Net.listen(address, options) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let sync_ordered = match std.sys.Env.var("BLOOD_PG_SYNC") {
+        .Some(value) => std.text.ascii_lower_str(value) == "ordered",
+        .None => false,
+    }
+    let database = postgres.sql.PersistentDb.open_with_sync(data_dir, sync_ordered) catch {
+        std.sys.IoError { .. } => return 1,
+        postgres.sql.StorageError.BadHeader => return 1,
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return 1,
+    }
+    let max_prepared = match std.sys.Env.var("BLOOD_PG_MAX_PREPARED_TRANSACTIONS") {
+        .Some(text) => std.num.parse_u64(text) ?? 64,
+        .None => 64,
+    }
+    database.db.max_prepared_transactions = max_prepared
+    let shared = std.sync.Shared.new_mutex(database)
+    let version = std.sync.Shared.new_atomic<u64>(0)
+    let threads = Vec.new<std.sys.Thread<bool>>()
+    while port != 0 {
+        let fd = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let password_copy = ""
+        password_copy.push(password)
+        let cert_copy = ""
+        cert_copy.push(ssl_cert)
+        let key_copy = ""
+        key_copy.push(ssl_key)
+        let arg = ConnectionArg {
+            shared: shared.share()
+            version: version.share()
+            fd
+            password: password_copy
+            auth_mode
+            ssl_cert: cert_copy
+            ssl_key: key_copy
+        }
+        let spawned = std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, connection_thread)
+        match spawned {
+            .Ok(thread) => threads.push(thread),
+            .Err(failure) => {
+                let failed_arg = failure.arg
+                std.sys.Net.close_quiet(move failed_arg.fd)
+                std.sync.Shared.release_mutex(move failed_arg.shared)
+                std.sync.Shared.release_atomic(move failed_arg.version)
+                continue
+            },
+        }
+        let index: u64 = 0
+        while index < threads.len() {
+            if std.sys.Thread.is_finished(threads[index]) {
+                let finished = Vec.try_remove(mut threads, index)
+                match move finished {
+                    .Some(thread) => {
+                        let _ = std.sys.Thread.join(move thread)
+                    },
+                    .None => {},
+                }
+                continue
+            }
+            index += 1
+        }
+    }
+    for thread in move threads {
+        let _ = std.sys.Thread.join(move thread)
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_atomic(move version)
+    0
+}
+
+fn connection_thread(move arg: ConnectionArg) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Clock } {
+    let dbs = postgres.sql.DbSession.new()
+    let done = serve_connection(arg.shared, arg.version, mut dbs, move arg.fd, arg.password, arg.auth_mode, arg.ssl_cert, arg.ssl_key) catch {
+        std.sys.IoError { .. } => false,
+        postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => false,
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => false,
+    }
+    arg.shared.with_mutex { mut db =>
+        if dbs.tx is .Some(_) {
+            db.fail_session(mut dbs)
+        }
+        db.release_session(dbs)
+    }
+    std.sync.Shared.release_mutex(move arg.shared)
+    std.sync.Shared.release_atomic(move arg.version)
+    done
+}
+
+fn bump_engine_version(version: view std.sync.Shared<std.sync.Atomic<u64>>) {
+    version.with { atomic => let _ = atomic.fetch_add(1, std.sync.Ordering.Release) }
+}
+
+fn sql_calls_session_function(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => {
+                if name == "pg_notify" || name == "pg_listening_channels" || name == "pg_notification_queue_usage" || name == "pg_backend_pid" {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn notification_frames(messages: [postgres.sql.QueuedNotification]) -> Vec<Vec<u8>> fails { postgres.protocol.ProtocolError } {
+    let frames = Vec.with_capacity<Vec<u8>>(messages.len())
+    for message in messages {
+        let payload = postgres.protocol.encode_notification_response(message.sender_pid, message.channel, message.payload)?
+        frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_NOTIFICATION_RESPONSE, payload))
+    }
+    frames
+}
+
+fn merge_notification_frames(move frames: Vec<Vec<u8>>, messages: [postgres.sql.QueuedNotification]) -> Vec<Vec<u8>> fails { postgres.protocol.ProtocolError } {
+    if messages.len() == 0 {
+        return frames
+    }
+    let inserted = notification_frames(messages)?
+    let ready_at: Option<u64> = .None
+    for i in 0..frames.len() {
+        if frames[i].len() > 0 && frames[i][0] == postgres.protocol.MSG_READY_FOR_QUERY {
+            ready_at = .Some(i)
+        }
+    }
+    let out = Vec.with_capacity<Vec<u8>>(frames.len() + inserted.len())
+    let index: u64 = 0
+    for frame in move frames {
+        if ready_at is .Some(position) && index == position {
+            for notification in inserted {
+                out.push(notification.clone())
+            }
+        }
+        out.push(move frame)
+        index += 1
+    }
+    if ready_at is .None {
+        for notification in inserted {
+            out.push(notification.clone())
+        }
+    }
+    out
+}
+
+fn take_session_notifications(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, session: view postgres.sql.DbSession) -> Vec<postgres.sql.QueuedNotification> {
+    shared.with_mutex { mut db =>
+        postgres.sql.notify_take_queued(mut db, session.session_id)
+    }
+}
+
+fn deliver_queued_notifications(mut transport: Transport, shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, session: view postgres.sql.DbSession) -> () needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let messages = take_session_notifications(shared, session)
+    if messages.len() > 0 {
+        let frames = notification_frames(messages)?
+        send_frames(mut transport, frames)?
+    }
+}
+
+fn is_parallel_read_sql(sql: str) -> bool {
+    let statements = postgres.sql.split_statements(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    if statements.len() != 1 {
+        return false
+    }
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    if tokens.len() == 0 || tokens[0].kind != .Ident("select") {
+        return false
+    }
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if name.starts_with("pg_advisory_") || name.starts_with("pg_try_advisory_") {
+                    return false
+                }
+                if name == "for" && (tokens[i + 1].kind is .Ident("update") || tokens[i + 1].kind is .Ident("share") || tokens[i + 1].kind is .Ident("no") || tokens[i + 1].kind is .Ident("key")) {
+                    return false
+                }
+                if name == "nextval" || name == "currval" || name == "setval" || name == "lastval" || name == "current_schema" || name == "current_schemas" || name == "current_setting" {
+                    return false
+                }
+                if name == "pg_notify" || name == "pg_listening_channels" || name == "pg_notification_queue_usage" || name == "pg_backend_pid" {
+                    return false
+                }
+                if depth == 0 && (name == "for" || name == "into") {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+fn sql_calls_advisory(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => if name.starts_with("pg_advisory_") || name.starts_with("pg_try_advisory_") { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn sql_uses_session_state(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Ident(name) => if name == "current_setting" || name == "set_config" || name == "pg_settings" { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn serve_connection(shared: view std.sync.Shared<std.sync.Mutex<postgres.sql.PersistentDb>>, version: view std.sync.Shared<std.sync.Atomic<u64>>, mut dbs: postgres.sql.DbSession, move fd: std.os.Fd, password: str, auth_mode: u8, ssl_cert: str, ssl_key: str) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, postgres.protocol.ProtocolError, postgres.sql.SqlError } {
+    let read_snapshot: Option<postgres.sql.PersistentDb> = .None
+    let read_snapshot_version: u64 = 0
+    let read_snapshot_valid = false
+    let transport = Transport.Plain(fd, std.bytes.Bytes.new())
+    defer transport_close(move transport)
+    let allocated_session: u64 = shared.with_mutex { mut db =>
+        let next_pid = db.next_backend_pid
+        db.next_backend_pid += 1
+        next_pid
+    }
+    dbs.session_id = allocated_session
+    let backend_pid = allocated_session.to_u32()
+    let started = false
+    let replication_mode = false
+    let tls_active = false
+    let auth_stage: u8 = 0
+    let username = ""
+    let application_name = ""
+    let client_encoding = ""
+    let role_superuser = true
+    let md5_salt = Vec.new<u8>()
+    let scram = postgres.protocol.ScramServer.new(password)
+    while !started {
+        let raw = read_startup_packet(mut transport)?
+        let packet = postgres.protocol.decode_startup_packet(raw) catch {
+            error => {
+                match error {
+                    postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.Truncated => return false,
+                    postgres.protocol.ProtocolError.InvalidUtf8 => {
+                        let frame = postgres.protocol.fatal_error_response("22021", "invalid byte sequence for encoding \"UTF8\"", 0)?
+                        transport_send(mut transport, frame)?
+                        return false
+                    },
+                    _ => {
+                        let frame = postgres.protocol.fatal_error_response("08P01", "invalid startup packet layout: expected terminator as last byte", 0)?
+                        transport_send(mut transport, frame)?
+                        return false
+                    },
+                }
+            },
+        }
+        if packet is .SslRequest {
+            if !tls_active && !ssl_cert.is_empty() && !ssl_key.is_empty() {
+                transport_send(mut transport, [83])?
+                if !transport_upgrade_tls(mut transport, ssl_cert, ssl_key) {
+                    return false
+                }
+                tls_active = true
+            } else {
+                transport_send(mut transport, [78])?
+            }
+            continue
+        }
+        if packet is .GssRequest {
+            transport_send(mut transport, [78])?
+            continue
+        }
+        if packet is .Cancel(_) {
+            return true
+        }
+        let startup = match packet {
+            .Startup(value) => value,
+            _ => return false,
+        }
+        let major = startup.version >> 16
+        let minor = startup.version & 0xffff
+        if major != 3 {
+            let message = "unsupported frontend protocol ${major}.${minor}: server supports 3.0 to 3.2"
+            let frame = postgres.protocol.fatal_error_response("0A000", message, 0)?
+            transport_send(mut transport, frame)?
+            return false
+        }
+        let options = Vec.new<str>()
+        for entry in startup.params {
+            let (name, value) = entry
+            if name == "user" {
+                username = value.clone()
+            }
+            if name == "application_name" {
+                application_name = value.clone()
+            }
+            if name == "client_encoding" {
+                client_encoding = value.clone()
+            }
+            if name == "replication" {
+                if value == "database" {
+                    replication_mode = true
+                } else {
+                    let lowered = std.text.ascii_lower_str(value)
+                    if lowered == "true" || lowered == "on" || lowered == "yes" || lowered == "1" {
+                        replication_mode = true
+                    } else if lowered != "false" && lowered != "off" && lowered != "no" && lowered != "0" {
+                        let message = "invalid value for parameter \"replication\": \"${value}\""
+                        let frame = postgres.protocol.fatal_error_response("22023", message, 0)?
+                        transport_send(mut transport, frame)?
+                        return false
+                    }
+                }
+            }
+            if name.starts_with("_pq_.") {
+                options.push(name.clone())
+            }
+        }
+        if username.is_empty() {
+            let frame = postgres.protocol.fatal_error_response("28000", "no PostgreSQL user name specified in startup packet", 0)?
+            transport_send(mut transport, frame)?
+            return false
+        }
+        let role_info = shared.with_mutex { mut db =>
+            postgres.sql.role_login_info(db.db, username)
+        }
+        match role_info {
+            .Some(info) => {
+                if !info.0 {
+                    let message = "role \"${username}\" is not permitted to log in"
+                    let frame = postgres.protocol.fatal_error_response("28000", message, 0)?
+                    transport_send(mut transport, frame)?
+                    return false
+                }
+                role_superuser = info.1
+            },
+            .None => {
+                let message = "role \"${username}\" does not exist"
+                let frame = postgres.protocol.fatal_error_response("28000", message, 0)?
+                transport_send(mut transport, frame)?
+                return false
+            },
+        }
+        dbs.session_user = username.clone()
+        dbs.current_user = username.clone()
+        dbs.authenticated_user = username.clone()
+        dbs.application_name = application_name.clone()
+        dbs.client_encoding = client_encoding.clone()
+        if auth_mode == 0 {
+            let frames = postgres.protocol.startup_responses_as(startup.version, options, backend_pid, 0x12345678, username, application_name, role_superuser)?
+            send_frames(mut transport, frames)?
+        } else if auth_mode == 1 {
+            let frames = postgres.protocol.startup_password_challenge(startup.version, options)?
+            send_frames(mut transport, frames)?
+            auth_stage = 1
+        } else if auth_mode == 2 {
+            let frames = postgres.protocol.startup_scram_challenge(startup.version, options)?
+            send_frames(mut transport, frames)?
+            auth_stage = 2
+        } else {
+            md5_salt = std.sys.Random.bytes(4) catch {
+                std.os.Errno { .. } => return false,
+            }
+            let frames = postgres.protocol.startup_md5_challenge(startup.version, options, md5_salt.view_of())?
+            send_frames(mut transport, frames)?
+            auth_stage = 4
+        }
+        started = true
+    }
+
+    let extended = postgres.protocol.ExtendedSession.new()
+    let cached_query = Vec.new<u8>()
+    let cached_output = Vec.new<u8>()
+    let cache_valid = false
+    loop {
+        if auth_stage == 0 && !replication_mode {
+            if dbs.tx is .None {
+                loop {
+                    deliver_queued_notifications(mut transport, shared, dbs)?
+                    if transport_wait_readable(transport, 10_000_000)? {
+                        break
+                    }
+                }
+            } else {
+                let _ = transport_wait_readable(transport, 10_000_000)?
+            }
+        }
+        if cache_valid && !extended.skip_until_sync && dbs.tx is .None && auth_stage == 0 && !replication_mode {
+            let served = transport_serve_cached_query(mut transport, cached_query, cached_output)?
+            if served {
+                extended.drop_unnamed()
+                extended.portals.clear()
+                continue
+            }
+        }
+        cache_valid = false
+        let tag = transport_read_tag(mut transport) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        let tag_byte = match tag {
+            .Some(value) => value,
+            .None => return true,
+        }
+        let declared = transport_read_u32_be(mut transport)?.to_u64()
+        if declared < 4 || declared > MAX_MESSAGE_LENGTH {
+            fail postgres.protocol.ProtocolError.InvalidLength
+        }
+        let payload = transport_read_exact(mut transport, declared - 4)?
+        if extended.skip_until_sync && tag_byte != postgres.protocol.MSG_SYNC && tag_byte != postgres.protocol.MSG_TERMINATE {
+            continue
+        }
+        let frame = postgres.protocol.Frame { tag: tag_byte, payload }
+        let message = postgres.protocol.decode_frontend(move frame) catch {
+            error => {
+                match error {
+                    postgres.protocol.ProtocolError.UnknownMessage => {
+                        let text = "invalid frontend message type ${tag_byte}"
+                        let frame = postgres.protocol.fatal_error_response("08P01", text, 0)?
+                        transport_send(mut transport, frame)?
+                        return false
+                    },
+                    _ => {
+                        let frames = Vec.new<Vec<u8>>()
+                        frames.push(postgres.protocol.error_response("08P01", "invalid message format", 0)?)
+                        if tag_byte == postgres.protocol.MSG_QUERY || tag_byte == postgres.protocol.MSG_FUNCTION_CALL {
+                            frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, postgres.protocol.encode_ready_for_query(postgres.protocol.session_tx_status(dbs))?))
+                        }
+                        send_frames(mut transport, frames)?
+                        if tag_byte == postgres.protocol.MSG_PARSE || tag_byte == postgres.protocol.MSG_BIND || tag_byte == postgres.protocol.MSG_DESCRIBE || tag_byte == postgres.protocol.MSG_EXECUTE || tag_byte == postgres.protocol.MSG_CLOSE || tag_byte == postgres.protocol.MSG_FLUSH {
+                            extended.skip_until_sync = true
+                        }
+                        continue
+                    },
+                }
+            },
+        }
+        if auth_stage != 0 {
+            if message is .Password(payload) {
+                if auth_stage == 1 {
+                    if postgres.protocol.password_matches(payload, password) {
+                        let frames = postgres.protocol.startup_success_responses_as(backend_pid, 0x12345678, username, application_name, role_superuser)?
+                        send_frames(mut transport, frames)?
+                        auth_stage = 0
+                        continue
+                    }
+                    let message = "password authentication failed for user \"${username}\""
+                    let error = postgres.protocol.fatal_error_response("28P01", message, 0)?
+                    transport_send(mut transport, error)?
+                    return true
+                }
+                if auth_stage == 4 {
+                    if postgres.protocol.md5_password_matches(payload, username, password, md5_salt.view_of()) {
+                        let frames = postgres.protocol.startup_success_responses_as(backend_pid, 0x12345678, username, application_name, role_superuser)?
+                        send_frames(mut transport, frames)?
+                        auth_stage = 0
+                        continue
+                    }
+                    let message = "password authentication failed for user \"${username}\""
+                    let error = postgres.protocol.fatal_error_response("28P01", message, 0)?
+                    transport_send(mut transport, error)?
+                    return true
+                }
+                if auth_stage == 2 {
+                    let salt = std.sys.Random.bytes(16) catch {
+                        std.os.Errno { .. } => return false,
+                    }
+                    let nonce_bytes = std.sys.Random.bytes(18) catch {
+                        std.os.Errno { .. } => return false,
+                    }
+                    let nonce_suffix = std.enc.base64_str(nonce_bytes.view_of(), std.enc.Base64.StandardNoPad)
+                    let server_first = scram.client_first(payload, salt.view_of(), nonce_suffix) catch {
+                        error => {
+                            let (code, message) = match error {
+                                postgres.protocol.ScramError.InvalidMechanism => ("08P01", "client selected an invalid SASL authentication mechanism"),
+                                _ => ("28P01", "password authentication failed for user \"${username}\""),
+                            }
+                            let frame = postgres.protocol.fatal_error_response(code, message, 0)?
+                            transport_send(mut transport, frame)?
+                            return true
+                        },
+                    }
+                    let auth_payload = postgres.protocol.encode_authentication_sasl_continue(std.bytes.of_str(server_first).view_of())
+                    let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
+                    transport_send(mut transport, frame)?
+                    auth_stage = 3
+                    continue
+                }
+                let server_final = scram.client_final(payload) catch {
+                    _ => {
+                        let message = "password authentication failed for user \"${username}\""
+                        let error = postgres.protocol.fatal_error_response("28P01", message, 0)?
+                        transport_send(mut transport, error)?
+                        return true
+                    },
+                }
+                let auth_payload = postgres.protocol.encode_authentication_sasl_final(std.bytes.of_str(server_final).view_of())
+                let frame = postgres.protocol.encode_frame(postgres.protocol.MSG_AUTHENTICATION, auth_payload)
+                transport_send(mut transport, frame)?
+                let frames = postgres.protocol.startup_success_responses_as(backend_pid, 0x12345678, username, application_name, role_superuser)?
+                send_frames(mut transport, frames)?
+                auth_stage = 0
+                continue
+            }
+            return false
+        }
+        if replication_mode && message is .CopyDone {
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_COMMAND_COMPLETE, postgres.protocol.encode_command_complete("COPY 0")?))
+            frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?))
+            send_frames(mut transport, frames)?
+            continue
+        }
+        if message is .Terminate {
+            return true
+        }
+        if replication_mode && !(message is .Query(_)) {
+            if message is .CopyData(_) || message is .CopyFail(_) {
+                continue
+            }
+            let text = if message is .FunctionCall(_) {
+                "fastpath function calls not supported in a replication connection"
+            } else {
+                "extended query protocol not supported in a replication connection"
+            }
+            let frames = postgres.protocol.replication_error_frames("08P01", text)?
+            send_frames(mut transport, frames)?
+            continue
+        }
+        if message is .Query(sql) {
+            cache_valid = false
+            if replication_mode {
+                let lowered = std.text.ascii_lower_str(sql.trim())
+                if lowered.starts_with("identify_system") {
+                    let current_lsn = shared.with_mutex { mut db =>
+                        db.wal.next_lsn
+                    }
+                    let frames = postgres.protocol.replication_identify_frames_at("postgres", postgres.protocol.format_lsn(current_lsn))?
+                    send_frames(mut transport, frames)?
+                    continue
+                }
+                if lowered.starts_with("create_replication_slot") {
+                    let parsed = postgres.protocol.parse_create_replication_slot(sql)?
+                    let spec = match parsed {
+                        .Some(value) => value,
+                        .None => {
+                            let frames = postgres.protocol.replication_error_frames("42601", "syntax error in CREATE_REPLICATION_SLOT")?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    if spec.logical && spec.plugin != "pgoutput" && spec.plugin != "test_decoding" {
+                        let message = "could not access file \"${spec.plugin}\": No such file or directory"
+                        let frames = postgres.protocol.replication_error_frames("58P01", message)?
+                        send_frames(mut transport, frames)?
+                        continue
+                    }
+                    let created_lsn = shared.with_mutex { mut db =>
+                        if postgres.sql.replication_slot_index(db, spec.name) is .Some(_) {
+                            Option.None
+                        } else {
+                            let lsn = db.wal.next_lsn
+                            let slot = postgres.sql.ReplicationSlot {
+                                name: spec.name.clone()
+                                logical: spec.logical
+                                plugin: spec.plugin.clone()
+                                lsn
+                                temporary: spec.temporary
+                            }
+                            let _ = postgres.sql.replication_slot_add(mut db, move slot)?
+                            Option.Some(lsn)
+                        }
+                    }
+                    let lsn = match created_lsn {
+                        .Some(value) => value,
+                        .None => {
+                            let message = "replication slot \"${spec.name}\" already exists"
+                            let frames = postgres.protocol.replication_error_frames("42710", message)?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    let consistent_point = if spec.logical {
+                        postgres.protocol.format_lsn(lsn)
+                    } else {
+                        "0/00000000"
+                    }
+                    let snapshot_name: Option<str> = if spec.logical { .Some("00000001-00000001-1") } else { .None }
+                    let output_plugin: Option<str> = if spec.logical { .Some(spec.plugin.clone()) } else { .None }
+                    let frames = postgres.protocol.replication_create_slot_frames(spec.name, consistent_point, snapshot_name, output_plugin)?
+                    send_frames(mut transport, frames)?
+                    continue
+                }
+                if lowered.starts_with("drop_replication_slot") {
+                    let parsed = postgres.protocol.parse_drop_replication_slot(sql)?
+                    let slot_name = match parsed {
+                        .Some(value) => value,
+                        .None => {
+                            let frames = postgres.protocol.replication_error_frames("42601", "syntax error in DROP_REPLICATION_SLOT")?
+                            send_frames(mut transport, frames)?
+                            continue
+                        },
+                    }
+                    let removed = shared.with_mutex { mut db =>
+                        postgres.sql.replication_slot_remove(mut db, slot_name)?
+                    }
+                    if removed {
+                        let frames = postgres.protocol.replication_drop_slot_frames()?
+                        send_frames(mut transport, frames)?
+                    } else {
+                        let message = "replication slot \"${slot_name}\" does not exist"
+                        let frames = postgres.protocol.replication_error_frames("42704", message)?
+                        send_frames(mut transport, frames)?
+                    }
+                    continue
+                }
+                if lowered.starts_with("start_replication") {
+                    let parsed_start = postgres.protocol.parse_start_replication(sql)?
+                    let logical_stream = false
+                    let slot_name = ""
+                    let start_lsn: u64 = 0
+                    let slot_plugin = ""
+                    let config = postgres.protocol.PgOutputConfig.new()
+                    let option_error = ""
+                    let pgoutput_command: Option<postgres.protocol.StartReplicationCommand> = .None
+                    match parsed_start {
+                        .Some(command) => {
+                            logical_stream = command.logical
+                            slot_name = command.slot.clone()
+                            start_lsn = command.from_lsn
+                            if command.logical {
+                                pgoutput_command = .Some(command)
+                            }
+                        },
+                        .None => (),
+                    }
+                    if logical_stream || slot_name != "" {
+                        let slot_info: Option<(u64, bool, str)> = shared.with_mutex { mut db =>
+                            match postgres.sql.replication_slot_index(db, slot_name) {
+                                .Some(index) => Option.Some((db.slots[index].lsn, db.slots[index].logical, db.slots[index].plugin.clone())),
+                                .None => Option.None,
+                            }
+                        }
+                        match slot_info {
+                            .Some(info) => {
+                                let lsn = info.0
+                                let slot_is_logical = info.1
+                                slot_plugin = info.2.clone()
+                                if logical_stream && !slot_is_logical {
+                                    let frames = postgres.protocol.replication_error_frames("55000", "cannot use physical replication slot for logical decoding")?
+                                    send_frames(mut transport, frames)?
+                                    continue
+                                }
+                                if !logical_stream && slot_is_logical {
+                                    let frames = postgres.protocol.replication_error_frames("55000", "cannot use logical replication slot for physical streaming")?
+                                    send_frames(mut transport, frames)?
+                                    continue
+                                }
+                                if start_lsn == 0 {
+                                    start_lsn = if lsn == 0 { 1 } else { lsn }
+                                }
+                            },
+                            .None => {
+                                let message = "replication slot \"${slot_name}\" does not exist"
+                                let frames = postgres.protocol.replication_error_frames("42704", message)?
+                                send_frames(mut transport, frames)?
+                                continue
+                            },
+                        }
+                    }
+                    if logical_stream {
+                        if slot_plugin == "pgoutput" {
+                            match pgoutput_command {
+                                .Some(command) => {
+                                    match postgres.protocol.pgoutput_option_error(command) {
+                                        .Some(message) => option_error = message,
+                                        .None => {
+                                            config.proto_version = command.proto_version
+                                            config.binary = command.binary
+                                            config.streaming = command.streaming.clone()
+                                            config.messages = command.messages
+                                            config.two_phase = command.two_phase
+                                            config.origin = command.origin.clone()
+                                            for i in 0..command.publications.len() {
+                                                config.publications.push(command.publications[i].clone())
+                                            }
+                                        },
+                                    }
+                                },
+                                .None => (),
+                            }
+                            if option_error != "" {
+                                let frames = postgres.protocol.replication_error_frames("22023", option_error)?
+                                send_frames(mut transport, frames)?
+                                continue
+                            }
+                        } else if slot_plugin != "test_decoding" {
+                            let message = "could not access file \"${slot_plugin}\": No such file or directory"
+                            let frames = postgres.protocol.replication_error_frames("58P01", message)?
+                            send_frames(mut transport, frames)?
+                            continue
+                        }
+                    }
+                    if logical_stream && config.publications.len() > 0 {
+                        let missing_publication = shared.with_mutex { mut db =>
+                            let missing = ""
+                            for i in 0..config.publications.len() {
+                                let found = for j in 0..db.db.publications.len() {
+                                    if db.db.publications[j].name == config.publications[i] {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !found {
+                                    missing = config.publications[i].clone()
+                                    break
+                                }
+                            }
+                            missing
+                        }
+                        if missing_publication != "" {
+                            let message = "publication \"${missing_publication}\" does not exist"
+                            let frames = postgres.protocol.replication_error_frames("42704", message)?
+                            send_frames(mut transport, frames)?
+                            continue
+                        }
+                    }
+                    let start_payload = postgres.protocol.encode_copy_response(0, Vec.new<u16>())?
+                    let start_frame = postgres.protocol.encode_frame(postgres.protocol.MSG_COPY_BOTH_RESPONSE, start_payload)
+                    transport_send(mut transport, start_frame)?
+                    let next_lsn: u64 = if start_lsn == 0 { 1 } else { start_lsn }
+                    let stream_done = false
+                    while !stream_done {
+                        let batch = shared.with_mutex { mut db =>
+                            if logical_stream {
+                                if slot_plugin == "pgoutput" {
+                                    postgres.protocol.replication_logical_batch_with_config(db, next_lsn, config)?
+                                } else {
+                                    postgres.protocol.replication_text_batch(db, next_lsn)?
+                                }
+                            } else {
+                                postgres.protocol.replication_wal_batch(db, next_lsn)?
+                            }
+                        }
+                        if batch.frames.len() > 0 {
+                            send_frames(mut transport, batch.frames)?
+                        }
+                        next_lsn = batch.next_lsn
+                        let readable = transport_wait_readable(transport, 50_000_000) catch {
+                            std.sys.IoError { .. } => return false,
+                        }
+                        if readable {
+                            let tag = transport_read_tag(mut transport) catch {
+                                std.sys.IoError { .. } => return false,
+                            }
+                            let tag_byte = match tag {
+                                .Some(value) => value,
+                                .None => return true,
+                            }
+                            let length_bytes = transport_read_exact(mut transport, 4)?
+                            let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+                            if declared < 4 || declared > MAX_MESSAGE_LENGTH {
+                                fail postgres.protocol.ProtocolError.InvalidLength
+                            }
+                            let payload = transport_read_exact(mut transport, declared - 4)?
+                            let message = postgres.protocol.decode_frontend(postgres.protocol.Frame { tag: tag_byte, payload })?
+                            if message is .CopyDone {
+                                let frames = Vec.new<Vec<u8>>()
+                                frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_COMMAND_COMPLETE, postgres.protocol.encode_command_complete("COPY 0")?))
+                                frames.push(postgres.protocol.encode_frame(postgres.protocol.MSG_READY_FOR_QUERY, postgres.protocol.encode_ready_for_query(postgres.protocol.TX_IDLE)?))
+                                send_frames(mut transport, frames)?
+                                stream_done = true
+                                continue
+                            }
+                            if message is .CopyData(copy_payload) {
+                                match postgres.protocol.parse_standby_status_update(copy_payload.view_of()) {
+                                    .Some(update) => {
+                                        if update.flush_lsn > 0 && slot_name != "" {
+                                            let _ = shared.with_mutex { mut db =>
+                                                let max_lsn = db.wal.next_lsn
+                                                let target = if update.flush_lsn > max_lsn { max_lsn } else { update.flush_lsn }
+                                                postgres.sql.replication_slot_advance(mut db, slot_name, target)?
+                                            }
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                                continue
+                            }
+                            if message is .Terminate {
+                                return true
+                            }
+                        }
+                    }
+                    continue
+                }
+                let error = postgres.protocol.error_response("42601", "unsupported replication command", 0)?
+                transport_send(mut transport, error)?
+                continue
+            }
+            if dbs.tx is .None && !dbs.failed && !extended.skip_until_sync && !postgres.sql.is_constant_select_sql(sql) && is_parallel_read_sql(sql) {
+                let current = version.with { atomic => atomic.load(std.sync.Ordering.Acquire) }
+                if !read_snapshot_valid || read_snapshot_version != current {
+                    let cloned = shared.with_mutex { mut db => postgres.sql.PersistentDb.read_snapshot(db) }
+                    read_snapshot = .Some(cloned)
+                    read_snapshot_version = current
+                    read_snapshot_valid = true
+                }
+                let local_opt = std.mem.replace(mut read_snapshot, .None)
+                let local_db = match move local_opt {
+                    .Some(value) => value,
+                    .None => return false,
+                }
+                if local_db.db.table_locks.len() == 0 {
+                    let read_session = postgres.protocol.ExtendedSession.new()
+                    let local_dbs = postgres.sql.DbSession.new()
+                    local_dbs.advisory_owner = dbs.advisory_owner
+                    local_dbs.session_user = dbs.session_user.clone()
+                    local_dbs.current_user = dbs.current_user.clone()
+                    local_dbs.authenticated_user = dbs.authenticated_user.clone()
+                    local_dbs.gucs = dbs.gucs.clone()
+                    local_dbs.session_id = dbs.session_id
+                    let local_batch = postgres.protocol.SimpleBatch.new(sql) catch {
+                        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+                    }
+                    let _ = local_batch.run_in_session(mut read_session, mut local_db, mut local_dbs, Vec.new<Option<postgres.sql.Value>>()) catch {
+                        postgres.protocol.ProtocolError.Truncated | postgres.protocol.ProtocolError.InvalidLength | postgres.protocol.ProtocolError.InvalidStartup | postgres.protocol.ProtocolError.MissingTerminator | postgres.protocol.ProtocolError.InvalidUtf8 | postgres.protocol.ProtocolError.InvalidMessage | postgres.protocol.ProtocolError.UnknownMessage | postgres.protocol.ProtocolError.UnsupportedProtocol => return false,
+                    }
+                    send_frames(mut transport, local_batch.frames)?
+                    read_snapshot = .Some(local_db)
+                    continue
+                }
+                read_snapshot = .Some(local_db)
+            }
+            let batch = extended.simple_query(sql) catch {
+                error => {
+                    let frames = shared.with_mutex { mut db =>
+                        extended.abort_pipeline(mut db, mut dbs)
+                        postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                    }
+                    send_frames(mut transport, frames)?
+                    continue
+                },
+            }
+            let notification_injected = false
+            loop {
+                let copy_spec = shared.with_mutex { mut db =>
+                    db.retry_lock_wait = true
+                    let result = batch.run_in_session(mut extended, mut db, mut dbs, Vec.new<Option<postgres.sql.Value>>())?
+                    db.retry_lock_wait = false
+                    result
+                }
+                bump_engine_version(version)
+                if dbs.lock_wait {
+                    dbs.lock_wait = false
+                    let statements = postgres.sql.split_statements(sql) catch {
+                        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => Vec.new<str>(),
+                    }
+                    if statements.len() == 1 {
+                        std.sys.Clock.sleep(std.time.millis(5))
+                        batch = extended.simple_query(sql) catch {
+                            error => {
+                                let frames = shared.with_mutex { mut db =>
+                                    extended.abort_pipeline(mut db, mut dbs)
+                                    postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                                }
+                                send_frames(mut transport, frames)?
+                                continue
+                            },
+                        }
+                        continue
+                    }
+                }
+                let pending_notifications = take_session_notifications(shared, dbs)
+                notification_injected = pending_notifications.len() > 0
+                if notification_injected {
+                    let merged = merge_notification_frames(std.mem.replace(mut batch.frames, Vec.new<Vec<u8>>()), pending_notifications)?
+                    batch.frames = merged
+                }
+                send_frames(mut transport, batch.frames)?
+                let spec = match move copy_spec {
+                    .Some(value) => value,
+                    .None => break,
+                }
+                batch.frames = Vec.new<Vec<u8>>()
+                let copy_data = std.bytes.Bytes.with_capacity(1024)
+                let copy_done = false
+                while !copy_done {
+                    let copy_tag = transport_read_tag(mut transport) catch {
+                        std.sys.IoError { .. } => return false,
+                    }
+                    let tag_value = match copy_tag {
+                        .Some(value) => value,
+                        .None => return true,
+                    }
+                    let copy_length_bytes = transport_read_exact(mut transport, 4)?
+                    let copy_length = std.bytes.load_u32_be(copy_length_bytes, 0).to_u64()
+                    if copy_length < 4 || copy_length > MAX_MESSAGE_LENGTH {
+                        fail postgres.protocol.ProtocolError.InvalidLength
+                    }
+                    let copy_payload = transport_read_exact(mut transport, copy_length - 4)?
+                    let copy_message = postgres.protocol.decode_frontend(postgres.protocol.Frame { tag: tag_value, payload: copy_payload })?
+                    if copy_message is .CopyData(chunk) {
+                        copy_data.push_bytes(chunk)
+                        continue
+                    }
+                    if copy_message is .CopyDone {
+                        shared.with_mutex { mut db =>
+                            let frames = postgres.protocol.copy_in_responses(mut db, mut dbs, spec, copy_data.view_of())?
+                            batch.accept_copy(mut db, mut dbs, move frames)
+                        }
+                        bump_engine_version(version)
+                        copy_done = true
+                        continue
+                    }
+                    if copy_message is .CopyFail(reason) {
+                        let error = postgres.sql.SqlError.Runtime { code: "57014", message: "COPY from stdin failed: ${reason}" }
+                        shared.with_mutex { mut db =>
+                            let frames = postgres.protocol.copy_failure(mut db, mut dbs, error)?
+                            batch.accept_copy(mut db, mut dbs, move frames)
+                        }
+                        bump_engine_version(version)
+                        copy_done = true
+                        continue
+                    }
+                    if copy_message is .Flush || copy_message is .Sync {
+                        continue
+                    }
+                    let text = "unexpected message type ${copy_tag_hex(tag_value)} during COPY from stdin"
+                    let frames = Vec.new<Vec<u8>>()
+                    frames.push(postgres.protocol.error_response("08P01", text, 0)?)
+                    frames.push(postgres.protocol.fatal_error_response("08P01", "terminating connection because protocol synchronization was lost", 0)?)
+                    send_frames(mut transport, frames)?
+                    return false
+                }
+            }
+            if dbs.tx is .None && postgres.sql.is_constant_select_sql(sql) && !sql_calls_advisory(sql) && !sql_uses_session_state(sql) && !sql_calls_session_function(sql) && !notification_injected {
+                cached_query = Vec.new<u8>()
+                for i in 0..sql.len() {
+                    cached_query.push(sql.byte(i))
+                }
+                cached_query.push(0)
+                cached_output = coalesce_frames(batch.frames)
+                cache_valid = true
+            }
+            continue
+        }
+        cache_valid = false
+        let is_execute = message is .Execute(_)
+        let retry_portal = ""
+        let retry_max_rows: u32 = 0
+        if message is .Execute(command) {
+            retry_portal = command.portal.clone()
+            retry_max_rows = command.max_rows
+        }
+        let pending_message: Option<postgres.protocol.FrontendMessage> = .Some(message)
+        let reply_opt: Option<postgres.protocol.ExtendedReply> = .None
+        while reply_opt is .None {
+            let pending_now = std.mem.replace(mut pending_message, .None)
+            let current_message = match move pending_now {
+                .Some(value) => value,
+                .None => postgres.protocol.FrontendMessage.Execute(postgres.protocol.ExecuteCommand { portal: retry_portal.clone(), max_rows: retry_max_rows }),
+            }
+            let attempt = shared.with_mutex { mut db =>
+                db.retry_lock_wait = true
+                let result = postgres.protocol.handle_extended_persistent_reply(mut extended, mut db, mut dbs, move current_message)?
+                db.retry_lock_wait = false
+                result
+            }
+            if dbs.lock_wait && is_execute {
+                dbs.lock_wait = false
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+            reply_opt = .Some(attempt)
+        }
+        let reply = match move reply_opt {
+            .Some(value) => value,
+            .None => postgres.protocol.ExtendedReply { frames: Vec.new<Vec<u8>>(), copy: .None, copy_portal: "" },
+        }
+        let frames = reply.frames
+        let copy_spec = reply.copy
+        let copy_portal = reply.copy_portal
+        bump_engine_version(version)
+        let pending_notifications = take_session_notifications(shared, dbs)
+        let out_frames = merge_notification_frames(move frames, pending_notifications)?
+        send_frames(mut transport, out_frames)?
+        if copy_spec is .Some(spec) {
+            let copy_data = std.bytes.Bytes.with_capacity(1024)
+            let copy_done = false
+            while !copy_done {
+                let copy_tag = transport_read_tag(mut transport) catch {
+                    std.sys.IoError { .. } => return false,
+                }
+                let tag_value = match copy_tag {
+                    .Some(value) => value,
+                    .None => return true,
+                }
+                let copy_length_bytes = transport_read_exact(mut transport, 4)?
+                let copy_length = std.bytes.load_u32_be(copy_length_bytes, 0).to_u64()
+                if copy_length < 4 || copy_length > MAX_MESSAGE_LENGTH {
+                    fail postgres.protocol.ProtocolError.InvalidLength
+                }
+                let copy_payload = transport_read_exact(mut transport, copy_length - 4)?
+                let copy_message = postgres.protocol.decode_frontend(postgres.protocol.Frame { tag: tag_value, payload: copy_payload }) catch {
+                    error => {
+                        match error {
+                            postgres.protocol.ProtocolError.UnknownMessage => {
+                                let text = "invalid frontend message type ${tag_value}"
+                                let frame = postgres.protocol.fatal_error_response("08P01", text, 0)?
+                                transport_send(mut transport, frame)?
+                                return false
+                            },
+                            _ => {
+                                let frame = postgres.protocol.error_response("08P01", "invalid message format", 0)?
+                                transport_send(mut transport, frame)?
+                                return false
+                            },
+                        }
+                    },
+                }
+                if copy_message is .CopyData(chunk) {
+                    copy_data.push_bytes(chunk)
+                    continue
+                }
+                if copy_message is .CopyDone {
+                    let outcome = shared.with_mutex { mut db =>
+                        postgres.protocol.copy_in_stream_responses(mut db, mut dbs, spec, copy_data.view_of())?
+                    }
+                    let (ok, count, frames) = outcome
+                    send_frames(mut transport, frames)?
+                    if ok {
+                        postgres.protocol.complete_copy_portal(mut extended, copy_portal, count)
+                    } else {
+                        shared.with_mutex { mut db =>
+                            postgres.protocol.abort_extended_copy(mut extended, mut db, mut dbs)
+                        }
+                    }
+                    copy_done = true
+                    continue
+                }
+                if copy_message is .CopyFail(reason) {
+                    let error = postgres.sql.SqlError.Runtime { code: "57014", message: "COPY from stdin failed: ${reason}" }
+                    let frames = shared.with_mutex { mut db =>
+                        let frames = postgres.protocol.copy_stream_failure(mut db, mut dbs, error)?
+                        postgres.protocol.abort_extended_copy(mut extended, mut db, mut dbs)
+                        frames
+                    }
+                    send_frames(mut transport, frames)?
+                    copy_done = true
+                    continue
+                }
+                if copy_message is .Flush || copy_message is .Sync {
+                    continue
+                }
+                let text = "unexpected message type ${copy_tag_hex(tag_value)} during COPY from stdin"
+                let frames = Vec.new<Vec<u8>>()
+                frames.push(postgres.protocol.error_response("08P01", text, 0)?)
+                frames.push(postgres.protocol.fatal_error_response("08P01", "terminating connection because protocol synchronization was lost", 0)?)
+                send_frames(mut transport, frames)?
+                return false
+            }
+        }
+    }
+}
+
+fn copy_tag_hex(tag: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = (tag / 16).to_u64()
+    let low = (tag % 16).to_u64()
+    let out = "0x"
+    out.push(digits[high..high + 1])
+    out.push(digits[low..low + 1])
+    out
+}
+
+fn coalesce_frames(frames: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for frame in frames {
+        total += frame.len()
+    }
+    let output = std.bytes.Bytes.with_capacity(total)
+    for frame in frames {
+        output.push_bytes(frame)
+    }
+    output.into_vec()
+}
+
+fn send_frames(mut transport: Transport, frames: [Vec<u8>]) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let output = coalesce_frames(frames)
+    transport_send(mut transport, output)?
+}
+
+fn read_startup_packet(mut transport: Transport) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, postgres.protocol.ProtocolError } {
+    let length_bytes = transport_read_exact(mut transport, 4)?
+    let declared = std.bytes.load_u32_be(length_bytes, 0).to_u64()
+    if declared < 8 || declared > postgres.protocol.MAX_STARTUP_PACKET_LENGTH {
+        fail postgres.protocol.ProtocolError.InvalidLength
+    }
+    let body = transport_read_exact(mut transport, declared - 4)?
+    let raw = std.bytes.Bytes.with_capacity(declared)
+    raw.push_bytes(length_bytes)
+    raw.push_bytes(body)
+    raw.into_vec()
+}

@@ -1,0 +1,128 @@
+namespace postgres.protocol
+
+fn require_startup(raw: [u8], version: u32) -> Startup {
+    decode_startup_body(raw, version) catch {
+        _ => {
+            assert(false)
+            Startup { version: 0, params: Vec.new() }
+        }
+    }
+}
+
+test "frame round trip preserves tag and binary payload" {
+    let raw = encode_frame(81, [0, 1, 127, 128, 255])
+    assert(raw.len() == 10)
+    assert(std.bytes.load_u32_be(raw, 1) == 9)
+    let frame = decode_frame(raw) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+    assert(frame.tag == 81)
+    assert(std.bytes.eq(frame.payload, [0, 1, 127, 128, 255]))
+}
+
+test "frame decoder rejects truncated, short, and trailing data" {
+    assert((try decode_frame([81])) is .Err(.Truncated))
+    assert((try decode_frame([81, 0, 0, 0, 3])) is .Err(.InvalidLength))
+    assert((try decode_frame([81, 0, 0, 0, 5, 1, 2])) is .Err(.InvalidLength))
+}
+
+test "startup round trip matches protocol 3.0 layout" {
+    let raw = encode_startup(PROTOCOL_V30, [
+        ("user", "alice"),
+        ("database", "app"),
+        ("application_name", "blood"),
+    ].to_vec())
+    assert(raw.len() == 56)
+    assert(std.bytes.load_u32_be(raw, 0) == 56)
+    assert(std.bytes.load_u32_be(raw, 4) == PROTOCOL_V30)
+    assert(raw[raw.len() - 1] == 0)
+
+    let packet = decode_startup_packet(raw) catch {
+        _ => {
+            assert(false)
+            StartupPacket.Startup(Startup { version: 0, params: Vec.new() })
+        }
+    }
+    let startup = match packet {
+        .Startup(s) => s,
+        _ => {
+            assert(false)
+            Startup { version: 0, params: Vec.new() }
+        }
+    }
+    assert(startup.version == PROTOCOL_V30)
+    assert(startup.params.len() == 3)
+    let (name, value) = startup.params[2]
+    assert(name == "application_name")
+    assert(value == "blood")
+}
+
+test "startup accepts protocol 3.2 and UTF-8 values" {
+    let raw = encode_startup(PROTOCOL_V32, [("user", "Ægir")].to_vec())
+    let startup = require_startup(raw, PROTOCOL_V32)
+    assert(startup.version == PROTOCOL_V32)
+    let (name, value) = startup.params[0]
+    assert(name == "user")
+    assert(value == "Ægir")
+}
+
+test "startup requires a final terminator and no trailing bytes" {
+    let missing: [u8] = [0, 0, 0, 14, 0, 3, 0, 0, 117, 115, 101, 114, 0, 97]
+    assert((try decode_startup_body(missing, PROTOCOL_V30)) is .Err(.MissingTerminator))
+
+    let trailing: [u8] = [0, 0, 0, 15, 0, 3, 0, 0, 117, 115, 101, 114, 0, 0, 0, 120]
+    assert((try decode_startup_body(trailing, PROTOCOL_V30)) is .Err(.InvalidStartup))
+}
+
+test "startup rejects malformed lengths and invalid UTF-8" {
+    assert((try decode_startup_packet([0, 0, 0, 4])) is .Err(.InvalidLength))
+    assert((try decode_startup_packet([0, 0, 0, 8, 0, 3, 0, 0, 1])) is .Err(.InvalidLength))
+    let invalid_utf8: [u8] = [0, 0, 0, 14, 0, 3, 0, 0, 0xff, 0, 120, 0, 0, 0]
+    assert((try decode_startup_body(invalid_utf8, PROTOCOL_V30)) is .Err(.InvalidUtf8))
+}
+
+test "ssl and gss negotiation packets are exact 8-byte requests" {
+    assert(std.bytes.eq(encode_ssl_request(), [0, 0, 0, 8, 4, 210, 22, 47]))
+    assert(std.bytes.eq(encode_gss_request(), [0, 0, 0, 8, 4, 210, 22, 48]))
+    assert((try decode_startup_packet(encode_ssl_request())) is .Ok(.SslRequest))
+    assert((try decode_startup_packet(encode_gss_request())) is .Ok(.GssRequest))
+    let bad_ssl: [u8] = [0, 0, 0, 9, 4, 210, 22, 47, 0]
+    assert((try decode_startup_packet(bad_ssl)) is .Err(.InvalidLength))
+}
+
+test "cancel request supports four-byte and variable-length secrets" {
+    let short = encode_cancel_request(42, [1, 2, 3, 4]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(short.len() == 16)
+    let packet = decode_startup_packet(short) catch {
+        _ => {
+            assert(false)
+            StartupPacket.SslRequest
+        }
+    }
+    let cancel = match packet {
+        .Cancel(c) => c,
+        _ => {
+            assert(false)
+            CancelRequest { backend_pid: 0, secret: Vec.new() }
+        }
+    }
+    assert(cancel.backend_pid == 42)
+    assert(std.bytes.eq(cancel.secret, [1, 2, 3, 4]))
+
+    let long = encode_cancel_request(7, [9, 8, 7, 6, 5]) catch {
+        _ => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(long.len() == 17)
+    assert((try encode_cancel_request(7, [])) is .Err(.InvalidLength))
+}

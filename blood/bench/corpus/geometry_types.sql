@@ -1,0 +1,48 @@
+SELECT '(1,2)'::point, '(1.5,-2.25)'::point, '(1e10,1e-10)'::point, '(-0,0)'::point;
+SELECT '[(1,2),(3,4)]'::lseg, '((1,2),(3,4))'::lseg, '((1,2),(3,4))'::box, '(1,2),(3,4)'::box, '1,2,3,4'::box;
+SELECT '{1,2,3}'::line, '((1,2),(3,4))'::path, '[(1,2),(3,4)]'::path, '((1,2),(3,4))'::polygon, '<(1,2),3>'::circle, '((1,2),3)'::circle;
+SELECT POINT '(1,2)', LSEG '[(0,0),(3,4)]', LINE '{1,-1,1}', BOX '(0,0),(3,4)', PATH '((0,0),(1,1))', POLYGON '((0,0),(3,0),(3,4))', CIRCLE '<(1,2),3>';
+SELECT point(1,2), point(1.5,2.25), line(point(1,2),point(3,4)), line(point(1,2),point(1,4)), lseg(point(1,2),point(3,4)), lseg('(0,0),(3,4)'::box), box(point(1,2),point(3,4)), box(point(3,4),point(1,2)), box(point(1,2));
+SELECT circle(point(1,2),3), circle('(0,0),(3,4)'::box), circle(polygon '((0,0),(3,0),(3,4))'), path(polygon '((0,0),(3,0),(3,4))'), polygon('(0,0),(3,4)'::box), polygon(path '((0,0),(3,0),(3,4))');
+SELECT area(box(point(0,0),point(3,4))), center(box(point(0,0),point(3,4))), height(box(point(0,0),point(3,4))), width(box(point(0,0),point(3,4))), area(circle(point(1,2),3)), center(circle(point(1,2),3)), radius(circle(point(1,2),3)), diameter(circle(point(1,2),3));
+SELECT area(path '((0,0),(3,0),(3,4))'), area(path '[(0,0),(3,0),(3,4)]'), length(path '((0,0),(3,0),(3,4))'), length(path '[(0,0),(3,0),(3,4)]'), npoints(path '((0,0),(3,0),(3,4))'), isclosed(path '((0,0),(3,0),(3,4))'), isopen(path '((0,0),(3,0),(3,4))');
+SELECT pclose(path '((0,0),(3,0),(3,4))'), popen(path '[(0,0),(3,0),(3,4)]'), length(lseg '[(0,0),(3,4)]'), slope(point(0,0),point(3,4)), slope(point(0,0),point(3,0)), slope(point(0,0),point(0,4));
+SELECT poly_center(polygon '((0,0),(3,0),(3,4))'), npoints(polygon '((0,0),(3,0),(3,4))'), bound_box('(0,0),(1,1)'::box, '(2,2),(3,3)'::box), box_intersect('(0,0),(4,4)'::box, '(2,2),(6,6)'::box);
+SELECT '(1,2)'::point <-> '(4,6)'::point, '(1,2)'::point <-> '[(4,2),(4,6)]'::lseg, '(1,2)'::point <-> '(0,0),(4,4)'::box, '(1,2)'::point <-> '(0,0),(1,1)'::box;
+SELECT '(1,2)'::point <-> '{1,2,3}'::line, '(1,2)'::point <-> '((0,0),(1,1))'::path, '(1,2)'::point <-> '((0,0),(3,0),(3,4))'::polygon, '(1,2)'::point <-> '<(0,0),2>'::circle;
+SELECT '[(0,0),(4,4)]'::lseg <-> '[(0,4),(4,0)]'::lseg, '[(0,0),(1,1)]'::lseg <-> '(2,2),(3,3)'::box, '((0,0),(3,4))'::box <-> '((4,4),(5,5))'::box, '<(0,0),2>'::circle <-> '<(5,0),1>'::circle;
+SELECT '(1,1)'::point ## '[(0,0),(4,4)]'::lseg, '(1,1)'::point ## '(0,0),(4,4)'::box, '(1,1)'::point ## '{1,-1,0}'::line, '[(0,0),(4,4)]'::lseg # '[(0,4),(4,0)]'::lseg, '{1,2,3}'::line # '{1,-1,0}'::line;
+SELECT '(1,2)'::point ~= '(1,2)'::point, '(1,2)'::point ~= '(1.0000001,2)'::point, '(1,2)'::point << '(3,4)'::point, '(1,2)'::point >> '(3,4)'::point, '(1,2)'::point <^ '(3,4)'::point, '(1,2)'::point >^ '(3,4)'::point;
+SELECT '(0,0),(4,4)'::box @> '(1,1)'::point, '(1,1)'::point <@ '(0,0),(4,4)'::box, '(0,0),(4,4)'::box @> '(2,2),(3,3)'::box, '(0,0),(4,4)'::box <@ '(0,0),(5,5)'::box, '(0,0),(4,4)'::box && '(2,2),(6,6)'::box;
+SELECT '((0,0),(1,1))'::box << '((2,0),(3,1))'::box, '((0,0),(1,1))'::box >> '((2,0),(3,1))'::box, '((0,0),(1,1))'::box &< '((0,0),(2,2))'::box, '((0,0),(1,1))'::box &> '((0,0),(2,2))'::box;
+SELECT '((0,0),(1,1))'::box <<| '((0,2),(1,3))'::box, '((0,0),(1,1))'::box |>> '((0,2),(1,3))'::box, '((0,0),(1,1))'::box &<| '((0,0),(1,2))'::box, '((0,0),(1,1))'::box |&> '((0,0),(1,2))'::box, '((0,0),(1,1))'::box <^ '((1,1),(2,2))'::box, '((0,0),(1,1))'::box >^ '((0,0),(2,2))'::box;
+SELECT '((0,0),(2,1))'::box = '((0,0),(1,2))'::box, '((0,0),(2,1))'::box ~= '((0,0),(1,2))'::box, '((0,0),(2,1))'::box < '((0,0),(2,2))'::box, '[(0,0),(1,1)]'::lseg = '[(1,1),(0,0)]'::lseg, '[(0,0),(1,1)]'::lseg = '[(0,0),(1,1)]'::lseg;
+SELECT '((0,0),(1,1))'::polygon ~= '((1,1),(0,0))'::polygon, '((0,0),(1,1),(2,2))'::polygon ~= '((1,1),(2,2),(0,0))'::polygon, '{1,2,3}'::line = '{2,4,6}'::line, '((0,0),(1,1))'::path = '[(0,0),(1,1)]'::path, '<(0,0),1>'::circle = '<(1,1),1>'::circle, '<(0,0),1>'::circle ~= '<(1,1),1>'::circle;
+SELECT '<(0,0),2>'::circle @> '(1,1)'::point, '(1,1)'::point <@ '<(0,0),2>'::circle, '<(0,0),2>'::circle @> '<(0,0),1>'::circle, '<(0,0),2>'::circle && '<(3,0),2>'::circle, '<(0,0),2>'::circle << '<(5,0),1>'::circle, '<(0,0),2>'::circle &< '<(1,0),2>'::circle, '<(0,0),2>'::circle &> '<(1,0),2>'::circle;
+SELECT '((0,0),(3,0),(3,4))'::polygon @> '(1,1)'::point, '(1,1)'::point <@ '((0,0),(3,0),(3,4))'::polygon, '((0,0),(3,0),(3,4))'::polygon && '((2,2),(5,2),(5,5),(2,5))'::polygon, '((0,0),(3,0),(3,4))'::polygon << '((5,0),(6,0),(6,4),(5,4))'::polygon, '((0,0),(3,0),(3,4))'::polygon &< '((1,0),(5,0),(5,4),(1,4))'::polygon;
+SELECT '[(0,0),(1,1)]'::lseg <@ '((0,0),(2,2))'::box, '[(0,0),(4,4)]'::lseg ?# '((1,1),(2,2))'::box, '((0,0),(3,0),(3,4))'::path @> '(2,1)'::point, '[(0,0),(3,0),(3,4)]'::path @> '(2,1)'::point, '((0,0),(1,1))'::path ?# '((0,1),(1,0))'::path, '((0,0),(1,1))'::path <-> '((2,0),(3,1))'::path;
+SELECT '(1,2)'::point + '(3,4)'::point, '(3,4)'::point - '(1,2)'::point, '(3,4)'::point * '(2,3)'::point, '(3,4)'::point / '(2,2)'::point;
+SELECT '((0,0),(3,4))'::box + '(1,2)'::point, '((0,0),(3,4))'::box - '(1,2)'::point, '((0,0),(3,4))'::box * '(2,2)'::point, '((0,0),(3,4))'::box / '(2,2)'::point;
+SELECT '<(1,2),3>'::circle + '(1,2)'::point, '<(1,2),3>'::circle - '(1,2)'::point, '<(1,2),3>'::circle * '(2,2)'::point, '<(1,2),3>'::circle / '(2,2)'::point;
+SELECT '((0,0),(3,4))'::path + '(1,2)'::point, '((0,0),(3,4))'::path * '(2,2)'::point, '[(0,0),(1,1)]'::path + '[(2,2),(3,3)]'::path, '((0,0),(1,1))'::path + '((2,2),(3,3))'::path;
+SELECT '(1,2)'::point::box, '((0,0),(3,4))'::box::point, '[(1,2),(3,4)]'::lseg::point, '((0,0),(3,0),(3,4))'::polygon::point, '<(1,2),3>'::circle::point;
+SELECT '((0,0),(3,4))'::box::lseg, '((0,0),(3,4))'::box::polygon, '((0,0),(3,4))'::box::circle, '<(0,0),2>'::circle::box, '((0,0),(3,0),(3,4))'::polygon::path, '((0,0),(3,0),(3,4))'::path::polygon, '((0,0),(3,0),(3,4))'::polygon::box, '((0,0),(3,0),(3,4))'::polygon::circle;
+SELECT #(path '((0,0),(3,0),(3,4))'), @@(box '(0,0),(3,4)'), @-@(path '((0,0),(3,0),(3,4))'), @@(lseg '[(0,0),(3,4)]'), @-@(lseg '[(0,0),(3,4)]'), #(polygon '((0,0),(3,0),(3,4))');
+SELECT ARRAY['(1,2)'::point, '(3,4)'::point], ARRAY['(0,0),(1,1)'::box, '(2,2),(3,3)'::box], ARRAY['[(0,0),(3,4)]'::lseg], ARRAY['<(0,0),1>'::circle];
+CREATE TABLE diff_geo (id integer PRIMARY KEY, p point, l lseg, b box, c circle, pa path, pg polygon, ln line);
+INSERT INTO diff_geo VALUES
+  (1, '(1,2)', '[(0,0),(3,4)]', '(0,0),(3,4)', '<(1,2),3>', '((0,0),(1,1))', '((0,0),(3,0),(3,4))', '{1,2,3}'),
+  (2, '(3,4)', '[(0,0),(0,5)]', '(1,1),(2,2)', '<(0,0),1>', '[(0,0),(1,1)]', '((0,0),(1,0),(1,1))', '{0,1,0}'),
+  (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+SELECT id, p, l, b, c, pa, pg, ln FROM diff_geo ORDER BY id;
+SELECT id FROM diff_geo WHERE p <@ '(0,0),(4,4)'::box ORDER BY id;
+SELECT id FROM diff_geo WHERE b @> '(1,1)'::point ORDER BY id;
+SELECT id FROM diff_geo WHERE c && '<(3,2),2>'::circle ORDER BY id;
+SELECT id FROM diff_geo WHERE l <-> '(0,0)'::point < 1 ORDER BY id;
+SELECT id FROM diff_geo WHERE pa @> '(0.5,0.5)'::point ORDER BY id;
+UPDATE diff_geo SET p = p + '(1,1)'::point WHERE id = 1 RETURNING p;
+DELETE FROM diff_geo WHERE id = 3;
+COPY diff_geo TO STDOUT;
+SELECT typname, typtype, typcategory, typlen, typalign, typstorage, typdelim, typarray FROM pg_type WHERE typname IN ('point','lseg','path','box','polygon','line','circle','_point','_box') ORDER BY typname;
+SELECT format_type(600, -1), format_type(603, -1), format_type(718, -1), format_type(1017, -1);
+DROP TABLE diff_geo;

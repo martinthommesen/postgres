@@ -1,0 +1,72 @@
+namespace postgres.sql
+
+test "VALUES resolves column types across every row before literal conversion" {
+    let db = Database.new()
+    let sql = "VALUES (NULL, '1', 'true'), ('02', NULL, false), (3::bigint, 2, NULL)"
+    let columns = describe_query(db, 0, sql, [])?
+    assert(columns.len() == 3 && columns[0].type_oid == 20 && columns[1].type_oid == 23 && columns[2].type_oid == 16)
+    assert(columns[0].name == "column1" && columns[2].name == "column3")
+    let set = set_types_rows(execute_statement(mut db, sql, [])?)
+    assert(set.rows.len() == 3 && set.rows[0][0] is .Null && set.rows[0][1] is .Int(1))
+    assert(set.rows[1][0] is .Int(2) && set.rows[0][2] is .Bool(true))
+    assert(set.rows[2][2] is .Null && set.columns[0].type_oid == 20)
+}
+
+test "VALUES parses nested function and array arguments and parameters without evaluating at Describe" {
+    let db = Database.new()
+    let sql = "VALUES (1 / $1, ARRAY[1, 2], concat('a', 'b')), (2, ARRAY[3, 4], 'cd') ORDER BY 1 DESC LIMIT $2"
+    let columns = describe_query(db, 0, sql, [23u32, 20u32])?
+    assert(columns.len() == 3 && columns[0].type_oid == 23 && columns[1].type_oid == 1007 && columns[2].type_oid == 25)
+    let set = set_types_rows(execute_statement(mut db, sql, [.Some(.Int(1)), .Some(.Int(1))])?)
+    assert(set.rows.len() == 1 && set.rows[0][0] is .Int(2) && set.rows[0][2] is .Text("cd"))
+    assert((try execute_statement(mut db, sql, [.Some(.Int(0)), .Some(.Int(1))])) is .Err(.DivisionByZero))
+}
+
+test "derived VALUES preserves numeric modifiers and supports partial column aliases" {
+    let db = Database.new()
+    let sql = "SELECT * FROM (VALUES (1::numeric(5,2), 'a'), (2::numeric(5,2), 'b')) AS v(n) ORDER BY n"
+    let cols = describe_query(db, 0, sql, [])?
+    assert(cols[0].name == "n" && cols[0].type_modifier == encode_numeric_typmod(5, 2) && cols[1].name == "column2")
+    let set = set_types_rows(execute_statement(mut db, sql, [])?)
+    assert(set.columns[0].type_modifier == cols[0].type_modifier && set.columns[1].name == "column2")
+    assert(set.rows[0][0] is .Numeric("1.00") && set.rows[1][0] is .Numeric("2.00"))
+    let mixed = describe_query(db, 0, "VALUES (1::numeric(5,2)), (2::numeric(6,3))", [])?
+    assert(mixed[0].type_modifier == -1)
+}
+
+test "VALUES participates in views, CREATE TABLE AS, joins and recursive anchors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE VIEW labels(id, label) AS VALUES (1, 'a'), (2, 'b')", [])?
+    let _ = execute_statement(mut db, "CREATE TABLE ids AS VALUES (1), (3)", [])?
+    let joined = set_types_rows(execute_statement(mut db, "SELECT v.label FROM ids JOIN labels v ON ids.column1 = v.id", [])?)
+    assert(joined.rows.len() == 1 && joined.rows[0][0] is .Text("a"))
+    let renamed = set_types_rows(execute_statement(mut db, "WITH c(a,b) AS (VALUES (1, 'one')) SELECT * FROM c AS v(x)", [])?)
+    assert(renamed.columns[0].name == "x" && renamed.columns[1].name == "b")
+    let series = set_types_rows(execute_statement(mut db, "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t ORDER BY n", [])?)
+    assert(series.rows.len() == 3 && series.rows[2][0] is .Int(3))
+}
+
+test "VALUES rejects malformed lists and incompatible operands before execution" {
+    let db = Database.new()
+    for sql in ["VALUES", "VALUES ()", "VALUES (1,)", "VALUES (DEFAULT)", "VALUES (1),(1,2)", "VALUES (1),", "VALUES (ARRAY[1,2)"] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Syntax { .. }))
+        assert((try execute_statement(mut db, sql, [])) is .Err(.Syntax { .. }))
+    }
+    assert((try describe_query(db, 0, "VALUES (1), ('x')", [])) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try describe_query(db, 0, "VALUES (true), (1)", [])) is .Err(.Runtime { code: "42804", .. }))
+    assert((try describe_query(db, 0, "VALUES (oops)", [])) is .Err(.Runtime { code: "42703", .. }))
+}
+
+test "VALUES and set operations resolve ORDER BY against their output and honor explicit null placement" {
+    let db = Database.new()
+    let sql = "VALUES (NULL, 3), (1, 2), (NULL, 1), (2, 4) ORDER BY column1 DESC NULLS LAST, 2 LIMIT ALL OFFSET NULL"
+    let set = set_types_rows(execute_statement(mut db, sql, [])?)
+    assert(set.rows.len() == 4 && set.rows[0][0] is .Int(2) && set.rows[2][1] is .Int(1) && set.rows[3][1] is .Int(3))
+    let mixed = "SELECT 2 AS n UNION ALL VALUES (NULL), (1) ORDER BY n ASC NULLS FIRST LIMIT NULL"
+    assert(describe_query(db, 0, mixed, [])?[0].name == "n")
+    let ordered = set_types_rows(execute_statement(mut db, mixed, [])?)
+    assert(ordered.rows.len() == 3 && ordered.rows[0][0] is .Null && ordered.rows[1][0] is .Int(1))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY column2", [])) is .Err(.Runtime { code: "42703", .. }))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY 2", [])) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY 1 NULLS", [])) is .Err(.Syntax { .. }))
+}

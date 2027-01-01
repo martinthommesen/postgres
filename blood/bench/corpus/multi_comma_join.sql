@@ -1,0 +1,12 @@
+CREATE TABLE diff_ma (id integer PRIMARY KEY, v integer);
+CREATE TABLE diff_mb (id integer PRIMARY KEY, a_id integer, w integer);
+CREATE TABLE diff_mc (id integer PRIMARY KEY, b_id integer, z integer);
+INSERT INTO diff_ma VALUES (1, 10), (2, 20);
+INSERT INTO diff_mb VALUES (10, 1, 100), (20, 2, 200);
+INSERT INTO diff_mc VALUES (100, 10, 1000), (200, 20, 2000);
+SELECT diff_ma.id, diff_mb.id, diff_mc.id FROM diff_ma, diff_mb, diff_mc WHERE diff_mb.a_id = diff_ma.id AND diff_mc.b_id = diff_mb.id ORDER BY diff_ma.id, diff_mb.id, diff_mc.id;
+SELECT diff_ma.id, diff_mb.id, diff_mc.id FROM diff_ma, diff_mb, diff_mc WHERE diff_mb.a_id = diff_ma.id AND diff_mc.b_id = diff_mb.id ORDER BY diff_ma.id DESC, diff_mb.id DESC, diff_mc.id DESC;
+SELECT * FROM diff_ma, diff_mb, diff_mc WHERE diff_mb.a_id = diff_ma.id AND diff_mc.b_id = diff_mb.id ORDER BY diff_ma.id, diff_mb.id, diff_mc.id LIMIT 1 OFFSET 1;
+SELECT diff_ma.id, g.x, diff_mb.id FROM diff_ma, generate_series(1,2) AS g(x), diff_mb WHERE diff_mb.a_id = diff_ma.id ORDER BY diff_ma.id, g.x, diff_mb.id;
+SELECT DISTINCT diff_ma.id FROM diff_ma, diff_mb, diff_mc WHERE diff_mb.a_id = diff_ma.id AND diff_mc.b_id = diff_mb.id ORDER BY diff_ma.id;
+SELECT diff_ma.id, diff_mb.id FROM diff_ma, diff_mb, diff_mc WHERE diff_mb.a_id = diff_ma.id AND diff_mc.b_id = diff_mb.id AND diff_ma.id = 2 ORDER BY diff_ma.id;

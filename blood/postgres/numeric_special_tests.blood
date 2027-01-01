@@ -1,0 +1,169 @@
+namespace postgres.sql
+
+fn numeric_special_empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn numeric_special_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "numeric special text input canonicalizes like PostgreSQL" {
+    let values = eval_select("SELECT NUMERIC 'NaN', NUMERIC 'Infinity', NUMERIC '-Infinity', NUMERIC 'nan', NUMERIC 'INF', NUMERIC '+inf', NUMERIC '-INFINITY', NUMERIC '  Inf  ', NUMERIC ' -Inf ', NUMERIC ' NaN '")?
+    let expected: [str; 10] = ["NaN", "Infinity", "-Infinity", "NaN", "Infinity", "Infinity", "-Infinity", "Infinity", "-Infinity", "NaN"]
+    for i in 0..expected.len() {
+        assert(value_text(values[i].value) == .Some(expected[i].clone()))
+        assert(value_type_oid(values[i].value) == 1700)
+    }
+    let casts = eval_select("SELECT 'NaN'::numeric, 'Infinity'::numeric, '-inf'::numeric, ' 1.50 '::numeric, ' NaN '::numeric")?
+    assert(value_text(casts[0].value) == .Some("NaN"))
+    assert(value_text(casts[1].value) == .Some("Infinity"))
+    assert(value_text(casts[2].value) == .Some("-Infinity"))
+    assert(value_text(casts[3].value) == .Some("1.50"))
+    assert(value_text(casts[4].value) == .Some("NaN"))
+
+    assert((try eval_select("SELECT NUMERIC '+NaN'")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT NUMERIC '-NaN'")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT NUMERIC 'NaN(1)'")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT NUMERIC 'Infinit'")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT NUMERIC '  '")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "numeric special arithmetic follows PostgreSQL rules" {
+    let values = eval_select("SELECT NUMERIC 'NaN' + 1, 1 + NUMERIC 'NaN', NUMERIC 'Infinity' + 1, 1 + NUMERIC 'Infinity', NUMERIC '-Infinity' + 1, NUMERIC 'Infinity' + NUMERIC '-Infinity', NUMERIC 'Infinity' - NUMERIC 'Infinity', NUMERIC 'Infinity' - NUMERIC '-Infinity', NUMERIC '-Infinity' - NUMERIC 'Infinity', 1 - NUMERIC 'Infinity', 1 - NUMERIC '-Infinity', NUMERIC '-Infinity' - NUMERIC '-Infinity'")?
+    let expected: [str; 12] = ["NaN", "NaN", "Infinity", "Infinity", "-Infinity", "NaN", "NaN", "Infinity", "-Infinity", "-Infinity", "Infinity", "NaN"]
+    for i in 0..expected.len() {
+        assert(value_text(values[i].value) == .Some(expected[i].clone()))
+    }
+    let products = eval_select("SELECT NUMERIC 'Infinity' * 2, NUMERIC 'Infinity' * -2, NUMERIC '-Infinity' * -2, NUMERIC 'Infinity' * 0, 0 * NUMERIC '-Infinity', NUMERIC 'Infinity' * NUMERIC 'Infinity', NUMERIC 'Infinity' * NUMERIC '-Infinity', NUMERIC '-Infinity' * NUMERIC '-Infinity', NUMERIC 'NaN' * 0")?
+    let product_expected: [str; 9] = ["Infinity", "-Infinity", "Infinity", "NaN", "NaN", "Infinity", "-Infinity", "Infinity", "NaN"]
+    for i in 0..product_expected.len() {
+        assert(value_text(products[i].value) == .Some(product_expected[i].clone()))
+    }
+    let quotients = eval_select("SELECT NUMERIC 'Infinity' / 2, NUMERIC 'Infinity' / -2, NUMERIC '-Infinity' / -2, NUMERIC 'Infinity' / NUMERIC 'Infinity', 1 / NUMERIC 'Infinity', 0 / NUMERIC '-Infinity', NUMERIC 'NaN' / 0")?
+    let quotient_expected: [str; 7] = ["Infinity", "-Infinity", "Infinity", "NaN", "0", "0", "NaN"]
+    for i in 0..quotient_expected.len() {
+        assert(value_text(quotients[i].value) == .Some(quotient_expected[i].clone()))
+    }
+    assert((try eval_select("SELECT NUMERIC 'Infinity' / 0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT NUMERIC '-Infinity' / 0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT NUMERIC 'Infinity' % 0")) is .Err(.DivisionByZero))
+    let mods = eval_select("SELECT NUMERIC 'Infinity' % 2, NUMERIC 'Infinity' % NUMERIC 'Infinity', NUMERIC '2.50' % NUMERIC 'Infinity', NUMERIC '2.50' % NUMERIC '-Infinity', NUMERIC 'NaN' % 0")?
+    let mod_expected: [str; 5] = ["NaN", "NaN", "2.50", "2.50", "NaN"]
+    for i in 0..mod_expected.len() {
+        assert(value_text(mods[i].value) == .Some(mod_expected[i].clone()))
+    }
+    let unary = eval_select("SELECT -NUMERIC 'NaN', -NUMERIC 'Infinity', -NUMERIC '-Infinity', abs(NUMERIC 'NaN'), abs(NUMERIC '-Infinity'), abs(NUMERIC 'Infinity')")?
+    let unary_expected: [str; 6] = ["NaN", "-Infinity", "Infinity", "NaN", "Infinity", "Infinity"]
+    for i in 0..unary_expected.len() {
+        assert(value_text(unary[i].value) == .Some(unary_expected[i].clone()))
+    }
+}
+
+test "numeric special comparisons order NaN above infinity" {
+    assert(compare_numeric_text("NaN", "Infinity") > 0)
+    assert(compare_numeric_text("NaN", "NaN") == 0)
+    assert(compare_numeric_text("NaN", "-Infinity") > 0)
+    assert(compare_numeric_text("Infinity", "-Infinity") > 0)
+    assert(compare_numeric_text("Infinity", "Infinity") == 0)
+    assert(compare_numeric_text("-Infinity", "-Infinity") == 0)
+    assert(compare_numeric_text("-Infinity", "0") < 0)
+    assert(compare_numeric_text("Infinity", "0") > 0)
+    assert(compare_numeric_text("NaN", "0") > 0)
+    assert(compare_numeric_text("0", "NaN") < 0)
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ns_cmp (id int PRIMARY KEY, n numeric)", numeric_special_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ns_cmp VALUES (1, 'NaN'), (2, 'Infinity'), (3, '-Infinity'), (4, '0'), (5, '1')", numeric_special_empty_params())?
+    let nan_eq = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n = NUMERIC 'NaN' ORDER BY id", numeric_special_empty_params())?)
+    assert(nan_eq.rows.len() == 1 && value_text(nan_eq.rows[0][0]) == .Some("1"))
+    let above_inf = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n > NUMERIC 'Infinity' ORDER BY id", numeric_special_empty_params())?)
+    assert(above_inf.rows.len() == 1 && value_text(above_inf.rows[0][0]) == .Some("1"))
+    let below_inf = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n < NUMERIC 'Infinity' ORDER BY id", numeric_special_empty_params())?)
+    assert(below_inf.rows.len() == 3)
+    assert(value_text(below_inf.rows[0][0]) == .Some("3"))
+    assert(value_text(below_inf.rows[1][0]) == .Some("4"))
+    assert(value_text(below_inf.rows[2][0]) == .Some("5"))
+    let above_ninf = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n > NUMERIC '-Infinity' ORDER BY n, id", numeric_special_empty_params())?)
+    let expected: [i64; 4] = [4, 5, 2, 1]
+    for i in 0..expected.len() {
+        assert(value_text(above_ninf.rows[i][0]) == .Some(std.text.show(expected[i])))
+    }
+    let not_distinct = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n IS NOT DISTINCT FROM NUMERIC 'NaN' ORDER BY id", numeric_special_empty_params())?)
+    assert(not_distinct.rows.len() == 1 && value_text(not_distinct.rows[0][0]) == .Some("1"))
+    let distinct = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_cmp WHERE n IS DISTINCT FROM NUMERIC 'NaN' ORDER BY id", numeric_special_empty_params())?)
+    assert(distinct.rows.len() == 4)
+    assert(value_text(distinct.rows[0][0]) == .Some("2"))
+}
+
+test "numeric special typmods allow NaN and reject infinities" {
+    let values = eval_select("SELECT NUMERIC 'NaN'::numeric(5,2), NUMERIC 'NaN'::numeric(1,0), NUMERIC 'Infinity'::numeric, NUMERIC '-Infinity'::numeric")?
+    assert(values[0].value is .Numeric("NaN"))
+    assert(values[1].value is .Numeric("NaN"))
+    assert(values[2].value is .Numeric("Infinity"))
+    assert(values[3].value is .Numeric("-Infinity"))
+    assert((try eval_select("SELECT NUMERIC 'Infinity'::numeric(5,2)")) is .Err(.Runtime { code: "22003", .. }))
+    assert((try eval_select("SELECT NUMERIC '-Infinity'::numeric(5,2)")) is .Err(.Runtime { code: "22003", .. }))
+    assert(apply_numeric_typmod(.Numeric("NaN"), encode_numeric_typmod(5, 2))? is .Numeric("NaN"))
+    assert((try apply_numeric_typmod(.Numeric("Infinity"), encode_numeric_typmod(5, 2))) is .Err(.Runtime { code: "22003", .. }))
+    assert(apply_numeric_typmod(.Numeric("Infinity"), -1)? is .Numeric("Infinity"))
+}
+
+test "numeric math preserves special values without digit processing" {
+    assert(numeric_round_text("NaN", 2) == "NaN")
+    assert(numeric_round_text("Infinity", 2) == "Infinity")
+    assert(numeric_round_text("-Infinity", 2) == "-Infinity")
+    assert(numeric_trunc_text("NaN", 2) == "NaN")
+    assert(numeric_trunc_text("Infinity", -2) == "Infinity")
+    assert(numeric_ceil_text("NaN") == "NaN")
+    assert(numeric_ceil_text("Infinity") == "Infinity")
+    assert(numeric_ceil_text("-Infinity") == "-Infinity")
+    assert(numeric_floor_text("NaN") == "NaN")
+    assert(numeric_floor_text("Infinity") == "Infinity")
+    assert(numeric_floor_text("-Infinity") == "-Infinity")
+    assert(numeric_sign_text("NaN") == "NaN")
+    assert(numeric_sign_text("Infinity") == "1")
+    assert(numeric_sign_text("-Infinity") == "-1")
+    let values = eval_select("SELECT round(NUMERIC 'NaN'), round(NUMERIC 'Infinity', 2), trunc(NUMERIC '-Infinity', -2), ceil(NUMERIC '-Infinity'), floor(NUMERIC 'Infinity'), sign(NUMERIC 'NaN'), sign(NUMERIC 'Infinity'), sign(NUMERIC '-Infinity'), mod(NUMERIC 'Infinity', 2), mod(5, NUMERIC 'Infinity')")?
+    let expected: [str; 10] = ["NaN", "Infinity", "-Infinity", "-Infinity", "Infinity", "NaN", "1", "-1", "NaN", "5"]
+    for i in 0..expected.len() {
+        assert(value_text(values[i].value) == .Some(expected[i].clone()))
+    }
+}
+
+test "numeric specials work in table ordering and aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ns_values (id int PRIMARY KEY, n numeric, m numeric(5,2))", numeric_special_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ns_values VALUES (1, 'NaN', 'NaN'), (2, 'Infinity', NULL), (3, '-Infinity', NULL), (4, '0', NULL), (5, '2.5', NULL), (6, NULL, NULL)", numeric_special_empty_params())?
+    let ordered = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_values ORDER BY n, id", numeric_special_empty_params())?)
+    let expected: [i64; 6] = [3, 4, 5, 2, 1, 6]
+    for i in 0..expected.len() {
+        assert(value_text(ordered.rows[i][0]) == .Some(std.text.show(expected[i])))
+    }
+    let descending = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_values ORDER BY n DESC, id", numeric_special_empty_params())?)
+    let expected_desc: [i64; 6] = [6, 1, 2, 5, 4, 3]
+    for i in 0..expected_desc.len() {
+        assert(value_text(descending.rows[i][0]) == .Some(std.text.show(expected_desc[i])))
+    }
+    let nan_rows = numeric_special_rows(execute_statement(mut db, "SELECT id FROM ns_values WHERE n = NUMERIC 'NaN' ORDER BY id", numeric_special_empty_params())?)
+    assert(nan_rows.rows.len() == 1)
+    assert(value_text(nan_rows.rows[0][0]) == .Some("1"))
+    let agg = numeric_special_rows(execute_statement(mut db, "SELECT min(n), max(n), count(n), sum(n), avg(n) FROM ns_values", numeric_special_empty_params())?)
+    assert(value_text(agg.rows[0][0]) == .Some("-Infinity"))
+    assert(value_text(agg.rows[0][1]) == .Some("NaN"))
+    assert(value_text(agg.rows[0][2]) == .Some("5"))
+    assert(value_text(agg.rows[0][3]) == .Some("NaN"))
+    assert(value_text(agg.rows[0][4]) == .Some("NaN"))
+    let inf_agg = numeric_special_rows(execute_statement(mut db, "SELECT sum(n), avg(n) FROM ns_values WHERE id IN (2, 3, 4, 5)", numeric_special_empty_params())?)
+    assert(value_text(inf_agg.rows[0][0]) == .Some("NaN"))
+    let pos_inf = numeric_special_rows(execute_statement(mut db, "SELECT sum(n), avg(n) FROM ns_values WHERE id IN (2, 4, 5)", numeric_special_empty_params())?)
+    assert(value_text(pos_inf.rows[0][0]) == .Some("Infinity"))
+    assert(value_text(pos_inf.rows[0][1]) == .Some("Infinity"))
+    let bad = try execute_statement(mut db, "INSERT INTO ns_values VALUES (7, NULL, 'Infinity')", numeric_special_empty_params())
+    assert(bad is .Err(.Runtime { code: "22003", .. }))
+}

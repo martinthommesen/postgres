@@ -1,0 +1,203 @@
+namespace postgres.sql
+
+// Canonical special numeric values are stored as "NaN", "Infinity", and
+// "-Infinity". Kind codes are 0 for finite values, 1 for NaN, 2 for Infinity,
+// and 3 for -Infinity.
+pub fn numeric_special_kind(text: str) -> u8 {
+    if text == "NaN" {
+        return 1
+    }
+    if text == "Infinity" {
+        return 2
+    }
+    if text == "-Infinity" {
+        return 3
+    }
+    0
+}
+
+pub fn numeric_is_special(text: str) -> bool {
+    numeric_special_kind(text) != 0
+}
+
+fn numeric_special_text(kind: u8) -> str {
+    if kind == 1 {
+        return "NaN"
+    }
+    if kind == 2 {
+        return "Infinity"
+    }
+    if kind == 3 {
+        return "-Infinity"
+    }
+    "0"
+}
+
+fn numeric_special_negated_kind(kind: u8) -> u8 {
+    if kind == 2 {
+        return 3
+    }
+    if kind == 3 {
+        return 2
+    }
+    kind
+}
+
+fn numeric_special_from_sign(negative: bool) -> str {
+    if negative { "-Infinity" } else { "Infinity" }
+}
+
+fn numeric_ascii_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 11 || byte == 12 || byte == 13
+}
+
+pub fn numeric_trim_whitespace(text: str) -> (u64, u64) {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && numeric_ascii_space(text.byte(start)) {
+        start += 1
+    }
+    while end > start && numeric_ascii_space(text.byte(end - 1)) {
+        end -= 1
+    }
+    (start, end)
+}
+
+fn numeric_finite_sign(text: str) -> i64 {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 49 && byte <= 57 {
+            return if text.starts_with("-") { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+pub fn numeric_special_negate(text: str) -> Option<str> {
+    let kind = numeric_special_kind(text)
+    if kind == 0 { return .None }
+    .Some(numeric_special_text(numeric_special_negated_kind(kind)))
+}
+
+pub fn numeric_special_add(left: str, right: str, subtract: bool) -> Option<str> {
+    let left_kind = numeric_special_kind(left)
+    let raw_right_kind = numeric_special_kind(right)
+    if left_kind == 1 || raw_right_kind == 1 {
+        return .Some("NaN")
+    }
+    let right_kind = if subtract { numeric_special_negated_kind(raw_right_kind) } else { raw_right_kind }
+    if left_kind == 0 && right_kind == 0 {
+        return .None
+    }
+    if left_kind == 0 {
+        return .Some(numeric_special_text(right_kind))
+    }
+    if right_kind == 0 {
+        return .Some(numeric_special_text(left_kind))
+    }
+    if left_kind == right_kind {
+        return .Some(numeric_special_text(left_kind))
+    }
+    .Some("NaN")
+}
+
+pub fn numeric_special_multiply(left: str, right: str) -> Option<str> {
+    let left_kind = numeric_special_kind(left)
+    let right_kind = numeric_special_kind(right)
+    if left_kind == 1 || right_kind == 1 {
+        return .Some("NaN")
+    }
+    if left_kind == 0 && right_kind == 0 {
+        return .None
+    }
+    if left_kind != 0 && right_kind != 0 {
+        let negative = (left_kind == 3) != (right_kind == 3)
+        return .Some(numeric_special_from_sign(negative))
+    }
+    if left_kind != 0 {
+        let right_sign = numeric_finite_sign(right)
+        if right_sign == 0 {
+            return .Some("NaN")
+        }
+        let negative = (left_kind == 3) != (right_sign < 0)
+        return .Some(numeric_special_from_sign(negative))
+    }
+    let left_sign = numeric_finite_sign(left)
+    if left_sign == 0 {
+        return .Some("NaN")
+    }
+    let negative = (right_kind == 3) != (left_sign < 0)
+    .Some(numeric_special_from_sign(negative))
+}
+
+pub fn numeric_special_divide(left: str, right: str) -> Option<str> fails { SqlError } {
+    let left_kind = numeric_special_kind(left)
+    let right_kind = numeric_special_kind(right)
+    if left_kind == 1 || right_kind == 1 {
+        return .Some("NaN")
+    }
+    if left_kind == 0 && right_kind == 0 {
+        return .None
+    }
+    if left_kind != 0 {
+        if right_kind != 0 {
+            return .Some("NaN")
+        }
+        let right_sign = numeric_finite_sign(right)
+        if right_sign == 0 {
+            fail .DivisionByZero
+        }
+        let negative = (left_kind == 3) != (right_sign < 0)
+        return .Some(numeric_special_from_sign(negative))
+    }
+    // A finite numerator divided by infinity is zero.
+    .Some("0")
+}
+
+pub fn numeric_special_modulo(left: str, right: str) -> Option<str> fails { SqlError } {
+    let left_kind = numeric_special_kind(left)
+    let right_kind = numeric_special_kind(right)
+    if left_kind == 1 || right_kind == 1 {
+        return .Some("NaN")
+    }
+    if left_kind != 0 {
+        if right_kind == 0 && numeric_finite_sign(right) == 0 {
+            fail .DivisionByZero
+        }
+        return .Some("NaN")
+    }
+    if right_kind != 0 {
+        return .Some(left.clone())
+    }
+    .None
+}
+
+fn numeric_special_order_rank(kind: u8) -> i64 {
+    if kind == 1 {
+        return 3
+    }
+    if kind == 2 {
+        return 2
+    }
+    if kind == 3 {
+        return 0
+    }
+    1
+}
+
+pub fn numeric_special_compare(left: str, right: str) -> Option<i64> {
+    let left_kind = numeric_special_kind(left)
+    let right_kind = numeric_special_kind(right)
+    if left_kind == 0 && right_kind == 0 {
+        return .None
+    }
+    let left_rank = numeric_special_order_rank(left_kind)
+    let right_rank = numeric_special_order_rank(right_kind)
+    if left_rank < right_rank {
+        return .Some(-1)
+    }
+    if left_rank > right_rank {
+        return .Some(1)
+    }
+    .Some(0)
+}

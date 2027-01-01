@@ -1,0 +1,18 @@
+SELECT count(*) FROM pg_ts_config;
+SELECT count(*) FROM pg_ts_dict;
+SELECT count(*) FROM pg_ts_parser;
+SELECT count(*) FROM pg_ts_template;
+SELECT count(*) FROM pg_ts_config_map;
+SELECT oid, cfgname, cfgparser FROM pg_ts_config WHERE cfgname IN ('simple', 'english', 'spanish') ORDER BY oid;
+SELECT oid, dictname, dicttemplate FROM pg_ts_dict WHERE dictname IN ('simple', 'english_stem', 'spanish_stem') ORDER BY oid;
+SELECT oid, prsname FROM pg_ts_parser ORDER BY oid;
+SELECT oid, tmplname FROM pg_ts_template ORDER BY oid;
+SELECT maptokentype, mapdict FROM pg_ts_config_map WHERE mapcfg = (SELECT oid FROM pg_ts_config WHERE cfgname = 'simple') ORDER BY maptokentype;
+SELECT maptokentype, mapdict FROM pg_ts_config_map WHERE mapcfg = (SELECT oid FROM pg_ts_config WHERE cfgname = 'english') AND maptokentype IN (1, 2, 3, 10, 11, 12, 16, 17) ORDER BY maptokentype;
+SELECT oid, typname, typlen, typalign, typstorage, typarray FROM pg_type WHERE typname IN ('tsvector', 'tsvector', 'tsquery', 'regconfig', 'regdictionary') ORDER BY oid;
+SELECT oid, cfgname, cfgnamespace, cfgowner, cfgparser FROM pg_ts_config WHERE cfgname IN ('simple', 'english') ORDER BY oid;
+SELECT oid, dictname, dictnamespace, dictowner, dicttemplate, dictinitoption FROM pg_ts_dict WHERE dictname IN ('simple', 'english_stem') ORDER BY oid;
+SELECT oid, prsname, prsnamespace, prsstart, prstoken, prsend, prsheadline, prslextype FROM pg_ts_parser;
+SELECT oid, tmplname, tmplnamespace, tmplinit, tmpllexize FROM pg_ts_template ORDER BY oid;
+SELECT mapcfg, maptokentype, mapseqno, mapdict FROM pg_ts_config_map WHERE mapcfg = (SELECT oid FROM pg_ts_config WHERE cfgname = 'simple') ORDER BY maptokentype, mapseqno;
+SELECT mapcfg, maptokentype, mapseqno, mapdict FROM pg_ts_config_map WHERE mapcfg = (SELECT oid FROM pg_ts_config WHERE cfgname = 'english') AND maptokentype IN (1, 10) ORDER BY maptokentype, mapseqno;

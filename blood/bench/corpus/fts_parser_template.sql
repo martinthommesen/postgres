@@ -1,0 +1,18 @@
+CREATE TEXT SEARCH PARSER fts_unit_parser (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype);
+CREATE TEXT SEARCH TEMPLATE fts_unit_template (LEXIZE = dsimple_lexize);
+SELECT prsname, prsstart, prstoken, prsend, prsheadline, prslextype FROM pg_ts_parser WHERE prsname = 'fts_unit_parser';
+SELECT tmplname, tmplinit, tmpllexize FROM pg_ts_template WHERE tmplname = 'fts_unit_template';
+ALTER TEXT SEARCH PARSER fts_unit_parser RENAME TO fts_unit_parser2;
+ALTER TEXT SEARCH TEMPLATE fts_unit_template RENAME TO fts_unit_template2;
+SELECT prsname FROM pg_ts_parser WHERE prsname LIKE 'fts_unit_parser%';
+SELECT tmplname FROM pg_ts_template WHERE tmplname LIKE 'fts_unit_template%';
+CREATE SCHEMA fts_unit_schema;
+ALTER TEXT SEARCH PARSER fts_unit_parser2 SET SCHEMA fts_unit_schema;
+ALTER TEXT SEARCH TEMPLATE fts_unit_template2 SET SCHEMA fts_unit_schema;
+SELECT n.nspname, p.prsname FROM pg_ts_parser p JOIN pg_namespace n ON n.oid = p.prsnamespace WHERE p.prsname = 'fts_unit_parser2';
+SELECT n.nspname, t.tmplname FROM pg_ts_template t JOIN pg_namespace n ON n.oid = t.tmplnamespace WHERE t.tmplname = 'fts_unit_template2';
+DROP TEXT SEARCH PARSER fts_unit_schema.fts_unit_parser2;
+DROP TEXT SEARCH TEMPLATE fts_unit_schema.fts_unit_template2;
+DROP SCHEMA fts_unit_schema;
+SELECT count(*) FROM pg_ts_parser;
+SELECT count(*) FROM pg_ts_template;

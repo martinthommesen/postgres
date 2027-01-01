@@ -1,0 +1,10 @@
+CREATE TABLE diff_lateral (id integer PRIMARY KEY, n integer);
+INSERT INTO diff_lateral VALUES (1, 2), (2, 3), (3, 0);
+SELECT diff_lateral.id, gs.x FROM diff_lateral CROSS JOIN LATERAL generate_series(diff_lateral.id * 10, diff_lateral.id * 10 + diff_lateral.n - 1) AS gs(x) ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral LEFT JOIN LATERAL generate_series(diff_lateral.id * 10, diff_lateral.id * 10 + diff_lateral.n - 1) AS gs(x) ON true ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral JOIN LATERAL generate_series(1, diff_lateral.n) AS gs(x) ON gs.x = diff_lateral.id ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral, LATERAL generate_series(diff_lateral.id * 10, diff_lateral.id * 10 + diff_lateral.n - 1) AS gs(x) ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral, generate_series(diff_lateral.id * 10, diff_lateral.id * 10 + diff_lateral.n - 1) AS gs(x) ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x, gs.o FROM diff_lateral CROSS JOIN LATERAL unnest(ARRAY[diff_lateral.id * 10, diff_lateral.id * 10 + 1]) WITH ORDINALITY AS gs(x, o) ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral LEFT JOIN LATERAL generate_series(1, diff_lateral.n) AS gs(x) ON gs.x = diff_lateral.id ORDER BY gs.x;
+SELECT diff_lateral.id, gs.x FROM diff_lateral CROSS JOIN LATERAL generate_series(diff_lateral.id * 10, diff_lateral.id * 10 + diff_lateral.n - 1) AS gs(x) WHERE gs.x > 11 ORDER BY gs.x;

@@ -1,0 +1,154 @@
+namespace postgres.sql
+
+// Shared type resolution and row coercion for UNION, INTERSECT and EXCEPT.
+// PostgreSQL chooses the common type from both input types using type
+// categories and implicit coercions, then keeps a typmod only when every
+// input already has the common type and the same modifier.
+
+fn set_type_category(oid: u32) -> u8 {
+    if oid == 16 { return 0 }
+    if oid == 23 || oid == 20 || oid == 1700 || oid == 701 { return 1 }
+    if oid == 25 { return 2 }
+    if oid == 1082 || oid == 1083 || oid == 1114 { return 3 }
+    if oid == 1186 { return 4 }
+    if oid == 17 || oid == 114 || oid == 3802 || oid == 4072 { return 5 }
+    if element_oid_for_array(oid) is .Some(_) { return 6 }
+    7
+}
+
+fn set_type_preferred(oid: u32) -> bool {
+    oid == 16 || oid == 25 || oid == 701 || oid == 1186
+}
+
+fn set_type_name(oid: u32) -> str {
+    if oid == 0 || oid == 705 { return "unknown" }
+    if oid == 4072 { return "jsonpath" }
+    type_name_for(oid)
+}
+
+// Only implicit casts participate in select_common_type's category choice.
+fn set_can_coerce_implicit(from: u32, to: u32) -> bool {
+    if from == to { return true }
+    if from == 0 || from == 705 { return true }
+    if to == 0 || to == 705 { return false }
+    if element_oid_for_array(from) is .Some(from_element) {
+        if element_oid_for_array(to) is .Some(to_element) {
+            return set_can_coerce_implicit(from_element, to_element)
+        }
+        return false
+    }
+    if from == 23 && (to == 20 || to == 1700 || to == 701) { return true }
+    if from == 20 && (to == 1700 || to == 701) { return true }
+    if from == 1700 && to == 701 { return true }
+    if from == 1082 && to == 1114 { return true }
+    false
+}
+
+// Returns 0 when the inputs belong to different categories. Same-category
+// inputs that cannot be coerced to the chosen type are caught by the caller.
+pub fn set_common_type(left_oid: u32, right_oid: u32) -> u32 {
+    let left = if left_oid == 705 { 0u32 } else { left_oid }
+    let right = if right_oid == 705 { 0u32 } else { right_oid }
+    if left == 0 {
+        if right == 0 { return 25 }
+        return right
+    }
+    if right == 0 { return left }
+    if left == right { return left }
+    if set_type_category(left) != set_type_category(right) { return 0 }
+    if !set_type_preferred(left) && set_can_coerce_implicit(left, right) && !set_can_coerce_implicit(right, left) {
+        return right
+    }
+    left
+}
+
+fn set_expression_unknown(tokens: [Token], start: u64, end: u64) -> bool fails { SqlError } {
+    let (first, stop) = pt_trim_parens(tokens, start, end)?
+    stop == first + 1 && (tokens[first].kind is .String(_) || tokens[first].kind == .Ident("null"))
+}
+
+// Literal strings and NULL retain type unknown until the set operation
+// chooses a target. A nested set operation already made that choice.
+fn set_operand_types(tokens: [Token], columns: [ResultColumnInfo]) -> Vec<(u32, i32, u64)> fails { SqlError } {
+    let types = Vec.with_capacity<(u32, i32, u64)>(columns.len())
+    for column in columns { types.push((column.type_oid, column.type_modifier, 0)) }
+    if columns.is_empty() || tokens[0].kind != .Ident("select") || find_top_level_set_operator(tokens) is .Some(_) { return types }
+    let (items, _) = parse_group_items(tokens)?
+    if items.len() != columns.len() { return types }
+    let constant = !has_top_level_from(tokens) && !is_aggregate_query(tokens)
+    for i in 0..items.len() {
+        let (start, end, _) = items[i]
+        if set_expression_unknown(tokens, start, end)? {
+            types[i] = (705, -1, pt_trim_parens(tokens, start, end)?.0)
+        } else if constant {
+            // A runtime value alone cannot distinguish 1::bigint from 1 or
+            // recover the precision of a numeric cast.
+            let expr = pt_clone_range(tokens, start, end)
+            let info = group_column_info(expr, "", [], [], empty_group_source(), [])?
+            if info.type_oid != 0 { types[i] = (info.type_oid, info.type_modifier, 0) }
+        }
+    }
+    types
+}
+
+// Literal conversion belongs to analysis, even when WHERE eliminates a row.
+fn check_unknown_literal(tokens: [Token], at: u64, oid: u32) -> () fails { SqlError } {
+    if oid != 25 && tokens[at].kind is .String(text) {
+        let _ = coerce_value(.Text(text.clone()), oid)?
+    }
+}
+
+fn require_common_type(left: u32, right: u32, context: str) -> u32 fails { SqlError } {
+    let common = set_common_type(left, right)
+    if common == 0 || !set_can_coerce_implicit(left, common) || !set_can_coerce_implicit(right, common) {
+        fail .Runtime { code: "42804", message: "${context} types ${set_type_name(left)} and ${set_type_name(right)} cannot be matched" }
+    }
+    common
+}
+
+pub fn resolve_set_operation_columns(left: [ResultColumnInfo], right: [ResultColumnInfo], left_tokens: [Token], right_tokens: [Token], kind: u8) -> Vec<ResultColumnInfo> fails { SqlError } {
+    let left_types = set_operand_types(left_tokens, left)?
+    let right_types = set_operand_types(right_tokens, right)?
+    let context = if kind == 0 {
+        "UNION"
+    } else if kind == 1 {
+        "INTERSECT"
+    } else {
+        "EXCEPT"
+    }
+    let columns = Vec.with_capacity<ResultColumnInfo>(left.len())
+    for i in 0..left.len() {
+        let (loid, lmod, lpos) = left_types[i]
+        let (roid, rmod, rpos) = right_types[i]
+        let common = require_common_type(loid, roid, context)?
+        if lpos != 0 { check_unknown_literal(left_tokens, lpos, common)? }
+        if rpos != 0 { check_unknown_literal(right_tokens, rpos, common)? }
+        let typmod: i32 = if loid == common && roid == common && lmod == rmod { lmod } else { -1 }
+        columns.push(ResultColumnInfo {
+            name: left[i].name.clone()
+            type_oid: common
+            type_size: type_size_for_oid(common)
+            type_modifier: typmod
+        })
+    }
+    columns
+}
+
+fn coerce_set_value(move value: Value, type_oid: u32, typmod: i32) -> Value fails { SqlError } {
+    let converted = coerce_value(move value, type_oid)?
+    if type_oid == 1700 && typmod != -1 {
+        return apply_numeric_typmod(converted, typmod)?
+    }
+    converted
+}
+
+fn coerce_set_rows(move rows: Vec<Vec<Value>>, columns: [ResultColumnInfo]) -> Vec<Vec<Value>> fails { SqlError } {
+    for r in 0..rows.len() {
+        for i in 0..rows[r].len() {
+            let column = columns[i]
+            let value = std.mem.replace(mut rows[r][i], .Null)
+            rows[r][i] = coerce_set_value(move value, column.type_oid, column.type_modifier)?
+        }
+    }
+    rows
+}

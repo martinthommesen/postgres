@@ -1,0 +1,1689 @@
+namespace postgres.sql
+
+pub struct FunctionArg {
+    pub name: str
+    pub type_oid: u32
+    pub type_size: i16
+}
+
+pub struct UserFunction {
+    pub oid: u64
+    pub name: str
+    // 0 function, 1 procedure, 2 trigger function
+    pub kind: u8
+    pub language: str
+    pub args: Vec<FunctionArg>
+    pub result_oid: u32
+    pub result_set: bool
+    pub returns_table: bool
+    pub table_columns: Vec<FunctionArg>
+    pub strict: bool
+    // 0 volatile, 1 stable, 2 immutable
+    pub volatility: u8
+    pub body: str
+    pub create_sql: str
+}
+
+pub struct TriggerDef {
+    pub oid: u64
+    pub name: str
+    pub table: str
+    // 0 before, 1 after, 2 instead of
+    pub timing: u8
+    pub insert_event: bool
+    pub update_event: bool
+    pub delete_event: bool
+    pub truncate_event: bool
+    pub row_level: bool
+    pub when_sql: str
+    pub function_name: str
+    pub update_columns: Vec<str>
+    pub create_sql: str
+    // 0 origin (O), 1 disabled (D), 2 replica (R), 3 always (A)
+    pub enabled: u8
+}
+
+fn fn_token_word(token: view Token) -> Option<str> {
+    match token.kind {
+        .Ident(name) => .Some(name.clone()),
+        .QuotedIdent(name) => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+fn fn_word_is(token: view Token, word: str) -> bool {
+    match token.kind {
+        .Ident(name) => name == word,
+        _ => false,
+    }
+}
+
+fn fn_is_type_word(word: str) -> bool {
+    word == "int" || word == "integer" || word == "int4" || word == "bigint" || word == "int8"
+        || word == "smallint" || word == "int2" || word == "text" || word == "varchar"
+        || word == "character" || word == "boolean" || word == "bool" || word == "double"
+        || word == "float" || word == "float4" || word == "float8" || word == "real"
+        || word == "numeric" || word == "decimal" || word == "date" || word == "timestamp"
+        || word == "timestamptz" || word == "time" || word == "interval" || word == "json"
+        || word == "jsonb" || word == "tsvector" || word == "tsquery" || word == "bytea" || word == "trigger" || word == "void"
+        || word == "record" || word == "name" || word == "oid"
+}
+
+fn fn_type_oid(name: str, position: u64) -> u32 fails { SqlError } {
+    if name == "trigger" {
+        2279
+    } else if name == "void" {
+        2278
+    } else if name == "record" {
+        2249
+    } else if name == "tsvector" {
+        3614
+    } else if name == "tsquery" {
+        3615
+    } else if name == "smallint" || name == "int2" {
+        21
+    } else if name == "name" {
+        19
+    } else if name == "oid" {
+        26
+    } else if name == "real" || name == "float4" {
+        700
+    } else if name == "timestamptz" || name == "timestamp with time zone" {
+        1184
+    } else {
+        type_oid_for(name, position)?
+    }
+}
+
+fn parse_function_type(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
+    let (raw_name, next_raw) = read_name(tokens, at)?
+    let type_name = std.text.ascii_lower_str(raw_name)
+    let cursor = next_raw
+    if type_name == "double" && fn_word_is(tokens[cursor], "precision") {
+        type_name = "double precision"
+        cursor += 1
+    } else if type_name == "character" && fn_word_is(tokens[cursor], "varying") {
+        type_name = "varchar"
+        cursor += 1
+    } else if type_name == "timestamp" && fn_word_is(tokens[cursor], "with") && fn_word_is(tokens[cursor + 1], "time") && fn_word_is(tokens[cursor + 2], "zone") {
+        type_name = "timestamp with time zone"
+        cursor += 3
+    } else if type_name == "timestamp" && fn_word_is(tokens[cursor], "without") && fn_word_is(tokens[cursor + 1], "time") && fn_word_is(tokens[cursor + 2], "zone") {
+        cursor += 3
+    } else if type_name == "time" && fn_word_is(tokens[cursor], "with") && fn_word_is(tokens[cursor + 1], "time") && fn_word_is(tokens[cursor + 2], "zone") {
+        type_name = "timetz"
+        cursor += 3
+    } else if type_name == "time" && fn_word_is(tokens[cursor], "without") && fn_word_is(tokens[cursor + 1], "time") && fn_word_is(tokens[cursor + 2], "zone") {
+        cursor += 3
+    }
+    if tokens[cursor].kind == .Symbol(40) {
+        cursor = find_matching_paren(tokens, cursor)? + 1
+    }
+    let oid = fn_type_oid(type_name, tokens[at].start)?
+    while tokens[cursor].kind == .Symbol(91) && tokens[cursor + 1].kind == .Symbol(93) {
+        oid = match array_oid_for_element(oid) {
+            .Some(array_oid) => array_oid,
+            .None => fail .Unsupported { feature: "array function argument", position: tokens[cursor].start },
+        }
+        cursor += 2
+    }
+    (oid, cursor)
+}
+
+fn parse_function_arg_segment(tokens: [Token], start: u64, end: u64, position: u64) -> (u8, FunctionArg) fails { SqlError } {
+    let cursor = start
+    let mode: u8 = 0
+    if cursor < end {
+        let first = fn_token_word(tokens[cursor]) ?? ""
+        if first == "in" {
+            mode = 0
+            cursor += 1
+        } else if first == "out" {
+            mode = 1
+            cursor += 1
+        } else if first == "inout" {
+            mode = 2
+            cursor += 1
+        } else if first == "variadic" {
+            mode = 0
+            cursor += 1
+        }
+    }
+    if cursor >= end {
+        fail .Syntax { message: "expected function argument", position }
+    }
+    let first_word = fn_token_word(tokens[cursor]) ?? ""
+    let name = ""
+    let type_at = cursor
+    if !fn_is_type_word(first_word) {
+        if cursor + 1 >= end {
+            fail .Syntax { message: "expected argument type", position: tokens[cursor].start }
+        }
+        name = first_word
+        type_at = cursor + 1
+    }
+    let parsed_type = parse_function_type(tokens, type_at)?
+    let type_oid = parsed_type.0
+    cursor = parsed_type.1
+    // Ignore optional DEFAULT / = expressions and trailing noise.
+    if cursor < end {
+        let next_word = fn_token_word(tokens[cursor]) ?? ""
+        if !(next_word == "default" || tokens[cursor].kind == .Symbol(61)) {
+            fail .Syntax { message: "unexpected token in function argument", position: tokens[cursor].start }
+        }
+    }
+    (mode, FunctionArg { name, type_oid, type_size: type_size_for_oid(type_oid) })
+}
+
+fn parse_function_arg_list(tokens: [Token], open: u64, close: u64, mut inputs: Vec<FunctionArg>, mut outputs: Vec<FunctionArg>) -> () fails { SqlError } {
+    if open + 1 == close {
+        return
+    }
+    let start = open + 1
+    let depth: u64 = 0
+    let i = open + 1
+    loop {
+        let at_end = i == close
+        let comma = !at_end && depth == 0 && tokens[i].kind == .Symbol(44)
+        if at_end || comma {
+            let parsed = parse_function_arg_segment(tokens, start, i, tokens[start].start)?
+            let mode = parsed.0
+            let arg = parsed.1
+            if mode == 0 || mode == 2 {
+                inputs.push(FunctionArg { name: arg.name.clone(), type_oid: arg.type_oid, type_size: arg.type_size })
+            }
+            if mode == 1 || mode == 2 {
+                outputs.push(arg)
+            }
+            if at_end {
+                break
+            }
+            start = i + 1
+            i += 1
+            continue
+        }
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            _ => (),
+        }
+        i += 1
+    }
+}
+
+fn parse_returns_table_columns(tokens: [Token], open: u64, close: u64) -> Vec<FunctionArg> fails { SqlError } {
+    let outputs = Vec.new<FunctionArg>()
+    if open + 1 == close {
+        return outputs
+    }
+    let start = open + 1
+    let depth: u64 = 0
+    let i = open + 1
+    loop {
+        let at_end = i == close
+        let comma = !at_end && depth == 0 && tokens[i].kind == .Symbol(44)
+        if at_end || comma {
+            let parsed = parse_function_arg_segment(tokens, start, i, tokens[start].start)?
+            let arg = parsed.1
+            outputs.push(FunctionArg { name: arg.name.clone(), type_oid: arg.type_oid, type_size: arg.type_size })
+            if at_end {
+                break
+            }
+            start = i + 1
+            i += 1
+            continue
+        }
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            _ => (),
+        }
+        i += 1
+    }
+    outputs
+}
+
+fn function_arg_oids_match(existing: view UserFunction, args: [FunctionArg]) -> bool {
+    if existing.args.len() != args.len() {
+        return false
+    }
+    for i in 0..args.len() {
+        if existing.args[i].type_oid != args[i].type_oid {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find_user_function(db: view Database, name: str, arg_count: u64) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0..db.functions.len() {
+        if db.functions[i].name == name {
+            if db.functions[i].args.len() == arg_count {
+                return .Some(i)
+            }
+            if fallback is .None {
+                fallback = .Some(i)
+            }
+        }
+    }
+    fallback
+}
+
+pub fn find_user_function_exact(db: view Database, name: str, args: [FunctionArg]) -> Option<u64> {
+    for i in 0..db.functions.len() {
+        if db.functions[i].name == name && function_arg_oids_match(db.functions[i], args) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_trigger_index(db: view Database, table_name: str, name: str) -> Option<u64> {
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].table == table_name && db.triggers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn next_function_oid(db: view Database) -> u64 {
+    let next: u64 = 20000
+    for i in 0..db.functions.len() {
+        if db.functions[i].oid >= next {
+            next = db.functions[i].oid + 1
+        }
+    }
+    next
+}
+
+fn next_trigger_oid(db: view Database) -> u64 {
+    let next: u64 = 30000
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].oid >= next {
+            next = db.triggers[i].oid + 1
+        }
+    }
+    next
+}
+
+fn fn_skip_optional_schema(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (raw_name, after) = read_name(tokens, at)?
+    let name = std.text.ascii_lower_str(raw_name)
+    let cursor = after
+    if tokens[cursor].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, cursor + 1)?
+        name = std.text.ascii_lower_str(second)
+        cursor = after_second
+    }
+    (name, cursor)
+}
+
+fn execute_create_function(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let or_replace = false
+    if tokens[at].kind == .Ident("or") {
+        if tokens[at + 1].kind != .Ident("replace") {
+            fail .Syntax { message: "expected REPLACE after OR", position: tokens[at + 1].start }
+        }
+        or_replace = true
+        at += 2
+    }
+    let kind: u8 = 0
+    if tokens[at].kind == .Ident("function") {
+        kind = 0
+    } else if tokens[at].kind == .Ident("procedure") {
+        kind = 1
+    } else {
+        fail .Syntax { message: "expected FUNCTION or PROCEDURE", position: tokens[at].start }
+    }
+    at += 1
+    let parsed_name = fn_skip_optional_schema(tokens, at)?
+    let name = parsed_name.0
+    at = parsed_name.1
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after function name", position: tokens[at].start }
+    }
+    let close = find_matching_paren(tokens, at)?
+    let inputs = Vec.new<FunctionArg>()
+    let out_args = Vec.new<FunctionArg>()
+    parse_function_arg_list(tokens, at, close, mut inputs, mut out_args)?
+    at = close + 1
+    let result_oid: u32 = 2278
+    let result_set = false
+    let returns_table = false
+    let table_columns = Vec.new<FunctionArg>()
+    if kind == 0 && tokens[at].kind == .Ident("returns") {
+        at += 1
+        if tokens[at].kind == .Ident("table") && tokens[at + 1].kind == .Symbol(40) {
+            returns_table = true
+            result_set = true
+            result_oid = 2249
+            let table_close = find_matching_paren(tokens, at + 1)?
+            let parsed_cols = parse_returns_table_columns(tokens, at + 1, table_close)?
+            for col in move parsed_cols {
+                table_columns.push(FunctionArg { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size })
+            }
+            at = table_close + 1
+        } else {
+            if tokens[at].kind == .Ident("setof") {
+                result_set = true
+                at += 1
+            }
+            let parsed_type = parse_function_type(tokens, at)?
+            result_oid = parsed_type.0
+            at = parsed_type.1
+        }
+    }
+    if result_oid == 2279 {
+        kind = 2
+    }
+    if out_args.len() > 0 && !returns_table {
+        returns_table = true
+        result_set = true
+        result_oid = 2249
+        for col in out_args {
+            table_columns.push(FunctionArg { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size })
+        }
+    }
+    let strict = false
+    let volatility: u8 = 0
+    let language = ""
+    let body = ""
+    let clauses_done = false
+    while !clauses_done {
+        if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+            break
+        }
+        let word = fn_token_word(tokens[at]) ?? ""
+        if word == "language" {
+            let parsed_lang = read_name(tokens, at + 1)?
+            language = std.text.ascii_lower_str(parsed_lang.0)
+            at = parsed_lang.1
+        } else if word == "as" {
+            if tokens[at + 1].kind is .String(text) {
+                body = text.clone()
+                at += 2
+            } else {
+                fail .Syntax { message: "expected string body after AS", position: tokens[at + 1].start }
+            }
+        } else if word == "strict" {
+            strict = true
+            at += 1
+        } else if word == "immutable" {
+            volatility = 2
+            at += 1
+        } else if word == "stable" {
+            volatility = 1
+            at += 1
+        } else if word == "volatile" {
+            volatility = 0
+            at += 1
+        } else if word == "security" {
+            at += 2
+        } else if word == "cost" || word == "rows" {
+            at += 2
+        } else if word == "parallel" {
+            at += 2
+        } else if word == "leakproof" || word == "window" {
+            at += 1
+        } else if word == "not" && tokens[at + 1].kind == .Ident("leakproof") {
+            at += 2
+        } else if word == "called" && tokens[at + 1].kind == .Ident("on") {
+            at += 4
+        } else if word == "returns" && kind == 0 {
+            // Tolerate RETURNS appearing after LANGUAGE/AS.
+            at += 1
+            if tokens[at].kind == .Ident("setof") {
+                result_set = true
+                at += 1
+            }
+            let parsed_type = parse_function_type(tokens, at)?
+            result_oid = parsed_type.0
+            at = parsed_type.1
+        } else {
+            fail .Unsupported { feature: "function clause ${word}", position: tokens[at].start }
+        }
+    }
+    finish_statement(tokens, at)?
+    if body == "" {
+        fail .Syntax { message: "function body is required", position: tokens[0].start }
+    }
+    if language == "" {
+        let message = "no language specified"
+        fail .Runtime { code: "42P13", message }
+    }
+    let _ = language_function_usable(db, language)?
+    let language_kind = language_execution_kind(db, language)
+    if language != "sql" && language_kind != 2 {
+        if language == "c" || language == "internal" {
+            fail .Unsupported { feature: "language ${language}", position: tokens[0].start }
+        }
+        let message = "language \"${language}\" does not support function execution"
+        fail .Runtime { code: "0A000", message }
+    }
+    if kind == 2 && language != "plpgsql" && language_kind != 2 {
+        fail .Unsupported { feature: "non-plpgsql trigger function", position: tokens[0].start }
+    }
+    if language == "sql" && kind != 2 {
+        let body_tokens = lex(body)?
+        if body_tokens.len() <= 1 {
+            let message = "function body is empty"
+            fail .Runtime { code: "42P13", message }
+        }
+        let first_word = match body_tokens[0].kind {
+            .Ident(word) => word.clone(),
+            _ => "".clone(),
+        }
+        let valid_start = first_word == "select" || first_word == "insert" || first_word == "update" || first_word == "delete" || first_word == "values" || first_word == "with" || first_word == "table"
+        if !valid_start {
+            let message = "syntax error at or near \"${first_word}\""
+            fail .Syntax { message, position: 0 }
+        }
+    }
+    if language_kind == 2 {
+        let trimmed_body = body.trim().clone()
+        if trimmed_body == "" {
+            let message = "function body is empty"
+            fail .Runtime { code: "42P13", message }
+        }
+        let body_tokens = lex(trimmed_body.clone())?
+        if body_tokens.len() <= 1 {
+            fail .Syntax { message: "syntax error at end of input", position: 0 }
+        }
+        let first_word = match body_tokens[0].kind {
+            .Ident(word) => std.text.ascii_lower_str(word),
+            _ => "".clone(),
+        }
+        if first_word != "declare" && first_word != "begin" && first_word != "<<" {
+            fail .Syntax { message: "syntax error at or near \"${first_word}\"", position: 0 }
+        }
+        let mut_last = body_tokens.len() - 2
+        while mut_last >= 0 && body_tokens[mut_last].kind == .Symbol(59) {
+            if mut_last == 0 { break }
+            mut_last -= 1
+        }
+        let last_word = match body_tokens[mut_last].kind {
+            .Ident(word) => std.text.ascii_lower_str(word),
+            _ => "".clone(),
+        }
+        if last_word != "end" {
+            fail .Syntax { message: "syntax error at end of input", position: 0 }
+        }
+    }
+    let existing = find_user_function_exact(db, name, inputs)
+    let oid: u64 = match existing {
+        .Some(index) => {
+            if !or_replace {
+                let message = "function \"${name}\" already exists with same argument types"
+                fail .Runtime { code: "42723", message }
+            }
+            db.functions[index].oid
+        },
+        .None => next_function_oid(db),
+    }
+    let owned_sql = ""
+    owned_sql.push(sql.trim())
+    let func = UserFunction {
+        oid
+        name: name.clone()
+        kind
+        language
+        args: inputs
+        result_oid
+        result_set
+        returns_table
+        table_columns
+        strict
+        volatility
+        body
+        create_sql: owned_sql
+    }
+    match existing {
+        .Some(index) => db.functions[index] = func,
+        .None => db.functions.push(func),
+    }
+    let tag = if kind == 1 { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }
+    .Command(tag)
+}
+
+fn execute_drop_function(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let is_procedure = tokens[1].kind == .Ident("procedure")
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    loop {
+        let parsed_name = fn_skip_optional_schema(tokens, at)?
+        let name = parsed_name.0
+        at = parsed_name.1
+        let wanted_oids = Vec.new<u32>()
+        let has_signature = tokens[at].kind == .Symbol(40)
+        if has_signature {
+            let close = find_matching_paren(tokens, at)?
+            let cursor = at + 1
+            if cursor < close {
+                loop {
+                    let parsed_type = parse_function_type(tokens, cursor)?
+                    wanted_oids.push(parsed_type.0)
+                    cursor = parsed_type.1
+                    if cursor < close && tokens[cursor].kind == .Symbol(44) {
+                        cursor += 1
+                        continue
+                    }
+                    break
+                }
+            }
+            at = close + 1
+        }
+        let removed = false
+        let index = db.functions.len()
+        while index > 0 {
+            index -= 1
+            let matches_kind = if is_procedure { db.functions[index].kind == 1 } else { db.functions[index].kind != 1 }
+            if db.functions[index].name != name || !matches_kind {
+                continue
+            }
+            let signature_matches = true
+            if has_signature {
+                if db.functions[index].args.len() != wanted_oids.len() {
+                    signature_matches = false
+                } else {
+                    for k in 0..wanted_oids.len() {
+                        if db.functions[index].args[k].type_oid != wanted_oids[k] {
+                            signature_matches = false
+                            break
+                        }
+                    }
+                }
+            }
+            if signature_matches {
+                let dropped_func = db.functions[index]
+                comment_remove_object(mut db, COMMENT_FUNCTION, dropped_func.name.clone())
+                comment_remove_object(mut db, COMMENT_PROCEDURE, dropped_func.name.clone())
+                let _ = std.Vec.try_remove(mut db.functions, index)
+                removed = true
+                if !has_signature {
+                    break
+                }
+            }
+        }
+        if !removed && !if_exists {
+            let kind_name = if is_procedure { "procedure" } else { "function" }
+            let message = "${kind_name} \"${name}\" does not exist"
+            fail .Runtime { code: "42883", message }
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    if is_procedure {
+        .Command("DROP PROCEDURE")
+    } else {
+        .Command("DROP FUNCTION")
+    }
+}
+
+fn trigger_when_operator(byte: u8) -> bool {
+    byte == 43 || byte == 45 || byte == 42 || byte == 47 || byte == 37 || byte == 61 || byte == 60 || byte == 62 || byte == 33 || byte == 124 || byte == 38 || byte == 94 || byte == 126
+}
+
+fn trigger_when_operator_pair(left: u8, right: u8) -> bool {
+    (left == 60 || left == 62 || left == 33 || left == 124) && (right == 61 || right == 62 || right == 60 || right == 124)
+}
+
+fn render_trigger_when(tokens: [Token]) -> str {
+    let out = ""
+    let mut_prev_word = false
+    let mut_prev_symbol: u8 = 0
+    let mut_has_prev = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .End {
+            break
+        }
+        let single = Vec.new<Token>()
+        single.push(clone_token(token))
+        let text = render_tokens_sql(single)
+        let is_word = match token.kind {
+            .Ident(_) | .QuotedIdent(_) | .Int(_) | .Float(_) | .String(_) | .Param(_) | .ParamType(_) | .BoundColumn(_) => true,
+            _ => false,
+        }
+        let symbol_byte = match token.kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let need_space = if !mut_has_prev {
+            false
+        } else if mut_prev_symbol == 46 || symbol_byte == 46 {
+            false
+        } else if symbol_byte == 44 || symbol_byte == 41 || symbol_byte == 93 {
+            false
+        } else if mut_prev_symbol == 40 || mut_prev_symbol == 91 {
+            false
+        } else if mut_prev_symbol == 44 {
+            true
+        } else if mut_prev_symbol != 0 && symbol_byte != 0 && trigger_when_operator_pair(mut_prev_symbol, symbol_byte) {
+            false
+        } else if mut_prev_word && symbol_byte == 40 {
+            false
+        } else if trigger_when_operator(mut_prev_symbol) || trigger_when_operator(symbol_byte) {
+            true
+        } else if mut_prev_word && is_word {
+            true
+        } else if !mut_prev_word && is_word {
+            mut_prev_symbol != 46
+        } else {
+            false
+        }
+        if need_space {
+            out.push(" ")
+        }
+        out.push(text)
+        mut_has_prev = true
+        mut_prev_word = is_word
+        mut_prev_symbol = symbol_byte
+    }
+    out
+}
+
+fn execute_create_trigger(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let or_replace = false
+    if tokens[at].kind == .Ident("or") && tokens[at + 1].kind == .Ident("replace") {
+        or_replace = true
+        at += 2
+    }
+    if tokens[at].kind != .Ident("trigger") {
+        fail .Syntax { message: "expected TRIGGER", position: tokens[at].start }
+    }
+    at += 1
+    let parsed_name = read_name(tokens, at)?
+    let name = std.text.ascii_lower_str(parsed_name.0)
+    at = parsed_name.1
+    let timing: u8 = 0
+    if tokens[at].kind == .Ident("before") {
+        timing = 0
+        at += 1
+    } else if tokens[at].kind == .Ident("after") {
+        timing = 1
+        at += 1
+    } else if tokens[at].kind == .Ident("instead") && tokens[at + 1].kind == .Ident("of") {
+        timing = 2
+        at += 2
+    } else {
+        fail .Syntax { message: "expected BEFORE, AFTER, or INSTEAD OF", position: tokens[at].start }
+    }
+    let insert_event = false
+    let update_event = false
+    let delete_event = false
+    let truncate_event = false
+    let update_columns = Vec.new<str>()
+    loop {
+        let event_word = fn_token_word(tokens[at]) ?? ""
+        if event_word == "insert" {
+            insert_event = true
+            at += 1
+        } else if event_word == "update" {
+            update_event = true
+            at += 1
+            if tokens[at].kind == .Ident("of") {
+                at += 1
+                loop {
+                    let parsed_col = read_name(tokens, at)?
+                    update_columns.push(std.text.ascii_lower_str(parsed_col.0))
+                    at = parsed_col.1
+                    if tokens[at].kind == .Symbol(44) {
+                        at += 1
+                        continue
+                    }
+                    break
+                }
+            }
+        } else if event_word == "delete" {
+            delete_event = true
+            at += 1
+        } else if event_word == "truncate" {
+            truncate_event = true
+            at += 1
+        } else {
+            fail .Syntax { message: "expected trigger event", position: tokens[at].start }
+        }
+        if tokens[at].kind == .Ident("or") {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in CREATE TRIGGER", position: tokens[at].start }
+    }
+    at += 1
+    let (table_schema_raw, table_raw_name, after_table_name) = read_qualified_name_parts(tokens, at)?
+    at = after_table_name
+    let table_display = if table_schema_raw == "" { table_raw_name.clone() } else { "${table_schema_raw}.${table_raw_name}" }
+    let table_name = match resolve_relation_lookup(db, table_schema_raw, table_raw_name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let row_level = false
+    if tokens[at].kind == .Ident("for") && tokens[at + 1].kind == .Ident("each") {
+        if tokens[at + 2].kind == .Ident("row") {
+            row_level = true
+        } else if tokens[at + 2].kind == .Ident("statement") {
+            row_level = false
+        } else {
+            fail .Syntax { message: "expected ROW or STATEMENT", position: tokens[at + 2].start }
+        }
+        at += 3
+    }
+    let when_sql = ""
+    if tokens[at].kind == .Ident("when") && tokens[at + 1].kind == .Symbol(40) {
+        let when_close = find_matching_paren(tokens, at + 1)?
+        let range = Vec.with_capacity<Token>(when_close - at - 2)
+        for i in at + 2..when_close {
+            range.push(clone_token(tokens[i]))
+        }
+        when_sql = render_trigger_when(range)
+        at = when_close + 1
+    }
+    if tokens[at].kind != .Ident("execute") {
+        fail .Syntax { message: "expected EXECUTE in CREATE TRIGGER", position: tokens[at].start }
+    }
+    at += 1
+    if tokens[at].kind != .Ident("function") && tokens[at].kind != .Ident("procedure") {
+        fail .Syntax { message: "expected FUNCTION or PROCEDURE", position: tokens[at].start }
+    }
+    at += 1
+    let parsed_func = fn_skip_optional_schema(tokens, at)?
+    let function_name = parsed_func.0
+    at = parsed_func.1
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after trigger function", position: tokens[at].start }
+    }
+    let arg_close = find_matching_paren(tokens, at)?
+    if arg_close != at + 1 {
+        fail .Unsupported { feature: "trigger function arguments", position: tokens[at].start }
+    }
+    at = arg_close + 1
+    finish_statement(tokens, at)?
+    if find_user_function(db, function_name, 0) is .None {
+        let message = "function ${function_name}() does not exist"
+        fail .Runtime { code: "42883", message }
+    }
+    let existing = find_trigger_index(db, table_name, name)
+    if existing is .Some(_) && !or_replace {
+        let message = "trigger \"${name}\" for relation \"${table_name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let oid = match existing {
+        .Some(index) => db.triggers[index].oid,
+        .None => next_trigger_oid(db),
+    }
+    let owned_sql = ""
+    owned_sql.push(sql.trim())
+    let trigger = TriggerDef {
+        oid
+        name: name.clone()
+        table: table_name
+        timing
+        insert_event
+        update_event
+        delete_event
+        truncate_event
+        row_level
+        when_sql
+        function_name
+        update_columns
+        create_sql: owned_sql
+        enabled: 0
+    }
+    let trigger_for_partitions = clone_trigger_for_table(trigger, trigger.oid, trigger.table.clone())
+    match existing {
+        .Some(index) => db.triggers[index] = trigger,
+        .None => db.triggers.push(trigger),
+    }
+    propagate_partition_trigger(mut db, trigger_for_partitions)
+    .Command("CREATE TRIGGER")
+}
+
+fn execute_drop_trigger(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let parsed_name = read_name(tokens, at)?
+    let name = std.text.ascii_lower_str(parsed_name.0)
+    at = parsed_name.1
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in DROP TRIGGER", position: tokens[at].start }
+    }
+    at += 1
+    let parsed_table = fn_skip_optional_schema(tokens, at)?
+    let table_name = parsed_table.0
+    at = parsed_table.1
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    match find_trigger_index(db, table_name, name) {
+        .Some(index) => {
+            let dropped_trigger = db.triggers[index]
+            comment_remove_entry(mut db, COMMENT_TRIGGER, dropped_trigger.table.clone(), dropped_trigger.name.clone())
+            let _ = std.Vec.try_remove(mut db.triggers, index)
+        },
+        .None => {
+            if !if_exists {
+                let message = "trigger \"${name}\" for relation \"${table_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+        },
+    }
+    .Command("DROP TRIGGER")
+}
+
+
+
+pub struct FunctionOutcome {
+    pub scalar: Value
+    pub has_scalar: bool
+    pub rows: Vec<Vec<Value>>
+    pub columns: Vec<FunctionArg>
+}
+
+fn function_eval_xid(db: view Database) -> u64 {
+    if db.current_xid != 0 {
+        return db.current_xid
+    }
+    let found: u64 = 0
+    for i in 0..db.tx_status.len() {
+        if db.tx_status[i] == TX_ACTIVE {
+            found = i
+        }
+    }
+    found
+}
+
+fn prepare_function_args(func: view UserFunction, args: [Value]) -> Vec<Value> fails { SqlError } {
+    let out = Vec.with_capacity<Value>(args.len())
+    if func.language == "c" {
+        for i in 0..args.len() {
+            out.push(clone_value(args[i]))
+        }
+        return out
+    }
+    for i in 0..args.len() {
+        let raw = clone_value(args[i])
+        if raw is .Null {
+            out.push(Value.Null)
+        } else if i < func.args.len() {
+            let oid = func.args[i].type_oid
+            if oid == 2279 || oid == 2278 || oid == 2249 {
+                out.push(raw)
+            } else {
+                out.push(coerce_value(raw, oid)?)
+            }
+        } else {
+            out.push(raw)
+        }
+    }
+    out
+}
+
+fn substitute_sql_function_args(func: view UserFunction, args: [Value]) -> Vec<Token> fails { SqlError } {
+    let body_tokens = lex(func.body)?
+    let out = Vec.new<Token>()
+    let i: u64 = 0
+    while i < body_tokens.len() && body_tokens[i].kind != .End {
+        let token = body_tokens[i]
+        if token.kind is .Param(index) {
+            if index > 0 && index.to_u64() <= args.len() {
+                append_value_tokens(mut out, args[index.to_u64() - 1], token.start, token.end)
+                i += 1
+                continue
+            }
+        }
+        if token.kind is .Ident(name) {
+            let preceded_by_dot = i > 0 && body_tokens[i - 1].kind == .Symbol(46)
+            let followed_by_dot = body_tokens[i + 1].kind == .Symbol(46)
+            if !preceded_by_dot && !followed_by_dot {
+                let replaced = false
+                for a in 0..func.args.len() {
+                    if func.args[a].name == name && a < args.len() {
+                        append_value_tokens(mut out, args[a], token.start, token.end)
+                        replaced = true
+                        break
+                    }
+                }
+                if replaced {
+                    i += 1
+                    continue
+                }
+            }
+        }
+        if token.kind == .Symbol(59) {
+            i += 1
+            continue
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    let end_position = if body_tokens.len() > 0 { body_tokens[body_tokens.len() - 1].end } else { 0 }
+    out.push(Token { kind: .End, start: end_position, end: end_position })
+    out
+}
+
+fn execute_sql_function(mut db: Database, func: view UserFunction, args: [Value]) -> FunctionOutcome fails { SqlError } {
+    let body_tokens = substitute_sql_function_args(func, args)?
+    let xid = function_eval_xid(db)
+    let snapshot = make_snapshot(db, xid)
+    let params = Vec.new<Option<Value>>()
+    let result = execute_with_xid(mut db, body_tokens, func.body, params, xid, snapshot)?
+    let rows = Vec.new<Vec<Value>>()
+    match move result {
+        .Rows(set) => {
+            for i in 0..set.rows.len() {
+                rows.push(clone_row_values(set.rows[i]))
+            }
+        },
+        .Command(_) => (),
+    }
+    let scalar: Value = .Null
+    let has_scalar = false
+    if !func.result_set && rows.len() > 0 && rows[0].len() > 0 {
+        scalar = clone_value(rows[0][0])
+        has_scalar = true
+    }
+    let columns = Vec.new<FunctionArg>()
+    if func.returns_table {
+        for i in 0..func.table_columns.len() {
+            columns.push(FunctionArg { name: func.table_columns[i].name.clone(), type_oid: func.table_columns[i].type_oid, type_size: func.table_columns[i].type_size })
+        }
+    }
+    FunctionOutcome { scalar, has_scalar, rows, columns }
+}
+
+pub fn execute_user_function(mut db: Database, func_index: u64, args: [Value]) -> FunctionOutcome fails { SqlError } {
+    if func_index >= db.functions.len() {
+        fail .Runtime { code: "42883", message: "function does not exist" }
+    }
+    if db.function_depth > 500 {
+        fail .Runtime { code: "54001", message: "stack depth limit exceeded" }
+    }
+    let func = db.functions[func_index].clone()
+    if func.strict {
+        for i in 0..args.len() {
+            if args[i] is .Null {
+                return FunctionOutcome { scalar: Value.Null, has_scalar: false, rows: Vec.new<Vec<Value>>(), columns: Vec.new<FunctionArg>() }
+            }
+        }
+    }
+    let prepared = prepare_function_args(func, args)?
+    db.function_depth += 1
+    let outcome = if func.language == "c" {
+        execute_native_extension_function(mut db, func, prepared) catch {
+            error => {
+                db.function_depth -= 1
+                fail error
+            },
+        }
+    } else if func.language == "sql" {
+        execute_sql_function(mut db, func, prepared) catch {
+            error => {
+                db.function_depth -= 1
+                fail error
+            },
+        }
+    } else if language_execution_kind(db, func.language) == 2 {
+        execute_plpgsql_function(mut db, func, prepared) catch {
+            error => {
+                db.function_depth -= 1
+                fail error
+            },
+        }
+    } else {
+        db.function_depth -= 1
+        let message = "language \"${func.language}\" does not support function execution"
+        fail .Runtime { code: "0A000", message }
+    }
+    db.function_depth -= 1
+    outcome
+}
+
+pub fn invoke_user_function(db: view Database, func_index: u64, args: [Value]) -> FunctionOutcome fails { SqlError } {
+    let local = clone_database(db)
+    execute_user_function(mut local, func_index, args)?
+}
+
+pub fn function_outcome_scalar(move outcome: FunctionOutcome) -> Value {
+    if outcome.has_scalar {
+        return outcome.scalar
+    }
+    if outcome.rows.len() > 0 && outcome.rows[0].len() > 0 {
+        return clone_value(outcome.rows[0][0])
+    }
+    outcome.scalar
+}
+
+
+pub fn is_user_function_name(db: view Database, name: str) -> bool {
+    for i in 0..db.functions.len() {
+        if db.functions[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn tokens_reference_user_function_range(tokens: [Token], start: u64, end: u64, db: view Database) -> bool {
+    if db.functions.len() == 0 {
+        return false
+    }
+    let i = start
+    while i < end {
+        if tokens[i].kind is .Ident(candidate) && is_user_function_name(db, candidate) {
+            if i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                return true
+            }
+            if i + 3 < end && tokens[i + 1].kind == .Symbol(46) && tokens[i + 3].kind == .Symbol(40) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn tokens_reference_user_function(tokens: [Token], db: view Database) -> bool {
+    tokens_reference_user_function_range(tokens, 0, tokens.len(), db)
+}
+
+pub fn eval_table_function(db: Database, function_name: str, args: [Value]) -> (Vec<ColumnDef>, Vec<Vec<Value>>) fails { SqlError } {
+    if function_name == "pg_extension_update_paths" {
+        let columns = Vec.new<ColumnDef>()
+        columns.push(function_column("source".clone(), 25, -1))
+        columns.push(function_column("target".clone(), 25, -1))
+        columns.push(function_column("path".clone(), 25, -1))
+        let extension_name = if args.len() > 0 { value_text(args[0]) ?? "" } else { "".clone() }
+        let rows = pg_extension_update_paths_rows(db, extension_name)?
+        return (columns, rows)
+    }
+    if (function_name == "crosstab" || function_name == "crosstab2" || function_name == "crosstab3" || function_name == "crosstab4") && extension_installed(db, "tablefunc") {
+        return eval_crosstab_function(db, function_name, args)?
+    }
+    match find_user_function(db, function_name, args.len()) {
+        .Some(index) => {
+            let func = db.functions[index].clone()
+            let outcome = invoke_user_function(db, index, args)?
+            let columns = Vec.new<ColumnDef>()
+            if func.returns_table {
+                if outcome.columns.len() > 0 {
+                    for i in 0..outcome.columns.len() {
+                        let col = outcome.columns[i]
+                        columns.push(function_column(col.name.clone(), col.type_oid, col.type_size))
+                    }
+                } else {
+                    for i in 0..func.table_columns.len() {
+                        let col = func.table_columns[i]
+                        columns.push(function_column(col.name.clone(), col.type_oid, col.type_size))
+                    }
+                }
+            } else {
+                columns.push(function_column(func.name.clone(), func.result_oid, type_size_for_oid(func.result_oid)))
+            }
+            let rows = Vec.new<Vec<Value>>()
+            if func.result_set {
+                for i in 0..outcome.rows.len() {
+                    rows.push(clone_row_values(outcome.rows[i]))
+                }
+            } else {
+                let row = Vec.with_capacity<Value>(1)
+                row.push(function_outcome_scalar(outcome))
+                rows.push(row)
+            }
+            (columns, rows)
+        },
+        .None => build_table_function_result(db, function_name, args)?,
+    }
+}
+
+pub fn user_pg_proc_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.functions.len() {
+        let func = db.functions[i]
+        let mut_lang_oid = language_oid_by_name(db, func.language)
+        if mut_lang_oid == 0 {
+            mut_lang_oid = 14
+        }
+        let lang_oid: u64 = mut_lang_oid
+        let kind_char = if func.kind == 1 { "p" } else { "f" }
+        let volatility_char = if func.volatility == 2 { "i" } else if func.volatility == 1 { "s" } else { "v" }
+        let argtypes = ""
+        for a in 0..func.args.len() {
+            if a > 0 {
+                argtypes.push(" ")
+            }
+            argtypes.push(std.text.show(func.args[a].type_oid.to_u64()))
+        }
+        let rows_count: f64 = if func.result_set { 1000.0 } else { 0.0 }
+        let cost: f64 = if func.language == "sql" { 100.0 } else { 1.0 }
+        rows.push(cat_row([
+            cat_oid(func.oid), cat_name(func.name), cat_oid(CAT_PUBLIC_NS), cat_oid(CAT_BOOTSTRAP_SUPERUSER), cat_oid(lang_oid),
+            .Float(cost), .Float(rows_count), cat_oid(0), .Null, cat_char(kind_char), cat_bool(false), cat_bool(false),
+            cat_bool(func.strict), cat_bool(func.result_set), cat_char(volatility_char), cat_char("s"), cat_int(func.args.len()),
+            cat_int(0), cat_oid(func.result_oid.to_u64()), cat_text(argtypes), .Null, .Null, .Null, .Null, .Null,
+            cat_text(func.body), .Null, .Null, .Null, .Null,
+        ]))
+    }
+    rows
+}
+
+pub fn pg_proc_rows_with_db(db: view Database) -> Vec<Vec<Value>> {
+    let rows = pg_proc_rows()
+    let extra = user_pg_proc_rows(db)
+    for row in move extra {
+        rows.push(row.clone())
+    }
+    let builtin_aggs = builtin_aggregate_proc_rows()
+    for row in move builtin_aggs {
+        rows.push(row.clone())
+    }
+    let custom_aggs = custom_aggregate_proc_rows(db)
+    for row in move custom_aggs {
+        rows.push(row.clone())
+    }
+    rows
+}
+
+pub fn pg_trigger_columns() -> Vec<ColumnDef> {
+    cat_cols_named([
+        "oid", "tgrelid", "tgparentid", "tgname", "tgfoid", "tgtype", "tgenabled", "tgisinternal",
+        "tgconstrrelid", "tgconstrindid", "tgconstraint", "tgdeferrable", "tginitdeferred",
+        "tgoldtable", "tgnewtable",
+    ], [
+        CAT_OID, CAT_OID, CAT_OID, CAT_NAME, CAT_OID, CAT_INT2, CAT_CHAR, CAT_BOOL,
+        CAT_OID, CAT_OID, CAT_OID, CAT_BOOL, CAT_BOOL, CAT_NAME, CAT_NAME,
+    ])
+}
+
+fn trigger_function_oid(db: view Database, name: str) -> u64 {
+    match find_user_function(db, name, 0) {
+        .Some(index) => db.functions[index].oid,
+        .None => 0,
+    }
+}
+
+pub fn user_trigger_rows(db: view Database, index: view CatalogIndex) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.triggers.len() {
+        let trig = db.triggers[i]
+        let table_oid: u64 = 0
+        for t in 0..db.tables.len() {
+            if db.tables[t].name == trig.table {
+                table_oid = index.table_oids[t]
+                break
+            }
+        }
+        if table_oid == 0 {
+            for v in 0..db.views.len() {
+                if db.views[v].name == trig.table {
+                    table_oid = index.view_oids[v]
+                    break
+                }
+            }
+        }
+        let tgtype: i64 = 0
+        if trig.row_level { tgtype += 1 }
+        if trig.timing == 0 { tgtype += 2 } else if trig.timing == 2 { tgtype += 64 }
+        if trig.insert_event { tgtype += 4 }
+        if trig.delete_event { tgtype += 8 }
+        if trig.update_event { tgtype += 16 }
+        if trig.truncate_event { tgtype += 32 }
+        rows.push(cat_row([
+            cat_oid(trig.oid), cat_oid(table_oid), cat_oid(0), cat_name(trig.name),
+            cat_oid(trigger_function_oid(db, trig.function_name)), .Int(tgtype), cat_char(trigger_enabled_char(trig.enabled)), cat_bool(false),
+            cat_oid(0), cat_oid(0), cat_oid(0), cat_bool(false), cat_bool(false), .Null, .Null,
+        ]))
+    }
+    rows
+}
+
+pub fn user_trigger_def(db: view Database, oid: u64) -> Option<str> {
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].oid == oid {
+            let trig = db.triggers[i]
+            let out = "CREATE TRIGGER "
+            out.push(trig.name)
+            out.push(" ")
+            if trig.timing == 0 {
+                out.push("BEFORE ")
+            } else if trig.timing == 1 {
+                out.push("AFTER ")
+            } else {
+                out.push("INSTEAD OF ")
+            }
+            let first = true
+            if trig.insert_event {
+                out.push("INSERT")
+                first = false
+            }
+            if trig.update_event {
+                if !first {
+                    out.push(" OR ")
+                }
+                out.push("UPDATE")
+                if trig.update_columns.len() > 0 {
+                    out.push(" OF ")
+                    for c in 0..trig.update_columns.len() {
+                        if c > 0 {
+                            out.push(", ")
+                        }
+                        out.push(trig.update_columns[c])
+                    }
+                }
+                first = false
+            }
+            if trig.delete_event {
+                if !first {
+                    out.push(" OR ")
+                }
+                out.push("DELETE")
+                first = false
+            }
+            if trig.truncate_event {
+                if !first {
+                    out.push(" OR ")
+                }
+                out.push("TRUNCATE")
+            }
+            out.push(" ON public.")
+            out.push(trig.table)
+            if trig.row_level {
+                out.push(" FOR EACH ROW")
+            } else {
+                out.push(" FOR EACH STATEMENT")
+            }
+            if trig.when_sql != "" {
+                out.push(" WHEN ((")
+                out.push(trig.when_sql)
+                out.push("))")
+            }
+            out.push(" EXECUTE FUNCTION ")
+            out.push(trig.function_name)
+            out.push("()")
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn user_function_arguments_text(func: view UserFunction) -> str {
+    let out = ""
+    for i in 0..func.args.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        if func.args[i].name != "" {
+            out.push(func.args[i].name.clone())
+            out.push(" ")
+        }
+        out.push(format_type_name(func.args[i].type_oid, -1))
+    }
+    out
+}
+
+pub fn user_function_result_text(func: view UserFunction) -> str {
+    if func.returns_table {
+        let out = "TABLE("
+        for i in 0..func.table_columns.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            out.push(func.table_columns[i].name.clone())
+            out.push(" ")
+            out.push(format_type_name(func.table_columns[i].type_oid, -1))
+        }
+        out.push(")")
+        return out
+    }
+    let out = format_type_name(func.result_oid, -1)
+    if func.result_set {
+        let prefixed = "SETOF "
+        prefixed.push(out)
+        return prefixed
+    }
+    out
+}
+
+fn view_result_data(db: view Database, view_index: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> (Vec<ColumnDef>, Vec<Vec<Value>>) fails { SqlError } {
+    let view = db.views[view_index]
+    let result = execute_subquery_tokens_view(db, view.tokens, params, xid, snapshot)?
+    match move result {
+        .Rows(set) => {
+            let columns = Vec.new<ColumnDef>()
+            for i in 0..set.columns.len() {
+                let column = set.columns[i]
+                let name = if i < view.columns.len() { view.columns[i].clone() } else { column.name.clone() }
+                columns.push(function_column(name, column.type_oid, column.type_size))
+            }
+            let rows = Vec.new<Vec<Value>>()
+            for i in 0..set.rows.len() {
+                rows.push(clone_row_values(set.rows[i]))
+            }
+            (columns, rows)
+        },
+        .Command(_) => fail .Runtime { code: "42601", message: "view query did not return rows" },
+    }
+}
+
+fn view_has_instead_trigger(db: view Database, view_name: str, event_op: str) -> bool {
+    for i in 0..db.triggers.len() {
+        let trig = db.triggers[i]
+        if trig.table == view_name && trig.timing == 2 && trig.row_level && trig.enabled != 1 && trig.enabled != 2 && trigger_event_matches(trig, event_op) {
+            return true
+        }
+    }
+    false
+}
+
+fn execute_view_insert(mut db: Database, view_index: u64, view_name: str, target_columns: [str], explicit_columns: bool, input_rows: [Vec<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if !view_has_instead_trigger(db, view_name, "INSERT") {
+        let message = "cannot insert into view \"${view_name}\""
+        fail .Runtime { code: "0A000", message }
+    }
+    let empty_params = Vec.new<Option<Value>>()
+    let view_data = view_result_data(db, view_index, empty_params, xid, snapshot)?
+    let view_columns = view_data.0
+    let old_null_row = trigger_null_row(view_columns)
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "INSERT")?
+    let affected: u64 = 0
+    for r in 0..input_rows.len() {
+        let input = input_rows[r]
+        let row = Vec.new<Value>()
+        for _ in 0..view_columns.len() {
+            row.push(Value.Null)
+        }
+        if explicit_columns {
+            if input.len() != target_columns.len() {
+                fail .Runtime { code: "42601", message: "INSERT has mismatched target columns" }
+            }
+            for i in 0..input.len() {
+                let col_index = match find_column(view_columns, target_columns[i]) {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${target_columns[i]}\" of relation \"${view_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+                let column = view_columns[col_index]
+                let converted = if input[i] is .Null { Value.Null } else { coerce_value(clone_value(input[i]), column.type_oid)? }
+                let _ = std.mem.replace(mut row[col_index], converted)
+            }
+        } else {
+            if input.len() != view_columns.len() {
+                fail .Runtime { code: "42601", message: "INSERT has wrong number of expressions" }
+            }
+            for i in 0..input.len() {
+                let column = view_columns[i]
+                let converted = if input[i] is .Null { Value.Null } else { coerce_value(clone_value(input[i]), column.type_oid)? }
+                let _ = std.mem.replace(mut row[i], converted)
+            }
+        }
+        let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "INSERT", view_columns, old_null_row, row)?
+        if !outcome.skip {
+            affected += 1
+        }
+    }
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "INSERT")?
+    .Command("INSERT 0 ${affected}")
+}
+
+fn execute_view_update(mut db: Database, view_index: u64, view_name: str, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if !view_has_instead_trigger(db, view_name, "UPDATE") {
+        let message = "cannot update view \"${view_name}\""
+        fail .Runtime { code: "0A000", message }
+    }
+    let empty_params = Vec.new<Option<Value>>()
+    let view_data = view_result_data(db, view_index, empty_params, xid, snapshot)?
+    let view_columns = view_data.0
+    let view_rows = view_data.1
+    let parsed = parse_update_assignments(tokens, after_name, view_name, view_columns)?
+    let assignments = parsed.0
+    let mut_at = parsed.1
+    if tokens[mut_at].kind == .Ident("from") {
+        fail .Unsupported { feature: "UPDATE view FROM", position: tokens[mut_at].start }
+    }
+    let has_where = tokens[mut_at].kind == .Ident("where")
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    if has_where {
+        where_start = mut_at + 1
+        where_end = find_predicate_end(tokens, where_start)
+        mut_at = where_end
+    }
+    let parsed_returning = parse_returning_clause(tokens, mut_at, view_columns)?
+    let returning = parsed_returning.0
+    mut_at = parsed_returning.1
+    finish_statement(tokens, mut_at)?
+    let source_columns = Vec.new<ColumnDef>()
+    for i in 0..view_columns.len() {
+        source_columns.push(clone_column_def(view_columns[i]))
+    }
+    let source = JoinSourceData {
+        table: view_name.clone()
+        alias: ""
+        columns: source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: source_db(db)
+    }
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "UPDATE")?
+    let affected: u64 = 0
+    let returned_rows = Vec.new<Vec<Value>>()
+    for ri in 0..view_rows.len() {
+        let old_row = clone_row_values(view_rows[ri])
+        if has_where {
+            let (result, after_predicate) = eval_row_predicate_or(db, tokens, where_start, params, source, old_row)?
+            if after_predicate != where_end {
+                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+            }
+            if !(result is .Some(true)) {
+                continue
+            }
+        }
+        let new_row = clone_row_values(old_row)
+        for a in 0..assignments.len() {
+            let assignment = assignments[a]
+            let evaluated = eval_correlated_expr(db, tokens, assignment.start, params, source, old_row)?
+            if evaluated.1 != assignment.end {
+                fail .Unsupported { feature: "update assignment expression", position: tokens[evaluated.1].start }
+            }
+            let column = view_columns[assignment.column]
+            let converted = if evaluated.0 is .Null { Value.Null } else { coerce_value(evaluated.0, column.type_oid)? }
+            let _ = std.mem.replace(mut new_row[assignment.column], converted)
+        }
+        let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "UPDATE", view_columns, old_row, new_row)?
+        if !outcome.skip {
+            affected += 1
+            returned_rows.push(clone_row_values(outcome.new_values))
+        }
+    }
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "UPDATE")?
+    if returning is .Some(spec) {
+        let result = build_returning_result(db, tokens, params, view_name, view_columns, spec, returned_rows)?
+        return .Rows(result)
+    }
+    .Command("UPDATE ${affected}")
+}
+
+fn execute_view_delete(mut db: Database, view_index: u64, view_name: str, tokens: [Token], after_name: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    if !view_has_instead_trigger(db, view_name, "DELETE") {
+        let message = "cannot delete from view \"${view_name}\""
+        fail .Runtime { code: "0A000", message }
+    }
+    let empty_params = Vec.new<Option<Value>>()
+    let view_data = view_result_data(db, view_index, empty_params, xid, snapshot)?
+    let view_columns = view_data.0
+    let view_rows = view_data.1
+    let mut_at = after_name
+    if tokens[mut_at].kind == .Ident("using") {
+        fail .Unsupported { feature: "DELETE view USING", position: tokens[mut_at].start }
+    }
+    let has_where = tokens[mut_at].kind == .Ident("where")
+    let where_start: u64 = 0
+    let where_end: u64 = 0
+    if has_where {
+        where_start = mut_at + 1
+        where_end = find_predicate_end(tokens, where_start)
+        mut_at = where_end
+    }
+    let parsed_returning = parse_returning_clause(tokens, mut_at, view_columns)?
+    let returning = parsed_returning.0
+    mut_at = parsed_returning.1
+    finish_statement(tokens, mut_at)?
+    let source_columns = Vec.new<ColumnDef>()
+    for i in 0..view_columns.len() {
+        source_columns.push(clone_column_def(view_columns[i]))
+    }
+    let source = JoinSourceData {
+        table: view_name.clone()
+        alias: ""
+        columns: source_columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: source_db(db)
+    }
+    let null_new_row = trigger_null_row(view_columns)
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 0, "DELETE")?
+    let affected: u64 = 0
+    let returned_rows = Vec.new<Vec<Value>>()
+    for ri in 0..view_rows.len() {
+        let old_row = clone_row_values(view_rows[ri])
+        if has_where {
+            let (result, after_predicate) = eval_row_predicate_or(db, tokens, where_start, params, source, old_row)?
+            if after_predicate != where_end {
+                fail .Unsupported { feature: "WHERE predicate", position: tokens[after_predicate].start }
+            }
+            if !(result is .Some(true)) {
+                continue
+            }
+        }
+        let outcome = fire_row_triggers(mut db, view_name.clone(), 2, "DELETE", view_columns, old_row, null_new_row)?
+        if !outcome.skip {
+            affected += 1
+            returned_rows.push(clone_row_values(old_row))
+        }
+    }
+    let _ = fire_statement_triggers(mut db, view_name.clone(), 1, "DELETE")?
+    if returning is .Some(spec) {
+        let result = build_returning_result(db, tokens, params, view_name, view_columns, spec, returned_rows)?
+        return .Rows(result)
+    }
+    .Command("DELETE ${affected}")
+}
+
+fn clone_trigger_for_table(trigger: view TriggerDef, new_oid: u64, new_table: str) -> TriggerDef {
+    let update_cols = Vec.with_capacity<str>(trigger.update_columns.len())
+    for i in 0..trigger.update_columns.len() {
+        update_cols.push(trigger.update_columns[i].clone())
+    }
+    TriggerDef {
+        oid: new_oid
+        name: trigger.name.clone()
+        table: new_table.clone()
+        timing: trigger.timing
+        insert_event: trigger.insert_event
+        update_event: trigger.update_event
+        delete_event: trigger.delete_event
+        truncate_event: trigger.truncate_event
+        row_level: trigger.row_level
+        when_sql: trigger.when_sql.clone()
+        function_name: trigger.function_name.clone()
+        update_columns: update_cols
+        create_sql: trigger.create_sql.clone()
+        enabled: trigger.enabled
+    }
+}
+
+pub fn propagate_partition_trigger(mut db: Database, trigger: TriggerDef) -> () {
+    let parent_index = match find_table(db.tables, trigger.table.clone()) {
+        .Some(index) => index,
+        .None => return,
+    }
+    if !table_is_partitioned(db.tables[parent_index]) {
+        return
+    }
+    let family = table_family_indices(db, parent_index, true)
+    for fi in 0..family.len() {
+        let child_index = family[fi]
+        if child_index == parent_index {
+            continue
+        }
+        let child_name = db.tables[child_index].name.clone()
+        match find_trigger_index(db, child_name.clone(), trigger.name.clone()) {
+            .Some(existing) => {
+                let existing_oid = db.triggers[existing].oid
+                db.triggers[existing] = clone_trigger_for_table(trigger, existing_oid, child_name)
+            },
+            .None => {
+                let oid = next_trigger_oid(db)
+                let cloned = clone_trigger_for_table(trigger, oid, child_name)
+                db.triggers.push(cloned)
+            },
+        }
+    }
+}
+
+pub fn copy_partition_triggers(mut db: Database, parent_index: u64, child_index: u64) -> () {
+    let parent_name = db.tables[parent_index].name.clone()
+    let parent_triggers = Vec.new<TriggerDef>()
+    for i in 0..db.triggers.len() {
+        if db.triggers[i].table == parent_name {
+            let existing_oid = db.triggers[i].oid
+            parent_triggers.push(clone_trigger_for_table(db.triggers[i], existing_oid, parent_name.clone()))
+        }
+    }
+    let family = table_family_indices(db, child_index, true)
+    for ti in 0..parent_triggers.len() {
+        let source = parent_triggers[ti]
+        for fi in 0..family.len() {
+            let target_index = family[fi]
+            let target_name = db.tables[target_index].name.clone()
+            match find_trigger_index(db, target_name.clone(), source.name.clone()) {
+                .Some(existing) => {
+                    let existing_oid = db.triggers[existing].oid
+                    db.triggers[existing] = clone_trigger_for_table(source, existing_oid, target_name)
+                },
+                .None => {
+                    let oid = next_trigger_oid(db)
+                    let cloned = clone_trigger_for_table(source, oid, target_name)
+                    db.triggers.push(cloned)
+                },
+            }
+        }
+    }
+}

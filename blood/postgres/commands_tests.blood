@@ -1,0 +1,131 @@
+namespace postgres.protocol
+
+fn frame_with(tag: u8, payload: [u8]) -> Frame {
+    Frame { tag, payload: payload.to_vec() }
+}
+
+fn require_frontend(tag: u8, payload: [u8]) -> FrontendMessage {
+    decode_frontend(move frame_with(tag, payload)) catch {
+        _ => {
+            assert(false)
+            FrontendMessage.Terminate
+        }
+    }
+}
+
+test "simple query decodes one cstring and rejects trailing bytes" {
+    let message = require_frontend(MSG_QUERY, [83, 69, 76, 69, 67, 84, 32, 49, 0])
+    let sql = match message {
+        .Query(q) => q,
+        _ => {
+            assert(false)
+            ""
+        }
+    }
+    assert(sql == "SELECT 1")
+    assert((try decode_frontend(move frame_with(MSG_QUERY, [83, 0, 1]))) is .Err(.InvalidMessage))
+    assert((try decode_frontend(move frame_with(MSG_QUERY, [83]))) is .Err(.MissingTerminator))
+}
+
+test "parse decodes statement, query, and parameter OIDs" {
+    let payload: [u8] = [
+        0,
+        115, 101, 108, 101, 99, 116, 32, 36, 49, 0,
+        0, 2,
+        0, 0, 0, 23,
+        0, 0, 0, 25,
+    ]
+    let message = require_frontend(MSG_PARSE, payload)
+    let parse = match message {
+        .Parse(p) => p,
+        _ => {
+            assert(false)
+            ParseCommand { statement: "", query: "", param_types: Vec.new() }
+        }
+    }
+    assert(parse.statement == "")
+    assert(parse.query == "select $1")
+    assert(parse.param_types.len() == 2)
+    assert(parse.param_types[0] == 23)
+    assert(parse.param_types[1] == 25)
+}
+
+test "bind decodes formats, nulls, and binary parameter bytes" {
+    let payload: [u8] = [
+        0,
+        0,
+        0, 1, 0, 0,
+        0, 2,
+        255, 255, 255, 255,
+        0, 0, 0, 3, 1, 2, 3,
+        0, 1, 0, 1,
+    ]
+    let message = require_frontend(MSG_BIND, payload)
+    let bind = match message {
+        .Bind(b) => b,
+        _ => {
+            assert(false)
+            BindCommand {
+                portal: ""
+                statement: ""
+                param_formats: Vec.new()
+                params: Vec.new()
+                result_formats: Vec.new()
+            }
+        }
+    }
+    assert(bind.portal == "")
+    assert(bind.statement == "")
+    assert(bind.param_formats.len() == 1)
+    assert(bind.param_formats[0] == 0)
+    assert(bind.params.len() == 2)
+    assert(bind.params[0] is .None)
+    let first = match bind.params[1] {
+        .Some(bytes) => bytes,
+        .None => {
+            assert(false)
+            Vec.new<u8>()
+        }
+    }
+    assert(std.bytes.eq(first, [1, 2, 3]))
+    assert(bind.result_formats[0] == 1)
+}
+
+test "describe, execute, close, and empty commands" {
+    let describe = require_frontend(MSG_DESCRIBE, [83, 115, 116, 109, 116, 0])
+    let d = match describe {
+        .Describe(c) => c,
+        _ => {
+            assert(false)
+            DescribeCommand { kind: 0, name: "" }
+        }
+    }
+    assert(d.kind == 83)
+    assert(d.name == "stmt")
+
+    let execute = require_frontend(MSG_EXECUTE, [0, 0, 0, 0, 10])
+    let e = match execute {
+        .Execute(c) => c,
+        _ => {
+            assert(false)
+            ExecuteCommand { portal: "", max_rows: 0 }
+        }
+    }
+    assert(e.portal == "")
+    assert(e.max_rows == 10)
+
+    let close = require_frontend(MSG_CLOSE, [80, 112, 0])
+    assert(close is .Close(CloseCommand { kind: 80, name: "p" }))
+    assert(require_frontend(MSG_SYNC, []) is .Sync)
+    assert(require_frontend(MSG_FLUSH, []) is .Flush)
+    assert(require_frontend(MSG_TERMINATE, []) is .Terminate)
+}
+
+test "frontend decoder rejects invalid kinds, lengths, UTF-8, and tags" {
+    assert((try decode_frontend(move frame_with(MSG_DESCRIBE, [88, 0]))) is .Err(.InvalidMessage))
+    assert((try decode_frontend(move frame_with(MSG_EXECUTE, [0, 0, 0]))) is .Err(.Truncated))
+    assert((try decode_frontend(move frame_with(MSG_QUERY, [255, 0]))) is .Err(.InvalidUtf8))
+    assert((try decode_frontend(move frame_with(255, []))) is .Err(.UnknownMessage))
+    let bad_param: [u8] = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5, 1, 2]
+    assert((try decode_frontend(move frame_with(MSG_BIND, bad_param))) is .Err(.Truncated))
+}

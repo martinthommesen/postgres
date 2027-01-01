@@ -1,0 +1,3324 @@
+namespace postgres.sql
+
+// Roles, role membership, object privileges, and row-level security policies.
+
+pub const PRIV_SELECT: u64 = 1
+pub const PRIV_INSERT: u64 = 2
+pub const PRIV_UPDATE: u64 = 4
+pub const PRIV_DELETE: u64 = 8
+pub const PRIV_TRUNCATE: u64 = 16
+pub const PRIV_REFERENCES: u64 = 32
+pub const PRIV_TRIGGER: u64 = 64
+pub const PRIV_CREATE: u64 = 128
+pub const PRIV_CONNECT: u64 = 256
+pub const PRIV_TEMPORARY: u64 = 512
+pub const PRIV_USAGE: u64 = 1024
+pub const PRIV_EXECUTE: u64 = 2048
+
+pub const PRIV_ALL_TABLE: u64 = 127
+pub const PRIV_ALL_SEQUENCE: u64 = 1 | 4 | 1024
+pub const PRIV_ALL_SCHEMA: u64 = 128 | 1024
+pub const PRIV_ALL_DATABASE: u64 = 128 | 256 | 512
+pub const PRIV_ALL_FUNCTION: u64 = 2048
+
+pub const ACL_TABLE: u8 = 1
+pub const ACL_VIEW: u8 = 2
+pub const ACL_SEQUENCE: u8 = 3
+pub const ACL_SCHEMA: u8 = 4
+pub const ACL_DATABASE: u8 = 5
+pub const ACL_FUNCTION: u8 = 6
+pub const ACL_FDW: u8 = 7
+pub const ACL_SERVER: u8 = 8
+pub const ACL_LANGUAGE: u8 = 9
+
+pub const RLS_ALL: u8 = 0
+pub const RLS_SELECT: u8 = 1
+pub const RLS_INSERT: u8 = 2
+pub const RLS_UPDATE: u8 = 3
+pub const RLS_DELETE: u8 = 4
+
+pub const ROLE_BOOTSTRAP_OID: u64 = 10
+pub const ROLE_PG_DATABASE_OWNER: u64 = 6171
+pub const ROLE_PUBLIC: u64 = 0
+
+pub fn clone_role(role: view Role) -> Role {
+    Role {
+        oid: role.oid
+        name: role.name.clone()
+        superuser: role.superuser
+        inherit: role.inherit
+        createrole: role.createrole
+        createdb: role.createdb
+        canlogin: role.canlogin
+        replication: role.replication
+        bypassrls: role.bypassrls
+        connlimit: role.connlimit
+    }
+}
+
+fn role_make(oid: u64, name: str, superuser: bool, canlogin: bool) -> Role {
+    Role {
+        oid
+        name: name.clone()
+        superuser
+        inherit: true
+        createrole: false
+        createdb: false
+        canlogin
+        replication: false
+        bypassrls: false
+        connlimit: -1
+    }
+}
+
+pub fn bootstrap_roles() -> Vec<Role> {
+    let roles = Vec.new<Role>()
+    roles.push(Role {
+        oid: ROLE_BOOTSTRAP_OID
+        name: "postgres"
+        superuser: true
+        inherit: true
+        createrole: true
+        createdb: true
+        canlogin: true
+        replication: true
+        bypassrls: true
+        connlimit: -1
+    })
+    roles.push(role_make(ROLE_PG_DATABASE_OWNER, "pg_database_owner", false, false))
+    roles.push(role_make(6181, "pg_read_all_data", false, false))
+    roles.push(role_make(6182, "pg_write_all_data", false, false))
+    roles.push(role_make(3373, "pg_monitor", false, false))
+    roles.push(role_make(3374, "pg_read_all_settings", false, false))
+    roles.push(role_make(3375, "pg_read_all_stats", false, false))
+    roles.push(role_make(3377, "pg_stat_scan_tables", false, false))
+    roles.push(role_make(4569, "pg_read_server_files", false, false))
+    roles.push(role_make(4570, "pg_write_server_files", false, false))
+    roles.push(role_make(4571, "pg_execute_server_program", false, false))
+    roles.push(role_make(4200, "pg_signal_backend", false, false))
+    roles.push(role_make(4544, "pg_checkpoint", false, false))
+    roles.push(role_make(6337, "pg_maintain", false, false))
+    roles.push(role_make(4550, "pg_use_reserved_connections", false, false))
+    roles.push(role_make(6304, "pg_create_subscription", false, false))
+    roles.push(role_make(6392, "pg_signal_autovacuum_worker", false, false))
+    roles
+}
+
+pub fn find_role_index_by_name(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.roles.len() {
+        if db.roles[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_role_index_by_oid(db: view Database, oid: u64) -> Option<u64> {
+    for i in 0..db.roles.len() {
+        if db.roles[i].oid == oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn role_name_by_oid(db: view Database, oid: u64) -> Option<str> {
+    match find_role_index_by_oid(db, oid) {
+        .Some(index) => .Some(db.roles[index].name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn role_oid_by_name(db: view Database, name: str) -> Option<u64> {
+    match find_role_index_by_name(db, name) {
+        .Some(index) => .Some(db.roles[index].oid),
+        .None => .None,
+    }
+}
+
+pub fn current_user_oid(db: view Database) -> u64 {
+    match role_oid_by_name(db, db.current_user) {
+        .Some(oid) => oid,
+        .None => ROLE_BOOTSTRAP_OID,
+    }
+}
+
+pub fn session_user_oid(db: view Database) -> u64 {
+    match role_oid_by_name(db, db.session_user) {
+        .Some(oid) => oid,
+        .None => ROLE_BOOTSTRAP_OID,
+    }
+}
+
+pub fn role_is_superuser(db: view Database, oid: u64) -> bool {
+    match find_role_index_by_oid(db, oid) {
+        .Some(index) => db.roles[index].superuser,
+        .None => false,
+    }
+}
+
+pub fn role_bypassrls(db: view Database, oid: u64) -> bool {
+    match find_role_index_by_oid(db, oid) {
+        .Some(index) => db.roles[index].bypassrls,
+        .None => false,
+    }
+}
+
+pub fn role_can_login(db: view Database, oid: u64) -> bool {
+    match find_role_index_by_oid(db, oid) {
+        .Some(index) => db.roles[index].canlogin,
+        .None => false,
+    }
+}
+
+pub fn role_exists(db: view Database, name: str) -> bool {
+    find_role_index_by_name(db, name) is .Some(_)
+}
+
+fn role_member_edge_index(db: view Database, role_oid: u64, member_oid: u64) -> Option<u64> {
+    for i in 0..db.role_members.len() {
+        if db.role_members[i].role == role_oid && db.role_members[i].member == member_oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn role_closure(db: view Database, member_oid: u64, require_inherit: bool) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let queue = Vec.new<u64>()
+    queue.push(member_oid)
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let current = queue[cursor]
+        cursor += 1
+        for i in 0..db.role_members.len() {
+            let edge = db.role_members[i]
+            if edge.member != current {
+                continue
+            }
+            if require_inherit && !edge.inherit_option {
+                continue
+            }
+            let seen = out.contains(edge.role) || edge.role == member_oid
+            if !seen {
+                out.push(edge.role)
+                queue.push(edge.role)
+            }
+        }
+    }
+    out
+}
+
+pub fn role_inherits_role(db: view Database, member_oid: u64, role_oid: u64) -> bool {
+    if member_oid == role_oid {
+        return true
+    }
+    let closure = role_closure(db, member_oid, true)
+    closure.contains(role_oid)
+}
+
+pub fn role_is_member_of(db: view Database, member_oid: u64, role_oid: u64) -> bool {
+    if member_oid == role_oid {
+        return true
+    }
+    let closure = role_closure(db, member_oid, false)
+    closure.contains(role_oid)
+}
+
+fn role_has_set_option(db: view Database, member_oid: u64, role_oid: u64) -> bool {
+    if member_oid == role_oid {
+        return true
+    }
+    if role_is_superuser(db, member_oid) {
+        return true
+    }
+    let queue = Vec.new<u64>()
+    queue.push(member_oid)
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let current = queue[cursor]
+        cursor += 1
+        for i in 0..db.role_members.len() {
+            let edge = db.role_members[i]
+            if edge.member != current {
+                continue
+            }
+            if edge.role == role_oid && edge.set_option {
+                return true
+            }
+            if !queue.contains(edge.role) && edge.role != member_oid {
+                queue.push(edge.role)
+            }
+        }
+    }
+    false
+}
+
+fn role_has_admin_option(db: view Database, member_oid: u64, role_oid: u64) -> bool {
+    if role_is_superuser(db, member_oid) {
+        return true
+    }
+    for i in 0..db.role_members.len() {
+        let edge = db.role_members[i]
+        if edge.role == role_oid && edge.member == member_oid && edge.admin_option {
+            return true
+        }
+    }
+    false
+}
+
+pub fn all_privileges_for_kind(kind: u8) -> u64 {
+    if kind == ACL_TABLE || kind == ACL_VIEW {
+        PRIV_ALL_TABLE
+    } else if kind == ACL_SEQUENCE {
+        PRIV_ALL_SEQUENCE
+    } else if kind == ACL_SCHEMA {
+        PRIV_ALL_SCHEMA
+    } else if kind == ACL_DATABASE {
+        PRIV_ALL_DATABASE
+    } else if kind == ACL_FUNCTION {
+        PRIV_ALL_FUNCTION
+    } else if kind == ACL_FDW || kind == ACL_SERVER || kind == ACL_LANGUAGE {
+        PRIV_USAGE
+    } else {
+        0
+    }
+}
+
+pub fn default_public_privileges(kind: u8, name: str) -> u64 {
+    if kind == ACL_SCHEMA {
+        if name == "public" || name == "pg_catalog" || name == "information_schema" {
+            PRIV_USAGE
+        } else {
+            0
+        }
+    } else if kind == ACL_DATABASE {
+        if name == "postgres" {
+            PRIV_CONNECT | PRIV_TEMPORARY
+        } else {
+            0
+        }
+    } else if kind == ACL_FUNCTION {
+        PRIV_EXECUTE
+    } else {
+        0
+    }
+}
+
+pub fn privilege_mask_for_kind(kind: u8, raw_name: str) -> Option<u64> {
+    let name = std.text.ascii_lower_str(raw_name)
+    if name == "all" || name == "all privileges" {
+        return .Some(all_privileges_for_kind(kind))
+    }
+    if kind == ACL_TABLE || kind == ACL_VIEW {
+        if name == "select" {
+            .Some(PRIV_SELECT)
+        } else if name == "insert" {
+            .Some(PRIV_INSERT)
+        } else if name == "update" {
+            .Some(PRIV_UPDATE)
+        } else if name == "delete" {
+            .Some(PRIV_DELETE)
+        } else if name == "truncate" {
+            .Some(PRIV_TRUNCATE)
+        } else if name == "references" {
+            .Some(PRIV_REFERENCES)
+        } else if name == "trigger" {
+            .Some(PRIV_TRIGGER)
+        } else {
+            .None
+        }
+    } else if kind == ACL_SEQUENCE {
+        if name == "usage" {
+            .Some(PRIV_USAGE)
+        } else if name == "select" {
+            .Some(PRIV_SELECT)
+        } else if name == "update" {
+            .Some(PRIV_UPDATE)
+        } else {
+            .None
+        }
+    } else if kind == ACL_SCHEMA {
+        if name == "create" {
+            .Some(PRIV_CREATE)
+        } else if name == "usage" {
+            .Some(PRIV_USAGE)
+        } else {
+            .None
+        }
+    } else if kind == ACL_DATABASE {
+        if name == "create" {
+            .Some(PRIV_CREATE)
+        } else if name == "connect" {
+            .Some(PRIV_CONNECT)
+        } else if name == "temporary" || name == "temp" {
+            .Some(PRIV_TEMPORARY)
+        } else {
+            .None
+        }
+    } else if kind == ACL_FUNCTION {
+        if name == "execute" {
+            .Some(PRIV_EXECUTE)
+        } else {
+            .None
+        }
+    } else if kind == ACL_FDW || kind == ACL_SERVER || kind == ACL_LANGUAGE {
+        if name == "usage" {
+            .Some(PRIV_USAGE)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn acl_entry_index(db: view Database, kind: u8, name: str, grantee: u64) -> Option<u64> {
+    for i in 0..db.acls.len() {
+        if db.acls[i].object_kind == kind && db.acls[i].object_name == name && db.acls[i].grantee == grantee {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn acl_entry_for_grantor_index(db: view Database, kind: u8, name: str, grantee: u64, grantor: u64) -> Option<u64> {
+    for i in 0..db.acls.len() {
+        if db.acls[i].object_kind == kind && db.acls[i].object_name == name && db.acls[i].grantee == grantee && db.acls[i].grantor == grantor {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn acl_grantee_privileges(db: view Database, kind: u8, name: str, grantee: u64) -> (u64, u64) {
+    let bits: u64 = 0
+    let options: u64 = 0
+    for i in 0..db.acls.len() {
+        let entry = db.acls[i]
+        if entry.object_kind == kind && entry.object_name == name && entry.grantee == grantee {
+            bits |= entry.privileges
+            options |= entry.grant_options
+        }
+    }
+    (bits, options)
+}
+
+pub fn acl_entry_privileges(db: view Database, kind: u8, name: str, grantee: u64) -> (u64, u64) {
+    acl_grantee_privileges(db, kind, name, grantee)
+}
+
+fn acl_public_grants(db: view Database, kind: u8, name: str) -> (u64, u64, u64) {
+    let privs: u64 = 0
+    let options: u64 = 0
+    let revoked: u64 = 0
+    for i in 0..db.acls.len() {
+        let entry = db.acls[i]
+        if entry.object_kind == kind && entry.object_name == name && entry.grantee == ROLE_PUBLIC {
+            privs |= entry.privileges
+            options |= entry.grant_options
+            revoked |= entry.revoked
+        }
+    }
+    (privs, options, revoked)
+}
+
+pub fn acl_public_privileges(db: view Database, kind: u8, name: str) -> u64 {
+    let base = default_public_privileges(kind, name)
+    let grants = acl_public_grants(db, kind, name)
+    (base | grants.0) & ~grants.2
+}
+
+pub fn object_owner_oid(db: view Database, kind: u8, name: str) -> u64 {
+    if kind == ACL_TABLE {
+        match find_table(db.tables, name) {
+            .Some(index) => db.tables[index].owner,
+            .None => 0,
+        }
+    } else if kind == ACL_VIEW {
+        match find_view(db, name) {
+            .Some(index) => db.views[index].owner,
+            .None => 0,
+        }
+    } else if kind == ACL_SCHEMA {
+        if name == "public" {
+            ROLE_PG_DATABASE_OWNER
+        } else if name == "pg_catalog" || name == "information_schema" || name == "pg_toast" {
+            ROLE_BOOTSTRAP_OID
+        } else {
+            0
+        }
+    } else if kind == ACL_DATABASE {
+        if name == "postgres" {
+            ROLE_BOOTSTRAP_OID
+        } else {
+            0
+        }
+    } else if kind == ACL_FUNCTION {
+        ROLE_BOOTSTRAP_OID
+    } else if kind == ACL_FDW {
+        match find_fdw_index_by_name(db, name) {
+            .Some(index) => db.fdws[index].owner,
+            .None => 0,
+        }
+    } else if kind == ACL_SERVER {
+        match find_server_index_by_name(db, name) {
+            .Some(index) => db.foreign_servers[index].owner,
+            .None => 0,
+        }
+    } else if kind == ACL_LANGUAGE {
+        match find_language_index(db, name) {
+            .Some(index) => db.languages[index].owner,
+            .None => 0,
+        }
+    } else {
+        0
+    }
+}
+
+fn role_owns_object(db: view Database, role_oid: u64, kind: u8, name: str) -> bool {
+    let owner = object_owner_oid(db, kind, name)
+    if owner == 0 {
+        return false
+    }
+    role_inherits_role(db, role_oid, owner)
+}
+
+pub fn effective_privileges(db: view Database, role_oid: u64, kind: u8, name: str) -> u64 {
+    if role_is_superuser(db, role_oid) {
+        return all_privileges_for_kind(kind)
+    }
+    if role_owns_object(db, role_oid, kind, name) {
+        return all_privileges_for_kind(kind)
+    }
+    let mut_bits = acl_public_privileges(db, kind, name)
+    let direct = acl_grantee_privileges(db, kind, name, role_oid)
+    mut_bits |= direct.0
+    let inherited = role_closure(db, role_oid, true)
+    for i in 0..inherited.len() {
+        let inherited_oid = inherited[i]
+        if role_owns_object(db, inherited_oid, kind, name) {
+            mut_bits |= all_privileges_for_kind(kind)
+        }
+        let inherited_bits = acl_grantee_privileges(db, kind, name, inherited_oid)
+        mut_bits |= inherited_bits.0
+    }
+    mut_bits
+}
+
+pub fn effective_grant_options(db: view Database, role_oid: u64, kind: u8, name: str) -> u64 {
+    if role_is_superuser(db, role_oid) {
+        return all_privileges_for_kind(kind)
+    }
+    if role_owns_object(db, role_oid, kind, name) {
+        return all_privileges_for_kind(kind)
+    }
+    let mut_bits: u64 = 0
+    let public_grants = acl_public_grants(db, kind, name)
+    mut_bits |= public_grants.1
+    let direct = acl_grantee_privileges(db, kind, name, role_oid)
+    mut_bits |= direct.1
+    let inherited = role_closure(db, role_oid, true)
+    for i in 0..inherited.len() {
+        let inherited_oid = inherited[i]
+        if role_owns_object(db, inherited_oid, kind, name) {
+            mut_bits |= all_privileges_for_kind(kind)
+        }
+        let inherited_bits = acl_grantee_privileges(db, kind, name, inherited_oid)
+        mut_bits |= inherited_bits.1
+    }
+    mut_bits
+}
+
+pub fn role_has_privilege(db: view Database, role_oid: u64, kind: u8, name: str, bit: u64) -> bool {
+    (effective_privileges(db, role_oid, kind, name) & bit) == bit
+}
+
+pub fn role_has_any_privilege(db: view Database, role_oid: u64, kind: u8, name: str, bits: u64) -> bool {
+    (effective_privileges(db, role_oid, kind, name) & bits) != 0
+}
+
+fn acl_set_bits(mut db: Database, kind: u8, name: str, grantee: u64, grantor: u64, bits: u64, grant_option_bits: u64, grant: bool) {
+    let existing = acl_entry_for_grantor_index(db, kind, name, grantee, grantor)
+    let index: u64 = match existing {
+        .Some(found) => found,
+        .None => {
+            db.acls.push(AclEntry {
+                object_kind: kind
+                object_name: name.clone()
+                grantee
+                grantor
+                privileges: 0
+                grant_options: 0
+                revoked: 0
+            })
+            db.acls.len() - 1
+        },
+    }
+    if grant {
+        db.acls[index].privileges |= bits
+        db.acls[index].grant_options |= grant_option_bits
+        db.acls[index].revoked &= ~bits
+        if grantee == ROLE_PUBLIC {
+            for j in 0..db.acls.len() {
+                if db.acls[j].object_kind == kind && db.acls[j].object_name == name && db.acls[j].grantee == ROLE_PUBLIC {
+                    db.acls[j].revoked &= ~bits
+                }
+            }
+        }
+    } else {
+        db.acls[index].privileges &= ~bits
+        db.acls[index].grant_options &= ~bits
+        if grantee == ROLE_PUBLIC {
+            db.acls[index].revoked |= bits
+        }
+        if db.acls[index].privileges == 0 && db.acls[index].grant_options == 0 && db.acls[index].revoked == 0 {
+            let _ = std.Vec.try_remove(mut db.acls, index)
+        }
+    }
+}
+
+pub fn substitute_user_tokens(db: view Database, tokens: [Token]) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind is .Ident(name) {
+            if name == "current_user" || name == "user" || name == "current_role" {
+                out.push(Token { kind: .String(db.current_user.clone()), start: token.start, end: token.end })
+                continue
+            }
+            if name == "session_user" {
+                out.push(Token { kind: .String(db.session_user.clone()), start: token.start, end: token.end })
+                continue
+            }
+        }
+        out.push(clone_token(token))
+    }
+    out
+}
+
+pub fn relation_acl_kind(db: view Database, name: str) -> Option<u8> {
+    if find_table(db.tables, name) is .Some(_) {
+        .Some(ACL_TABLE)
+    } else if find_view(db, name) is .Some(_) {
+        .Some(ACL_VIEW)
+    } else {
+        .None
+    }
+}
+
+fn relation_kind_label(kind: u8) -> str {
+    if kind == ACL_VIEW {
+        "view"
+    } else if kind == ACL_SEQUENCE {
+        "sequence"
+    } else if kind == ACL_SCHEMA {
+        "schema"
+    } else if kind == ACL_DATABASE {
+        "database"
+    } else if kind == ACL_FUNCTION {
+        "function"
+    } else if kind == ACL_FDW {
+        "foreign-data wrapper"
+    } else if kind == ACL_SERVER {
+        "foreign server"
+    } else if kind == ACL_LANGUAGE {
+        "language"
+    } else {
+        "table"
+    }
+}
+
+pub fn require_relation_privilege(db: view Database, name: str, bit: u64) -> () fails { SqlError } {
+    let kind = match relation_acl_kind(db, name) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let user_oid = current_user_oid(db)
+    if !role_has_privilege(db, user_oid, kind, name, bit) {
+        let label = relation_kind_label(kind)
+        let message = "permission denied for ${label} ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+pub fn require_table_privilege(db: view Database, name: str, bit: u64) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if !role_has_privilege(db, user_oid, ACL_TABLE, name, bit) {
+        let message = "permission denied for table ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+pub fn require_relation_owner(db: view Database, kind: u8, name: str) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return
+    }
+    if role_owns_object(db, user_oid, kind, name) {
+        return
+    }
+    let label = relation_kind_label(kind)
+    let message = "must be owner of ${label} ${name}"
+    fail .Runtime { code: "42501", message }
+}
+
+pub fn require_table_owner(db: view Database, table: view Table) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return
+    }
+    if role_inherits_role(db, user_oid, table.owner) {
+        return
+    }
+    let message = "must be owner of table ${table.name}"
+    fail .Runtime { code: "42501", message }
+}
+
+pub fn require_schema_privilege(db: view Database, schema: str, bit: u64) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_has_privilege_schema(db, user_oid, schema, bit) {
+        return
+    }
+    let message = "permission denied for schema ${schema}"
+    fail .Runtime { code: "42501", message }
+}
+
+fn role_has_privilege_schema(db: view Database, role_oid: u64, schema: str, bit: u64) -> bool {
+    if role_is_superuser(db, role_oid) {
+        return true
+    }
+    if role_owns_object(db, role_oid, ACL_SCHEMA, schema) {
+        return true
+    }
+    let mut_bits = acl_public_privileges(db, ACL_SCHEMA, schema)
+    let direct = acl_grantee_privileges(db, ACL_SCHEMA, schema, role_oid)
+    mut_bits |= direct.0
+    let inherited = role_closure(db, role_oid, true)
+    for i in 0..inherited.len() {
+        let inherited_oid = inherited[i]
+        if role_owns_object(db, inherited_oid, ACL_SCHEMA, schema) {
+            mut_bits |= all_privileges_for_kind(ACL_SCHEMA)
+        }
+        let inherited_bits = acl_grantee_privileges(db, ACL_SCHEMA, schema, inherited_oid)
+        mut_bits |= inherited_bits.0
+    }
+    (mut_bits & bit) == bit
+}
+
+pub fn require_create_role_privilege(db: view Database) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return
+    }
+    match find_role_index_by_oid(db, user_oid) {
+        .Some(index) => if db.roles[index].createrole {
+            return
+        },
+        .None => (),
+    }
+    fail .Runtime { code: "42501", message: "permission denied to create role" }
+}
+
+pub fn require_alter_role_privilege(db: view Database) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return
+    }
+    match find_role_index_by_oid(db, user_oid) {
+        .Some(index) => if db.roles[index].createrole {
+            return
+        },
+        .None => (),
+    }
+    fail .Runtime { code: "42501", message: "permission denied to alter role" }
+}
+
+pub fn require_drop_role_privilege(db: view Database) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return
+    }
+    match find_role_index_by_oid(db, user_oid) {
+        .Some(index) => if db.roles[index].createrole {
+            return
+        },
+        .None => (),
+    }
+    fail .Runtime { code: "42501", message: "permission denied to drop role" }
+}
+
+fn rls_policy_applies_to_role(db: view Database, role_oid: u64, policy: view Policy) -> bool {
+    if policy.roles.len() == 0 {
+        return true
+    }
+    for i in 0..policy.roles.len() {
+        let rid = policy.roles[i]
+        if rid == ROLE_PUBLIC || rid == role_oid {
+            return true
+        }
+        if role_inherits_role(db, role_oid, rid) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rls_bypasses(db: view Database, table: view Table) -> bool {
+    if !table.rls_enabled {
+        return true
+    }
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) || role_bypassrls(db, user_oid) {
+        return true
+    }
+    if role_inherits_role(db, user_oid, table.owner) && !table.rls_forced {
+        return true
+    }
+    false
+}
+
+fn rls_eval_expression(db: view Database, table: view Table, tokens: [Token], row: [Value], xid: u64, snapshot: Snapshot) -> bool fails { SqlError } {
+    if tokens.len() == 0 {
+        return true
+    }
+    let columns = Vec.with_capacity<ColumnDef>(table.columns.len())
+    for i in 0..table.columns.len() {
+        columns.push(clone_column_def(table.columns[i]))
+    }
+    let source = JoinSourceData {
+        table: table.name.clone()
+        alias: ""
+        columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: empty_extra_columns()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: .Some(clone_database(db))
+    }
+    let rewritten = substitute_user_tokens(db, tokens)
+    let end = if rewritten.len() > 0 { rewritten.len() - 1 } else { 0 }
+    if end == 0 {
+        return true
+    }
+    let params = Vec.new<Option<Value>>()
+    let result = eval_predicate_range(db, rewritten, 0, end, params, xid, snapshot, source, row)?
+    match result {
+        .Some(true) => true,
+        _ => false,
+    }
+}
+
+fn rls_policy_using_tokens(policy: view Policy) -> (bool, Vec<Token>) {
+    if policy.has_using {
+        return (true, policy.using_tokens.clone())
+    }
+    (false, Vec.new<Token>())
+}
+
+fn rls_policy_check_tokens(policy: view Policy) -> (bool, Vec<Token>) {
+    if policy.has_check {
+        return (true, policy.check_tokens.clone())
+    }
+    if policy.has_using && (policy.cmd == RLS_ALL || policy.cmd == RLS_UPDATE || policy.cmd == RLS_INSERT) {
+        return (true, policy.using_tokens.clone())
+    }
+    (false, Vec.new<Token>())
+}
+
+pub fn rls_row_allowed(db: view Database, table: view Table, row: [Value], cmd: u8, xid: u64, snapshot: Snapshot) -> bool fails { SqlError } {
+    if rls_bypasses(db, table) {
+        return true
+    }
+    let user_oid = current_user_oid(db)
+    let has_permissive = false
+    let permissive_result = false
+    let restrictive_result = true
+    for i in 0..table.policies.len() {
+        let policy = table.policies[i]
+        if !(policy.cmd == RLS_ALL || policy.cmd == cmd) {
+            continue
+        }
+        if !rls_policy_applies_to_role(db, user_oid, policy) {
+            continue
+        }
+        let using = rls_policy_using_tokens(policy)
+        let allowed = if using.0 {
+            rls_eval_expression(db, table, using.1, row, xid, snapshot)?
+        } else {
+            true
+        }
+        if policy.permissive {
+            has_permissive = true
+            if allowed {
+                permissive_result = true
+            }
+        } else if !allowed {
+            restrictive_result = false
+        }
+    }
+    if !has_permissive {
+        return false
+    }
+    permissive_result && restrictive_result
+}
+
+pub fn rls_check_row_for_command(db: view Database, table: view Table, row: [Value], cmd: u8, xid: u64, snapshot: Snapshot) -> () fails { SqlError } {
+    if rls_bypasses(db, table) {
+        return
+    }
+    let user_oid = current_user_oid(db)
+    let has_permissive = false
+    let permissive_result = false
+    let restrictive_result = true
+    for i in 0..table.policies.len() {
+        let policy = table.policies[i]
+        if !(policy.cmd == RLS_ALL || policy.cmd == cmd) {
+            continue
+        }
+        if !rls_policy_applies_to_role(db, user_oid, policy) {
+            continue
+        }
+        let check = rls_policy_check_tokens(policy)
+        let allowed = if check.0 {
+            rls_eval_expression(db, table, check.1, row, xid, snapshot)?
+        } else {
+            true
+        }
+        if policy.permissive {
+            has_permissive = true
+            if allowed {
+                permissive_result = true
+            }
+        } else if !allowed {
+            restrictive_result = false
+        }
+    }
+    let passed = has_permissive && permissive_result && restrictive_result
+    if !passed {
+        let message = "new row violates row-level security policy for table \"${table.name}\""
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+pub fn rls_check_returning_row(db: view Database, table: view Table, row: [Value], xid: u64, snapshot: Snapshot) -> () fails { SqlError } {
+    if rls_bypasses(db, table) {
+        return
+    }
+    if !rls_row_allowed(db, table, row, RLS_SELECT, xid, snapshot)? {
+        let message = "new row violates row-level security policy for table \"${table.name}\""
+        fail .Runtime { code: "42501", message }
+    }
+}
+
+pub fn rls_filter_rows_for_select(db: view Database, table: view Table, rows: [Vec<Value>], xid: u64, snapshot: Snapshot) -> Vec<Vec<Value>> fails { SqlError } {
+    if rls_bypasses(db, table) {
+        let out = Vec.with_capacity<Vec<Value>>(rows.len())
+        for i in 0..rows.len() {
+            out.push(rows[i].clone())
+        }
+        return out
+    }
+    let out = Vec.new<Vec<Value>>()
+    for i in 0..rows.len() {
+        if rls_row_allowed(db, table, rows[i], RLS_SELECT, xid, snapshot)? {
+            out.push(rows[i].clone())
+        }
+    }
+    out
+}
+
+fn tok_ident(tokens: [Token], at: u64, word: str) -> bool {
+    if at >= tokens.len() {
+        return false
+    }
+    match tokens[at].kind {
+        .Ident(name) => name == word,
+        _ => false,
+    }
+}
+
+fn tok_symbol(tokens: [Token], at: u64, symbol: u8) -> bool {
+    if at >= tokens.len() {
+        return false
+    }
+    match tokens[at].kind {
+        .Symbol(byte) => byte == symbol,
+        _ => false,
+    }
+}
+
+fn role_option_bool(tokens: [Token], at: u64, positive: str, negative: str, current: bool) -> (bool, bool, u64) {
+    if tok_ident(tokens, at, positive) {
+        return (true, true, at + 1)
+    }
+    if tok_ident(tokens, at, negative) {
+        return (true, false, at + 1)
+    }
+    (false, current, at)
+}
+
+fn parse_role_attributes(tokens: [Token], start: u64, role: Role) -> (Role, u64) fails { SqlError } {
+    let out = clone_role(role)
+    let at = start
+    if tok_ident(tokens, at, "with") {
+        at += 1
+    }
+    loop {
+        if at >= tokens.len() || tokens[at].kind == .End || tok_symbol(tokens, at, 59) {
+            break
+        }
+        if tok_ident(tokens, at, "superuser") {
+            out.superuser = true
+            at += 1
+        } else if tok_ident(tokens, at, "nosuperuser") {
+            out.superuser = false
+            at += 1
+        } else if tok_ident(tokens, at, "inherit") {
+            out.inherit = true
+            at += 1
+        } else if tok_ident(tokens, at, "noinherit") {
+            out.inherit = false
+            at += 1
+        } else if tok_ident(tokens, at, "createrole") {
+            out.createrole = true
+            at += 1
+        } else if tok_ident(tokens, at, "nocreaterole") {
+            out.createrole = false
+            at += 1
+        } else if tok_ident(tokens, at, "createdb") {
+            out.createdb = true
+            at += 1
+        } else if tok_ident(tokens, at, "nocreatedb") {
+            out.createdb = false
+            at += 1
+        } else if tok_ident(tokens, at, "login") {
+            out.canlogin = true
+            at += 1
+        } else if tok_ident(tokens, at, "nologin") {
+            out.canlogin = false
+            at += 1
+        } else if tok_ident(tokens, at, "replication") {
+            out.replication = true
+            at += 1
+        } else if tok_ident(tokens, at, "noreplication") {
+            out.replication = false
+            at += 1
+        } else if tok_ident(tokens, at, "bypassrls") {
+            out.bypassrls = true
+            at += 1
+        } else if tok_ident(tokens, at, "nobypassrls") {
+            out.bypassrls = false
+            at += 1
+        } else if tok_ident(tokens, at, "connection") && tok_ident(tokens, at + 1, "limit") {
+            at += 2
+            if tok_symbol(tokens, at, 61) {
+                at += 1
+            }
+            if at < tokens.len() {
+                match tokens[at].kind {
+                    .Int(number) => {
+                        out.connlimit = number.to_i32()
+                        at += 1
+                    },
+                    .Symbol(45) => {
+                        if at + 1 < tokens.len() {
+                            match tokens[at + 1].kind {
+                                .Int(number) => {
+                                    out.connlimit = (0 - number).to_i32()
+                                    at += 2
+                                },
+                                _ => fail .Syntax { message: "expected connection limit", position: tokens[at].start },
+                            }
+                        }
+                    },
+                    _ => fail .Syntax { message: "expected connection limit", position: tokens[at].start },
+                }
+            }
+        } else if tok_ident(tokens, at, "encrypted") || tok_ident(tokens, at, "unencrypted") {
+            at += 1
+        } else if tok_ident(tokens, at, "password") {
+            at += 1
+            if at < tokens.len() {
+                match tokens[at].kind {
+                    .String(_) => at += 1,
+                    .Ident(name) => if name == "null" {
+                        at += 1
+                    } else {
+                        fail .Syntax { message: "expected password string", position: tokens[at].start }
+                    },
+                    _ => fail .Syntax { message: "expected password string", position: tokens[at].start },
+                }
+            }
+        } else if tok_ident(tokens, at, "valid") && tok_ident(tokens, at + 1, "until") {
+            at += 2
+            if at < tokens.len() {
+                match tokens[at].kind {
+                    .String(_) => at += 1,
+                    .Ident(name) => if name == "infinity" {
+                        at += 1
+                    } else {
+                        fail .Syntax { message: "expected valid until value", position: tokens[at].start }
+                    },
+                    _ => fail .Syntax { message: "expected valid until value", position: tokens[at].start },
+                }
+            }
+        } else if tok_ident(tokens, at, "sysid") {
+            at += 1
+            if at < tokens.len() {
+                at += 1
+            }
+        } else {
+            break
+        }
+    }
+    (out, at)
+}
+
+pub fn execute_create_role(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let kind_name = match tokens[1].kind {
+        .Ident(name) => name.clone(),
+        _ => "role",
+    }
+    require_create_role_privilege(db)?
+    let at: u64 = 2
+    let (name, after_name) = read_name(tokens, at)?
+    let cursor = after_name
+    if find_role_index_by_name(db, name) is .Some(_) {
+        let message = "role \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let base = Role {
+        oid: db.next_role_oid
+        name: name.clone()
+        superuser: false
+        inherit: true
+        createrole: false
+        createdb: false
+        canlogin: kind_name == "user"
+        replication: false
+        bypassrls: false
+        connlimit: -1
+    }
+    let parsed = parse_role_attributes(tokens, cursor, base)?
+    let role = parsed.0
+    let mut_at = parsed.1
+    let creator_oid = current_user_oid(db)
+    let creator_super = role_is_superuser(db, creator_oid)
+    if !creator_super {
+        let mut_creator_rep = false
+        let mut_creator_bypass = false
+        match find_role_index_by_oid(db, creator_oid) {
+            .Some(index) => {
+                mut_creator_rep = db.roles[index].replication
+                mut_creator_bypass = db.roles[index].bypassrls
+            },
+            .None => (),
+        }
+        if role.superuser || (role.replication && !mut_creator_rep) || (role.bypassrls && !mut_creator_bypass) {
+            fail .Runtime { code: "42501", message: "permission denied to create role" }
+        }
+    }
+    let in_roles = Vec.new<str>()
+    let member_roles = Vec.new<str>()
+    let admin_roles = Vec.new<str>()
+    while mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+        if tok_ident(tokens, mut_at, "in") && (tok_ident(tokens, mut_at + 1, "role") || tok_ident(tokens, mut_at + 1, "group")) {
+            mut_at += 2
+            loop {
+                let (item, after) = read_name(tokens, mut_at)?
+                in_roles.push(item)
+                mut_at = after
+                if tok_symbol(tokens, mut_at, 44) {
+                    mut_at += 1
+                    continue
+                }
+                break
+            }
+        } else if tok_ident(tokens, mut_at, "role") {
+            mut_at += 1
+            loop {
+                let (item, after) = read_name(tokens, mut_at)?
+                member_roles.push(item)
+                mut_at = after
+                if tok_symbol(tokens, mut_at, 44) {
+                    mut_at += 1
+                    continue
+                }
+                break
+            }
+        } else if tok_ident(tokens, mut_at, "admin") {
+            mut_at += 1
+            loop {
+                let (item, after) = read_name(tokens, mut_at)?
+                admin_roles.push(item)
+                mut_at = after
+                if tok_symbol(tokens, mut_at, 44) {
+                    mut_at += 1
+                    continue
+                }
+                break
+            }
+        } else {
+            fail .Syntax { message: "unexpected token in CREATE ROLE", position: tokens[mut_at].start }
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    let new_oid = role.oid
+    db.next_role_oid += 1
+    db.roles.push(role)
+    let grantor = creator_oid
+    if !creator_super && role_has_createrole(db, creator_oid) {
+        add_role_membership(mut db, new_oid, creator_oid, creator_oid, true, false, false)
+    }
+    let new_inherit = match find_role_index_by_oid(db, new_oid) {
+        .Some(index) => db.roles[index].inherit,
+        .None => true,
+    }
+    for i in 0..in_roles.len() {
+        let parent_oid = match role_oid_by_name(db, in_roles[i]) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${in_roles[i]}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        add_role_membership(mut db, parent_oid, new_oid, grantor, false, new_inherit, true)
+    }
+    for i in 0..member_roles.len() {
+        let member_oid = match role_oid_by_name(db, member_roles[i]) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${member_roles[i]}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let member_inherit = match find_role_index_by_oid(db, member_oid) {
+            .Some(index) => db.roles[index].inherit,
+            .None => true,
+        }
+        add_role_membership(mut db, new_oid, member_oid, grantor, false, member_inherit, true)
+    }
+    for i in 0..admin_roles.len() {
+        let member_oid = match role_oid_by_name(db, admin_roles[i]) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${admin_roles[i]}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let member_inherit = match find_role_index_by_oid(db, member_oid) {
+            .Some(index) => db.roles[index].inherit,
+            .None => true,
+        }
+        add_role_membership(mut db, new_oid, member_oid, grantor, true, member_inherit, true)
+    }
+    .Command("CREATE ROLE")
+}
+
+pub fn add_role_membership(mut db: Database, role_oid: u64, member_oid: u64, grantor: u64, admin: bool, inherit_option: bool, set_option: bool) {
+    match role_member_edge_index(db, role_oid, member_oid) {
+        .Some(index) => {
+            db.role_members[index].admin_option = admin
+            db.role_members[index].inherit_option = inherit_option
+            db.role_members[index].set_option = set_option
+            db.role_members[index].grantor = grantor
+        },
+        .None => {
+            let oid = db.next_member_oid
+            db.next_member_oid += 1
+            db.role_members.push(RoleMembership {
+                oid
+                role: role_oid
+                member: member_oid
+                grantor
+                admin_option: admin
+                inherit_option
+                set_option
+            })
+        },
+    }
+}
+
+pub fn execute_alter_role(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    require_alter_role_privilege(db)?
+    let (name, after_name) = read_name(tokens, 2)?
+    let role_index = match find_role_index_by_name(db, name) {
+        .Some(index) => index,
+        .None => {
+            let message = "role \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let target_oid = db.roles[role_index].oid
+    let alter_user_oid = current_user_oid(db)
+    if !role_is_superuser(db, alter_user_oid) && target_oid != alter_user_oid && !role_has_admin_option(db, alter_user_oid, target_oid) {
+        fail .Runtime { code: "42501", message: "permission denied to alter role" }
+    }
+    let mut_at = after_name
+    if tok_ident(tokens, mut_at, "rename") {
+        if !tok_ident(tokens, mut_at + 1, "to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[mut_at + 1].start }
+        }
+        let (new_name, after_new) = read_name(tokens, mut_at + 2)?
+        finish_statement(tokens, after_new)?
+        if new_name != name && find_role_index_by_name(db, new_name) is .Some(_) {
+            let message = "role \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.roles[role_index].name = new_name
+        return .Command("ALTER ROLE")
+    }
+    if tok_ident(tokens, mut_at, "set") || tok_ident(tokens, mut_at, "reset") {
+        // Role-level configuration parameters are accepted and ignored.
+        while mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        return .Command("ALTER ROLE")
+    }
+    let current = clone_role(db.roles[role_index])
+    let parsed = parse_role_attributes(tokens, mut_at, current)?
+    let updated = parsed.0
+    finish_statement(tokens, parsed.1)?
+    let user_oid = current_user_oid(db)
+    if !role_is_superuser(db, user_oid) {
+        if updated.superuser != current.superuser || updated.replication != current.replication || updated.bypassrls != current.bypassrls {
+            fail .Runtime { code: "42501", message: "permission denied to alter role" }
+        }
+    }
+    db.roles[role_index] = updated
+    .Command("ALTER ROLE")
+}
+
+fn role_has_dependencies(db: view Database, oid: u64) -> bool {
+    for i in 0..db.tables.len() {
+        if db.tables[i].owner == oid {
+            return true
+        }
+        for p in 0..db.tables[i].policies.len() {
+            let roles = db.tables[i].policies[p].roles
+            for r in 0..roles.len() {
+                if roles[r] == oid {
+                    return true
+                }
+            }
+        }
+    }
+    for i in 0..db.views.len() {
+        if db.views[i].owner == oid {
+            return true
+        }
+    }
+    for i in 0..db.acls.len() {
+        let entry = db.acls[i]
+        if entry.grantee == oid && (entry.privileges != 0 || entry.grant_options != 0 || entry.revoked != 0) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn execute_drop_role(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    require_drop_role_privilege(db)?
+    let at: u64 = 2
+    let if_exists = tok_ident(tokens, at, "if") && tok_ident(tokens, at + 1, "exists")
+    let mut_at = if if_exists { at + 2 } else { at }
+    let names = Vec.new<str>()
+    loop {
+        let (name, after) = read_name(tokens, mut_at)?
+        names.push(name)
+        mut_at = after
+        if tok_symbol(tokens, mut_at, 44) {
+            mut_at += 1
+            continue
+        }
+        break
+    }
+    if tok_ident(tokens, mut_at, "cascade") || tok_ident(tokens, mut_at, "restrict") {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..names.len() {
+        let name = names[i]
+        let index = match find_role_index_by_name(db, name) {
+            .Some(found) => found,
+            .None => {
+                if if_exists {
+                    continue
+                }
+                let message = "role \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let oid = db.roles[index].oid
+        let drop_user_oid = current_user_oid(db)
+        if !role_is_superuser(db, drop_user_oid) && !role_has_admin_option(db, drop_user_oid, oid) {
+            fail .Runtime { code: "42501", message: "permission denied to drop role" }
+        }
+        if oid == ROLE_BOOTSTRAP_OID {
+            let message = "role \"${name}\" cannot be dropped because some objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if role_has_dependencies(db, oid) {
+            let message = "role \"${name}\" cannot be dropped because some objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        let kept = Vec.new<RoleMembership>()
+        for m in 0..db.role_members.len() {
+            let edge = db.role_members[m]
+            if edge.role != oid && edge.member != oid {
+                kept.push(edge)
+            }
+        }
+        db.role_members = kept
+        let _ = std.Vec.try_remove(mut db.roles, index)
+    }
+    .Command("DROP ROLE")
+}
+
+fn parse_role_list_for_membership(db: view Database, tokens: [Token], start: u64, allow_public: bool) -> (Vec<u64>, u64) fails { SqlError } {
+    let out = Vec.new<u64>()
+    let at = start
+    loop {
+        let oid: u64 = if tok_ident(tokens, at, "public") {
+            if !allow_public {
+                fail .Runtime { code: "0LP01", message: "role \"public\" does not exist" }
+            }
+            at += 1
+            ROLE_PUBLIC
+        } else if tok_ident(tokens, at, "current_user") || tok_ident(tokens, at, "current_role") {
+            at += 1
+            current_user_oid(db)
+        } else if tok_ident(tokens, at, "session_user") {
+            at += 1
+            session_user_oid(db)
+        } else {
+            let (name, after) = read_name(tokens, at)?
+            at = after
+            match role_oid_by_name(db, name) {
+                .Some(oid) => oid,
+                .None => {
+                    let message = "role \"${name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        }
+        out.push(oid)
+        if tok_symbol(tokens, at, 44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    (out, at)
+}
+
+fn role_has_createrole(db: view Database, oid: u64) -> bool {
+    match find_role_index_by_oid(db, oid) {
+        .Some(index) => db.roles[index].createrole,
+        .None => false,
+    }
+}
+
+fn execute_grant_role(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (roles, after_roles) = parse_role_list_for_membership(db, tokens, 1, false)?
+    if !tok_ident(tokens, after_roles, "to") {
+        fail .Syntax { message: "expected TO in GRANT", position: tokens[after_roles].start }
+    }
+    let (members, after_members) = parse_role_list_for_membership(db, tokens, after_roles + 1, false)?
+    let admin = false
+    let inherit_option = true
+    let inherit_specified = false
+    let set_option = true
+    let mut_at = after_members
+    let parsing_options = true
+    while parsing_options && mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+        if tok_ident(tokens, mut_at, "granted") && tok_ident(tokens, mut_at + 1, "by") {
+            let (_, after) = read_name(tokens, mut_at + 2)?
+            mut_at = after
+            continue
+        }
+        if tok_ident(tokens, mut_at, "with") {
+            mut_at += 1
+        } else {
+            parsing_options = false
+            break
+        }
+        let more_options = true
+        while more_options {
+            if tok_ident(tokens, mut_at, "admin") {
+                mut_at += 1
+                if tok_ident(tokens, mut_at, "option") {
+                    admin = true
+                    mut_at += 1
+                } else if tok_ident(tokens, mut_at, "true") {
+                    admin = true
+                    mut_at += 1
+                } else if tok_ident(tokens, mut_at, "false") {
+                    admin = false
+                    mut_at += 1
+                } else {
+                    fail .Syntax { message: "expected OPTION, TRUE or FALSE after ADMIN", position: tokens[mut_at].start }
+                }
+            } else if tok_ident(tokens, mut_at, "inherit") {
+                mut_at += 1
+                if tok_ident(tokens, mut_at, "true") {
+                    inherit_option = true
+                    inherit_specified = true
+                    mut_at += 1
+                } else if tok_ident(tokens, mut_at, "false") {
+                    inherit_option = false
+                    inherit_specified = true
+                    mut_at += 1
+                } else {
+                    fail .Syntax { message: "expected TRUE or FALSE after INHERIT", position: tokens[mut_at].start }
+                }
+            } else if tok_ident(tokens, mut_at, "set") {
+                mut_at += 1
+                if tok_ident(tokens, mut_at, "true") {
+                    set_option = true
+                    mut_at += 1
+                } else if tok_ident(tokens, mut_at, "false") {
+                    set_option = false
+                    mut_at += 1
+                } else {
+                    fail .Syntax { message: "expected TRUE or FALSE after SET", position: tokens[mut_at].start }
+                }
+            } else {
+                fail .Syntax { message: "unexpected GRANT role option", position: tokens[mut_at].start }
+            }
+            if tok_symbol(tokens, mut_at, 44) {
+                mut_at += 1
+                continue
+            }
+            more_options = false
+        }
+        if tok_ident(tokens, mut_at, "granted") && tok_ident(tokens, mut_at + 1, "by") {
+            let (_, after) = read_name(tokens, mut_at + 2)?
+            mut_at = after
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    let grantor = current_user_oid(db)
+    for i in 0..roles.len() {
+        let role_oid = roles[i]
+        if !role_is_superuser(db, grantor) && !role_has_admin_option(db, grantor, role_oid) {
+            let rname = role_name_by_oid(db, role_oid) ?? ""
+            let message = "permission denied to grant role \"${rname}\""
+            fail .Runtime { code: "42501", message }
+        }
+        for j in 0..members.len() {
+            let member_oid = members[j]
+            let effective_inherit = if inherit_specified {
+                inherit_option
+            } else {
+                match find_role_index_by_oid(db, member_oid) {
+                    .Some(index) => db.roles[index].inherit,
+                    .None => true,
+                }
+            }
+            add_role_membership(mut db, role_oid, member_oid, grantor, admin, effective_inherit, set_option)
+        }
+    }
+    .Command("GRANT ROLE")
+}
+
+fn execute_revoke_role(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 1
+    let admin_only = tok_ident(tokens, mut_at, "admin") && tok_ident(tokens, mut_at + 1, "option") && tok_ident(tokens, mut_at + 2, "for")
+    let inherit_only = tok_ident(tokens, mut_at, "inherit") && tok_ident(tokens, mut_at + 1, "option") && tok_ident(tokens, mut_at + 2, "for")
+    let set_only = tok_ident(tokens, mut_at, "set") && tok_ident(tokens, mut_at + 1, "option") && tok_ident(tokens, mut_at + 2, "for")
+    if admin_only || inherit_only || set_only {
+        mut_at += 3
+    }
+    let (roles, after_roles) = parse_role_list_for_membership(db, tokens, mut_at, false)?
+    if !tok_ident(tokens, after_roles, "from") {
+        fail .Syntax { message: "expected FROM in REVOKE", position: tokens[after_roles].start }
+    }
+    let (members, after_members) = parse_role_list_for_membership(db, tokens, after_roles + 1, false)?
+    let mut_end = after_members
+    while mut_end < tokens.len() && tokens[mut_end].kind != .End && !tok_symbol(tokens, mut_end, 59) {
+        if tok_ident(tokens, mut_end, "cascade") || tok_ident(tokens, mut_end, "restrict") {
+            mut_end += 1
+        } else if tok_ident(tokens, mut_end, "granted") && tok_ident(tokens, mut_end + 1, "by") {
+            let (_, after) = read_name(tokens, mut_end + 2)?
+            mut_end = after
+        } else {
+            fail .Syntax { message: "unexpected token in REVOKE role", position: tokens[mut_end].start }
+        }
+    }
+    finish_statement(tokens, mut_end)?
+    let grantor = current_user_oid(db)
+    for i in 0..roles.len() {
+        let role_oid = roles[i]
+        if !role_is_superuser(db, grantor) && !role_has_admin_option(db, grantor, role_oid) {
+            let rname = role_name_by_oid(db, role_oid) ?? ""
+            let message = "permission denied to revoke role \"${rname}\""
+            fail .Runtime { code: "42501", message }
+        }
+        for j in 0..members.len() {
+            match role_member_edge_index(db, role_oid, members[j]) {
+                .Some(index) => {
+                    if admin_only {
+                        db.role_members[index].admin_option = false
+                    } else if inherit_only {
+                        db.role_members[index].inherit_option = false
+                    } else if set_only {
+                        db.role_members[index].set_option = false
+                    } else {
+                        let _ = std.Vec.try_remove(mut db.role_members, index)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    .Command("REVOKE ROLE")
+}
+
+fn set_current_role_by_name(mut db: Database, raw_name: str, session_auth: bool) -> StatementResult fails { SqlError } {
+    let lowered = std.text.ascii_lower_str(raw_name)
+    if lowered == "none" || lowered == "default" {
+        if session_auth {
+            db.current_user = db.authenticated_user.clone()
+            db.session_user = db.authenticated_user.clone()
+        } else {
+            db.current_user = db.session_user.clone()
+        }
+        return .Command("SET")
+    }
+    let index = match find_role_index_by_name(db, raw_name) {
+        .Some(found) => found,
+        .None => {
+            let message = "role \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let target_oid = db.roles[index].oid
+    if session_auth {
+        if !role_is_superuser(db, session_user_oid(db)) && db.authenticated_user != raw_name {
+            fail .Runtime { code: "42501", message: "permission denied to set session authorization" }
+        }
+        db.session_user = db.roles[index].name.clone()
+        db.current_user = db.roles[index].name.clone()
+    } else {
+        let session_oid = session_user_oid(db)
+        if !role_has_set_option(db, session_oid, target_oid) {
+            let message = "permission denied to set role \"${raw_name}\""
+            fail .Runtime { code: "42501", message }
+        }
+        db.current_user = db.roles[index].name.clone()
+    }
+    .Command("SET")
+}
+
+pub fn execute_set_role_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tok_ident(tokens, at, "role") {
+        at += 1
+        let (name, after) = read_name(tokens, at)?
+        finish_statement(tokens, after)?
+        return set_current_role_by_name(mut db, name, false)?
+    }
+    if tok_ident(tokens, at, "session") && tok_ident(tokens, at + 1, "authorization") {
+        at += 2
+        if tok_ident(tokens, at, "default") {
+            finish_statement(tokens, at + 1)?
+            db.current_user = db.authenticated_user.clone()
+            db.session_user = db.authenticated_user.clone()
+            return .Command("SET")
+        }
+        let (name, after) = read_name(tokens, at)?
+        finish_statement(tokens, after)?
+        return set_current_role_by_name(mut db, name, true)?
+    }
+    if tok_ident(tokens, at, "local") && tok_ident(tokens, at + 1, "role") {
+        let (name, after) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after)?
+        return set_current_role_by_name(mut db, name, false)?
+    }
+    fail .Unsupported { feature: "SET command", position: tokens[0].start }
+}
+
+pub fn execute_reset_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    if tok_ident(tokens, 1, "role") {
+        finish_statement(tokens, 2)?
+        db.current_user = db.session_user.clone()
+        return .Command("RESET")
+    }
+    if tok_ident(tokens, 1, "session") && tok_ident(tokens, 2, "authorization") {
+        finish_statement(tokens, 3)?
+        db.current_user = db.authenticated_user.clone()
+        db.session_user = db.authenticated_user.clone()
+        return .Command("RESET")
+    }
+    fail .Unsupported { feature: "RESET command", position: tokens[0].start }
+}
+
+fn grant_tokens_are_object(tokens: [Token], is_grant: bool) -> bool {
+    let terminator = if is_grant { "to" } else { "from" }
+    let depth: u64 = 0
+    let i: u64 = 1
+    while i < tokens.len() && tokens[i].kind != .End {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && name == "on" {
+                    return true
+                }
+                if depth == 0 && name == terminator {
+                    return false
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    false
+}
+
+fn read_grant_object_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (first, after) = read_name(tokens, at)?
+    if tok_symbol(tokens, after, 46) {
+        let (second, after_second) = read_name(tokens, after + 1)?
+        return (second, after_second)
+    }
+    (first, after)
+}
+
+fn role_schema_exists(name: str) -> bool {
+    name == "public" || name == "pg_catalog" || name == "information_schema" || name == "pg_toast"
+}
+
+fn function_name_exists(name: str) -> bool {
+    if catalog_function_code(name) != 0 || scalar_function_code(name) != 0 || is_table_function_name(name) {
+        return true
+    }
+    let procs = pg_proc_rows()
+    for row in procs {
+        if value_text(row[1]) == .Some(name.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn acl_clear_grant_option(mut db: Database, kind: u8, name: str, grantee: u64, grantor: u64, bits: u64) {
+    match acl_entry_for_grantor_index(db, kind, name, grantee, grantor) {
+        .Some(index) => {
+            db.acls[index].grant_options &= ~bits
+            if db.acls[index].privileges == 0 && db.acls[index].grant_options == 0 && db.acls[index].revoked == 0 {
+                let _ = std.Vec.try_remove(mut db.acls, index)
+            }
+        },
+        .None => (),
+    }
+}
+
+fn apply_object_acl(mut db: Database, kind: u8, name: str, mask: u64, grantees: [u64], with_grant_option: bool, grant: bool, grant_option_only: bool, cascade: bool) -> () fails { SqlError } {
+    let grantor = current_user_oid(db)
+    let is_super = role_is_superuser(db, grantor)
+    let is_owner = role_owns_object(db, grantor, kind, name)
+    let available_privs = effective_privileges(db, grantor, kind, name)
+    let available_grant_options = effective_grant_options(db, grantor, kind, name)
+    let missing_privileges = mask & ~available_privs
+    if !is_super && !is_owner && missing_privileges != 0 {
+        let label = relation_kind_label(kind)
+        let message = "permission denied for ${label} ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+    let allowed = if is_super || is_owner { mask } else { mask & available_grant_options }
+    if allowed == 0 {
+        return
+    }
+    if !grant && !grant_option_only {
+        if !cascade {
+            for g in 0..grantees.len() {
+                let grantee_oid = grantees[g]
+                for j in 0..db.acls.len() {
+                    let entry = db.acls[j]
+                    if entry.object_kind == kind && entry.object_name == name && entry.grantor == grantee_oid && (entry.privileges & allowed) != 0 {
+                        fail .Runtime { code: "2BP01", message: "dependent privileges exist" }
+                    }
+                }
+            }
+        } else {
+            let queue = Vec.new<u64>()
+            for g in 0..grantees.len() {
+                queue.push(grantees[g])
+            }
+            let cursor: u64 = 0
+            while cursor < queue.len() {
+                let revoked_grantor = queue[cursor]
+                cursor += 1
+                let j: u64 = 0
+                while j < db.acls.len() {
+                    let entry = db.acls[j]
+                    let dependent = entry.object_kind == kind && entry.object_name == name && entry.grantor == revoked_grantor && (entry.privileges & allowed) != 0
+                    if dependent {
+                        let dependent_grantee = entry.grantee
+                        db.acls[j].privileges &= ~allowed
+                        db.acls[j].grant_options &= ~allowed
+                        if db.acls[j].privileges == 0 && db.acls[j].grant_options == 0 && db.acls[j].revoked == 0 {
+                            let _ = std.Vec.try_remove(mut db.acls, j)
+                        } else {
+                            j += 1
+                        }
+                        if !queue.contains(dependent_grantee) {
+                            queue.push(dependent_grantee)
+                        }
+                    } else {
+                        j += 1
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..grantees.len() {
+        let grantee = grantees[i]
+        if grant_option_only {
+            acl_clear_grant_option(mut db, kind, name, grantee, grantor, allowed)
+        } else if grant {
+            let option_bits = if with_grant_option { allowed } else { 0 }
+            acl_set_bits(mut db, kind, name, grantee, grantor, allowed, option_bits, true)
+        } else {
+            acl_set_bits(mut db, kind, name, grantee, grantor, allowed, 0, false)
+        }
+    }
+}
+
+pub fn execute_object_grant_revoke(mut db: Database, tokens: [Token], is_grant: bool) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 1
+    let grant_option_only = false
+    if !is_grant && tok_ident(tokens, 1, "grant") && tok_ident(tokens, 2, "option") && tok_ident(tokens, 3, "for") {
+        grant_option_only = true
+        mut_at = 4
+    }
+    let priv_names = Vec.new<str>()
+    loop {
+        if tok_ident(tokens, mut_at, "all") {
+            mut_at += 1
+            if tok_ident(tokens, mut_at, "privileges") {
+                mut_at += 1
+            }
+            priv_names.push("all".clone())
+        } else {
+            let (name, after) = read_name(tokens, mut_at)?
+            priv_names.push(name)
+            mut_at = after
+            if tok_symbol(tokens, mut_at, 40) {
+                let close = find_matching_paren(tokens, mut_at)?
+                mut_at = close + 1
+            }
+        }
+        if tok_symbol(tokens, mut_at, 44) {
+            mut_at += 1
+            continue
+        }
+        break
+    }
+    if !tok_ident(tokens, mut_at, "on") {
+        fail .Syntax { message: "expected ON in GRANT/REVOKE", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    let terminator = if is_grant { "to" } else { "from" }
+    let object_kinds = Vec.new<u8>()
+    let object_names = Vec.new<str>()
+    let mut_class: u8 = 0
+    let mut_known_class = false
+    let expand_all_tables = tok_ident(tokens, mut_at, "all") && tok_ident(tokens, mut_at + 1, "tables")
+    let expand_all_sequences = tok_ident(tokens, mut_at, "all") && tok_ident(tokens, mut_at + 1, "sequences")
+    let expand_all_functions = tok_ident(tokens, mut_at, "all") && tok_ident(tokens, mut_at + 1, "functions")
+    if expand_all_tables || expand_all_sequences || expand_all_functions {
+        mut_at += 2
+        if !(tok_ident(tokens, mut_at, "in") && tok_ident(tokens, mut_at + 1, "schema")) {
+            fail .Syntax { message: "expected IN SCHEMA", position: tokens[mut_at].start }
+        }
+        mut_at += 2
+        let (schema_name, after_schema) = read_name(tokens, mut_at)?
+        mut_at = after_schema
+        if !role_schema_exists(schema_name) {
+            let message = "schema \"${schema_name}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        if expand_all_tables && (schema_name == "public" || schema_name == "") {
+            for t in 0..db.tables.len() {
+                object_kinds.push(ACL_TABLE)
+                object_names.push(db.tables[t].name.clone())
+            }
+            for v in 0..db.views.len() {
+                object_kinds.push(ACL_VIEW)
+                object_names.push(db.views[v].name.clone())
+            }
+        }
+        if expand_all_functions && schema_name == "pg_catalog" {
+            // Built-in function privileges are modeled but not enforced on
+            // individual calls; an empty expansion is a valid no-op.
+        }
+    } else {
+        if tok_ident(tokens, mut_at, "procedural") && tok_ident(tokens, mut_at + 1, "language") {
+            mut_class = 7
+            mut_known_class = true
+            mut_at += 2
+        } else if tok_ident(tokens, mut_at, "language") {
+            mut_class = 7
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "foreign") && tok_ident(tokens, mut_at + 1, "data") && tok_ident(tokens, mut_at + 2, "wrapper") {
+            mut_class = 5
+            mut_known_class = true
+            mut_at += 3
+        } else if tok_ident(tokens, mut_at, "foreign") && tok_ident(tokens, mut_at + 1, "server") {
+            mut_class = 6
+            mut_known_class = true
+            mut_at += 2
+        } else if tok_ident(tokens, mut_at, "server") {
+            mut_class = 6
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "table") || tok_ident(tokens, mut_at, "view") {
+            mut_class = 0
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "sequence") {
+            mut_class = 1
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "schema") {
+            mut_class = 2
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "database") {
+            mut_class = 3
+            mut_known_class = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "function") || tok_ident(tokens, mut_at, "procedure") || tok_ident(tokens, mut_at, "routine") {
+            mut_class = 4
+            mut_known_class = true
+            mut_at += 1
+        }
+        let _ = mut_known_class
+        loop {
+            if tok_ident(tokens, mut_at, terminator) {
+                break
+            }
+            let (name, after) = read_grant_object_name(tokens, mut_at)?
+            mut_at = after
+            if mut_class == 4 && tok_symbol(tokens, mut_at, 40) {
+                let close = find_matching_paren(tokens, mut_at)?
+                mut_at = close + 1
+            }
+            if mut_class == 0 {
+                match relation_acl_kind(db, name) {
+                    .Some(kind) => {
+                        object_kinds.push(kind)
+                        object_names.push(name)
+                    },
+                    .None => {
+                        let message = "relation \"${name}\" does not exist"
+                        fail .Runtime { code: "42P01", message }
+                    },
+                }
+            } else if mut_class == 1 {
+                let message = "relation \"${name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            } else if mut_class == 2 {
+                if !role_schema_exists(name) {
+                    let message = "schema \"${name}\" does not exist"
+                    fail .Runtime { code: "3F000", message }
+                }
+                object_kinds.push(ACL_SCHEMA)
+                object_names.push(name)
+            } else if mut_class == 3 {
+                if name != "postgres" {
+                    let message = "database \"${name}\" does not exist"
+                    fail .Runtime { code: "3D000", message }
+                }
+                object_kinds.push(ACL_DATABASE)
+                object_names.push(name)
+            } else if mut_class == 5 {
+                if find_fdw_index_by_name(db, name) is .None {
+                    let message = "foreign-data wrapper \"${name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                }
+                object_kinds.push(ACL_FDW)
+                object_names.push(name)
+            } else if mut_class == 6 {
+                if find_server_index_by_name(db, name) is .None {
+                    let message = "server \"${name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                }
+                object_kinds.push(ACL_SERVER)
+                object_names.push(name)
+            } else if mut_class == 7 {
+                let lang_index = match find_language_index(db, name) {
+                    .Some(value) => value,
+                    .None => {
+                        let message = "language \"${name}\" does not exist"
+                        fail .Runtime { code: "42704", message }
+                    },
+                }
+                if !db.languages[lang_index].trusted {
+                    let message = "language \"${name}\" is not trusted"
+                    fail .Runtime { code: "42501", message }
+                }
+                object_kinds.push(ACL_LANGUAGE)
+                object_names.push(name)
+            } else {
+                if !function_name_exists(name) {
+                    let message = "function ${name}() does not exist"
+                    fail .Runtime { code: "42883", message }
+                }
+                object_kinds.push(ACL_FUNCTION)
+                object_names.push(name)
+            }
+            if tok_symbol(tokens, mut_at, 44) {
+                mut_at += 1
+                continue
+            }
+        }
+    }
+    if !tok_ident(tokens, mut_at, terminator) {
+        fail .Syntax { message: "expected ${terminator} in GRANT/REVOKE", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    let parsed_roles = parse_role_list_for_membership(db, tokens, mut_at, true)?
+    let grantees = parsed_roles.0
+    mut_at = parsed_roles.1
+    let with_grant_option = false
+    let cascade = false
+    while mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+        if is_grant && tok_ident(tokens, mut_at, "with") && tok_ident(tokens, mut_at + 1, "grant") && tok_ident(tokens, mut_at + 2, "option") {
+            with_grant_option = true
+            mut_at += 3
+        } else if tok_ident(tokens, mut_at, "cascade") {
+            cascade = true
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "restrict") {
+            mut_at += 1
+        } else if tok_ident(tokens, mut_at, "granted") && tok_ident(tokens, mut_at + 1, "by") {
+            let (_, after) = read_name(tokens, mut_at + 2)?
+            mut_at = after
+        } else {
+            fail .Syntax { message: "unexpected token in GRANT/REVOKE", position: tokens[mut_at].start }
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..object_kinds.len() {
+        let kind = object_kinds[i]
+        let name = object_names[i]
+        let mask: u64 = 0
+        for p in 0..priv_names.len() {
+            match privilege_mask_for_kind(kind, priv_names[p]) {
+                .Some(bits) => mask |= bits,
+                .None => {
+                    let message = "unrecognized privilege type: \"${priv_names[p]}\""
+                    fail .Runtime { code: "22023", message }
+                },
+            }
+        }
+        if mask == 0 {
+            continue
+        }
+        apply_object_acl(mut db, kind, name, mask, grantees, with_grant_option, is_grant, grant_option_only, cascade)?
+    }
+    if is_grant {
+        .Command("GRANT")
+    } else {
+        .Command("REVOKE")
+    }
+}
+
+pub fn execute_grant_or_revoke(mut db: Database, tokens: [Token], is_grant: bool) -> StatementResult fails { SqlError } {
+    if grant_tokens_are_object(tokens, is_grant) {
+        return execute_object_grant_revoke(mut db, tokens, is_grant)?
+    }
+    if is_grant {
+        return execute_grant_role(mut db, tokens)?
+    }
+    execute_revoke_role(mut db, tokens)?
+}
+
+fn parse_policy_expression(tokens: [Token], open: u64) -> (Vec<Token>, u64) fails { SqlError } {
+    let close = find_matching_paren(tokens, open)?
+    let out = Vec.with_capacity<Token>(close - open)
+    for i in open + 1..close {
+        out.push(clone_token(tokens[i]))
+    }
+    out.push(Token { kind: .End, start: tokens[close].start, end: tokens[close].start })
+    (out, close + 1)
+}
+
+fn policy_cmd_code(word: str) -> Option<u8> {
+    if word == "all" {
+        .Some(RLS_ALL)
+    } else if word == "select" {
+        .Some(RLS_SELECT)
+    } else if word == "insert" {
+        .Some(RLS_INSERT)
+    } else if word == "update" {
+        .Some(RLS_UPDATE)
+    } else if word == "delete" {
+        .Some(RLS_DELETE)
+    } else {
+        .None
+    }
+}
+
+fn table_policy_index(table: view Table, name: str) -> Option<u64> {
+    for i in 0..table.policies.len() {
+        if table.policies[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn clone_policy(policy: view Policy) -> Policy {
+    Policy {
+        name: policy.name.clone()
+        permissive: policy.permissive
+        cmd: policy.cmd
+        roles: policy.roles.clone()
+        using_tokens: policy.using_tokens.clone()
+        has_using: policy.has_using
+        check_tokens: policy.check_tokens.clone()
+        has_check: policy.has_check
+    }
+}
+
+pub fn execute_create_policy(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (policy_name, after_name) = read_name(tokens, 2)?
+    if !tok_ident(tokens, after_name, "on") {
+        fail .Syntax { message: "expected ON in CREATE POLICY", position: tokens[after_name].start }
+    }
+    let (table_schema_raw, table_raw_name, after_table) = read_qualified_name_parts(tokens, after_name + 1)?
+    let table_display = if table_schema_raw == "" { table_raw_name.clone() } else { "${table_schema_raw}.${table_raw_name}" }
+    let table_name = match resolve_relation_lookup(db, table_schema_raw, table_raw_name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    require_table_owner(db, db.tables[table_index])?
+    if table_policy_index(db.tables[table_index], policy_name) is .Some(_) {
+        let message = "policy \"${policy_name}\" for table \"${table_name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let permissive = true
+    let cmd: u8 = RLS_ALL
+    let roles = Vec.new<u64>()
+    roles.push(ROLE_PUBLIC)
+    let using_tokens = Vec.new<Token>()
+    let has_using = false
+    let check_tokens = Vec.new<Token>()
+    let has_check = false
+    let mut_at = after_table
+    while mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+        if tok_ident(tokens, mut_at, "as") {
+            if tok_ident(tokens, mut_at + 1, "permissive") {
+                permissive = true
+                mut_at += 2
+            } else if tok_ident(tokens, mut_at + 1, "restrictive") {
+                permissive = false
+                mut_at += 2
+            } else {
+                fail .Syntax { message: "expected PERMISSIVE or RESTRICTIVE", position: tokens[mut_at + 1].start }
+            }
+        } else if tok_ident(tokens, mut_at, "for") {
+            let word = match tokens[mut_at + 1].kind {
+                .Ident(name) => name.clone(),
+                _ => fail .Syntax { message: "expected policy command", position: tokens[mut_at + 1].start },
+            }
+            cmd = match policy_cmd_code(word) {
+                .Some(code) => code,
+                .None => fail .Syntax { message: "invalid policy command", position: tokens[mut_at + 1].start },
+            }
+            mut_at += 2
+        } else if tok_ident(tokens, mut_at, "to") {
+            let parsed = parse_role_list_for_membership(db, tokens, mut_at + 1, true)?
+            let new_roles = parsed.0
+            roles = new_roles
+            mut_at = parsed.1
+        } else if tok_ident(tokens, mut_at, "using") {
+            if !tok_symbol(tokens, mut_at + 1, 40) {
+                fail .Syntax { message: "expected ( after USING", position: tokens[mut_at + 1].start }
+            }
+            let parsed = parse_policy_expression(tokens, mut_at + 1)?
+            using_tokens = parsed.0
+            has_using = true
+            mut_at = parsed.1
+        } else if tok_ident(tokens, mut_at, "with") && tok_ident(tokens, mut_at + 1, "check") {
+            if !tok_symbol(tokens, mut_at + 2, 40) {
+                fail .Syntax { message: "expected ( after WITH CHECK", position: tokens[mut_at + 2].start }
+            }
+            let parsed = parse_policy_expression(tokens, mut_at + 2)?
+            check_tokens = parsed.0
+            has_check = true
+            mut_at = parsed.1
+        } else {
+            fail .Syntax { message: "unexpected token in CREATE POLICY", position: tokens[mut_at].start }
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    if (cmd == RLS_SELECT || cmd == RLS_DELETE) && has_check {
+        fail .Runtime { code: "42601", message: "WITH CHECK cannot be applied to SELECT or DELETE" }
+    }
+    db.tables[table_index].policies.push(Policy {
+        name: policy_name
+        permissive
+        cmd
+        roles
+        using_tokens
+        has_using
+        check_tokens
+        has_check
+    })
+    .Command("CREATE POLICY")
+}
+
+pub fn execute_alter_policy(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (policy_name, after_name) = read_name(tokens, 2)?
+    if !tok_ident(tokens, after_name, "on") {
+        fail .Syntax { message: "expected ON in ALTER POLICY", position: tokens[after_name].start }
+    }
+    let (table_schema_raw, table_raw_name, after_table) = read_qualified_name_parts(tokens, after_name + 1)?
+    let table_display = if table_schema_raw == "" { table_raw_name.clone() } else { "${table_schema_raw}.${table_raw_name}" }
+    let table_name = match resolve_relation_lookup(db, table_schema_raw, table_raw_name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    require_table_owner(db, db.tables[table_index])?
+    let policy_index = match table_policy_index(db.tables[table_index], policy_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "policy \"${policy_name}\" for table \"${table_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let policy = clone_policy(db.tables[table_index].policies[policy_index])
+    let mut_at = after_table
+    if tok_ident(tokens, mut_at, "rename") {
+        if !tok_ident(tokens, mut_at + 1, "to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[mut_at + 1].start }
+        }
+        let (new_name, after_new) = read_name(tokens, mut_at + 2)?
+        finish_statement(tokens, after_new)?
+        if new_name != policy_name && table_policy_index(db.tables[table_index], new_name) is .Some(_) {
+            let message = "policy \"${new_name}\" for table \"${table_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.tables[table_index].policies[policy_index].name = new_name
+        return .Command("ALTER POLICY")
+    }
+    while mut_at < tokens.len() && tokens[mut_at].kind != .End && !tok_symbol(tokens, mut_at, 59) {
+        if tok_ident(tokens, mut_at, "to") {
+            let parsed = parse_role_list_for_membership(db, tokens, mut_at + 1, true)?
+            policy.roles = parsed.0
+            mut_at = parsed.1
+        } else if tok_ident(tokens, mut_at, "using") {
+            if !tok_symbol(tokens, mut_at + 1, 40) {
+                fail .Syntax { message: "expected ( after USING", position: tokens[mut_at + 1].start }
+            }
+            let parsed = parse_policy_expression(tokens, mut_at + 1)?
+            policy.using_tokens = parsed.0
+            policy.has_using = true
+            mut_at = parsed.1
+        } else if tok_ident(tokens, mut_at, "with") && tok_ident(tokens, mut_at + 1, "check") {
+            if !tok_symbol(tokens, mut_at + 2, 40) {
+                fail .Syntax { message: "expected ( after WITH CHECK", position: tokens[mut_at + 2].start }
+            }
+            let parsed = parse_policy_expression(tokens, mut_at + 2)?
+            policy.check_tokens = parsed.0
+            policy.has_check = true
+            mut_at = parsed.1
+        } else {
+            fail .Syntax { message: "unexpected token in ALTER POLICY", position: tokens[mut_at].start }
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    db.tables[table_index].policies[policy_index] = policy
+    .Command("ALTER POLICY")
+}
+
+pub fn execute_drop_policy(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = tok_ident(tokens, at, "if") && tok_ident(tokens, at + 1, "exists")
+    let mut_at = if if_exists { at + 2 } else { at }
+    let (policy_name, after_name) = read_name(tokens, mut_at)?
+    if !tok_ident(tokens, after_name, "on") {
+        fail .Syntax { message: "expected ON in DROP POLICY", position: tokens[after_name].start }
+    }
+    let (table_schema_raw, table_raw_name, after_table) = read_qualified_name_parts(tokens, after_name + 1)?
+    let table_display = if table_schema_raw == "" { table_raw_name.clone() } else { "${table_schema_raw}.${table_raw_name}" }
+    let table_name = match resolve_relation_lookup(db, table_schema_raw, table_raw_name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    mut_at = after_table
+    if tok_ident(tokens, mut_at, "cascade") || tok_ident(tokens, mut_at, "restrict") {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    require_table_owner(db, db.tables[table_index])?
+    match table_policy_index(db.tables[table_index], policy_name) {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut db.tables[table_index].policies, index)
+            comment_remove_entry(mut db, COMMENT_POLICY, table_name.clone(), policy_name.clone())
+        },
+        .None => {
+            if !if_exists {
+                let message = "policy \"${policy_name}\" for table \"${table_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+        },
+    }
+    .Command("DROP POLICY")
+}
+
+pub fn execute_alter_table_security(mut db: Database, table_name: str, tokens: [Token], at: u64) -> StatementResult fails { SqlError } {
+    let table_index = match find_table(db.tables, table_name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${table_name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    require_table_owner(db, db.tables[table_index])?
+    if tok_ident(tokens, at, "enable") || tok_ident(tokens, at, "disable") {
+        let mut_probe = at + 1
+        if tok_ident(tokens, mut_probe, "replica") || tok_ident(tokens, mut_probe, "always") {
+            mut_probe += 1
+        }
+        if tok_ident(tokens, mut_probe, "rule") {
+            return execute_alter_table_rule_action(mut db, table_name, tokens, at)?
+        }
+        if tok_ident(tokens, mut_probe, "trigger") {
+            let mut_mode: u8 = 1
+            if tok_ident(tokens, at, "enable") {
+                mut_mode = 0
+                if tok_ident(tokens, at + 1, "replica") {
+                    mut_mode = 2
+                } else if tok_ident(tokens, at + 1, "always") {
+                    mut_mode = 3
+                }
+            }
+            let mut_cursor = mut_probe + 1
+            let mut_all = false
+            let mut_user = false
+            let mut_name = "".clone()
+            if tok_ident(tokens, mut_cursor, "all") {
+                mut_all = true
+                mut_cursor += 1
+            } else if tok_ident(tokens, mut_cursor, "user") {
+                mut_user = true
+                mut_cursor += 1
+            } else {
+                let (name, after_name) = read_name(tokens, mut_cursor)?
+                mut_name = name
+                mut_cursor = after_name
+            }
+            finish_statement(tokens, mut_cursor)?
+            let mut_changed = false
+            for i in 0..db.triggers.len() {
+                if db.triggers[i].table != table_name {
+                    continue
+                }
+                if mut_all || mut_user || db.triggers[i].name == mut_name {
+                    db.triggers[i].enabled = mut_mode
+                    mut_changed = true
+                }
+            }
+            if !mut_changed && !mut_all && !mut_user {
+                let message = "trigger \"${mut_name}\" for table \"${object_basename(table_name)}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            db.last_statement_wrote = true
+            return .Command("ALTER TABLE")
+        }
+    }
+    if tok_ident(tokens, at, "enable") {
+        if !(tok_ident(tokens, at + 1, "row") && tok_ident(tokens, at + 2, "level") && tok_ident(tokens, at + 3, "security")) {
+            fail .Syntax { message: "expected ROW LEVEL SECURITY", position: tokens[at].start }
+        }
+        finish_statement(tokens, at + 4)?
+        db.tables[table_index].rls_enabled = true
+        return .Command("ALTER TABLE")
+    }
+    if tok_ident(tokens, at, "disable") {
+        if !(tok_ident(tokens, at + 1, "row") && tok_ident(tokens, at + 2, "level") && tok_ident(tokens, at + 3, "security")) {
+            fail .Syntax { message: "expected ROW LEVEL SECURITY", position: tokens[at].start }
+        }
+        finish_statement(tokens, at + 4)?
+        db.tables[table_index].rls_enabled = false
+        return .Command("ALTER TABLE")
+    }
+    if tok_ident(tokens, at, "force") {
+        if !(tok_ident(tokens, at + 1, "row") && tok_ident(tokens, at + 2, "level") && tok_ident(tokens, at + 3, "security")) {
+            fail .Syntax { message: "expected ROW LEVEL SECURITY", position: tokens[at].start }
+        }
+        finish_statement(tokens, at + 4)?
+        db.tables[table_index].rls_forced = true
+        return .Command("ALTER TABLE")
+    }
+    if tok_ident(tokens, at, "no") && tok_ident(tokens, at + 1, "force") {
+        if !(tok_ident(tokens, at + 2, "row") && tok_ident(tokens, at + 3, "level") && tok_ident(tokens, at + 4, "security")) {
+            fail .Syntax { message: "expected ROW LEVEL SECURITY", position: tokens[at].start }
+        }
+        finish_statement(tokens, at + 5)?
+        db.tables[table_index].rls_forced = false
+        return .Command("ALTER TABLE")
+    }
+    if tok_ident(tokens, at, "owner") {
+        if !tok_ident(tokens, at + 1, "to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[at + 1].start }
+        }
+        let (role_name, after) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after)?
+        let new_owner = match role_oid_by_name(db, role_name) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${role_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let user_oid = current_user_oid(db)
+        if !role_is_superuser(db, user_oid) && !role_inherits_role(db, user_oid, db.tables[table_index].owner) {
+            let message = "must be owner of table ${table_name}"
+            fail .Runtime { code: "42501", message }
+        }
+        db.tables[table_index].owner = new_owner
+        return .Command("ALTER TABLE")
+    }
+    fail .Unsupported { feature: "ALTER TABLE security action", position: tokens[at].start }
+}
+
+fn value_as_role_oid(db: view Database, value: view Value) -> u64 fails { SqlError } {
+    if value is .Text(text) {
+        match role_oid_by_name(db, text) {
+            .Some(oid) => return oid,
+            .None => {
+                let message = "role \"${text}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+    }
+    match cat_value_as_u64(value) {
+        .Some(oid) => {
+            if find_role_index_by_oid(db, oid) is .Some(_) {
+                return oid
+            }
+            let message = "role with OID ${oid} does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+        .None => {
+            let message = "role \"${value_text(value) ?? ""}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+fn builtin_privilege_bits(kind: u8, raw: str) -> u64 fails { SqlError } {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if kind == ACL_TABLE || kind == ACL_VIEW {
+        if name == "select" { return PRIV_SELECT }
+        if name == "insert" { return PRIV_INSERT }
+        if name == "update" { return PRIV_UPDATE }
+        if name == "delete" { return PRIV_DELETE }
+        if name == "truncate" { return PRIV_TRUNCATE }
+        if name == "references" { return PRIV_REFERENCES }
+        if name == "trigger" { return PRIV_TRIGGER }
+    } else if kind == ACL_SEQUENCE {
+        if name == "usage" { return PRIV_USAGE }
+        if name == "select" { return PRIV_SELECT }
+        if name == "update" { return PRIV_UPDATE }
+    } else if kind == ACL_SCHEMA {
+        if name == "create" { return PRIV_CREATE }
+        if name == "usage" { return PRIV_USAGE }
+    } else if kind == ACL_DATABASE {
+        if name == "create" { return PRIV_CREATE }
+        if name == "connect" { return PRIV_CONNECT }
+        if name == "temporary" || name == "temp" { return PRIV_TEMPORARY }
+    } else if kind == ACL_FUNCTION {
+        if name == "execute" { return PRIV_EXECUTE }
+    }
+    let message = "unrecognized privilege type: \"${raw}\""
+    fail .Runtime { code: "22023", message }
+}
+
+fn builtin_privilege_mask(kind: u8, raw: str) -> u64 fails { SqlError } {
+    let mask: u64 = 0
+    let parts = raw.split(",")
+    for part in parts {
+        mask |= builtin_privilege_bits(kind, part)?
+    }
+    mask
+}
+
+fn resolve_privilege_relation(db: view Database, value: view Value) -> Option<(u8, str)> fails { SqlError } {
+    if value is .Text(text) {
+        let name = if text.starts_with("public.") {
+            text[7..text.len()].clone()
+        } else {
+            text.clone()
+        }
+        match relation_acl_kind(db, name) {
+            .Some(kind) => return .Some((kind, name)),
+            .None => {
+                if is_pg_catalog_relation(name) || is_information_schema_relation(name) {
+                    return .None
+                }
+                let message = "relation \"${text}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+    }
+    match cat_value_as_u64(value) {
+        .Some(oid) => {
+            let index = build_catalog_index(db)
+            for i in 0..index.table_oids.len() {
+                if index.table_oids[i] == oid && i < db.tables.len() {
+                    return .Some((ACL_TABLE, db.tables[i].name.clone()))
+                }
+            }
+            for i in 0..index.view_oids.len() {
+                if index.view_oids[i] == oid && i < db.views.len() {
+                    return .Some((ACL_VIEW, db.views[i].name.clone()))
+                }
+            }
+            let message = "relation with OID ${oid} does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+        .None => fail .Runtime { code: "42P01", message: "relation does not exist" },
+    }
+}
+
+pub fn eval_has_table_privilege(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function has_table_privilege does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let table_value = args[mut_index]
+    let priv_value = args[mut_index + 1]
+    let priv_text = match priv_value {
+        .Text(text) => text.clone(),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    let resolved = resolve_privilege_relation(db, table_value)?
+    let (kind, name) = match resolved {
+        .Some(value) => value,
+        .None => {
+            // System catalogs are readable by PUBLIC.
+            let bits = builtin_privilege_mask(ACL_TABLE, priv_text)?
+            let readable = (bits & (PRIV_SELECT | PRIV_USAGE)) != 0
+            return .Some(cat_bool(readable))
+        },
+    }
+    let mask = builtin_privilege_mask(kind, priv_text)?
+    .Some(cat_bool(role_has_any_privilege(db, mut_user_oid, kind, name, mask)))
+}
+
+pub fn eval_has_schema_privilege(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function has_schema_privilege does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let schema_name = match args[mut_index] {
+        .Text(text) => text.clone(),
+        _ => match cat_value_as_u64(args[mut_index]) {
+            .Some(oid) => {
+                if oid == 2200 {
+                    "public".clone()
+                } else if oid == 11 {
+                    "pg_catalog".clone()
+                } else if oid == 12840 {
+                    "information_schema".clone()
+                } else if oid == 99 {
+                    "pg_toast".clone()
+                } else {
+                    let message = "schema with OID ${oid} does not exist"
+                    fail .Runtime { code: "3F000", message }
+                }
+            },
+            .None => fail .Runtime { code: "3F000", message: "schema does not exist" },
+        },
+    }
+    if !role_schema_exists(schema_name) {
+        let message = "schema \"${schema_name}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    let priv_text = match args[mut_index + 1] {
+        .Text(text) => text.clone(),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    let mask = builtin_privilege_mask(ACL_SCHEMA, priv_text)?
+    let privileges = effective_privileges(db, mut_user_oid, ACL_SCHEMA, schema_name)
+    .Some(cat_bool((privileges & mask) != 0))
+}
+
+pub fn eval_has_database_privilege(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function has_database_privilege does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let db_name = match args[mut_index] {
+        .Text(text) => text.clone(),
+        _ => match cat_value_as_u64(args[mut_index]) {
+            .Some(oid) => {
+                if oid == 5 {
+                    "postgres".clone()
+                } else {
+                    let message = "database with OID ${oid} does not exist"
+                    fail .Runtime { code: "3D000", message }
+                }
+            },
+            .None => fail .Runtime { code: "3D000", message: "database does not exist" },
+        },
+    }
+    if db_name != "postgres" {
+        let message = "database \"${db_name}\" does not exist"
+        fail .Runtime { code: "3D000", message }
+    }
+    let priv_text = match args[mut_index + 1] {
+        .Text(text) => text.clone(),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    let mask = builtin_privilege_mask(ACL_DATABASE, priv_text)?
+    let privileges = effective_privileges(db, mut_user_oid, ACL_DATABASE, "postgres")
+    .Some(cat_bool((privileges & mask) != 0))
+}
+
+pub fn eval_has_fdw_privilege(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function has_foreign_data_wrapper_privilege does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let target = args[mut_index]
+    let priv_text = match args[mut_index + 1] {
+        .Text(text) => std.text.ascii_lower_str(text.trim()),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    if priv_text != "usage" && priv_text != "all" && priv_text != "all privileges" {
+        let message = "unrecognized privilege type: \"${priv_text}\""
+        fail .Runtime { code: "22023", message }
+    }
+    let name = match target {
+        .Text(text) => text.clone(),
+        .Int(oid) => {
+            let mut_found = "".clone()
+            for i in 0..db.fdws.len() {
+                if db.fdws[i].oid == oid.to_u64() {
+                    mut_found = db.fdws[i].name.clone()
+                    break
+                }
+            }
+            if mut_found == "" {
+                let message = "foreign-data wrapper with OID ${oid} does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            mut_found
+        },
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "invalid foreign-data wrapper name" },
+    }
+    if find_fdw_index_by_name(db, name.clone()) is .None {
+        let message = "foreign-data wrapper \"${name}\" does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    .Some(cat_bool(role_has_any_privilege(db, mut_user_oid, ACL_FDW, name, PRIV_USAGE)))
+}
+
+pub fn eval_has_server_privilege(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function has_server_privilege does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let target = args[mut_index]
+    let priv_text = match args[mut_index + 1] {
+        .Text(text) => std.text.ascii_lower_str(text.trim()),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    if priv_text != "usage" && priv_text != "all" && priv_text != "all privileges" {
+        let message = "unrecognized privilege type: \"${priv_text}\""
+        fail .Runtime { code: "22023", message }
+    }
+    let name = match target {
+        .Text(text) => text.clone(),
+        .Int(oid) => {
+            let mut_found = "".clone()
+            for i in 0..db.foreign_servers.len() {
+                if db.foreign_servers[i].oid == oid.to_u64() {
+                    mut_found = db.foreign_servers[i].name.clone()
+                    break
+                }
+            }
+            if mut_found == "" {
+                let message = "server with OID ${oid} does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            mut_found
+        },
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "invalid server name" },
+    }
+    if find_server_index_by_name(db, name.clone()) is .None {
+        let message = "server \"${name}\" does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    .Some(cat_bool(role_has_any_privilege(db, mut_user_oid, ACL_SERVER, name, PRIV_USAGE)))
+}
+
+pub fn eval_pg_has_role(db: view Database, args: [Value]) -> Option<Value> fails { SqlError } {
+    if args.len() != 2 && args.len() != 3 {
+        fail .Runtime { code: "42883", message: "function pg_has_role does not exist" }
+    }
+    let mut_index: u64 = 0
+    let mut_user_oid = current_user_oid(db)
+    if args.len() == 3 {
+        if args[0] is .Null || args[1] is .Null || args[2] is .Null {
+            return .Some(Value.Null)
+        }
+        mut_user_oid = value_as_role_oid(db, args[0])?
+        mut_index = 1
+    } else if args[0] is .Null || args[1] is .Null {
+        return .Some(Value.Null)
+    }
+    let target_oid = value_as_role_oid(db, args[mut_index])?
+    let priv_text = match args[mut_index + 1] {
+        .Text(text) => text.clone(),
+        .Null => return .Some(Value.Null),
+        _ => fail .Runtime { code: "22023", message: "unrecognized privilege type" },
+    }
+    let lowered = std.text.ascii_lower_str(priv_text.trim())
+    let with_admin = lowered.ends_with(" with admin")
+    let base = if with_admin {
+        lowered[0..lowered.len() - 11].trim().clone()
+    } else {
+        lowered.clone()
+    }
+    if base != "member" && base != "usage" && base != "set" {
+        let message = "unrecognized privilege type: \"${priv_text}\""
+        fail .Runtime { code: "22023", message }
+    }
+    if with_admin {
+        return .Some(cat_bool(role_has_admin_option(db, mut_user_oid, target_oid)))
+    }
+    if role_is_superuser(db, mut_user_oid) {
+        return .Some(cat_bool(true))
+    }
+    let result = if base == "member" {
+        role_is_member_of(db, mut_user_oid, target_oid)
+    } else if base == "usage" {
+        role_inherits_role(db, mut_user_oid, target_oid)
+    } else {
+        role_has_set_option(db, mut_user_oid, target_oid)
+    }
+    .Some(cat_bool(result))
+}
+
+pub fn execute_alter_view_owner(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 2)?
+    if !tok_ident(tokens, after_name, "owner") || !tok_ident(tokens, after_name + 1, "to") {
+        fail .Unsupported { feature: "ALTER VIEW action", position: tokens[after_name].start }
+    }
+    let (role_name, after_role) = read_name(tokens, after_name + 2)?
+    finish_statement(tokens, after_role)?
+    let view_index = match find_view(db, name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    require_relation_owner(db, ACL_VIEW, name)?
+    let new_owner = match role_oid_by_name(db, role_name) {
+        .Some(oid) => oid,
+        .None => {
+            let message = "role \"${role_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    db.views[view_index].owner = new_owner
+    .Command("ALTER VIEW")
+}
+
+fn privilege_keywords_for_dump(kind: u8, bits: u64) -> str {
+    let out = ""
+    let first = true
+    if kind == ACL_TABLE || kind == ACL_VIEW {
+        if (bits & PRIV_SELECT) != 0 { if !first { out.push(", ") }; first = false; out.push("SELECT") }
+        if (bits & PRIV_INSERT) != 0 { if !first { out.push(", ") }; first = false; out.push("INSERT") }
+        if (bits & PRIV_UPDATE) != 0 { if !first { out.push(", ") }; first = false; out.push("UPDATE") }
+        if (bits & PRIV_DELETE) != 0 { if !first { out.push(", ") }; first = false; out.push("DELETE") }
+        if (bits & PRIV_TRUNCATE) != 0 { if !first { out.push(", ") }; first = false; out.push("TRUNCATE") }
+        if (bits & PRIV_REFERENCES) != 0 { if !first { out.push(", ") }; first = false; out.push("REFERENCES") }
+        if (bits & PRIV_TRIGGER) != 0 { if !first { out.push(", ") }; first = false; out.push("TRIGGER") }
+    } else if kind == ACL_SEQUENCE {
+        if (bits & PRIV_USAGE) != 0 { if !first { out.push(", ") }; first = false; out.push("USAGE") }
+        if (bits & PRIV_SELECT) != 0 { if !first { out.push(", ") }; first = false; out.push("SELECT") }
+        if (bits & PRIV_UPDATE) != 0 { if !first { out.push(", ") }; first = false; out.push("UPDATE") }
+    } else if kind == ACL_SCHEMA {
+        if (bits & PRIV_CREATE) != 0 { if !first { out.push(", ") }; first = false; out.push("CREATE") }
+        if (bits & PRIV_USAGE) != 0 { if !first { out.push(", ") }; first = false; out.push("USAGE") }
+    } else if kind == ACL_DATABASE {
+        if (bits & PRIV_CREATE) != 0 { if !first { out.push(", ") }; first = false; out.push("CREATE") }
+        if (bits & PRIV_CONNECT) != 0 { if !first { out.push(", ") }; first = false; out.push("CONNECT") }
+        if (bits & PRIV_TEMPORARY) != 0 { if !first { out.push(", ") }; first = false; out.push("TEMPORARY") }
+    } else if kind == ACL_FUNCTION {
+        if (bits & PRIV_EXECUTE) != 0 { if !first { out.push(", ") }; first = false; out.push("EXECUTE") }
+    } else if kind == ACL_FDW || kind == ACL_SERVER || kind == ACL_LANGUAGE {
+        if (bits & PRIV_USAGE) != 0 { if !first { out.push(", ") }; first = false; out.push("USAGE") }
+    }
+    out
+}
+
+fn object_sql_reference(kind: u8, name: str) -> str {
+    let out = ""
+    if kind == ACL_TABLE {
+        out.push("TABLE ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_VIEW {
+        out.push("VIEW ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_SEQUENCE {
+        out.push("SEQUENCE ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_SCHEMA {
+        out.push("SCHEMA ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_DATABASE {
+        out.push("DATABASE ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_FUNCTION {
+        out.push("FUNCTION ")
+        out.push(quote_ident(name))
+        out.push("()")
+    } else if kind == ACL_FDW {
+        out.push("FOREIGN DATA WRAPPER ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_SERVER {
+        out.push("FOREIGN SERVER ")
+        out.push(quote_ident(name))
+    } else if kind == ACL_LANGUAGE {
+        out.push("LANGUAGE ")
+        out.push(quote_ident(name))
+    }
+    out
+}
+
+pub fn dump_role_catalog_statements(db: view Database) -> Vec<str> {
+    let statements = Vec.new<str>()
+    for i in 0..db.roles.len() {
+        let role = db.roles[i]
+        if role.oid < 16384 {
+            continue
+        }
+        let create = "CREATE ROLE "
+        create.push(quote_ident(role.name))
+        create.push(if role.superuser { " SUPERUSER" } else { " NOSUPERUSER" })
+        create.push(if role.inherit { " INHERIT" } else { " NOINHERIT" })
+        create.push(if role.createrole { " CREATEROLE" } else { " NOCREATEROLE" })
+        create.push(if role.createdb { " CREATEDB" } else { " NOCREATEDB" })
+        create.push(if role.canlogin { " LOGIN" } else { " NOLOGIN" })
+        create.push(if role.replication { " REPLICATION" } else { " NOREPLICATION" })
+        create.push(if role.bypassrls { " BYPASSRLS" } else { " NOBYPASSRLS" })
+        create.push(" CONNECTION LIMIT ")
+        create.push(std.text.show(role.connlimit.to_i64()))
+        create.push(";")
+        statements.push(create)
+    }
+    for i in 0..db.role_members.len() {
+        let edge = db.role_members[i]
+        let role_name = match role_name_by_oid(db, edge.role) {
+            .Some(name) => name,
+            .None => continue,
+        }
+        let member_name = match role_name_by_oid(db, edge.member) {
+            .Some(name) => name,
+            .None => continue,
+        }
+        let grant = "GRANT "
+        grant.push(quote_ident(role_name))
+        grant.push(" TO ")
+        grant.push(quote_ident(member_name))
+        if edge.admin_option {
+            grant.push(" WITH ADMIN OPTION")
+        }
+        if !edge.inherit_option {
+            grant.push(" WITH INHERIT FALSE")
+        }
+        if !edge.set_option {
+            grant.push(" WITH SET FALSE")
+        }
+        grant.push(";")
+        statements.push(grant)
+    }
+    statements
+}
+
+pub fn dump_security_statements(db: view Database) -> Vec<str> {
+    let statements = Vec.new<str>()
+    for i in 0..db.tables.len() {
+        let table = db.tables[i]
+        if table.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, table.owner) {
+                .Some(owner_name) => {
+                    let alter = if relation_is_foreign(table) { "ALTER FOREIGN TABLE " } else { "ALTER TABLE " }
+                    alter.push(quote_ident(table.name))
+                    alter.push(" OWNER TO ")
+                    alter.push(quote_ident(owner_name))
+                    alter.push(";")
+                    statements.push(alter)
+                },
+                .None => (),
+            }
+        }
+        if table.rls_enabled {
+            let enable = "ALTER TABLE "
+            enable.push(quote_ident(table.name))
+            enable.push(" ENABLE ROW LEVEL SECURITY;")
+            statements.push(enable)
+        }
+        if table.rls_forced {
+            let force = "ALTER TABLE "
+            force.push(quote_ident(table.name))
+            force.push(" FORCE ROW LEVEL SECURITY;")
+            statements.push(force)
+        }
+        for p in 0..table.policies.len() {
+            let policy = table.policies[p]
+            let create = "CREATE POLICY "
+            create.push(quote_ident(policy.name))
+            create.push(" ON ")
+            create.push(quote_ident(table.name))
+            create.push(if policy.permissive { " AS PERMISSIVE" } else { " AS RESTRICTIVE" })
+            create.push(" FOR ")
+            create.push(policy_cmd_text(policy.cmd))
+            create.push(" TO ")
+            for r in 0..policy.roles.len() {
+                if r > 0 {
+                    create.push(", ")
+                }
+                if policy.roles[r] == ROLE_PUBLIC {
+                    create.push("PUBLIC")
+                } else {
+                    match role_name_by_oid(db, policy.roles[r]) {
+                        .Some(role_name) => create.push(quote_ident(role_name)),
+                        .None => create.push("PUBLIC"),
+                    }
+                }
+            }
+            if policy.has_using {
+                create.push(" USING (")
+                create.push(render_tokens_sql(policy.using_tokens))
+                create.push(")")
+            }
+            if policy.has_check {
+                create.push(" WITH CHECK (")
+                create.push(render_tokens_sql(policy.check_tokens))
+                create.push(")")
+            }
+            create.push(";")
+            statements.push(create)
+        }
+    }
+    for v in 0..db.views.len() {
+        let view = db.views[v]
+        if view.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, view.owner) {
+                .Some(owner_name) => {
+                    let alter = "ALTER VIEW "
+                    alter.push(quote_ident(view.name))
+                    alter.push(" OWNER TO ")
+                    alter.push(quote_ident(owner_name))
+                    alter.push(";")
+                    statements.push(alter)
+                },
+                .None => (),
+            }
+        }
+    }
+    for i in 0..db.fdws.len() {
+        let fdw = db.fdws[i]
+        if fdw.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, fdw.owner) {
+                .Some(owner_name) => {
+                    let alter = "ALTER FOREIGN DATA WRAPPER "
+                    alter.push(quote_ident(fdw.name))
+                    alter.push(" OWNER TO ")
+                    alter.push(quote_ident(owner_name))
+                    alter.push(";")
+                    statements.push(alter)
+                },
+                .None => (),
+            }
+        }
+    }
+    for i in 0..db.foreign_servers.len() {
+        let server = db.foreign_servers[i]
+        if server.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, server.owner) {
+                .Some(owner_name) => {
+                    let alter = "ALTER SERVER "
+                    alter.push(quote_ident(server.name))
+                    alter.push(" OWNER TO ")
+                    alter.push(quote_ident(owner_name))
+                    alter.push(";")
+                    statements.push(alter)
+                },
+                .None => (),
+            }
+        }
+    }
+    for i in 0..db.acls.len() {
+        let entry = db.acls[i]
+        let ref = object_sql_reference(entry.object_kind, entry.object_name)
+        if ref.is_empty() {
+            continue
+        }
+        let grantee_name = if entry.grantee == ROLE_PUBLIC {
+            "PUBLIC".clone()
+        } else {
+            match role_name_by_oid(db, entry.grantee) {
+                .Some(name) => quote_ident(name),
+                .None => continue,
+            }
+        }
+        if entry.grantee == ROLE_PUBLIC {
+            let defaults = default_public_privileges(entry.object_kind, entry.object_name)
+            let revoked_defaults = entry.revoked & defaults
+            if revoked_defaults != 0 {
+                let revoke = "REVOKE "
+                revoke.push(privilege_keywords_for_dump(entry.object_kind, revoked_defaults))
+                revoke.push(" ON ")
+                revoke.push(ref.clone())
+                revoke.push(" FROM PUBLIC;")
+                statements.push(revoke)
+            }
+        }
+        if entry.privileges != 0 {
+            let grant = "GRANT "
+            grant.push(privilege_keywords_for_dump(entry.object_kind, entry.privileges))
+            grant.push(" ON ")
+            grant.push(ref.clone())
+            grant.push(" TO ")
+            grant.push(grantee_name.clone())
+            grant.push(";")
+            statements.push(grant)
+        }
+        if entry.grant_options != 0 {
+            let grant = "GRANT "
+            grant.push(privilege_keywords_for_dump(entry.object_kind, entry.grant_options))
+            grant.push(" ON ")
+            grant.push(ref.clone())
+            grant.push(" TO ")
+            grant.push(grantee_name.clone())
+            grant.push(" WITH GRANT OPTION;")
+            statements.push(grant)
+        }
+    }
+    statements
+}
+
+pub fn role_login_info(db: view Database, name: str) -> Option<(bool, bool)> {
+    match find_role_index_by_name(db, name) {
+        .Some(index) => .Some((db.roles[index].canlogin, db.roles[index].superuser)),
+        .None => .None,
+    }
+}
+
+pub fn policy_roles_list_text(db: view Database, roles: [u64]) -> str {
+    let names = Vec.new<str>()
+    for i in 0..roles.len() {
+        if roles[i] == ROLE_PUBLIC {
+            names.push("public".clone())
+        } else {
+            match role_name_by_oid(db, roles[i]) {
+                .Some(name) => names.push(name),
+                .None => names.push(std.text.show(roles[i])),
+            }
+        }
+    }
+    for i in 1..names.len() {
+        let key = names[i].clone()
+        let j = i
+        while j > 0 && names[j - 1] > key {
+            names[j] = names[j - 1].clone()
+            j -= 1
+        }
+        names[j] = key
+    }
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(names[i].clone())
+    }
+    out
+}
+
+pub fn render_policy_expression(tokens: [Token]) -> str {
+    let out = "("
+    let prev_word = false
+    let has_any = false
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .End {
+            break
+        }
+        let text = match token.kind {
+            .Ident(name) => {
+                if name == "current_user" {
+                    "CURRENT_USER".clone()
+                } else if name == "session_user" {
+                    "SESSION_USER".clone()
+                } else if name == "and" {
+                    "AND".clone()
+                } else if name == "or" {
+                    "OR".clone()
+                } else if name == "not" {
+                    "NOT".clone()
+                } else if name == "null" {
+                    "NULL".clone()
+                } else {
+                    name.clone()
+                }
+            },
+            .QuotedIdent(name) => quote_ident(name),
+            .Int(number) => std.text.show(number),
+            .Float(number) => std.text.show(number),
+            .String(text) => {
+                let escaped = text.replace("'", "''")
+                let quoted = "'"
+                quoted.push(escaped)
+                quoted.push("'")
+                quoted
+            },
+            .Symbol(byte) => sql_symbol_text(byte),
+            _ => "",
+        }
+        if text.is_empty() {
+            continue
+        }
+        let is_symbol = token.kind is .Symbol(_)
+        let is_paren = token.kind == .Symbol(40) || token.kind == .Symbol(41)
+        let prev_symbol = if i > 0 { match tokens[i - 1].kind { .Symbol(byte) => byte, _ => 0 } } else { 0 }
+        if has_any {
+            let operator_prev = prev_symbol == 61 || prev_symbol == 60 || prev_symbol == 62 || prev_symbol == 33 || prev_symbol == 43 || prev_symbol == 45 || prev_symbol == 42 || prev_symbol == 47 || prev_symbol == 37 || prev_symbol == 124 || prev_symbol == 38
+            let need_space = if is_paren || prev_symbol == 40 || prev_symbol == 41 || prev_symbol == 46 {
+                false
+            } else if operator_prev || is_symbol || prev_word {
+                true
+            } else {
+                false
+            }
+            if need_space {
+                out.push(" ")
+            }
+        }
+        out.push(text)
+        has_any = true
+        prev_word = !is_symbol
+    }
+    out.push(")")
+    out
+}
+
+fn clone_acl_entry(entry: view AclEntry) -> AclEntry {
+    AclEntry {
+        object_kind: entry.object_kind
+        object_name: entry.object_name.clone()
+        grantee: entry.grantee
+        grantor: entry.grantor
+        privileges: entry.privileges
+        grant_options: entry.grant_options
+        revoked: entry.revoked
+    }
+}
+
+pub fn remove_object_acls(mut db: Database, kind: u8, name: str) {
+    let kept = Vec.new<AclEntry>()
+    for i in 0..db.acls.len() {
+        let entry = db.acls[i]
+        if !(entry.object_kind == kind && entry.object_name == name) {
+            kept.push(clone_acl_entry(entry))
+        }
+    }
+    db.acls = kept
+}
+
+pub fn rename_object_acls(mut db: Database, kind: u8, old_name: str, new_name: str) {
+    for i in 0..db.acls.len() {
+        if db.acls[i].object_kind == kind && db.acls[i].object_name == old_name {
+            db.acls[i].object_name = new_name.clone()
+        }
+    }
+}
+
+fn scan_relation_refs(db: view Database, tokens: [Token]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let depth: u64 = 0
+    let from_flags = Vec.filled<bool>(tokens.len() + 2, false)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            i += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "from" {
+                from_flags[depth] = true
+            } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "fetch" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" || lowered == "on" || lowered == "using" {
+                from_flags[depth] = false
+            }
+        }
+        let prev_is_table_position = if i == 0 {
+            false
+        } else {
+            match tokens[i - 1].kind {
+                .Ident(previous) => previous == "from" || previous == "join",
+                .Symbol(44) => from_flags[depth],
+                _ => false,
+            }
+        }
+        if prev_is_table_position && (token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) {
+            let parsed = read_qualified_name_parts(tokens, i) catch { _ => return out }
+            let after_name = parsed.2
+            let resolved = resolve_relation_lookup(db, parsed.0, parsed.1)
+            match resolved {
+                .Some(key) => out.push(key),
+                .None => (),
+            }
+            i = after_name
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn referenced_view_indices(db: view Database, tokens: [Token]) -> Vec<u64> fails { SqlError } {
+    let keys = scan_relation_refs(db, tokens)
+    let out = Vec.new<u64>()
+    for k in 0..keys.len() {
+        match find_view(db, keys[k]) {
+            .Some(index) => {
+                if !out.contains(index) {
+                    out.push(index)
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn require_view_body_privileges(db: view Database, tokens: [Token]) -> () fails { SqlError } {
+    let keys = scan_relation_refs(db, tokens)
+    for k in 0..keys.len() {
+        let key = keys[k]
+        if find_table(db.tables, key) is .Some(_) || find_view(db, key) is .Some(_) {
+            require_relation_privilege(db, key, PRIV_SELECT)?
+        }
+    }
+}

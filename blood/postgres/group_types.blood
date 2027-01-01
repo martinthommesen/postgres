@@ -1,0 +1,948 @@
+namespace postgres.sql
+
+fn group_type_arithmetic(left: u32, op: u8, right: u32) -> u32 {
+    // 705 is the unknown pseudo-type used for an untyped NULL literal. It
+    // adopts the type of the known operand in binary arithmetic.
+    if left == 705 && right == 705 {
+        return 0
+    }
+    if left == 705 {
+        return right
+    }
+    if right == 705 {
+        return left
+    }
+    if left == 0 || right == 0 {
+        return 0
+    }
+    if left == 1114 && right == 1186 {
+        return 1114
+    }
+    if left == 1186 && right == 1114 {
+        return if op == 43 { 1114 } else { 0 }
+    }
+    if left == 1082 && right == 1186 {
+        return 1114
+    }
+    if left == 1186 && right == 1082 {
+        return if op == 43 { 1114 } else { 0 }
+    }
+    if left == 1082 && (right == 23 || right == 20) {
+        return if op == 43 || op == 45 { 1082 } else { 0 }
+    }
+    if (left == 23 || left == 20) && right == 1082 {
+        return if op == 43 { 1082 } else { 0 }
+    }
+    if left == 1082 && right == 1082 {
+        return if op == 45 { 23 } else { 0 }
+    }
+    if left == 1186 && right == 1186 {
+        return if op == 43 || op == 45 { 1186 } else { 0 }
+    }
+    if left == 1186 && (right == 23 || right == 20) {
+        return if op == 42 { 1186 } else { 0 }
+    }
+    if (left == 23 || left == 20) && right == 1186 {
+        return if op == 42 { 1186 } else { 0 }
+    }
+    if left == 1700 || right == 1700 {
+        if (left == 701 || right == 701) && op != 37 { return 701 }
+        let left_ok = left == 1700 || left == 23 || left == 20
+        let right_ok = right == 1700 || right == 23 || right == 20
+        if left_ok && right_ok {
+            return 1700
+        }
+        return 0
+    }
+    if left == 701 || right == 701 {
+        if op == 37 {
+            return 0
+        }
+        let left_ok = left == 701 || left == 23 || left == 20
+        let right_ok = right == 701 || right == 23 || right == 20
+        if left_ok && right_ok {
+            return 701
+        }
+        return 0
+    }
+    if (left == 23 || left == 20) && (right == 23 || right == 20) {
+        if op == 43 || op == 45 || op == 42 || op == 47 || op == 37 {
+            return if left == 20 || right == 20 { 20 } else { 23 }
+        }
+    }
+    0
+}
+
+fn group_type_unary(oid: u32, op: u8) -> u32 {
+    if op != 45 && op != 43 {
+        return 0
+    }
+    if oid == 20 || oid == 23 || oid == 701 || oid == 1700 || oid == 1186 {
+        return oid
+    }
+    0
+}
+
+fn group_type_concat(left: u32, right: u32) -> u32 {
+    if left == 0 || right == 0 {
+        return 0
+    }
+    let left_array = element_oid_for_array(left) is .Some(_)
+    let right_array = element_oid_for_array(right) is .Some(_)
+    if left_array || right_array {
+        if left_array {
+            return left
+        }
+        return right
+    }
+    if left == 3802 || right == 3802 {
+        return 3802
+    }
+    if left == 3614 && right == 3614 {
+        return 3614
+    }
+    if left == 3615 && right == 3615 {
+        return 3615
+    }
+    if left == 25 || right == 25 {
+        return 25
+    }
+    0
+}
+
+fn group_type_common(left: u32, right: u32) -> u32 {
+    if left == 0 || left == 705 {
+        return right
+    }
+    if right == 0 || right == 705 {
+        return left
+    }
+    if left == right {
+        return left
+    }
+    if (left == 23 || left == 20) && (right == 23 || right == 20) {
+        return if left == 20 || right == 20 { 20 } else { 23 }
+    }
+    if left == 1700 || right == 1700 {
+        let other = if left == 1700 { right } else { left }
+        if other == 23 || other == 20 {
+            return 1700
+        }
+        if other == 701 {
+            return 701
+        }
+        return 0
+    }
+    if left == 701 || right == 701 {
+        let other = if left == 701 { right } else { left }
+        if other == 23 || other == 20 {
+            return 701
+        }
+        return 0
+    }
+    0
+}
+
+fn group_type_skip_parens(tokens: [Token], open_index: u64) -> u64 {
+    if open_index >= tokens.len() || tokens[open_index].kind != .Symbol(40) {
+        return 0
+    }
+    let depth: u64 = 0
+    let i = open_index
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => {
+                depth -= 1
+                if depth == 0 {
+                    return i + 1
+                }
+            },
+            .End => return 0,
+            _ => (),
+        }
+        i += 1
+    }
+    0
+}
+
+fn group_type_skip_to_keyword(tokens: [Token], start: u64, keyword: str) -> u64 {
+    let i = start
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => paren_depth += 1,
+            .Symbol(41) => {
+                if paren_depth > 0 {
+                    paren_depth -= 1
+                }
+            },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    if name == "case" {
+                        case_depth += 1
+                    } else if name == "end" {
+                        if case_depth == 0 && keyword == "end" {
+                            return i
+                        }
+                        if case_depth > 0 {
+                            case_depth -= 1
+                        } else if keyword != "end" {
+                            return i
+                        }
+                    } else if name == keyword && case_depth == 0 {
+                        return i
+                    }
+                }
+            },
+            .End => return i,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn group_type_skip_case_boundary(tokens: [Token], start: u64) -> u64 {
+    let i = start
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let case_depth: u64 = 0
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => paren_depth += 1,
+            .Symbol(41) => {
+                if paren_depth > 0 {
+                    paren_depth -= 1
+                }
+            },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1
+                }
+            },
+            .Ident(name) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    if name == "case" {
+                        case_depth += 1
+                    } else if name == "end" {
+                        if case_depth > 0 {
+                            case_depth -= 1
+                        } else {
+                            return i
+                        }
+                    } else if case_depth == 0 && (name == "when" || name == "else") {
+                        return i
+                    }
+                }
+            },
+            .End => return i,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn group_type_function_oid(name: str, args: [u32]) -> u32 {
+    let first: u32 = if args.len() > 0 { args[0] } else { 0 }
+    if name == "unnest" {
+        return match element_oid_for_array(first) { .Some(oid) => oid, .None => 0 }
+    }
+    if name == "generate_series" {
+        if first == 1082 || first == 1114 { return 1114 }
+        if args.len() > 1 { return group_type_common(first, args[1]) }
+        return first
+    }
+    if name == "convert_from" || name == "encode" || name == "pg_client_encoding" || name == "current_setting" || name == "set_config" || name == "pg_collation_actual_version" { return 25 }
+    if name == "convert" || name == "convert_to" || name == "decode" { return 17 }
+    if name == "pg_char_to_encoding" { return 23 }
+    if name == "jsonb_object_keys" || name == "jsonb_array_elements_text" { return 25 }
+    if name == "jsonb_array_elements" { return 3802 }
+    if name == "factorial" {
+        return 1700
+    }
+    if name == "md5" || name == "to_char" || name == "pg_typeof" {
+        return 25
+    }
+    if name == "sha256" || name == "sha384" || name == "sha512" || name == "encode" || name == "decode" {
+        return 17
+    }
+    if name == "age" {
+        return 1186
+    }
+    if name == "to_date" {
+        return 1082
+    }
+    if name == "to_timestamp" {
+        return 1114
+    }
+    if name == "regexp_instr" {
+        return 23
+    }
+    if name == "regexp_instr" || name == "length" || name == "char_length" || name == "octet_length" || name == "strpos" || name == "ascii" || name == "array_length" || name == "array_lower" || name == "array_upper" || name == "array_ndims" || name == "cardinality" || name == "array_position" || name == "jsonb_array_length" {
+        return 23
+    }
+    if name == "lower" || name == "upper" || name == "concat" || name == "concat_ws" || name == "substring" || name == "substr" || name == "left" || name == "right" || name == "replace" || name == "split_part" || name == "repeat" || name == "reverse" || name == "initcap" || name == "lpad" || name == "rpad" || name == "btrim" || name == "ltrim" || name == "rtrim" || name == "chr" || name == "format" || name == "quote_ident" || name == "quote_literal" || name == "quote_nullable" || name == "translate" || name == "jsonb_typeof" || name == "jsonb_pretty" || name == "array_to_string" || name == "array_dims" || name == "trim" || name == "overlay" {
+        return 25
+    }
+    if name == "starts_with" || name == "regexp_like" || name == "jsonb_path_exists" || name == "jsonb_path_match" {
+        return 16
+    }
+    if name == "abs" {
+        if first == 23 || first == 20 || first == 701 || first == 1700 {
+            return first
+        }
+        return 0
+    }
+    if name == "coalesce" || name == "greatest" || name == "least" {
+        let oid: u32 = 0
+        for arg in args {
+            oid = group_type_common(oid, arg)
+        }
+        return oid
+    }
+    if name == "nullif" {
+        if first != 0 && first != 705 {
+            return first
+        }
+        if args.len() > 1 && args[1] != 705 {
+            return args[1]
+        }
+        return 0
+    }
+    if name == "round" || name == "ceil" || name == "ceiling" || name == "floor" || name == "trunc" || name == "sign" {
+        if first == 1700 {
+            return 1700
+        }
+        if first == 701 {
+            return 701
+        }
+        let has_scale_arg = (name == "round" || name == "trunc") && args.len() >= 2
+        if first == 23 || first == 20 || first == 705 {
+            if has_scale_arg {
+                return 1700
+            }
+            return 701
+        }
+        return 0
+    }
+    if name == "sqrt" || name == "ln" || name == "log10" || name == "exp" || name == "power" {
+        return 701
+    }
+    if name == "mod" {
+        if args.len() < 2 {
+            return 0
+        }
+        return group_type_arithmetic(args[0], 37, args[1])
+    }
+    if name == "array_append" || name == "array_remove" || name == "array_replace" || name == "array_cat" {
+        if first != 0 && element_oid_for_array(first) is .Some(_) {
+            return first
+        }
+        if name == "array_cat" && args.len() > 1 && element_oid_for_array(args[1]) is .Some(_) {
+            return args[1]
+        }
+        return 0
+    }
+    if name == "array_prepend" {
+        if args.len() > 1 && element_oid_for_array(args[1]) is .Some(_) {
+            return args[1]
+        }
+        return 0
+    }
+    if name == "array_fill" {
+        if first != 0 {
+            match array_oid_for_element(first) {
+                .Some(oid) => return oid,
+                .None => return 0,
+            }
+        }
+        return 0
+    }
+    if name == "string_to_array" {
+        return 1009
+    }
+    if name == "to_tsvector" || name == "setweight" || name == "strip" || name == "array_to_tsvector" || name == "json_to_tsvector" || name == "jsonb_to_tsvector" {
+        return 3614
+    }
+    if name == "to_tsquery" || name == "plainto_tsquery" || name == "phraseto_tsquery" || name == "websearch_to_tsquery" {
+        return 3615
+    }
+    if name == "numnode" {
+        return 23
+    }
+    if name == "querytree" || name == "ts_headline" {
+        return 25
+    }
+    if name == "ts_rank" || name == "ts_rank_cd" {
+        return 700
+    }
+    if name == "tsvector_to_array" {
+        return 1009
+    }
+    if name == "get_current_ts_config" {
+        return 3734
+    }
+    if name == "to_jsonb" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "jsonb_strip_nulls" || name == "jsonb_set" || name == "jsonb_insert" || name == "jsonb_path_query_first" || name == "jsonb_path_query_array" || name == "jsonb_path_query" {
+        return 3802
+    }
+    if name == "xmlparse" || name == "xmlelement" || name == "xmlforest" || name == "xmlconcat" || name == "xmlagg" {
+        return 142
+    }
+    if name == "date_part" {
+        return 701
+    }
+    if name == "date_trunc" {
+        if args.len() > 1 && args[1] == 1114 {
+            return 1114
+        }
+        return 0
+    }
+    if name == "pg_notify" {
+        return 2278
+    }
+    if name == "pg_listening_channels" {
+        return 25
+    }
+    if name == "pg_notification_queue_usage" {
+        return 701
+    }
+    0
+}
+
+fn group_type_function(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let name = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        _ => "",
+    }
+    let open = at + 1
+    if open >= tokens.len() || tokens[open].kind != .Symbol(40) {
+        return (0, at)
+    }
+    if name == "position" || name == "extract" || name == "substring" || name == "substr" || name == "trim" || name == "overlay" {
+        let next = group_type_skip_parens(tokens, open)
+        if next == 0 {
+            return (0, at)
+        }
+        let oid: u32 = if name == "position" { 23 } else if name == "extract" { 1700 } else { 25 }
+        return (oid, next)
+    }
+    let args = Vec.new<u32>()
+    let cursor = open + 1
+    let closed: u64 = 0
+    let failed = false
+    if cursor < tokens.len() && tokens[cursor].kind == .Symbol(41) {
+        closed = cursor + 1
+    } else {
+        loop {
+            if cursor >= tokens.len() {
+                failed = true
+                break
+            }
+            let parsed = group_type_expr(tokens, cursor, keys, calls, source, params)?
+            if parsed.1 <= cursor {
+                failed = true
+                break
+            }
+            args.push(parsed.0)
+            cursor = parsed.1
+            if cursor >= tokens.len() {
+                failed = true
+                break
+            }
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if tokens[cursor].kind == .Symbol(41) {
+                closed = cursor + 1
+                break
+            }
+            failed = true
+            break
+        }
+    }
+    if failed || closed == 0 {
+        let skipped = group_type_skip_parens(tokens, open)
+        if skipped == 0 {
+            return (0, at)
+        }
+        return (0, skipped)
+    }
+    if source.db is .Some(fdb) {
+        match find_user_function(fdb, name, args.len()) {
+            .Some(index) => return (fdb.functions[index].result_oid, closed),
+            .None => (),
+        }
+    }
+    (group_type_function_oid(name, args), closed)
+}
+
+fn group_type_case(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let cursor = group_type_skip_to_keyword(tokens, at + 1, "when")
+    if cursor >= tokens.len() || !(tokens[cursor].kind is .Ident(word) && word == "when") {
+        return (0, cursor)
+    }
+    let result: u32 = 0
+    let saw_result = false
+    while cursor < tokens.len() && tokens[cursor].kind is .Ident(word) && word == "when" {
+        let then_pos = group_type_skip_to_keyword(tokens, cursor + 1, "then")
+        if then_pos >= tokens.len() || !(tokens[then_pos].kind is .Ident(word) && word == "then") {
+            return (0, then_pos)
+        }
+        let branch_start = then_pos + 1
+        let parsed = group_type_expr(tokens, branch_start, keys, calls, source, params)?
+        result = group_type_common(result, parsed.0)
+        saw_result = true
+        if parsed.1 > branch_start {
+            cursor = parsed.1
+        } else {
+            cursor = group_type_skip_case_boundary(tokens, branch_start)
+        }
+        if cursor < tokens.len() {
+            let boundary = tokens[cursor].kind is .Ident(word) && (word == "when" || word == "else" || word == "end")
+            if !boundary {
+                cursor = group_type_skip_case_boundary(tokens, cursor)
+            }
+        }
+    }
+    if cursor < tokens.len() && tokens[cursor].kind is .Ident(word) && word == "else" {
+        let else_start = cursor + 1
+        let parsed = group_type_expr(tokens, else_start, keys, calls, source, params)?
+        result = group_type_common(result, parsed.0)
+        saw_result = true
+        if parsed.1 > else_start {
+            cursor = parsed.1
+        } else {
+            cursor = group_type_skip_case_boundary(tokens, else_start)
+        }
+        if cursor < tokens.len() && !(tokens[cursor].kind is .Ident(word) && word == "end") {
+            cursor = group_type_skip_to_keyword(tokens, cursor, "end")
+        }
+    }
+    if cursor < tokens.len() && tokens[cursor].kind is .Ident(word) && word == "end" {
+        if saw_result {
+            return (result, cursor + 1)
+        }
+        return (0, cursor + 1)
+    }
+    (0, cursor)
+}
+
+fn group_type_array_brackets(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    if at >= tokens.len() || tokens[at].kind != .Symbol(91) {
+        return (0, at)
+    }
+    let cursor = at + 1
+    if cursor < tokens.len() && tokens[cursor].kind == .Symbol(93) {
+        return (1009, cursor + 1)
+    }
+    let elem_oid: u32 = 0
+    loop {
+        if cursor >= tokens.len() {
+            return (0, cursor)
+        }
+        let value_oid: u32 = 0
+        let next: u64 = cursor
+        if tokens[cursor].kind == .Symbol(91) {
+            let nested = group_type_array_brackets(tokens, cursor, keys, calls, source, params)?
+            if nested.0 != 0 {
+                match element_oid_for_array(nested.0) {
+                    .Some(inner) => value_oid = inner,
+                    .None => value_oid = 0,
+                }
+            }
+            next = nested.1
+        } else {
+            let parsed = group_type_expr(tokens, cursor, keys, calls, source, params)?
+            value_oid = parsed.0
+            next = parsed.1
+            if next <= cursor {
+                next = cursor + 1
+            }
+        }
+        if elem_oid == 0 && value_oid != 0 && value_oid != 705 {
+            elem_oid = value_oid
+        }
+        cursor = next
+        if cursor >= tokens.len() {
+            return (0, cursor)
+        }
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        if tokens[cursor].kind == .Symbol(93) {
+            cursor += 1
+            let final_elem = if elem_oid == 0 { 25 } else { elem_oid }
+            match array_oid_for_element(final_elem) {
+                .Some(oid) => return (oid, cursor),
+                .None => return (0, cursor),
+            }
+        }
+        return (0, cursor)
+    }
+    (0, cursor)
+}
+
+fn group_type_cast(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
+    let (oid, next, _) = group_type_cast_details(tokens, at)?
+    (oid, next)
+}
+
+fn group_type_cast_details(tokens: [Token], at: u64) -> (u32, u64, i32) fails { SqlError } {
+    let (oid, next, modifier) = parse_type_reference(tokens, at + 2)?
+    (oid, if oid == 0 { at } else { next }, modifier)
+}
+
+fn parse_type_reference(tokens: [Token], type_token: u64) -> (u32, u64, i32) fails { SqlError } {
+    if type_token >= tokens.len() {
+        return (0, type_token, -1)
+    }
+    let raw_name = match tokens[type_token].kind {
+        .Ident(name) => name.clone(),
+        .QuotedIdent(name) => name.clone(),
+        _ => return (0, type_token, -1),
+    }
+    let _ = raw_name
+    let (result_oid, modifier, cursor) = parse_type_spec(tokens, type_token)?
+    (result_oid, cursor, modifier)
+}
+
+fn group_type_subscripts(tokens: [Token], at: u64, base_oid: u32) -> (u32, u64) {
+    let oid = base_oid
+    let cursor = at
+    while cursor < tokens.len() && tokens[cursor].kind == .Symbol(91) {
+        let depth: u64 = 0
+        let i = cursor
+        let is_slice = false
+        let close: u64 = 0
+        while i < tokens.len() {
+            match tokens[i].kind {
+                .Symbol(91) => depth += 1,
+                .Symbol(93) => {
+                    depth -= 1
+                    if depth == 0 {
+                        close = i
+                        break
+                    }
+                },
+                .Symbol(58) => {
+                    if depth == 1 {
+                        is_slice = true
+                    }
+                },
+                .End => break,
+                _ => (),
+            }
+            i += 1
+        }
+        if close == 0 {
+            return (0, cursor)
+        }
+        if !is_slice {
+            match element_oid_for_array(oid) {
+                .Some(element) => oid = element,
+                .None => (),
+            }
+        }
+        cursor = close + 1
+    }
+    (oid, cursor)
+}
+
+fn group_type_base(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    if at >= tokens.len() {
+        return (0, at)
+    }
+    match tokens[at].kind {
+        .BoundColumn(slot) => {
+            let oid: u32 = 0
+            if slot < keys.len() {
+                oid = group_input_column(source, keys[slot]).type_oid
+            } else {
+                let index = slot - keys.len()
+                if index < calls.len() {
+                    oid = calls[index].result_oid
+                }
+            }
+            (oid, at + 1)
+        },
+        .Int(number) => {
+            if number >= -2147483648 && number <= 2147483647 {
+                (23, at + 1)
+            } else {
+                (20, at + 1)
+            }
+        },
+        .Float(_) => (701, at + 1),
+        .String(_) => (25, at + 1),
+        .ParamType(oid) => (oid, at + 1),
+        .Param(index) => {
+            let oid: u32 = 0
+            if index > 0 && index.to_u64() <= params.len() {
+                match params[index.to_u64() - 1] {
+                    .Some(bound) => oid = value_type_oid(bound),
+                    .None => (),
+                }
+            }
+            (oid, at + 1)
+        },
+        .Symbol(45) => {
+            let parsed = group_type_primary(tokens, at + 1, keys, calls, source, params)?
+            (group_type_unary(parsed.0, 45), parsed.1)
+        },
+        .Symbol(43) => {
+            let parsed = group_type_primary(tokens, at + 1, keys, calls, source, params)?
+            (group_type_unary(parsed.0, 43), parsed.1)
+        },
+        .Symbol(40) => {
+            let parsed = group_type_expr(tokens, at + 1, keys, calls, source, params)?
+            if parsed.1 < tokens.len() && tokens[parsed.1].kind == .Symbol(41) {
+                (parsed.0, parsed.1 + 1)
+            } else {
+                (0, parsed.1)
+            }
+        },
+        .Ident(name) => {
+            if name == "null" {
+                return (705, at + 1)
+            }
+            if name == "true" || name == "false" {
+                return (16, at + 1)
+            }
+            if at + 1 < tokens.len() && tokens[at + 1].kind is .String(_) {
+                if name == "date" {
+                    return (1082, at + 2)
+                }
+                if name == "timestamp" {
+                    return (1114, at + 2)
+                }
+                if name == "bytea" {
+                    return (17, at + 2)
+                }
+                if name == "time" {
+                    return (1083, at + 2)
+                }
+                if name == "json" {
+                    return (114, at + 2)
+                }
+                if name == "jsonb" {
+                    return (3802, at + 2)
+                }
+                if name == "tsvector" {
+                    return (3614, at + 2)
+                }
+                if name == "tsquery" {
+                    return (3615, at + 2)
+                }
+                if name == "interval" {
+                    return (1186, at + 2)
+                }
+                if name == "numeric" || name == "decimal" {
+                    return (1700, at + 2)
+                }
+            }
+            if name == "collation" && at + 2 < tokens.len() && tokens[at + 1].kind == .Ident("for") && tokens[at + 2].kind == .Symbol(40) {
+                let skipped = group_type_skip_parens(tokens, at + 2)
+                if skipped > 0 {
+                    return (25, skipped)
+                }
+            }
+            if name == "case" {
+                return group_type_case(tokens, at, keys, calls, source, params)?
+            }
+            if name == "array" && at + 1 < tokens.len() && tokens[at + 1].kind == .Symbol(91) {
+                return group_type_array_brackets(tokens, at + 1, keys, calls, source, params)?
+            }
+            if at + 1 < tokens.len() && tokens[at + 1].kind == .Symbol(40) {
+                return group_type_function(tokens, at, keys, calls, source, params)?
+            }
+            (0, at)
+        },
+        _ => (0, at),
+    }
+}
+
+fn group_type_primary(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let parsed = group_type_base(tokens, at, keys, calls, source, params)?
+    let current = parsed.0
+    let start_next = parsed.1
+    if start_next <= at {
+        return (0, at)
+    }
+    let oid = current
+    let cursor = start_next
+    loop {
+        if cursor >= tokens.len() {
+            break
+        }
+        if tokens[cursor].kind == .Symbol(91) {
+            let sub = group_type_subscripts(tokens, cursor, oid)
+            if sub.1 <= cursor {
+                break
+            }
+            oid = sub.0
+            cursor = sub.1
+            continue
+        }
+        if tokens[cursor].kind == .Symbol(58) && cursor + 1 < tokens.len() && tokens[cursor + 1].kind == .Symbol(58) {
+            if source.db is .Some(fdb) {
+                let cast = resolve_type_spec_db(fdb, tokens, cursor + 2)?
+                if cast.2 <= cursor + 2 {
+                    break
+                }
+                oid = cast.0
+                cursor = cast.2
+                continue
+            }
+            let cast = group_type_cast(tokens, cursor)?
+            if cast.1 <= cursor {
+                break
+            }
+            oid = cast.0
+            cursor = cast.1
+            continue
+        }
+        if tokens[cursor].kind == .Ident("collate") {
+            let next = skip_collate_clause(tokens, cursor)
+            if next > cursor {
+                cursor = next
+                continue
+            }
+        }
+        break
+    }
+    (oid, cursor)
+}
+
+fn group_type_term(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let parsed = group_type_primary(tokens, at, keys, calls, source, params)?
+    let oid = parsed.0
+    let cursor = parsed.1
+    loop {
+        if cursor >= tokens.len() {
+            break
+        }
+        let kind = tokens[cursor].kind
+        if kind != .Symbol(42) && kind != .Symbol(47) && kind != .Symbol(37) {
+            break
+        }
+        let op = match kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let right = group_type_primary(tokens, cursor + 1, keys, calls, source, params)?
+        if right.1 <= cursor + 1 {
+            return (0, right.1)
+        }
+        oid = group_type_arithmetic(oid, op, right.0)
+        cursor = right.1
+    }
+    (oid, cursor)
+}
+
+fn group_type_additive(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let parsed = group_type_term(tokens, at, keys, calls, source, params)?
+    let oid = parsed.0
+    let cursor = parsed.1
+    loop {
+        if cursor >= tokens.len() {
+            break
+        }
+        let kind = tokens[cursor].kind
+        if kind != .Symbol(43) && kind != .Symbol(45) {
+            break
+        }
+        let op = match kind {
+            .Symbol(byte) => byte,
+            _ => 0,
+        }
+        let right = group_type_term(tokens, cursor + 1, keys, calls, source, params)?
+        if right.1 <= cursor + 1 {
+            return (0, right.1)
+        }
+        oid = group_type_arithmetic(oid, op, right.0)
+        cursor = right.1
+    }
+    (oid, cursor)
+}
+
+fn group_type_expr(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> (u32, u64) fails { SqlError } {
+    let parsed = group_type_additive(tokens, at, keys, calls, source, params)?
+    let oid = parsed.0
+    let cursor = parsed.1
+    let scanning = true
+    while scanning {
+        if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = group_type_concat(oid, right.0)
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(38) && tokens[cursor + 1].kind == .Symbol(38) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = if oid == 3615 && right.0 == 3615 { 3615 } else { 0 }
+            cursor = right.1
+        } else if cursor + 2 < tokens.len() && tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(45) && tokens[cursor + 2].kind == .Symbol(62) {
+            let right = group_type_additive(tokens, cursor + 3, keys, calls, source, params)?
+            if right.1 <= cursor + 3 {
+                return (0, right.1)
+            }
+            oid = if oid == 3615 && right.0 == 3615 { 3615 } else { 0 }
+            cursor = right.1
+        } else if cursor + 2 < tokens.len() && tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(64) && tokens[cursor + 2].kind == .Symbol(64) {
+            let right = group_type_additive(tokens, cursor + 3, keys, calls, source, params)?
+            if right.1 <= cursor + 3 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(64) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && ((tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62)) || (tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(64))) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else {
+            scanning = false
+        }
+    }
+    (oid, cursor)
+}
+
+fn group_expression_oid(expr: [Token], keys: [u64], calls: [AggregateCall], source: view JoinSourceData, params: [Option<Value>]) -> u32 fails { SqlError } {
+    if expr.len() == 0 {
+        return 0
+    }
+    let parsed = group_type_expr(expr, 0, keys, calls, source, params)?
+    if parsed.1 < expr.len() && expr[parsed.1].kind == .End {
+        if parsed.0 == 705 {
+            return 0
+        }
+        return parsed.0
+    }
+    0
+}

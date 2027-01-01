@@ -1,0 +1,515 @@
+namespace postgres.sql
+
+fn rt_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn rt_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn rt_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn rt_exec(mut db: Database, sql: str) -> StatementResult fails { SqlError } {
+    execute_statement(mut db, sql, rt_params()) catch {
+        error => {
+            dbg(error.clone())
+            fail error
+        },
+    }
+}
+
+fn rt_text(rows: [Vec<Value>], column: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for row in rows {
+        out.push(value_text(row[column]) ?? "")
+    }
+    out
+}
+
+test "create alter drop role and catalog rows" {
+    let db = Database.new()
+    let created = rt_exec(mut db, "CREATE ROLE rt_app LOGIN PASSWORD 'secret' CONNECTION LIMIT 5")?
+    assert(rt_command(move created) == "CREATE ROLE")
+    let user = rt_exec(mut db, "CREATE USER rt_user NOSUPERUSER")?
+    assert(rt_command(move user) == "CREATE ROLE")
+    let group = rt_exec(mut db, "CREATE GROUP rt_group")?
+    assert(rt_command(move group) == "CREATE ROLE")
+
+    let roles = rt_rows(rt_exec(mut db, "SELECT rolname, rolsuper, rolcanlogin, rolconnlimit, rolpassword FROM pg_roles WHERE rolname LIKE 'rt_%' ORDER BY rolname")?)
+    assert(roles.rows.len() == 3)
+    assert(value_text(roles.rows[0][0]) == .Some("rt_app"))
+    assert(roles.rows[0][1] is .Bool(false))
+    assert(roles.rows[0][2] is .Bool(true))
+    assert(value_text(roles.rows[0][3]) == .Some("5"))
+    assert(value_text(roles.rows[0][4]) == .Some("********"))
+    assert(value_text(roles.rows[1][0]) == .Some("rt_group"))
+    assert(roles.rows[1][2] is .Bool(false))
+    assert(value_text(roles.rows[2][0]) == .Some("rt_user"))
+    assert(roles.rows[2][2] is .Bool(true))
+
+    let users = rt_rows(rt_exec(mut db, "SELECT usename FROM pg_user WHERE usename LIKE 'rt_%' ORDER BY usename")?)
+    assert(rt_text(users.rows, 0) == ["rt_app", "rt_user"])
+
+    let altered = rt_exec(mut db, "ALTER ROLE rt_app NOSUPERUSER CREATEDB NOLOGIN CONNECTION LIMIT 9")?
+    assert(rt_command(move altered) == "ALTER ROLE")
+    let after = rt_rows(rt_exec(mut db, "SELECT rolcreatedb, rolcanlogin, rolconnlimit FROM pg_roles WHERE rolname = 'rt_app'")?)
+    assert(after.rows[0][0] is .Bool(true))
+    assert(after.rows[0][1] is .Bool(false))
+    assert(value_text(after.rows[0][2]) == .Some("9"))
+
+    let renamed = rt_exec(mut db, "ALTER ROLE rt_group RENAME TO rt_team")?
+    assert(rt_command(move renamed) == "ALTER ROLE")
+    let dup = try rt_exec(mut db, "CREATE ROLE rt_app")
+    assert(dup is .Err(.Runtime { code: "42710", .. }))
+
+    let dropped = rt_exec(mut db, "DROP ROLE rt_user, rt_team")?
+    assert(rt_command(move dropped) == "DROP ROLE")
+    let missing = try rt_exec(mut db, "DROP ROLE rt_missing")
+    assert(missing is .Err(.Runtime { code: "42704", .. }))
+    let if_exists = rt_exec(mut db, "DROP ROLE IF EXISTS rt_missing")?
+    assert(rt_command(move if_exists) == "DROP ROLE")
+}
+
+test "role membership inheritance set role and session authorization" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_reader NOLOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_member LOGIN")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_membership_doc (id int PRIMARY KEY)")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON rt_membership_doc TO rt_reader")?
+
+    let granted = rt_exec(mut db, "GRANT rt_reader TO rt_member")?
+    assert(rt_command(move granted) == "GRANT ROLE")
+    let members = rt_rows(rt_exec(mut db, "SELECT r.rolname, m.rolname, admin_option, inherit_option, set_option FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid JOIN pg_roles m ON m.oid = a.member WHERE r.rolname = 'rt_reader' AND m.rolname = 'rt_member'")?)
+    assert(members.rows.len() == 1)
+    assert(value_text(members.rows[0][0]) == .Some("rt_reader"))
+    assert(value_text(members.rows[0][1]) == .Some("rt_member"))
+    assert(members.rows[0][2] is .Bool(false))
+    assert(members.rows[0][3] is .Bool(true))
+    assert(members.rows[0][4] is .Bool(true))
+
+    let checks = rt_rows(rt_exec(mut db, "SELECT pg_has_role('rt_member', 'rt_reader', 'MEMBER'), pg_has_role('rt_member', 'rt_reader', 'USAGE'), pg_has_role('rt_member', 'rt_reader', 'SET'), has_table_privilege('rt_member', 'rt_membership_doc', 'SELECT')")?)
+    assert(checks.rows[0][0] is .Bool(true))
+    assert(checks.rows[0][1] is .Bool(true))
+    assert(checks.rows[0][2] is .Bool(true))
+    assert(checks.rows[0][3] is .Bool(true))
+
+    let _ = rt_exec(mut db, "SET ROLE rt_member")?
+    let who = rt_rows(rt_exec(mut db, "SELECT current_user, session_user, user")?)
+    assert(value_text(who.rows[0][0]) == .Some("rt_member"))
+    assert(value_text(who.rows[0][1]) == .Some("postgres"))
+    assert(value_text(who.rows[0][2]) == .Some("rt_member"))
+    let visible = rt_rows(rt_exec(mut db, "SELECT id FROM rt_membership_doc")?)
+    assert(visible.rows.len() == 0)
+    let insert_denied = try rt_exec(mut db, "INSERT INTO rt_membership_doc VALUES (1)")
+    assert(insert_denied is .Err(.Runtime { code: "42501", .. }))
+
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let reset = rt_rows(rt_exec(mut db, "SELECT current_user")?)
+    assert(value_text(reset.rows[0][0]) == .Some("postgres"))
+    let _ = rt_exec(mut db, "SET ROLE rt_member")?
+    let _ = rt_exec(mut db, "SET ROLE rt_reader")?
+    let chained = rt_rows(rt_exec(mut db, "SELECT current_user, session_user")?)
+    assert(value_text(chained.rows[0][0]) == .Some("rt_reader"))
+    assert(value_text(chained.rows[0][1]) == .Some("postgres"))
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION rt_member")?
+    let switched = rt_rows(rt_exec(mut db, "SELECT current_user, session_user")?)
+    assert(value_text(switched.rows[0][0]) == .Some("rt_member"))
+    assert(value_text(switched.rows[0][1]) == .Some("rt_member"))
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION DEFAULT")?
+    let restored = rt_rows(rt_exec(mut db, "SELECT current_user, session_user")?)
+    assert(value_text(restored.rows[0][0]) == .Some("postgres"))
+    assert(value_text(restored.rows[0][1]) == .Some("postgres"))
+
+    let revoked = rt_exec(mut db, "REVOKE rt_reader FROM rt_member")?
+    assert(rt_command(move revoked) == "REVOKE ROLE")
+    let after_revoke = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_member', 'rt_membership_doc', 'SELECT')")?)
+    assert(after_revoke.rows[0][0] is .Bool(false))
+}
+
+test "object privileges grant revoke grant option and enforcement" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_priv_owner LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_priv_user LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_priv_other LOGIN")?
+    let _ = rt_exec(mut db, "GRANT CREATE ON SCHEMA public TO rt_priv_owner")?
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_owner")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_priv_t (id int PRIMARY KEY, v text)")?
+    let _ = rt_exec(mut db, "CREATE VIEW rt_priv_v AS SELECT id, v FROM rt_priv_t")?
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let defaults = rt_rows(rt_exec(mut db, "SELECT has_schema_privilege('rt_priv_user', 'public', 'USAGE'), has_schema_privilege('rt_priv_user', 'public', 'CREATE'), has_database_privilege('rt_priv_user', 'postgres', 'CONNECT'), has_database_privilege('rt_priv_user', 'postgres', 'CREATE')")?)
+    assert(defaults.rows[0][0] is .Bool(true))
+    assert(defaults.rows[0][1] is .Bool(false))
+    assert(defaults.rows[0][2] is .Bool(true))
+    assert(defaults.rows[0][3] is .Bool(false))
+
+    let _ = rt_exec(mut db, "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON TABLE rt_priv_t TO rt_priv_user WITH GRANT OPTION")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON TABLE rt_priv_v TO rt_priv_user")?
+    let _ = rt_exec(mut db, "GRANT USAGE ON SCHEMA public TO rt_priv_user")?
+    let _ = rt_exec(mut db, "GRANT CREATE ON SCHEMA public TO rt_priv_user")?
+    let has = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_user', 'rt_priv_t', 'SELECT'), has_table_privilege('rt_priv_user', 'rt_priv_t', 'TRUNCATE'), has_table_privilege('rt_priv_user', 'rt_priv_v', 'SELECT'), has_schema_privilege('rt_priv_user', 'public', 'CREATE')")?)
+    assert(has.rows[0][0] is .Bool(true))
+    assert(has.rows[0][1] is .Bool(true))
+    assert(has.rows[0][2] is .Bool(true))
+    assert(has.rows[0][3] is .Bool(true))
+
+    let _ = rt_exec(mut db, "INSERT INTO rt_priv_t VALUES (1, 'one')")?
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_user")?
+    let selected = rt_rows(rt_exec(mut db, "SELECT id, v FROM rt_priv_t")?)
+    assert(selected.rows.len() == 1)
+    let _ = rt_exec(mut db, "INSERT INTO rt_priv_t VALUES (2, 'two')")?
+    let _ = rt_exec(mut db, "UPDATE rt_priv_t SET v = 'updated' WHERE id = 1")?
+    let view_rows = rt_rows(rt_exec(mut db, "SELECT id, v FROM rt_priv_v ORDER BY id")?)
+    assert(view_rows.rows.len() == 2)
+    assert(value_text(view_rows.rows[0][1]) == .Some("updated"))
+    let _ = rt_exec(mut db, "DELETE FROM rt_priv_t WHERE id = 2")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON rt_priv_t TO rt_priv_other")?
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let other_has = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_other', 'rt_priv_t', 'SELECT')")?)
+    assert(other_has.rows[0][0] is .Bool(true))
+    let _ = rt_exec(mut db, "REVOKE SELECT ON rt_priv_t FROM rt_priv_other")?
+    let other_still = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_other', 'rt_priv_t', 'SELECT')")?)
+    assert(other_still.rows[0][0] is .Bool(true))
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_user")?
+    let _ = rt_exec(mut db, "REVOKE SELECT ON rt_priv_t FROM rt_priv_other")?
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let other_after = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_other', 'rt_priv_t', 'SELECT')")?)
+    assert(other_after.rows[0][0] is .Bool(false))
+
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_other")?
+    let select_denied = try rt_exec(mut db, "SELECT * FROM rt_priv_t")
+    assert(select_denied is .Err(.Runtime { code: "42501", .. }))
+    let insert_denied = try rt_exec(mut db, "INSERT INTO rt_priv_t VALUES (3, 'x')")
+    assert(insert_denied is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_user")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON rt_priv_t TO rt_priv_other")?
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let cascade_check = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_other', 'rt_priv_t', 'SELECT')")?)
+    assert(cascade_check.rows[0][0] is .Bool(true))
+    let _ = rt_exec(mut db, "REVOKE SELECT, INSERT, UPDATE, DELETE, TRUNCATE ON rt_priv_t FROM rt_priv_user CASCADE")?
+    let after = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_priv_user', 'rt_priv_t', 'SELECT'), has_table_privilege('rt_priv_other', 'rt_priv_t', 'SELECT')")?)
+    assert(after.rows[0][0] is .Bool(false))
+    assert(after.rows[0][1] is .Bool(false))
+    let _ = rt_exec(mut db, "REVOKE SELECT ON rt_priv_v FROM rt_priv_user")?
+    let _ = rt_exec(mut db, "SET ROLE rt_priv_other")?
+    let ddl_denied = try rt_exec(mut db, "CREATE TABLE rt_priv_nope (id int)")
+    assert(ddl_denied is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "RESET ROLE")?
+}
+
+test "row level security policies and catalog" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_rls_owner LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_rls_a LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_rls_b LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_rls_bypass LOGIN BYPASSRLS")?
+    let _ = rt_exec(mut db, "GRANT CREATE ON SCHEMA public TO rt_rls_owner")?
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_owner")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_rls_t (id int PRIMARY KEY, owner_name text, secret int)")?
+    let _ = rt_exec(mut db, "INSERT INTO rt_rls_t VALUES (1, 'rt_rls_a', 10), (2, 'rt_rls_b', 20), (3, 'rt_rls_a', 30)")?
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let _ = rt_exec(mut db, "GRANT SELECT, INSERT, UPDATE, DELETE ON rt_rls_t TO rt_rls_a, rt_rls_b, rt_rls_bypass")?
+
+    let _ = rt_exec(mut db, "ALTER TABLE rt_rls_t ENABLE ROW LEVEL SECURITY")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_rls_sel ON rt_rls_t FOR SELECT TO rt_rls_a USING (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_rls_all ON rt_rls_t FOR ALL TO rt_rls_a USING (owner_name = current_user) WITH CHECK (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_rls_restrict ON rt_rls_t AS RESTRICTIVE FOR SELECT TO rt_rls_a USING (secret > 0)")?
+
+    let catalog = rt_rows(rt_exec(mut db, "SELECT tablename, policyname, permissive, cmd, roles FROM pg_policies WHERE tablename = 'rt_rls_t' ORDER BY policyname")?)
+    assert(catalog.rows.len() == 3)
+    assert(value_text(catalog.rows[0][1]) == .Some("rt_rls_all"))
+    assert(value_text(catalog.rows[0][2]) == .Some("PERMISSIVE"))
+    assert(value_text(catalog.rows[0][3]) == .Some("ALL"))
+    assert(value_text(catalog.rows[0][4]) == .Some("{rt_rls_a}"))
+    assert(value_text(catalog.rows[1][2]) == .Some("RESTRICTIVE"))
+    assert(value_text(catalog.rows[2][1]) == .Some("rt_rls_sel"))
+
+    let owner_view = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t ORDER BY id")?)
+    assert(owner_view.rows.len() == 3)
+    let flags = rt_rows(rt_exec(mut db, "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'rt_rls_t'")?)
+    assert(flags.rows[0][0] is .Bool(true))
+    assert(flags.rows[0][1] is .Bool(false))
+
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_a")?
+    let a_rows = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t ORDER BY id")?)
+    assert(a_rows.rows.len() == 2)
+    assert(value_text(a_rows.rows[0][0]) == .Some("1"))
+    assert(value_text(a_rows.rows[1][0]) == .Some("3"))
+    let _ = rt_exec(mut db, "INSERT INTO rt_rls_t VALUES (4, 'rt_rls_a', 40)")?
+    let bad_insert = try rt_exec(mut db, "INSERT INTO rt_rls_t VALUES (5, 'rt_rls_b', 50)")
+    assert(bad_insert is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "UPDATE rt_rls_t SET secret = 11 WHERE id = 1")?
+    let bad_update = try rt_exec(mut db, "UPDATE rt_rls_t SET owner_name = 'rt_rls_b' WHERE id = 1")
+    assert(bad_update is .Err(.Runtime { code: "42501", .. }))
+    let hidden_update = rt_exec(mut db, "UPDATE rt_rls_t SET secret = 99 WHERE id = 2")?
+    assert(rt_command(move hidden_update) == "UPDATE 0")
+    let _ = rt_exec(mut db, "DELETE FROM rt_rls_t WHERE id = 3")?
+    let hidden_delete = rt_exec(mut db, "DELETE FROM rt_rls_t WHERE id = 2")?
+    assert(rt_command(move hidden_delete) == "DELETE 0")
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_b")?
+    let b_rows = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t")?)
+    assert(b_rows.rows.len() == 0)
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_bypass")?
+    let bypass_rows = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t ORDER BY id")?)
+    assert(bypass_rows.rows.len() == 3)
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "ALTER TABLE rt_rls_t FORCE ROW LEVEL SECURITY")?
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_owner")?
+    let forced_owner = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t")?)
+    assert(forced_owner.rows.len() == 0)
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let _ = rt_exec(mut db, "ALTER TABLE rt_rls_t DISABLE ROW LEVEL SECURITY")?
+    let _ = rt_exec(mut db, "SET ROLE rt_rls_b")?
+    let disabled_rows = rt_rows(rt_exec(mut db, "SELECT id FROM rt_rls_t ORDER BY id")?)
+    assert(disabled_rows.rows.len() == 3)
+    let _ = rt_exec(mut db, "RESET ROLE")?
+
+    let _ = rt_exec(mut db, "ALTER POLICY rt_rls_sel ON rt_rls_t RENAME TO rt_rls_sel2")?
+    let _ = rt_exec(mut db, "DROP POLICY rt_rls_sel2 ON rt_rls_t")?
+    let remaining = rt_rows(rt_exec(mut db, "SELECT policyname FROM pg_policies WHERE tablename = 'rt_rls_t' ORDER BY policyname")?)
+    assert(rt_text(remaining.rows, 0) == ["rt_rls_all", "rt_rls_restrict"])
+}
+
+test "roles privileges and policies persist across WAL replay and checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE ROLE rt_p_owner LOGIN", rt_params())?
+        let _ = pdb.execute("CREATE ROLE rt_p_reader LOGIN", rt_params())?
+        let _ = pdb.execute("GRANT CREATE ON SCHEMA public TO rt_p_owner", rt_params())?
+        let _ = pdb.execute("SET ROLE rt_p_owner", rt_params())?
+        let _ = pdb.execute("CREATE TABLE rt_p_t (id int PRIMARY KEY, owner_name text)", rt_params())?
+        let _ = pdb.execute("INSERT INTO rt_p_t VALUES (1, 'rt_p_owner'), (2, 'rt_p_reader')", rt_params())?
+        let _ = pdb.execute("ALTER TABLE rt_p_t ENABLE ROW LEVEL SECURITY", rt_params())?
+        let _ = pdb.execute("CREATE POLICY rt_p_sel ON rt_p_t FOR SELECT TO rt_p_reader USING (owner_name = current_user)", rt_params())?
+        let _ = pdb.execute("RESET ROLE", rt_params())?
+        let _ = pdb.execute("GRANT SELECT ON rt_p_t TO rt_p_reader", rt_params())?
+
+        let reopened = PersistentDb.open(dir)?
+        let role_count = rt_rows(reopened.execute("SELECT count(*) FROM pg_roles WHERE rolname IN ('rt_p_owner', 'rt_p_reader')", rt_params())?)
+        assert(value_text(role_count.rows[0][0]) == .Some("2"))
+        let owner_row = rt_rows(reopened.execute("SELECT r.rolname, c.relrowsecurity FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE c.relname = 'rt_p_t'", rt_params())?)
+        assert(owner_row.rows.len() == 1)
+        assert(value_text(owner_row.rows[0][0]) == .Some("rt_p_owner"))
+        assert(owner_row.rows[0][1] is .Bool(true))
+        let policy_row = rt_rows(reopened.execute("SELECT policyname, cmd, roles FROM pg_policies WHERE tablename = 'rt_p_t'", rt_params())?)
+        assert(policy_row.rows.len() == 1)
+        assert(value_text(policy_row.rows[0][0]) == .Some("rt_p_sel"))
+        assert(value_text(policy_row.rows[0][2]) == .Some("{rt_p_reader}"))
+        let acl_row = rt_rows(reopened.execute("SELECT has_table_privilege('rt_p_reader', 'rt_p_t', 'SELECT')", rt_params())?)
+        assert(acl_row.rows[0][0] is .Bool(true))
+
+        let _ = reopened.checkpoint()?
+        let after_ckpt = PersistentDb.open(dir)?
+        let ckpt_roles = rt_rows(after_ckpt.execute("SELECT count(*) FROM pg_roles WHERE rolname IN ('rt_p_owner', 'rt_p_reader')", rt_params())?)
+        assert(value_text(ckpt_roles.rows[0][0]) == .Some("2"))
+        let ckpt_owner = rt_rows(after_ckpt.execute("SELECT r.rolname, c.relrowsecurity, c.relforcerowsecurity FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE c.relname = 'rt_p_t'", rt_params())?)
+        assert(ckpt_owner.rows.len() == 1)
+        assert(value_text(ckpt_owner.rows[0][0]) == .Some("rt_p_owner"))
+        assert(ckpt_owner.rows[0][1] is .Bool(true))
+        let ckpt_policy = rt_rows(after_ckpt.execute("SELECT policyname, roles FROM pg_policies WHERE tablename = 'rt_p_t'", rt_params())?)
+        assert(ckpt_policy.rows.len() == 1)
+        assert(value_text(ckpt_policy.rows[0][1]) == .Some("{rt_p_reader}"))
+        let ckpt_acl = rt_rows(after_ckpt.execute("SELECT has_table_privilege('rt_p_reader', 'rt_p_t', 'SELECT'), has_schema_privilege('rt_p_owner', 'public', 'CREATE')", rt_params())?)
+        assert(ckpt_acl.rows[0][0] is .Bool(true))
+        assert(ckpt_acl.rows[0][1] is .Bool(true))
+
+        let _ = after_ckpt.execute("SET ROLE rt_p_reader", rt_params())?
+        let visible = rt_rows(after_ckpt.execute("SELECT id FROM rt_p_t ORDER BY id", rt_params())?)
+        assert(visible.rows.len() == 1)
+        assert(value_text(visible.rows[0][0]) == .Some("2"))
+        let _ = after_ckpt.execute("RESET ROLE", rt_params())?
+        let all_rows = rt_rows(after_ckpt.execute("SELECT id FROM rt_p_t ORDER BY id", rt_params())?)
+        assert(all_rows.rows.len() == 2)
+    }
+}
+
+test "persistent session authorization default restores authenticated user" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE ROLE rt_sa_a LOGIN", rt_params())?
+        let _ = pdb.execute("SET SESSION AUTHORIZATION rt_sa_a", rt_params())?
+        let mid = rt_rows(pdb.execute("SELECT current_user, session_user", rt_params())?)
+        assert(value_text(mid.rows[0][0]) == .Some("rt_sa_a"))
+        assert(value_text(mid.rows[0][1]) == .Some("rt_sa_a"))
+        let _ = pdb.execute("SET SESSION AUTHORIZATION DEFAULT", rt_params())?
+        let after = rt_rows(pdb.execute("SELECT current_user, session_user", rt_params())?)
+        assert(value_text(after.rows[0][0]) == .Some("postgres"))
+        assert(value_text(after.rows[0][1]) == .Some("postgres"))
+    }
+}
+
+test "role privilege and policy changes roll back with transactions" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_tx_role LOGIN")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_tx_t (id int PRIMARY KEY, owner_name text)")?
+    let _ = rt_exec(mut db, "BEGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_tx_temp LOGIN")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON rt_tx_t TO rt_tx_role")?
+    let _ = rt_exec(mut db, "ALTER TABLE rt_tx_t ENABLE ROW LEVEL SECURITY")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_tx_p ON rt_tx_t FOR SELECT TO rt_tx_role USING (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "SET ROLE rt_tx_role")?
+    let during = rt_rows(rt_exec(mut db, "SELECT current_user, has_table_privilege('rt_tx_role', 'rt_tx_t', 'SELECT')")?)
+    assert(value_text(during.rows[0][0]) == .Some("rt_tx_role"))
+    assert(during.rows[0][1] is .Bool(true))
+    let _ = rt_exec(mut db, "ROLLBACK")?
+    let after_user = rt_rows(rt_exec(mut db, "SELECT current_user")?)
+    assert(value_text(after_user.rows[0][0]) == .Some("postgres"))
+    let role_gone = rt_rows(rt_exec(mut db, "SELECT count(*) FROM pg_roles WHERE rolname = 'rt_tx_temp'")?)
+    assert(value_text(role_gone.rows[0][0]) == .Some("0"))
+    let priv_gone = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_tx_role', 'rt_tx_t', 'SELECT')")?)
+    assert(priv_gone.rows[0][0] is .Bool(false))
+    let flags = rt_rows(rt_exec(mut db, "SELECT relrowsecurity FROM pg_class WHERE relname = 'rt_tx_t'")?)
+    assert(flags.rows[0][0] is .Bool(false))
+    let policies = rt_rows(rt_exec(mut db, "SELECT count(*) FROM pg_policies WHERE tablename = 'rt_tx_t'")?)
+    assert(value_text(policies.rows[0][0]) == .Some("0"))
+
+    let _ = rt_exec(mut db, "BEGIN")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON rt_tx_t TO rt_tx_role")?
+    let _ = rt_exec(mut db, "SAVEPOINT rt_sp")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_tx_saved LOGIN")?
+    let _ = rt_exec(mut db, "GRANT INSERT ON rt_tx_t TO rt_tx_role")?
+    let _ = rt_exec(mut db, "ROLLBACK TO SAVEPOINT rt_sp")?
+    let _ = rt_exec(mut db, "COMMIT")?
+    let saved_gone = rt_rows(rt_exec(mut db, "SELECT count(*) FROM pg_roles WHERE rolname = 'rt_tx_saved'")?)
+    assert(value_text(saved_gone.rows[0][0]) == .Some("0"))
+    let kept = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_tx_role', 'rt_tx_t', 'SELECT'), has_table_privilege('rt_tx_role', 'rt_tx_t', 'INSERT')")?)
+    assert(kept.rows[0][0] is .Bool(true))
+    assert(kept.rows[0][1] is .Bool(false))
+}
+
+test "row level security returning checks and restrictive policies" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_ret_a LOGIN")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_ret_t (id int PRIMARY KEY, owner_name text, secret int)")?
+    let _ = rt_exec(mut db, "INSERT INTO rt_ret_t VALUES (1, 'rt_ret_a', 5), (2, 'other', 10)")?
+    let _ = rt_exec(mut db, "GRANT SELECT, INSERT, UPDATE, DELETE ON rt_ret_t TO rt_ret_a")?
+    let _ = rt_exec(mut db, "ALTER TABLE rt_ret_t ENABLE ROW LEVEL SECURITY")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_ret_ins ON rt_ret_t FOR INSERT TO rt_ret_a WITH CHECK (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "SET ROLE rt_ret_a")?
+    let no_sel_returning = try rt_exec(mut db, "INSERT INTO rt_ret_t VALUES (3, 'rt_ret_a', 1) RETURNING id")
+    assert(no_sel_returning is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_ret_sel ON rt_ret_t FOR SELECT TO rt_ret_a USING (owner_name = current_user AND secret > 0)")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_ret_upd ON rt_ret_t FOR UPDATE TO rt_ret_a USING (owner_name = current_user) WITH CHECK (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_ret_del ON rt_ret_t FOR DELETE TO rt_ret_a USING (owner_name = current_user)")?
+    let _ = rt_exec(mut db, "SET ROLE rt_ret_a")?
+    let returned = rt_rows(rt_exec(mut db, "INSERT INTO rt_ret_t VALUES (4, 'rt_ret_a', 7) RETURNING id")?)
+    assert(returned.rows.len() == 1)
+    assert(value_text(returned.rows[0][0]) == .Some("4"))
+    let hidden_return = try rt_exec(mut db, "UPDATE rt_ret_t SET owner_name = 'other' WHERE id = 1 RETURNING id")
+    assert(hidden_return is .Err(.Runtime { code: "42501", .. }))
+    let hidden_where = rt_exec(mut db, "UPDATE rt_ret_t SET secret = 99 WHERE id = 2")?
+    assert(rt_command(move hidden_where) == "UPDATE 0")
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let _ = rt_exec(mut db, "CREATE POLICY rt_ret_restrict ON rt_ret_t AS RESTRICTIVE FOR SELECT TO rt_ret_a USING (secret >= 10)")?
+    let _ = rt_exec(mut db, "SET ROLE rt_ret_a")?
+    let restricted = rt_rows(rt_exec(mut db, "SELECT id FROM rt_ret_t ORDER BY id")?)
+    assert(restricted.rows.len() == 0)
+    let _ = rt_exec(mut db, "RESET ROLE")?
+    let _ = rt_exec(mut db, "DROP POLICY rt_ret_restrict ON rt_ret_t")?
+    let _ = rt_exec(mut db, "SET ROLE rt_ret_a")?
+    let visible = rt_rows(rt_exec(mut db, "SELECT id FROM rt_ret_t ORDER BY id")?)
+    assert(rt_text(visible.rows, 0) == ["1", "4"])
+    let _ = rt_exec(mut db, "RESET ROLE")?
+}
+
+test "role membership options and object grant option chain" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_opt_g NOLOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_opt_m LOGIN")?
+    let _ = rt_exec(mut db, "GRANT rt_opt_g TO rt_opt_m WITH ADMIN OPTION, INHERIT FALSE, SET FALSE")?
+    let edge = rt_rows(rt_exec(mut db, "SELECT admin_option, inherit_option, set_option FROM pg_auth_members WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = 'rt_opt_g') AND member = (SELECT oid FROM pg_roles WHERE rolname = 'rt_opt_m')")?)
+    assert(edge.rows[0][0] is .Bool(true))
+    assert(edge.rows[0][1] is .Bool(false))
+    assert(edge.rows[0][2] is .Bool(false))
+    let usage = rt_rows(rt_exec(mut db, "SELECT pg_has_role('rt_opt_m', 'rt_opt_g', 'MEMBER'), pg_has_role('rt_opt_m', 'rt_opt_g', 'USAGE'), pg_has_role('rt_opt_m', 'rt_opt_g', 'SET')")?)
+    assert(usage.rows[0][0] is .Bool(true))
+    assert(usage.rows[0][1] is .Bool(false))
+    assert(usage.rows[0][2] is .Bool(false))
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION rt_opt_m")?
+    let denied = try rt_exec(mut db, "SET ROLE rt_opt_g")
+    assert(denied is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION DEFAULT")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_opt_ni NOLOGIN NOINHERIT")?
+    let _ = rt_exec(mut db, "GRANT rt_opt_g TO rt_opt_ni")?
+    let noinherit = rt_rows(rt_exec(mut db, "SELECT inherit_option, pg_has_role('rt_opt_ni', 'rt_opt_g', 'USAGE') FROM pg_auth_members WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = 'rt_opt_g') AND member = (SELECT oid FROM pg_roles WHERE rolname = 'rt_opt_ni')")?)
+    assert(noinherit.rows[0][0] is .Bool(false))
+    assert(noinherit.rows[0][1] is .Bool(false))
+}
+
+test "grant all privileges and bulk schema table grants" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_bulk_a LOGIN")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_bulk_b LOGIN")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_bulk_t1 (id int)")?
+    let _ = rt_exec(mut db, "CREATE TABLE rt_bulk_t2 (id int)")?
+    let _ = rt_exec(mut db, "CREATE VIEW rt_bulk_v AS SELECT id FROM rt_bulk_t1")?
+    let _ = rt_exec(mut db, "GRANT SELECT, INSERT ON TABLE rt_bulk_t1, rt_bulk_t2 TO rt_bulk_a, rt_bulk_b")?
+    let _ = rt_exec(mut db, "GRANT ALL PRIVILEGES ON DATABASE postgres TO rt_bulk_a")?
+    let _ = rt_exec(mut db, "GRANT ALL ON SCHEMA public TO rt_bulk_a")?
+    let _ = rt_exec(mut db, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO rt_bulk_b")?
+    let _ = rt_exec(mut db, "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_catalog TO rt_bulk_b")?
+    let checks = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_bulk_a', 'rt_bulk_t1', 'SELECT'), has_table_privilege('rt_bulk_b', 'rt_bulk_t2', 'INSERT'), has_table_privilege('rt_bulk_b', 'rt_bulk_v', 'SELECT'), has_database_privilege('rt_bulk_a', 'postgres', 'CREATE'), has_schema_privilege('rt_bulk_a', 'public', 'CREATE'), has_table_privilege('rt_bulk_a', 'rt_bulk_t1', 'TRUNCATE')")?)
+    assert(checks.rows[0][0] is .Bool(true))
+    assert(checks.rows[0][1] is .Bool(true))
+    assert(checks.rows[0][2] is .Bool(true))
+    assert(checks.rows[0][3] is .Bool(true))
+    assert(checks.rows[0][4] is .Bool(true))
+    assert(checks.rows[0][5] is .Bool(false))
+    let _ = rt_exec(mut db, "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM rt_bulk_b")?
+    let revoked = rt_rows(rt_exec(mut db, "SELECT has_table_privilege('rt_bulk_b', 'rt_bulk_t1', 'SELECT'), has_table_privilege('rt_bulk_b', 'rt_bulk_v', 'SELECT')")?)
+    assert(revoked.rows[0][0] is .Bool(false))
+    assert(revoked.rows[0][1] is .Bool(false))
+    let _ = rt_exec(mut db, "REVOKE ALL PRIVILEGES ON DATABASE postgres FROM rt_bulk_a")?
+    let db_after = rt_rows(rt_exec(mut db, "SELECT has_database_privilege('rt_bulk_a', 'postgres', 'CREATE'), has_database_privilege('rt_bulk_a', 'postgres', 'CONNECT')")?)
+    assert(db_after.rows[0][0] is .Bool(false))
+    assert(db_after.rows[0][1] is .Bool(true))
+}
+
+test "createrole role restrictions and automatic admin membership" {
+    let db = Database.new()
+    let _ = rt_exec(mut db, "CREATE ROLE rt_cr LOGIN CREATEROLE")?
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION rt_cr")?
+    let _ = rt_exec(mut db, "CREATE ROLE rt_cr_child LOGIN")?
+    let edge = rt_rows(rt_exec(mut db, "SELECT admin_option, inherit_option, set_option FROM pg_auth_members WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = 'rt_cr_child') AND member = (SELECT oid FROM pg_roles WHERE rolname = 'rt_cr')")?)
+    assert(edge.rows.len() == 1)
+    assert(edge.rows[0][0] is .Bool(true))
+    assert(edge.rows[0][1] is .Bool(false))
+    assert(edge.rows[0][2] is .Bool(false))
+    let super_denied = try rt_exec(mut db, "CREATE ROLE rt_cr_super SUPERUSER")
+    assert(super_denied is .Err(.Runtime { code: "42501", .. }))
+    let bypass_denied = try rt_exec(mut db, "CREATE ROLE rt_cr_bypass BYPASSRLS")
+    assert(bypass_denied is .Err(.Runtime { code: "42501", .. }))
+    let _ = rt_exec(mut db, "ALTER ROLE rt_cr_child CONNECTION LIMIT 2")?
+    let _ = rt_exec(mut db, "DROP ROLE rt_cr_child")?
+    let _ = rt_exec(mut db, "SET SESSION AUTHORIZATION DEFAULT")?
+}

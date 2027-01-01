@@ -1,0 +1,16 @@
+SHOW server_encoding;
+SHOW client_encoding;
+SELECT pg_encoding_to_char(0), pg_encoding_to_char(6), pg_encoding_to_char(8);
+SELECT pg_char_to_encoding('SQL_ASCII'), pg_char_to_encoding('UTF8'), pg_char_to_encoding('UTF-8'), pg_char_to_encoding('LATIN1'), pg_char_to_encoding('WIN1252'), pg_char_to_encoding('NOPE');
+SELECT pg_client_encoding();
+SELECT convert_from('\x68e96c6c6f'::bytea, 'LATIN1'), convert_from('\x68c3a96c6c6f'::bytea, 'UTF8'), convert_from('\x80'::bytea, 'WIN1252');
+SELECT encode(convert_to('héllo', 'LATIN1'), 'hex'), encode(convert_to('€', 'WIN1252'), 'hex'), encode(convert_to('héllo', 'SQL_ASCII'), 'hex'), encode(convert_to('héllo', 'UTF8'), 'hex');
+SELECT convert_from(convert('\xe9'::bytea, 'LATIN1', 'UTF8'), 'UTF8'), encode(convert(convert_to('é', 'UTF8'), 'UTF8', 'LATIN1'), 'hex');
+SELECT encode('abc'::bytea, 'base64'), encode('\x00ff20'::bytea, 'hex'), encode('\x00ff20'::bytea, 'escape');
+SELECT encode(decode('YWJj', 'base64'), 'hex'), encode(decode('00ff20', 'hex'), 'escape'), encode(decode('\000\001\377 ', 'escape'), 'hex');
+SELECT length('héllo'), octet_length('héllo'), char_length('héllo'), bit_length('é'), length('abc'::bytea), octet_length('abc'::bytea);
+SELECT substr('héllo', 1, 2), substr('héllo', 2, 2), substr('héllo', 0, 2), substr('héllo', -1, 3), substring('héllo' from 2 for 2), left('héllo', 2), right('héllo', 2);
+CREATE CONVERSION diff_enc_conv FOR 'UTF8' TO 'LATIN1' FROM utf8_to_iso8859_1;
+SELECT conname, conforencoding, contoencoding, conproc, condefault FROM pg_conversion WHERE conname = 'diff_enc_conv';
+DROP CONVERSION diff_enc_conv;
+SELECT count(*) FROM pg_conversion WHERE conname = 'diff_enc_conv';

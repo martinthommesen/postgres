@@ -1,0 +1,54 @@
+namespace postgres.protocol
+
+test "simple batches use one ready response and abort implicit changes on error" {
+    let db = postgres.sql.Database.new()
+    let frames = statement_responses(mut db, "CREATE TABLE b (n int); INSERT INTO b VALUES (42); SELECT n FROM b; SELECT 1/0; SELECT 0", [])?
+    assert(frames.len() == 7)
+    assert(frame_at(frames, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(frame_at(frames, 1).tag == MSG_COMMAND_COMPLETE)
+    assert(frame_at(frames, 2).tag == MSG_ROW_DESCRIPTION)
+    assert(frame_at(frames, 3).tag == MSG_DATA_ROW)
+    assert(frame_at(frames, 4).tag == MSG_COMMAND_COMPLETE)
+    assert(frame_at(frames, 5).tag == MSG_ERROR_RESPONSE)
+    assert(frame_at(frames, 6).payload[0] == TX_IDLE)
+    assert(!db.in_transaction && db.tables.len() == 0)
+}
+
+test "BEGIN promotes preceding implicit writes and lexical errors abort explicit transactions" {
+    let db = postgres.sql.Database.new()
+    let started = statement_responses(mut db, "CREATE TABLE b (n int); BEGIN; INSERT INTO b VALUES (42)", [])?
+    assert(started.len() == 4 && frame_at(started, 3).payload[0] == TX_IN_TRANSACTION)
+    let bad = statement_responses(mut db, "COMMIT; SELECT 'open", [])?
+    assert(bad.len() == 2 && frame_at(bad, 0).tag == MSG_ERROR_RESPONSE)
+    assert(frame_at(bad, 1).payload[0] == TX_FAILED)
+    let ended = statement_responses(mut db, "COMMIT; SELECT 1", [])?
+    assert(std.bytes.eq(frame_at(ended, 0).payload, encode_command_complete("ROLLBACK")?))
+    assert(frame_at(ended, 4).payload[0] == TX_IDLE && db.tables.len() == 0)
+}
+
+test "only successfully committed simple batch segments survive reopening" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let session = postgres.sql.DbSession.new()
+        let result = persistent_statement_responses(mut pdb, mut session, "CREATE TABLE durable (n int); INSERT INTO durable VALUES (1); COMMIT; INSERT INTO durable VALUES (2); SELECT 1/0", [])?
+        assert(result.len() == 6 && frame_at(result, 4).tag == MSG_ERROR_RESPONSE)
+        assert(session.tx is .None && session.pending.len() == 0 && !session.failed)
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let rows = persistent_statement_responses(mut reopened, mut session, "SELECT * FROM durable", [])?
+        assert(rows.len() == 4 && std.bytes.eq(frame_at(rows, 1).payload, [0, 1, 0, 0, 0, 1, 49]))
+    }
+}
+
+test "Parse rejects multiple statements before preparing anything" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let frames = handle_extended(mut session, mut db, .Parse(ParseCommand {
+        statement: "batch"
+        query: "BEGIN; SELECT 1"
+        param_types: Vec.new<u32>()
+    }))?
+    assert(frames.len() == 1 && frame_at(frames, 0).tag == MSG_ERROR_RESPONSE)
+    assert(session.skip_until_sync && session.statements.len() == 0)
+}

@@ -1,0 +1,60 @@
+namespace postgres.sql
+
+fn is_logical_aggregate(name: str) -> bool {
+    name == "bool_and" || name == "every" || name == "bool_or" || name == "bit_and" || name == "bit_or" || name == "bit_xor"
+}
+
+fn compute_logical_aggregate(name: str, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    if name == "bool_and" || name == "every" || name == "bool_or" {
+        let seen = false
+        let conjunction = name != "bool_or"
+        let result = conjunction
+        for row in rows {
+            let cell = row[column]
+            if cell is .Null {
+                continue
+            }
+            match cell {
+                .Bool(flag) => {
+                    seen = true
+                    result = if conjunction { result && flag } else { result || flag }
+                },
+                _ => fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" },
+            }
+        }
+        if !seen {
+            return .Null
+        }
+        return .Bool(result)
+    }
+    if name == "bit_and" || name == "bit_or" || name == "bit_xor" {
+        let seen = false
+        let result: i64 = 0
+        for row in rows {
+            let cell = row[column]
+            if cell is .Null {
+                continue
+            }
+            match cell {
+                .Int(value) => {
+                    if !seen {
+                        result = value
+                        seen = true
+                    } else if name == "bit_and" {
+                        result = result & value
+                    } else if name == "bit_or" {
+                        result = result | value
+                    } else {
+                        result = result ^ value
+                    }
+                },
+                _ => fail .Runtime { code: "42883", message: "function ${name} does not accept this column type" },
+            }
+        }
+        if !seen {
+            return .Null
+        }
+        return .Int(result)
+    }
+    fail .Runtime { code: "42883", message: "function ${name} does not exist" }
+}

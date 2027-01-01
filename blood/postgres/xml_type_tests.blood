@@ -1,0 +1,78 @@
+namespace postgres.sql
+
+fn xt_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn xt_select(sql: str) -> Vec<ResultColumn> {
+    eval_select(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+}
+
+fn xt_text(sql: str, index: u64) -> Option<str> {
+    let columns = xt_select(sql)
+    if index >= columns.len() {
+        return .None
+    }
+    value_text(columns[index].value)
+}
+
+fn xt_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "xmlparse xmlserialize xmlelement xmlforest and xmlconcat" {
+    assert(xt_text("SELECT xmlparse(document '<a b=\"1\">x</a>'), xmlparse(content '<a/>')", 0) == .Some("<a b=\"1\">x</a>"))
+    assert(xt_text("SELECT xmlparse(document '<a b=\"1\">x</a>'), xmlparse(content '<a/>')", 1) == .Some("<a/>"))
+    assert(xt_text("SELECT xmlserialize(document '<a/>'::xml AS text), xmlserialize(content '<a/>'::xml AS varchar)", 0) == .Some("<a/>"))
+    assert(xt_text("SELECT xmlserialize(document '<a/>'::xml AS text), xmlserialize(content '<a/>'::xml AS varchar)", 1) == .Some("<a/>"))
+    assert(xt_text("SELECT xmlelement(name foo), xmlelement(name foo, 'bar'), xmlelement(name foo, xmlattributes(1 as a, 'x' as b))", 0) == .Some("<foo/>"))
+    assert(xt_text("SELECT xmlelement(name foo), xmlelement(name foo, 'bar'), xmlelement(name foo, xmlattributes(1 as a, 'x' as b))", 1) == .Some("<foo>bar</foo>"))
+    assert(xt_text("SELECT xmlelement(name foo), xmlelement(name foo, 'bar'), xmlelement(name foo, xmlattributes(1 as a, 'x' as b))", 2) == .Some("<foo a=\"1\" b=\"x\"/>"))
+    assert(xt_text("SELECT xmlelement(name foo, 'a<b'), xmlelement(name foo, xmlattributes('a\"b' as x), xmlelement(name bar, 'baz'))", 0) == .Some("<foo>a&lt;b</foo>"))
+    assert(xt_text("SELECT xmlelement(name foo, 'a<b'), xmlelement(name foo, xmlattributes('a\"b' as x), xmlelement(name bar, 'baz'))", 1) == .Some("<foo x=\"a&quot;b\"><bar>baz</bar></foo>"))
+    assert(xt_text("SELECT xmlforest('a' as x, 1 as y, null as z), xmlforest(null::text as n)", 0) == .Some("<x>a</x><y>1</y>"))
+    assert(xt_text("SELECT xmlforest('a' as x, 1 as y, null as z), xmlforest(null::text as n)", 1) == .Some(""))
+    assert(xt_text("SELECT xmlconcat('<a/>'::xml, '<b/>'::xml), xmlconcat(NULL::xml, NULL::xml)", 0) == .Some("<a/><b/>"))
+    assert(xt_text("SELECT xmlconcat('<a/>'::xml, '<b/>'::xml), xmlconcat(NULL::xml, NULL::xml)", 1) == .None)
+    assert((try eval_select("SELECT xmlparse(document '<a>')")) is .Err(.Runtime { code: "22P02", .. }))
+    assert((try eval_select("SELECT '<a>'::xml")) is .Err(.Runtime { code: "22P02", .. }))
+    assert(xt_text("SELECT '<a/>'::xml::text, '<a/>'::xml::varchar", 0) == .Some("<a/>"))
+}
+
+test "xmlagg aggregate and xml in tables" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE xml_items (id int PRIMARY KEY, grp int, x xml)", xt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO xml_items VALUES (1, 1, '<a/>'), (2, 1, '<b/>'), (3, 2, '<c/>'), (4, 2, NULL)", xt_params())?
+    let all = xt_rows(execute_statement(mut db, "SELECT xmlagg(x ORDER BY id) FROM xml_items", xt_params())?)
+    assert(value_text(all.rows[0][0]) == .Some("<a/><b/><c/>"))
+    let filtered = xt_rows(execute_statement(mut db, "SELECT xmlagg(x) FILTER (WHERE x IS NOT NULL) FROM xml_items WHERE grp = 2", xt_params())?)
+    assert(value_text(filtered.rows[0][0]) == .Some("<c/>"))
+    let grouped = xt_rows(execute_statement(mut db, "SELECT grp, xmlagg(x ORDER BY id DESC) FROM xml_items GROUP BY grp ORDER BY grp", xt_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][1]) == .Some("<b/><a/>"))
+    assert(value_text(grouped.rows[1][1]) == .Some("<c/>"))
+    let empty = xt_rows(execute_statement(mut db, "SELECT xmlagg(x) FROM xml_items WHERE false", xt_params())?)
+    assert(empty.rows[0][0] is .Null)
+    let built = xt_rows(execute_statement(mut db, "SELECT xmlagg(xmlelement(name item, id) ORDER BY id) FROM xml_items WHERE grp = 1", xt_params())?)
+    assert(value_text(built.rows[0][0]) == .Some("<item>1</item><item>2</item>"))
+    let rows = xt_rows(execute_statement(mut db, "SELECT id, x FROM xml_items ORDER BY id", xt_params())?)
+    assert(rows.rows.len() == 4)
+    assert(value_text(rows.rows[0][1]) == .Some("<a/>"))
+    assert(value_text(rows.rows[3][1]) == .None)
+    let _ = execute_statement(mut db, "DROP TABLE xml_items", xt_params())?
+    let metadata = xt_rows(execute_statement(mut db, "SELECT typname, typtype, typcategory FROM pg_type WHERE typname = 'xml'", xt_params())?)
+    assert(metadata.rows.len() == 1)
+    assert(value_text(metadata.rows[0][0]) == .Some("xml"))
+    assert(value_text(metadata.rows[0][1]) == .Some("b"))
+}

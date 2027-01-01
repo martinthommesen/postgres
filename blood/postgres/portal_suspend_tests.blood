@@ -1,0 +1,283 @@
+namespace postgres.protocol
+
+fn ps_params() -> Vec<Option<postgres.sql.Value>> {
+    Vec.new<Option<postgres.sql.Value>>()
+}
+
+fn ps_frame(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+fn ps_error_code(frame: Frame) -> str {
+    let fields = decode_error_fields(frame.payload) catch {
+        _ => {
+            assert(false)
+            return ""
+        }
+    }
+    for field in fields {
+        if field.code == FIELD_SQLSTATE {
+            return field.value.clone()
+        }
+    }
+    ""
+}
+
+fn ps_setup_rows(mut db: postgres.sql.Database) -> () fails { postgres.sql.SqlError } {
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TABLE t (id int)", ps_params())?
+    let _ = postgres.sql.execute_statement(mut db, "INSERT INTO t VALUES (1), (2), (3)", ps_params())?
+}
+
+fn ps_bind(mut session: ExtendedSession, move portal: str, move statement: str) -> () fails { postgres.sql.SqlError } {
+    let _ = session.parse(ParseCommand {
+        statement: statement.clone()
+        query: "SELECT id FROM t ORDER BY id"
+        param_types: Vec.new<u32>()
+    })?
+    let _ = session.bind(BindCommand {
+        portal
+        statement
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })?
+}
+
+test "sync outside a transaction releases suspended results but keeps prepared statements" {
+    let db = postgres.sql.Database.new()
+    ps_setup_rows(mut db)?
+    let session = ExtendedSession.new()
+    ps_bind(mut session, "p", "s")?
+    let _ = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
+    let _ = postgres.sql.execute_statement(mut db, "DROP TABLE t", ps_params())?
+    let description = session.describe(mut db, DescribeCommand { kind: 80, name: "p" })?
+    assert(ps_frame(description, 0).tag == MSG_ROW_DESCRIPTION)
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    assert(session.portals.len() == 0 && session.statements.len() == 1)
+}
+
+test "portal suspend materializes rows and resumes without rerunning query" {
+    let db = postgres.sql.Database.new()
+    ps_setup_rows(mut db)?
+    let session = ExtendedSession.new()
+    ps_bind(mut session, "p", "s")?
+    let first = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 2 })?
+    assert(first.len() == 3)
+    assert(ps_frame(first, 0).tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(ps_frame(first, 0).payload, [0, 1, 0, 0, 0, 1, 49]))
+    assert(ps_frame(first, 1).tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(ps_frame(first, 1).payload, [0, 1, 0, 0, 0, 1, 50]))
+    assert(ps_frame(first, 2).tag == MSG_PORTAL_SUSPENDED)
+    assert(ps_frame(first, 2).payload.len() == 0)
+
+    let _ = postgres.protocol.statement_responses(mut db, "INSERT INTO t VALUES (4)", ps_params())?
+    let second = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(second.len() == 2)
+    assert(ps_frame(second, 0).tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(ps_frame(second, 0).payload, [0, 1, 0, 0, 0, 1, 51]))
+    assert(ps_frame(second, 1).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(second, 1).payload, encode_command_complete("SELECT 1")?))
+
+    let third = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(third.len() == 1)
+    assert(ps_frame(third, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(third, 0).payload, encode_command_complete("SELECT 0")?))
+}
+
+test "portal suspend returns suspended at exact max_rows cap" {
+    let db = postgres.sql.Database.new()
+    ps_setup_rows(mut db)?
+    let session = ExtendedSession.new()
+    ps_bind(mut session, "p", "s")?
+    let first = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 3 })?
+    assert(first.len() == 4)
+    assert(ps_frame(first, 0).tag == MSG_DATA_ROW)
+    assert(ps_frame(first, 1).tag == MSG_DATA_ROW)
+    assert(ps_frame(first, 2).tag == MSG_DATA_ROW)
+    assert(ps_frame(first, 3).tag == MSG_PORTAL_SUSPENDED)
+
+    let second = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 2 })?
+    assert(second.len() == 1)
+    assert(ps_frame(second, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(second, 0).payload, encode_command_complete("SELECT 0")?))
+
+    let third = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(third.len() == 1)
+    assert(ps_frame(third, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(third, 0).payload, encode_command_complete("SELECT 0")?))
+}
+
+test "portal suspend under cap completes with returned row count" {
+    let db = postgres.sql.Database.new()
+    ps_setup_rows(mut db)?
+    let session = ExtendedSession.new()
+    ps_bind(mut session, "p", "s")?
+    let first = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 2 })?
+    assert(ps_frame(first, 2).tag == MSG_PORTAL_SUSPENDED)
+    let second = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 5 })?
+    assert(second.len() == 2)
+    assert(ps_frame(second, 0).tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(ps_frame(second, 0).payload, [0, 1, 0, 0, 0, 1, 51]))
+    assert(ps_frame(second, 1).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(second, 1).payload, encode_command_complete("SELECT 1")?))
+}
+
+test "portal close and rebind release materialized rows" {
+    let db = postgres.sql.Database.new()
+    ps_setup_rows(mut db)?
+    let session = ExtendedSession.new()
+    ps_bind(mut session, "p", "s")?
+    let first = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
+    assert(ps_frame(first, 1).tag == MSG_PORTAL_SUSPENDED)
+    let closed = session.close(CloseCommand { kind: 80, name: "p" })
+    assert(ps_frame(closed, 0).tag == MSG_CLOSE_COMPLETE)
+    let missing = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(missing.len() == 1)
+    assert(ps_frame(missing, 0).tag == MSG_ERROR_RESPONSE)
+    assert(ps_error_code(ps_frame(missing, 0)) == "34000")
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+
+    let _ = session.bind(BindCommand {
+        portal: "p"
+        statement: "s"
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })?
+    let partial = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
+    assert(partial.len() == 2)
+    assert(ps_frame(partial, 1).tag == MSG_PORTAL_SUSPENDED)
+    let duplicate = try session.bind(BindCommand {
+        portal: "p"
+        statement: "s"
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })
+    assert(duplicate is .Err(.Runtime { code: "42P03", .. }))
+    let _ = session.close(CloseCommand { kind: 80, name: "p" })
+    let _ = session.bind(BindCommand {
+        portal: "p"
+        statement: "s"
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })?
+    let restarted = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 0 })?
+    assert(restarted.len() == 4)
+    assert(std.bytes.eq(ps_frame(restarted, 0).payload, [0, 1, 0, 0, 0, 1, 49]))
+    assert(std.bytes.eq(ps_frame(restarted, 2).payload, [0, 1, 0, 0, 0, 1, 51]))
+    assert(std.bytes.eq(ps_frame(restarted, 3).payload, encode_command_complete("SELECT 3")?))
+}
+
+test "portal command executes once and is not suspended by max_rows" {
+    let db = postgres.sql.Database.new()
+    let _ = postgres.protocol.statement_responses(mut db, "CREATE TABLE t (id int)", ps_params())?
+    let session = ExtendedSession.new()
+    let _ = session.parse(ParseCommand {
+        statement: "ins"
+        query: "INSERT INTO t VALUES (7)"
+        param_types: Vec.new<u32>()
+    })?
+    let _ = session.bind(BindCommand {
+        portal: "p"
+        statement: "ins"
+        param_formats: Vec.new<u16>()
+        params: Vec.new<Option<Vec<u8>>>()
+        result_formats: Vec.new<u16>()
+    })?
+    let first = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
+    assert(first.len() == 1)
+    assert(ps_frame(first, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(ps_frame(first, 0).payload, encode_command_complete("INSERT 0 1")?))
+    let second = session.execute(mut db, ExecuteCommand { portal: "p", max_rows: 1 })?
+    assert(second.len() == 1)
+    assert(ps_frame(second, 0).tag == MSG_ERROR_RESPONSE)
+    assert(ps_error_code(ps_frame(second, 0)) == "55000")
+    let selected = postgres.protocol.statement_responses(mut db, "SELECT id FROM t", ps_params())?
+    assert(selected.len() == 4)
+}
+
+test "persistent portal suspend materializes and resumes without rerunning query" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int)", ps_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", ps_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", ps_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (3)", ps_params())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Parse(ParseCommand {
+            statement: "s"
+            query: "SELECT id FROM t ORDER BY id"
+            param_types: Vec.new<u32>()
+        }))?
+        assert(ps_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand {
+            portal: "p"
+            statement: "s"
+            param_formats: Vec.new<u16>()
+            params: Vec.new<Option<Vec<u8>>>()
+            result_formats: Vec.new<u16>()
+        }))?
+        assert(ps_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+
+        let first = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 2 }))?
+        assert(first.len() == 3)
+        assert(ps_frame(first, 0).tag == MSG_DATA_ROW)
+        assert(std.bytes.eq(ps_frame(first, 0).payload, [0, 1, 0, 0, 0, 1, 49]))
+        assert(ps_frame(first, 1).tag == MSG_DATA_ROW)
+        assert(std.bytes.eq(ps_frame(first, 1).payload, [0, 1, 0, 0, 0, 1, 50]))
+        assert(ps_frame(first, 2).tag == MSG_PORTAL_SUSPENDED)
+        assert(!session.skip_until_sync)
+
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (4)", ps_params())?
+        let second = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 0 }))?
+        assert(second.len() == 2)
+        assert(ps_frame(second, 0).tag == MSG_DATA_ROW)
+        assert(std.bytes.eq(ps_frame(second, 0).payload, [0, 1, 0, 0, 0, 1, 51]))
+        assert(ps_frame(second, 1).tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(ps_frame(second, 1).payload, encode_command_complete("SELECT 1")?))
+
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Close(CloseCommand { kind: 80, name: "p" }))?
+        let exact = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand {
+            portal: "p"
+            statement: "s"
+            param_formats: Vec.new<u16>()
+            params: Vec.new<Option<Vec<u8>>>()
+            result_formats: Vec.new<u16>()
+        }))?
+        assert(ps_frame(exact, 0).tag == MSG_BIND_COMPLETE)
+        let capped = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 4 }))?
+        assert(capped.len() == 5)
+        assert(ps_frame(capped, 4).tag == MSG_PORTAL_SUSPENDED)
+        let finished = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 0 }))?
+        assert(finished.len() == 1)
+        assert(ps_frame(finished, 0).tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(ps_frame(finished, 0).payload, encode_command_complete("SELECT 0")?))
+
+        let closed = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Close(CloseCommand { kind: 80, name: "p" }))?
+        assert(ps_frame(closed, 0).tag == MSG_CLOSE_COMPLETE)
+        let missing = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "p", max_rows: 0 }))?
+        assert(ps_frame(missing, 0).tag == MSG_ERROR_RESPONSE)
+        assert(ps_error_code(ps_frame(missing, 0)) == "34000")
+        assert(session.skip_until_sync)
+        let ignored = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Parse(ParseCommand {
+            statement: "after"
+            query: "SELECT 1"
+            param_types: Vec.new<u32>()
+        }))?
+        assert(ignored.len() == 0)
+        let synced = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        assert(ps_frame(synced, 0).tag == MSG_READY_FOR_QUERY)
+        assert(!session.skip_until_sync)
+    }
+}

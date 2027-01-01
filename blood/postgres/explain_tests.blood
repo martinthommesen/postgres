@@ -1,0 +1,353 @@
+namespace postgres.sql
+
+fn et_lines(move result: StatementResult) -> Vec<str> {
+    let set = require_rows(move result)
+    let lines = Vec.new<str>()
+    for row in set.rows {
+        if row.len() > 0 {
+            lines.push(value_text(row[0]) ?? "")
+        }
+    }
+    lines
+}
+
+fn et_text(move result: StatementResult) -> str {
+    let lines = et_lines(move result)
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+fn et_single(move result: StatementResult) -> str {
+    let set = require_rows(move result)
+    if set.rows.len() == 0 || set.rows[0].len() == 0 {
+        return ""
+    }
+    value_text(set.rows[0][0]) ?? ""
+}
+
+fn et_stat(db: view Database, index: u64) -> TableStat {
+    match db.tables[index].stats {
+        .Some(value) => value.clone(),
+        .None => TableStat { rows: 0, pages: 0, columns: Vec.new<ColumnStat>() },
+    }
+}
+
+fn et_show(mut db: Database, name: str) -> str fails { SqlError } {
+    et_single(execute_statement(mut db, "SHOW ${name}", empty_params())?)
+}
+
+fn et_explain(mut db: Database, sql: str) -> str fails { SqlError } {
+    et_text(execute_statement(mut db, sql, empty_params())?)
+}
+
+test "planner GUCs support SET SHOW RESET pg_settings and current_setting" {
+    let db = Database.new()
+    assert(et_show(mut db, "enable_seqscan")? == "on")
+    assert(et_show(mut db, "work_mem")? == "4MB")
+    assert(et_show(mut db, "constraint_exclusion")? == "partition")
+    let _ = execute_statement(mut db, "SET work_mem = '8MB'", empty_params())?
+    assert(et_show(mut db, "work_mem")? == "8MB")
+    assert(et_single(execute_statement(mut db, "SELECT current_setting('work_mem')", empty_params())?) == "8MB")
+    let setting = require_rows(execute_statement(mut db, "SELECT setting, unit FROM pg_settings WHERE name = 'work_mem'", empty_params())?)
+    assert(value_text(setting.rows[0][0]) == .Some("8192") && value_text(setting.rows[0][1]) == .Some("kB"))
+    let _ = execute_statement(mut db, "SET work_mem = 8192", empty_params())?
+    assert(et_show(mut db, "work_mem")? == "8MB")
+    let _ = execute_statement(mut db, "SET enable_seqscan = off", empty_params())?
+    let guc_row = require_rows(execute_statement(mut db, "SELECT name, setting FROM pg_settings WHERE name = 'enable_seqscan'", empty_params())?)
+    assert(value_text(guc_row.rows[0][1]) == .Some("off"))
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    assert(et_show(mut db, "enable_seqscan")? == "on" && et_show(mut db, "work_mem")? == "4MB")
+    assert((try execute_statement(mut db, "SET foo = 1", empty_params())) is .Err(.Runtime { code: "42704", .. }))
+    assert((try execute_statement(mut db, "SHOW foo", empty_params())) is .Err(.Runtime { code: "42704", .. }))
+    assert((try execute_statement(mut db, "SET work_mem = 'bogus'", empty_params())) is .Err(.Runtime { code: "22023", .. }))
+    assert((try execute_statement(mut db, "SET enable_seqscan = 'maybe'", empty_params())) is .Err(.Runtime { code: "22023", .. }))
+    assert(describe_query(db, 0, "SHOW enable_seqscan", [])?[0].name == "enable_seqscan")
+    let show_all = describe_query(db, 0, "SHOW ALL", [])?
+    assert(show_all.len() == 3 && show_all[0].name == "name" && show_all[1].name == "setting")
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "SET LOCAL work_mem = '16MB'", empty_params())?
+    assert(et_show(mut db, "work_mem")? == "16MB")
+    let _ = execute_statement(mut db, "COMMIT", empty_params())?
+    assert(et_show(mut db, "work_mem")? == "4MB")
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "SET LOCAL work_mem = '16MB'", empty_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", empty_params())?
+    assert(et_show(mut db, "work_mem")? == "4MB")
+}
+
+test "EXPLAIN parses options formats and rejects invalid options" {
+    let db = Database.new()
+    let text = et_explain(mut db, "EXPLAIN SELECT 1")?
+    assert(text == "Result  (cost=0.00..0.01 rows=1 width=4)")
+    assert(et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT 1")? == "Result")
+    let json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT 1", empty_params())?)
+    assert(json.contains("\"Plan\": {") && json.contains("\"Node Type\": \"Result\"") && json.contains("\"Disabled\": false"))
+    let xml = et_single(execute_statement(mut db, "EXPLAIN (FORMAT XML, COSTS OFF) SELECT 1", empty_params())?)
+    assert(xml.contains("<explain xmlns=\"http://www.postgresql.org/2009/explain\">") && xml.contains("<Node-Type>Result</Node-Type>"))
+    let yaml = et_single(execute_statement(mut db, "EXPLAIN (FORMAT YAML, COSTS OFF) SELECT 1", empty_params())?)
+    assert(yaml.contains("- Plan: ") && yaml.contains("Node Type: \"Result\""))
+    let verbose = et_explain(mut db, "EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 AS x")?
+    assert(verbose.contains("Result") && verbose.contains("Output: 1"))
+    let analyze = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) SELECT 1")?
+    assert(analyze == "Result (actual rows=1.00 loops=1)")
+    let timing = et_explain(mut db, "EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS OFF) SELECT 1")?
+    assert(timing.contains("Result (actual time=") && timing.contains("rows=1.00 loops=1"))
+    assert((try execute_statement(mut db, "EXPLAIN (BOGUS) SELECT 1", empty_params())) is .Err(.Runtime { code: "42601", .. }))
+    assert((try execute_statement(mut db, "EXPLAIN (FORMAT BOGUS) SELECT 1", empty_params())) is .Err(.Runtime { code: "22023", .. }))
+    assert((try execute_statement(mut db, "EXPLAIN (ANALYZE maybe) SELECT 1", empty_params())) is .Err(.Runtime { code: "22023", .. }))
+    assert((try execute_statement(mut db, "EXPLAIN SELECT * FROM missing_table", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    let described = describe_query(db, 0, "EXPLAIN SELECT 1", [])?
+    assert(described.len() == 1 && described[0].name == "QUERY PLAN" && described[0].type_oid == 25)
+    assert((try describe_query(db, 0, "EXPLAIN (BOGUS) SELECT 1", [])) is .Err(.Runtime { code: "42601", .. }))
+}
+
+test "EXPLAIN plans cover scans filters ordering limits and bitmap scans" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_t (id int, grp text, n int, v text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_t VALUES (1, 'a', 10, 'x'), (2, 'a', 20, 'y'), (3, 'b', 30, 'z')", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX et_t_n_idx ON et_t(n)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_t", empty_params())?
+    let seq = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t WHERE id = 1")?
+    assert(seq == "Seq Scan on et_t\n  Filter: (id = 1)")
+    let multi = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t WHERE n > 10 AND v = 'x'")?
+    assert(multi.contains("Filter: ((n > 10) AND (v = 'x'::text))"))
+    let _ = execute_statement(mut db, "SET enable_seqscan = off", empty_params())?
+    let idx = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t WHERE n = 10")?
+    assert(idx == "Index Scan using et_t_n_idx on et_t\n  Index Cond: (n = 10)")
+    let only = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT n FROM et_t WHERE n = 10")?
+    assert(only == "Index Only Scan using et_t_n_idx on et_t\n  Index Cond: (n = 10)")
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let sort = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t ORDER BY n")?
+    assert(sort == "Sort\n  Sort Key: n\n  ->  Seq Scan on et_t")
+    let limited = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t ORDER BY n LIMIT 2")?
+    assert(limited == "Limit\n  ->  Index Scan using et_t_n_idx on et_t")
+    let offset = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t LIMIT 1 OFFSET 1")?
+    assert(offset == "Limit\n  ->  Seq Scan on et_t")
+    let _ = execute_statement(mut db, "SET enable_sort = off", empty_params())?
+    assert(et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t ORDER BY n")? == "Index Scan using et_t_n_idx on et_t")
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_indexscan = off", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_seqscan = off", empty_params())?
+    let bitmap = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_t WHERE n = 10")?
+    assert(bitmap == "Bitmap Heap Scan on et_t\n  Recheck Cond: (n = 10)\n  ->  Bitmap Index Scan on et_t_n_idx\n        Index Cond: (n = 10)")
+    let bitmap_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT * FROM et_t WHERE n = 10", empty_params())?)
+    assert(bitmap_json.contains("\"Node Type\": \"Bitmap Heap Scan\"") && bitmap_json.contains("\"Recheck Cond\": \"(n = 10)\"") && bitmap_json.contains("\"Node Type\": \"Bitmap Index Scan\""))
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let costs = et_explain(mut db, "EXPLAIN (COSTS ON) SELECT * FROM et_t")?
+    assert(costs.contains("Seq Scan on et_t  (cost=0.00..1.03 rows=3 width=12)"))
+    assert(costs.contains("width=") && costs.contains("rows="))
+}
+
+test "EXPLAIN plans cover aggregates grouping distinct and having" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_a (id int, grp text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_a VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_a", empty_params())?
+    let plain = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT count(*) FROM et_a")?
+    assert(plain == "Aggregate\n  ->  Seq Scan on et_a")
+    let plain_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(*) FROM et_a", empty_params())?)
+    assert(plain_json.contains("\"Strategy\": \"Plain\"") && plain_json.contains("\"Partial Mode\": \"Simple\""))
+    let grouped = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT grp, count(*) FROM et_a GROUP BY grp")?
+    assert(grouped == "HashAggregate\n  Group Key: grp\n  ->  Seq Scan on et_a")
+    let grouped_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT grp, count(*) FROM et_a GROUP BY grp", empty_params())?)
+    assert(grouped_json.contains("\"Strategy\": \"Hashed\"") && grouped_json.contains("\"Group Key\": [\"grp\"]"))
+    let having = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT grp, count(*) FROM et_a GROUP BY grp HAVING count(*) > 1")?
+    assert(having.contains("HashAggregate") && having.contains("Filter: (count(*) > 1)"))
+    let ordered = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT grp, count(*) FROM et_a GROUP BY grp ORDER BY grp")?
+    assert(ordered == "Sort\n  Sort Key: grp\n  ->  HashAggregate\n        Group Key: grp\n        ->  Seq Scan on et_a")
+    let distinct = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT DISTINCT grp FROM et_a")?
+    assert(distinct == "HashAggregate\n  Group Key: grp\n  ->  Seq Scan on et_a")
+    let _ = execute_statement(mut db, "SET enable_hashagg = off", empty_params())?
+    let sorted_group = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT grp, count(*) FROM et_a GROUP BY grp")?
+    assert(sorted_group == "GroupAggregate\n  Group Key: grp\n  ->  Sort\n        Sort Key: grp\n        ->  Seq Scan on et_a")
+    let unique = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT DISTINCT grp FROM et_a")?
+    assert(unique == "Unique\n  ->  Sort\n        Sort Key: grp\n        ->  Seq Scan on et_a")
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+}
+
+test "EXPLAIN plans cover joins set operations CTEs values windows and subqueries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_l (id int, k int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE et_r (id int, k int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_l VALUES (1, 1), (2, 1), (3, 2), (4, 3)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_r VALUES (1, 1), (2, 2), (3, 2), (4, 4)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX et_l_k_idx ON et_l(k)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX et_r_k_idx ON et_r(k)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_l", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_r", empty_params())?
+    let hash = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l JOIN et_r ON et_l.k = et_r.k")?
+    assert(hash == "Hash Join\n  Hash Cond: (et_l.k = et_r.k)\n  ->  Seq Scan on et_l\n  ->  Hash\n        ->  Seq Scan on et_r")
+    let hash_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT * FROM et_l JOIN et_r ON et_l.k = et_r.k", empty_params())?)
+    assert(hash_json.contains("\"Node Type\": \"Hash Join\"") && hash_json.contains("\"Join Type\": \"Inner\"") && hash_json.contains("\"Inner Unique\": false"))
+    let left = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l LEFT JOIN et_r ON et_l.k = et_r.k")?
+    assert(left.contains("Hash Left Join"))
+    let full = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l FULL JOIN et_r ON et_l.k = et_r.k")?
+    assert(full.contains("Hash Full Join"))
+    let comma = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l, et_r WHERE et_l.id = et_r.id")?
+    assert(comma.contains("Hash Join") && comma.contains("Hash Cond: (et_l.id = et_r.id)"))
+    let _ = execute_statement(mut db, "SET enable_hashjoin = off", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_mergejoin = off", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_memoize = off", empty_params())?
+    let nested = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l JOIN et_r ON et_l.k = et_r.k")?
+    assert(nested == "Nested Loop\n  ->  Seq Scan on et_l\n  ->  Index Scan using et_r_k_idx on et_r\n        Index Cond: (k = et_l.k)")
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_nestloop = off", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_hashjoin = off", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_mergejoin = on", empty_params())?
+    let merge = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_l JOIN et_r ON et_l.k = et_r.k")?
+    assert(merge.contains("Merge Join") && merge.contains("Merge Cond: (et_l.k = et_r.k)") && merge.contains("Sort Key: et_l.k") && merge.contains("Sort Key: et_r.k"))
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let union_all = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT k FROM et_l UNION ALL SELECT k FROM et_r")?
+    assert(union_all == "Append\n  ->  Seq Scan on et_l\n  ->  Seq Scan on et_r")
+    let union = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT k FROM et_l UNION SELECT k FROM et_r")?
+    assert(union.contains("HashAggregate") && union.contains("Append"))
+    let intersect = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT k FROM et_l INTERSECT SELECT k FROM et_r")?
+    assert(intersect == "HashSetOp Intersect\n  ->  Seq Scan on et_l\n  ->  Seq Scan on et_r")
+    let except = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT k FROM et_l EXCEPT SELECT k FROM et_r")?
+    assert(except == "HashSetOp Except\n  ->  Seq Scan on et_l\n  ->  Seq Scan on et_r")
+    let cte = et_explain(mut db, "EXPLAIN (COSTS OFF) WITH c AS MATERIALIZED (SELECT * FROM et_l WHERE k = 1) SELECT * FROM c")?
+    assert(cte == "CTE Scan on c\n  CTE c\n    ->  Seq Scan on et_l\n          Filter: (k = 1)")
+    let cte_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) WITH c AS MATERIALIZED (SELECT * FROM et_l WHERE k = 1) SELECT * FROM c", empty_params())?)
+    assert(cte_json.contains("\"Node Type\": \"CTE Scan\"") && cte_json.contains("\"CTE Name\": \"c\"") && cte_json.contains("\"Parent Relationship\": \"InitPlan\"") && cte_json.contains("\"Subplan Name\": \"CTE c\""))
+    let inline_cte = et_explain(mut db, "EXPLAIN (COSTS OFF) WITH c AS (SELECT * FROM et_l WHERE k = 1) SELECT * FROM c")?
+    assert(inline_cte == "Seq Scan on et_l\n  Filter: (k = 1)")
+    let values = et_explain(mut db, "EXPLAIN (COSTS OFF) VALUES (1), (2)")?
+    assert(values == "Values Scan on \"*VALUES*\"")
+    let values_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) VALUES (1), (2)", empty_params())?)
+    assert(values_json.contains("\"Node Type\": \"Values Scan\"") && values_json.contains("\"Alias\": \"*VALUES*\""))
+    let window = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT k, row_number() OVER (PARTITION BY k ORDER BY id) FROM et_l")?
+    assert(window == "WindowAgg\n  Window: w1 AS (PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING)\n  ->  Sort\n        Sort Key: k, id\n        ->  Seq Scan on et_l")
+    let sub = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT k FROM et_l WHERE k > 0) s")?
+    assert(sub == "Subquery Scan on s\n  ->  Seq Scan on et_l\n        Filter: (k > 0)")
+    let function = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM generate_series(1, 3) g")?
+    assert(function == "Function Scan on generate_series g")
+    let _ = execute_statement(mut db, "CREATE VIEW et_v AS SELECT k FROM et_l", empty_params())?
+    let view = et_explain(mut db, "EXPLAIN (COSTS OFF) SELECT * FROM et_v")?
+    assert(view == "Seq Scan on et_l")
+    let insert = et_explain(mut db, "EXPLAIN (COSTS OFF) INSERT INTO et_l VALUES (5, 5)")?
+    assert(insert == "Insert on et_l\n  ->  Result")
+    let insert_json = et_single(execute_statement(mut db, "EXPLAIN (FORMAT JSON, COSTS OFF) INSERT INTO et_l VALUES (5, 5)", empty_params())?)
+    assert(insert_json.contains("\"Node Type\": \"ModifyTable\"") && insert_json.contains("\"Operation\": \"Insert\""))
+    let update = et_explain(mut db, "EXPLAIN (COSTS OFF) UPDATE et_l SET k = 9 WHERE id = 1")?
+    assert(update == "Update on et_l\n  ->  Seq Scan on et_l\n        Filter: (id = 1)")
+    let delete = et_explain(mut db, "EXPLAIN (COSTS OFF) DELETE FROM et_l WHERE id = 1")?
+    assert(delete == "Delete on et_l\n  ->  Seq Scan on et_l\n        Filter: (id = 1)")
+}
+
+test "EXPLAIN ANALYZE executes statements and reports actual rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_x (id int, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_x VALUES (1, 10), (2, 20), (3, 30)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_x", empty_params())?
+    let scan = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM et_x WHERE id = 2")?
+    assert(scan == "Seq Scan on et_x (actual rows=1.00 loops=1)\n  Filter: (id = 2)\n  Rows Removed by Filter: 2")
+    let agg = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM et_x")?
+    assert(agg == "Aggregate (actual rows=1.00 loops=1)\n  ->  Seq Scan on et_x (actual rows=3.00 loops=1)")
+    let insert = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) INSERT INTO et_x VALUES (4, 40)")?
+    assert(insert == "Insert on et_x (actual rows=0.00 loops=1)\n  ->  Result (actual rows=1.00 loops=1)")
+    assert(et_single(execute_statement(mut db, "SELECT count(*) FROM et_x", empty_params())?) == "4")
+    let update = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) UPDATE et_x SET n = n + 1 WHERE id = 4")?
+    assert(update.contains("Update on et_x (actual rows=0.00 loops=1)"))
+    assert(update.contains("Seq Scan on et_x (actual rows=1.00 loops=1)"))
+    assert(update.contains("Rows Removed by Filter: 3"))
+    assert(et_single(execute_statement(mut db, "SELECT n FROM et_x WHERE id = 4", empty_params())?) == "41")
+    let delete = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) DELETE FROM et_x WHERE id = 4")?
+    assert(delete.contains("Delete on et_x (actual rows=0.00 loops=1)"))
+    assert(delete.contains("Seq Scan on et_x (actual rows=1.00 loops=1)"))
+    assert(et_single(execute_statement(mut db, "SELECT count(*) FROM et_x", empty_params())?) == "3")
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF) INSERT INTO et_x VALUES (5, 50)", empty_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", empty_params())?
+    assert(et_single(execute_statement(mut db, "SELECT count(*) FROM et_x", empty_params())?) == "3")
+    let json = et_single(execute_statement(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) SELECT * FROM et_x WHERE id = 2", empty_params())?)
+    assert(json.contains("\"Actual Rows\": 1.00") && json.contains("\"Actual Loops\": 1") && json.contains("\"Rows Removed by Filter\": 2"))
+}
+
+test "EXPLAIN ANALYZE supports settings memory wal and summary lines" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_y (id int, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_y VALUES (1, 10), (2, 20)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_y", empty_params())?
+    let _ = execute_statement(mut db, "SET enable_seqscan = off", empty_params())?
+    let settings = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF, SETTINGS) SELECT * FROM et_y WHERE id = 1")?
+    assert(settings.contains("Settings: enable_seqscan = 'off'"))
+    let _ = execute_statement(mut db, "RESET ALL", empty_params())?
+    let memory = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF, MEMORY) SELECT * FROM et_y WHERE id = 1")?
+    assert(memory.contains("Planning:") && memory.contains("Memory:"))
+    let wal = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, SUMMARY OFF, BUFFERS OFF, WAL) UPDATE et_y SET n = n + 1 WHERE id = 1")?
+    assert(wal.contains("WAL:"))
+    let summary = et_explain(mut db, "EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF, BUFFERS OFF) SELECT 1")?
+    assert(summary.contains("Planning Time:") && summary.contains("Execution Time:"))
+}
+
+test "ANALYZE computes column statistics and validates targets" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_s (id int, grp text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_s VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', NULL)", empty_params())?
+    assert(db.tables[0].stats is .None)
+    let _ = execute_statement(mut db, "ANALYZE et_s", empty_params())?
+    let stat = et_stat(db, 0)
+    assert(stat.rows == 3 && stat.pages == 1 && stat.columns.len() == 3)
+    assert(stat.columns[0].distinct_count == 3 && stat.columns[0].avg_width == 4)
+    assert(stat.columns[1].distinct_count == 2 && stat.columns[1].avg_width == 2)
+    assert(stat.columns[2].null_count == 1 && stat.columns[2].distinct_count == 2)
+    assert(stat.columns[2].min_value is .Some(.Int(10)) && stat.columns[2].max_value is .Some(.Int(20)))
+    let _ = execute_statement(mut db, "ANALYZE et_s (id, grp)", empty_params())?
+    assert((try execute_statement(mut db, "ANALYZE et_s (missing)", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    assert((try execute_statement(mut db, "ANALYZE missing_table", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "ANALYZE", empty_params())?
+    let plan = et_explain(mut db, "EXPLAIN (COSTS ON) SELECT * FROM et_s")?
+    assert(plan.contains("Seq Scan on et_s  (cost=0.00..1.03 rows=3 width=10)"))
+}
+
+test "VACUUM REINDEX CLUSTER and DISCARD maintain storage and settings" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE et_m (id int, n int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX et_m_n_idx ON et_m(n)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO et_m VALUES (1, 30), (2, 10), (3, 20)", empty_params())?
+    let _ = execute_statement(mut db, "ANALYZE et_m", empty_params())?
+    let _ = execute_statement(mut db, "DELETE FROM et_m WHERE id = 1", empty_params())?
+    let _ = execute_statement(mut db, "VACUUM et_m", empty_params())?
+    assert(et_single(execute_statement(mut db, "SELECT count(*) FROM et_m", empty_params())?) == "2")
+    assert(et_single(execute_statement(mut db, "SELECT id FROM et_m WHERE n = 20", empty_params())?) == "3")
+    let _ = execute_statement(mut db, "VACUUM FULL ANALYZE et_m", empty_params())?
+    let stat = et_stat(db, 0)
+    assert(stat.rows == 2)
+    let _ = execute_statement(mut db, "VACUUM (FULL, ANALYZE) et_m", empty_params())?
+    let _ = execute_statement(mut db, "VACUUM (ANALYZE) et_m", empty_params())?
+    assert((try execute_statement(mut db, "VACUUM (BOGUS) et_m", empty_params())) is .Err(.Runtime { code: "42601", .. }))
+    assert((try execute_statement(mut db, "VACUUM missing_table", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    assert((try execute_statement(mut db, "VACUUM et_m", empty_params())) is .Err(.Runtime { code: "25001", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", empty_params())?
+    assert(execute_statement(mut db, "REINDEX TABLE et_m", empty_params())? is .Command("REINDEX"))
+    assert(execute_statement(mut db, "REINDEX INDEX et_m_n_idx", empty_params())? is .Command("REINDEX"))
+    assert(execute_statement(mut db, "REINDEX DATABASE postgres", empty_params())? is .Command("REINDEX"))
+    assert(execute_statement(mut db, "REINDEX SCHEMA public", empty_params())? is .Command("REINDEX"))
+    assert((try execute_statement(mut db, "REINDEX TABLE missing_table", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    assert((try execute_statement(mut db, "REINDEX INDEX missing_index", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    assert((try execute_statement(mut db, "REINDEX SCHEMA missing_schema", empty_params())) is .Err(.Runtime { code: "3F000", .. }))
+    assert((try execute_statement(mut db, "REINDEX DATABASE missing_db", empty_params())) is .Err(.Runtime { code: "0A000", .. }))
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    let _ = execute_statement(mut db, "REINDEX TABLE et_m", empty_params())?
+    let _ = execute_statement(mut db, "COMMIT", empty_params())?
+    assert(et_single(execute_statement(mut db, "SELECT id FROM et_m WHERE n = 10", empty_params())?) == "2")
+    let _ = execute_statement(mut db, "CLUSTER et_m USING et_m_n_idx", empty_params())?
+    let ordered = require_rows(execute_statement(mut db, "SELECT id FROM et_m", empty_params())?)
+    assert(ordered.rows.len() == 2 && value_text(ordered.rows[0][0]) == .Some("2") && value_text(ordered.rows[1][0]) == .Some("3"))
+    assert((try execute_statement(mut db, "CLUSTER et_m USING missing_idx", empty_params())) is .Err(.Runtime { code: "42704", .. }))
+    assert((try execute_statement(mut db, "CLUSTER missing_table USING et_m_n_idx", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    assert(execute_statement(mut db, "DISCARD PLANS", empty_params())? is .Command("DISCARD PLANS"))
+    assert(execute_statement(mut db, "DISCARD SEQUENCES", empty_params())? is .Command("DISCARD SEQUENCES"))
+    assert(execute_statement(mut db, "DISCARD TEMP", empty_params())? is .Command("DISCARD TEMP"))
+    let _ = execute_statement(mut db, "SET work_mem = '8MB'", empty_params())?
+    assert(execute_statement(mut db, "DISCARD ALL", empty_params())? is .Command("DISCARD ALL"))
+    assert(et_show(mut db, "work_mem")? == "4MB")
+    let _ = execute_statement(mut db, "BEGIN", empty_params())?
+    assert((try execute_statement(mut db, "DISCARD ALL", empty_params())) is .Err(.Runtime { code: "25001", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", empty_params())?
+}

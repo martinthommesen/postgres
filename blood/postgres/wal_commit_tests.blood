@@ -1,0 +1,66 @@
+namespace postgres.sql
+
+test "WAL failures abort explicit commits and implicit writes before publication" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let session = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE logged (n int PRIMARY KEY)", empty_params())?
+        let path = pdb.wal.path.clone()
+        let lsn = pdb.wal.next_lsn
+        // A directory cannot be opened for append, even by a privileged test runner.
+        pdb.wal.path = temp.path().clone()
+        let _ = pdb.execute_session(mut session, "BEGIN", empty_params())?
+        let _ = pdb.execute_session(mut session, "INSERT INTO logged VALUES (1)", empty_params())?
+        let commit = try pdb.execute_session(mut session, "COMMIT", empty_params())
+        assert(commit is .Err(.Runtime { code: "58030", .. }))
+        assert(session.tx is .None && !session.failed && session.pending.len() == 0)
+        let implicit = try pdb.execute_session(mut session, "INSERT INTO logged VALUES (2)", empty_params())
+        assert(implicit is .Err(.Runtime { code: "58030", .. }))
+        let direct = try pdb.execute("INSERT INTO logged VALUES (3)", empty_params())
+        assert(direct is .Err(.Runtime { code: "58030", .. }))
+        assert(pdb.wal.next_lsn == lsn)
+        let rows = require_rows(pdb.execute("SELECT n FROM logged", empty_params())?)
+        assert(rows.rows.len() == 0)
+        pdb.wal.path = path
+        let _ = pdb.execute("INSERT INTO logged VALUES (1), (2), (3)", empty_params())?
+        let reopened = PersistentDb.open(temp.path())?
+        let saved = require_rows(reopened.execute("SELECT count(*) FROM logged", empty_params())?)
+        assert(saved.rows[0][0] is .Int(3))
+    }
+}
+
+test "WAL logs the outer command of WITH writes and skips read-only CTEs" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let session = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE cte_log (id int PRIMARY KEY)", empty_params())?
+        let before = pdb.wal.next_lsn
+        let _ = pdb.execute("WITH x AS (SELECT 0 AS id) SELECT * FROM x", empty_params())?
+        let _ = pdb.execute("WITH update AS (SELECT 0 AS id) SELECT * FROM update", empty_params())?
+        assert(pdb.wal.next_lsn == before)
+        let _ = pdb.execute_session(mut session, "BEGIN", empty_params())?
+        let _ = pdb.execute_session(mut session, "/* log */ WITH x AS (SELECT 1 AS id) INSERT INTO cte_log SELECT id FROM x", empty_params())?
+        assert(session.pending.len() == 1)
+        let _ = pdb.execute_session(mut session, "WITH select AS (SELECT 3 AS id) INSERT INTO cte_log SELECT id FROM select", empty_params())?
+        assert(session.pending.len() == 2)
+        let _ = pdb.execute_session(mut session, "COMMIT", empty_params())?
+        let _ = pdb.execute("WITH x AS (SELECT 2 AS id) INSERT INTO cte_log SELECT id FROM x", empty_params())?
+        let _ = pdb.execute("WITH x(id) AS (SELECT 4), select AS (SELECT id FROM x) INSERT INTO cte_log SELECT id FROM select", empty_params())?
+        let reopened = PersistentDb.open(temp.path())?
+        let rows = require_rows(reopened.execute("SELECT id FROM cte_log ORDER BY id", empty_params())?)
+        assert(rows.rows.len() == 4 && rows.rows[0][0] is .Int(1) && rows.rows[1][0] is .Int(2))
+        assert(rows.rows[2][0] is .Int(3) && rows.rows[3][0] is .Int(4))
+    }
+}
+
+test "failed recursive evaluation releases the working table" {
+    let db = Database.new()
+    let recursive = "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT 1 / (n - 1) FROM nums) SELECT n FROM nums"
+    let failed = try execute_statement(mut db, recursive, empty_params())
+    assert(failed is .Err(.DivisionByZero))
+    assert(db.tables.len() == 0)
+}

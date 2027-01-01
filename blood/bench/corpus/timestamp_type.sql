@@ -1,0 +1,19 @@
+CREATE TABLE diff_ts (id integer PRIMARY KEY, ts timestamp, label text);
+INSERT INTO diff_ts VALUES
+  (1, '2024-01-02 03:04:05', 'a'),
+  (2, TIMESTAMP '2023-12-31 23:59:59.5', 'b'),
+  (3, '2024-02-29 00:00:00.123456', 'c'),
+  (4, NULL, 'd');
+SELECT id, ts FROM diff_ts ORDER BY ts;
+SELECT id FROM diff_ts WHERE ts >= TIMESTAMP '2024-01-01 00:00:00' ORDER BY ts;
+SELECT id FROM diff_ts WHERE ts BETWEEN TIMESTAMP '2023-12-31 23:59:59.5' AND TIMESTAMP '2024-01-02 03:04:05' ORDER BY id;
+SELECT id FROM diff_ts WHERE ts IS DISTINCT FROM TIMESTAMP '2024-02-29 00:00:00.123456' ORDER BY id;
+SELECT id FROM diff_ts WHERE ts IN (TIMESTAMP '2023-12-31 23:59:59.5', TIMESTAMP '2024-02-29 00:00:00.123456') ORDER BY id;
+SELECT min(ts), max(ts), count(ts) FROM diff_ts;
+SELECT ts, count(*) FROM diff_ts GROUP BY ts ORDER BY ts;
+CREATE INDEX diff_ts_idx ON diff_ts (ts);
+SELECT id FROM diff_ts WHERE ts = TIMESTAMP '2024-02-29 00:00:00.123456';
+SELECT TIMESTAMP '1970-01-01 00:00:00';
+CREATE TABLE diff_copy_ts (ts timestamp);
+INSERT INTO diff_copy_ts VALUES ('2024-02-29 12:34:56.5'), (NULL);
+COPY diff_copy_ts TO STDOUT;

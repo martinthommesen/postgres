@@ -1,0 +1,133 @@
+namespace postgres.sql
+
+fn setup_hash_join_tables(mut db: Database) -> () fails { SqlError } {
+    let _ = execute_statement(mut db, "CREATE TABLE hj_l (id int PRIMARY KEY, k int, a int, b text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE hj_r (id int PRIMARY KEY, k int, a int, b text, v int, n numeric)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_l VALUES (1, 1, 10, 'x', 5), (2, 1, 10, 'x', 8), (3, 2, 20, 'y', 3), (4, NULL, 20, 'y', 1), (5, -1, 30, 'z', 9), (6, 2, 20, NULL, 4), (7, 3, 40, 'w', 7)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_r VALUES (10, 1, 10, 'x', 6, 1), (11, 1, 10, 'x', 9, 1), (12, 2, 20, 'y', 2, 2), (13, NULL, 20, 'y', 5, 1), (14, -1, 30, 'z', 10, -1), (15, 2, 20, NULL, 8, 2), (16, 3, 40, 'w', 7, 3), (17, 4, 50, 'q', 1, 4)", empty_params())?
+}
+
+test "hash join matches inner multi-key and residual predicates" {
+    let db = Database.new()
+    setup_hash_join_tables(mut db)?
+
+    let inner = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l JOIN hj_r r ON l.k = r.k ORDER BY l.id, r.id", empty_params())?)
+    assert(inner.rows.len() == 10)
+    assert(value_text(inner.rows[0][0]) == .Some("1"))
+    assert(value_text(inner.rows[0][1]) == .Some("10"))
+    assert(value_text(inner.rows[2][0]) == .Some("2"))
+    assert(value_text(inner.rows[2][1]) == .Some("10"))
+    assert(value_text(inner.rows[6][0]) == .Some("5"))
+    assert(value_text(inner.rows[6][1]) == .Some("14"))
+    assert(value_text(inner.rows[9][0]) == .Some("7"))
+    assert(value_text(inner.rows[9][1]) == .Some("16"))
+
+    let reversed = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l JOIN hj_r r ON r.k = l.k", empty_params())?)
+    assert(value_text(reversed.rows[0][0]) == .Some("10"))
+    let parenthesized = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l JOIN hj_r r ON (l.k = r.k)", empty_params())?)
+    assert(value_text(parenthesized.rows[0][0]) == .Some("10"))
+
+    let multi_key = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l JOIN hj_r r ON l.a = r.a AND l.b = r.b ORDER BY l.id, r.id", empty_params())?)
+    assert(multi_key.rows.len() == 10)
+    assert(value_text(multi_key.rows[0][0]) == .Some("1"))
+    assert(value_text(multi_key.rows[0][1]) == .Some("10"))
+    assert(value_text(multi_key.rows[7][0]) == .Some("4"))
+    assert(value_text(multi_key.rows[7][1]) == .Some("13"))
+    assert(value_text(multi_key.rows[9][0]) == .Some("7"))
+    assert(value_text(multi_key.rows[9][1]) == .Some("16"))
+
+    let residual = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l JOIN hj_r r ON l.k = r.k AND l.v < r.v ORDER BY l.id, r.id", empty_params())?)
+    assert(residual.rows.len() == 6)
+    assert(value_text(residual.rows[0][0]) == .Some("1"))
+    assert(value_text(residual.rows[0][1]) == .Some("10"))
+    assert(value_text(residual.rows[4][0]) == .Some("5"))
+    assert(value_text(residual.rows[4][1]) == .Some("14"))
+    assert(value_text(residual.rows[5][0]) == .Some("6"))
+    assert(value_text(residual.rows[5][1]) == .Some("15"))
+
+    let text_key = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l JOIN hj_r r ON l.b = r.b ORDER BY l.id, r.id", empty_params())?)
+    assert(text_key.rows.len() == 10)
+    let mixed_type = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l JOIN hj_r r ON l.k = r.n", empty_params())?)
+    assert(value_text(mixed_type.rows[0][0]) == .Some("12"))
+}
+
+test "hash outer joins preserve nulls and USING coalescing" {
+    let db = Database.new()
+    setup_hash_join_tables(mut db)?
+
+    let left = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l LEFT JOIN hj_r r ON l.k = r.k ORDER BY l.id, r.id", empty_params())?)
+    assert(left.rows.len() == 11)
+    assert(value_text(left.rows[6][0]) == .Some("4"))
+    assert(value_text(left.rows[6][1]) is .None)
+
+    let right = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l RIGHT JOIN hj_r r ON l.k = r.k ORDER BY l.id NULLS LAST, r.id", empty_params())?)
+    assert(right.rows.len() == 12)
+    assert(value_text(right.rows[10][0]) is .None)
+    assert(value_text(right.rows[10][1]) == .Some("13"))
+    assert(value_text(right.rows[11][0]) is .None)
+    assert(value_text(right.rows[11][1]) == .Some("17"))
+
+    let full = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k ORDER BY l.id NULLS LAST, r.id NULLS LAST", empty_params())?)
+    assert(full.rows.len() == 13)
+
+    let full_using = require_rows(execute_statement(mut db, "SELECT k, l.id, r.id FROM hj_l l FULL JOIN hj_r r USING (k) ORDER BY k NULLS LAST, l.id NULLS LAST, r.id NULLS LAST", empty_params())?)
+    assert(full_using.rows.len() == 13)
+    assert(value_text(full_using.rows[10][0]) == .Some("4"))
+    assert(value_text(full_using.rows[10][1]) is .None)
+    assert(value_text(full_using.rows[10][2]) == .Some("17"))
+    assert(value_text(full_using.rows[11][0]) is .None)
+    assert(value_text(full_using.rows[11][1]) == .Some("4"))
+    assert(value_text(full_using.rows[11][2]) is .None)
+    assert(value_text(full_using.rows[12][0]) is .None)
+    assert(value_text(full_using.rows[12][1]) is .None)
+    assert(value_text(full_using.rows[12][2]) == .Some("13"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE hj_n1 (id int, k int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE hj_n2 (k int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_n1 VALUES (1, 10, 100), (2, NULL, 200), (3, 30, 300)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO hj_n2 VALUES (10, 1), (20, 2), (30, 3)", empty_params())?
+    let natural = require_rows(execute_statement(mut db, "SELECT id, k, v, w FROM hj_n1 NATURAL JOIN hj_n2 ORDER BY id", empty_params())?)
+    assert(natural.rows.len() == 2)
+    assert(value_text(natural.rows[0][0]) == .Some("1"))
+    assert(value_text(natural.rows[0][3]) == .Some("1"))
+    assert(value_text(natural.rows[1][0]) == .Some("3"))
+    assert(value_text(natural.rows[1][3]) == .Some("3"))
+}
+
+test "hash join WHERE pushdown keeps outer join semantics" {
+    let db = Database.new()
+    setup_hash_join_tables(mut db)?
+
+    let both_sides = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l JOIN hj_r r ON l.k = r.k WHERE l.v > 4 AND r.v < 10 ORDER BY l.id, r.id", empty_params())?)
+    assert(both_sides.rows.len() == 5)
+    assert(value_text(both_sides.rows[0][0]) == .Some("1"))
+    assert(value_text(both_sides.rows[4][0]) == .Some("7"))
+    assert(value_text(both_sides.rows[4][1]) == .Some("16"))
+
+    let none = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l JOIN hj_r r ON l.k = r.k WHERE r.v > 100", empty_params())?)
+    assert(value_text(none.rows[0][0]) == .Some("0"))
+    let null_key = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l JOIN hj_r r ON l.k = r.k WHERE l.k IS NULL", empty_params())?)
+    assert(value_text(null_key.rows[0][0]) == .Some("0"))
+
+    let left_null = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l LEFT JOIN hj_r r ON l.k = r.k WHERE r.v IS NULL ORDER BY l.id", empty_params())?)
+    assert(left_null.rows.len() == 1)
+    assert(value_text(left_null.rows[0][0]) == .Some("4"))
+    assert(value_text(left_null.rows[0][1]) is .None)
+    let left_none = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM hj_l l LEFT JOIN hj_r r ON l.k = r.k WHERE r.v > 100", empty_params())?)
+    assert(value_text(left_none.rows[0][0]) == .Some("0"))
+
+    let full_left_missing = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k WHERE r.id IS NULL ORDER BY l.id", empty_params())?)
+    assert(full_left_missing.rows.len() == 1)
+    assert(value_text(full_left_missing.rows[0][0]) == .Some("4"))
+    let full_right_missing = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k WHERE l.id IS NULL ORDER BY r.id", empty_params())?)
+    assert(full_right_missing.rows.len() == 2)
+    assert(value_text(full_right_missing.rows[0][1]) == .Some("13"))
+    assert(value_text(full_right_missing.rows[1][1]) == .Some("17"))
+
+    let cross = require_rows(execute_statement(mut db, "SELECT l.id, r.id FROM hj_l l CROSS JOIN hj_r r WHERE l.id = 1 AND r.id = 10", empty_params())?)
+    assert(cross.rows.len() == 1)
+    let ordered = require_rows(execute_statement(mut db, "SELECT l.id, r.v AS rv FROM hj_l l JOIN hj_r r ON l.k = r.k ORDER BY rv DESC, l.id LIMIT 4 OFFSET 2", empty_params())?)
+    assert(ordered.rows.len() == 4)
+    assert(value_text(ordered.rows[0][1]) == .Some("9"))
+    assert(value_text(ordered.rows[3][1]) == .Some("7"))
+}

@@ -1,0 +1,549 @@
+namespace postgres.sql
+
+fn fx_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn fx_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn fx_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            "".clone()
+        },
+    }
+}
+
+fn fx_exec(mut db: Database, sql: str) -> StatementResult fails { SqlError } {
+    execute_statement(mut db, sql, fx_params()) catch {
+        error => {
+            dbg(error.clone())
+            fail error
+        },
+    }
+}
+
+fn fx_texts(rows: [Vec<Value>], column: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for row in rows {
+        out.push(value_text(row[column]) ?? "")
+    }
+    out
+}
+
+test "procedural language catalogs DDL trust and execution" {
+    let db = Database.new()
+    let catalogs = fx_rows(fx_exec(mut db, "SELECT oid, lanname, lanispl, lanpltrusted, lanplcallfoid FROM pg_language WHERE lanname IN ('sql','plpgsql') ORDER BY oid")?)
+    assert(catalogs.rows.len() == 2)
+    assert(value_text(catalogs.rows[0][0]) == .Some("14"))
+    assert(value_text(catalogs.rows[0][1]) == .Some("sql"))
+    assert(catalogs.rows[0][2] is .Bool(false))
+    assert(catalogs.rows[0][3] is .Bool(true))
+    assert(value_text(catalogs.rows[1][0]) == .Some("13194"))
+    assert(value_text(catalogs.rows[1][1]) == .Some("plpgsql"))
+    assert(catalogs.rows[1][2] is .Bool(true))
+    assert(catalogs.rows[1][3] is .Bool(true))
+    assert(value_text(catalogs.rows[1][4]) == .Some("13191"))
+
+    let created = fx_exec(mut db, "CREATE TRUSTED LANGUAGE fx_lang HANDLER plpgsql_call_handler INLINE plpgsql_inline_handler VALIDATOR plpgsql_validator")?
+    assert(fx_command(move created) == "CREATE LANGUAGE")
+    let lang = fx_rows(fx_exec(mut db, "SELECT lanname, lanpltrusted, lanplcallfoid, laninline, lanvalidator FROM pg_language WHERE lanname = 'fx_lang'")?)
+    assert(lang.rows.len() == 1)
+    assert(lang.rows[0][1] is .Bool(true))
+    assert(value_text(lang.rows[0][2]) == .Some("13191"))
+    assert(value_text(lang.rows[0][3]) == .Some("13192"))
+    assert(value_text(lang.rows[0][4]) == .Some("13193"))
+
+    let _ = fx_exec(mut db, r#"CREATE FUNCTION fx_lang_fn() RETURNS int LANGUAGE fx_lang AS $$BEGIN RETURN 7; END;$$"#)?
+    let value = fx_rows(fx_exec(mut db, "SELECT fx_lang_fn()")?)
+    assert(value_text(value.rows[0][0]) == .Some("7"))
+    let _ = fx_exec(mut db, "CREATE TABLE fx_lang_log (v text)")?
+    let done = fx_exec(mut db, r#"DO LANGUAGE fx_lang $$BEGIN INSERT INTO fx_lang_log VALUES ('ok'); END;$$"#)?
+    assert(fx_command(move done) == "DO")
+    let logged = fx_rows(fx_exec(mut db, "SELECT v FROM fx_lang_log")?)
+    assert(value_text(logged.rows[0][0]) == .Some("ok"))
+
+    let renamed = fx_exec(mut db, "ALTER LANGUAGE fx_lang RENAME TO fx_lang2")?
+    assert(fx_command(move renamed) == "ALTER LANGUAGE")
+    let dropped = fx_exec(mut db, "DROP LANGUAGE fx_lang2")?
+    assert(fx_command(move dropped) == "DROP LANGUAGE")
+    let missing = try fx_exec(mut db, "DROP LANGUAGE fx_lang2")
+    assert(missing is .Err(.Runtime { code: "42704", .. }))
+
+    let unknown_do = try fx_exec(mut db, r#"DO LANGUAGE fx_missing $$BEGIN NULL; END;$$"#)
+    assert(unknown_do is .Err(.Runtime { code: "42704", .. }))
+    let unknown_fn = try fx_exec(mut db, r#"CREATE FUNCTION fx_bad_lang() RETURNS int LANGUAGE fx_missing AS $$SELECT 1$$"#)
+    assert(unknown_fn is .Err(.Runtime { code: "42704", .. }))
+    let no_lang = try fx_exec(mut db, r#"CREATE FUNCTION fx_no_lang() RETURNS int AS $$SELECT 1$$"#)
+    assert(no_lang is .Err(.Runtime { code: "42P13", .. }))
+    let dup_ext = try fx_exec(mut db, "CREATE LANGUAGE plpgsql")
+    assert(dup_ext is .Err(.Runtime { code: "42710", .. }))
+
+    let _ = fx_exec(mut db, "CREATE ROLE fx_lang_user LOGIN")?
+    let _ = fx_exec(mut db, "CREATE LANGUAGE fx_untrusted HANDLER plpgsql_call_handler")?
+    let _ = fx_exec(mut db, "GRANT CREATE ON SCHEMA public TO fx_lang_user")?
+    let _ = fx_exec(mut db, "SET ROLE fx_lang_user")?
+    let denied = try fx_exec(mut db, r#"CREATE FUNCTION fx_u_fn() RETURNS int LANGUAGE fx_untrusted AS $$BEGIN RETURN 1; END;$$"#)
+    assert(denied is .Err(.Runtime { code: "42501", .. }))
+    let denied_do = try fx_exec(mut db, r#"DO LANGUAGE fx_untrusted $$BEGIN NULL; END;$$"#)
+    assert(denied_do is .Err(.Runtime { code: "42501", .. }))
+    let _ = fx_exec(mut db, "RESET ROLE")?
+    let _ = fx_exec(mut db, "CREATE TRUSTED LANGUAGE fx_trusted HANDLER plpgsql_call_handler")?
+    let _ = fx_exec(mut db, "GRANT USAGE ON LANGUAGE fx_trusted TO fx_lang_user")?
+    let _ = fx_exec(mut db, "SET ROLE fx_lang_user")?
+    let _ = fx_exec(mut db, r#"CREATE FUNCTION fx_t_fn() RETURNS int LANGUAGE fx_trusted AS $$BEGIN RETURN 9; END;$$"#)?
+    let trusted_val = fx_rows(fx_exec(mut db, "SELECT fx_t_fn()")?)
+    assert(value_text(trusted_val.rows[0][0]) == .Some("9"))
+    let _ = fx_exec(mut db, "RESET ROLE")?
+    let no_inline = try fx_exec(mut db, r#"DO LANGUAGE fx_trusted $$BEGIN NULL; END;$$"#)
+    assert(no_inline is .Err(.Runtime { code: "0A000", .. }))
+    let sql_do = try fx_exec(mut db, "DO LANGUAGE sql 'SELECT 1'")
+    assert(sql_do is .Err(.Runtime { code: "0A000", .. }))
+    let bad_pl = try fx_exec(mut db, r#"CREATE FUNCTION fx_bad_pl() RETURNS int LANGUAGE plpgsql AS 'BEGIN'"#)
+    assert(bad_pl is .Err(.Syntax { .. }))
+    let bad_sql = try fx_exec(mut db, r#"CREATE FUNCTION fx_bad_sql() RETURNS int LANGUAGE sql AS 'SELEC 1'"#)
+    assert(bad_sql is .Err(.Syntax { .. }))
+    let untrusted_grant = try fx_exec(mut db, "GRANT USAGE ON LANGUAGE fx_untrusted TO fx_lang_user")
+    assert(untrusted_grant is .Err(.Runtime { code: "42501", .. }))
+}
+
+test "extension DDL catalogs versions and contrib functions" {
+    let db = Database.new()
+    let ext = fx_rows(fx_exec(mut db, "SELECT oid, extname, extversion, extnamespace FROM pg_extension WHERE extname = 'plpgsql'")?)
+    assert(ext.rows.len() == 1)
+    assert(value_text(ext.rows[0][0]) == .Some("13190"))
+    assert(value_text(ext.rows[0][1]) == .Some("plpgsql"))
+    assert(value_text(ext.rows[0][2]) == .Some("1.0"))
+    assert(value_text(ext.rows[0][3]) == .Some("11"))
+    let avail = fx_rows(fx_exec(mut db, "SELECT name, default_version, installed_version FROM pg_available_extensions WHERE name = 'plpgsql'")?)
+    assert(value_text(avail.rows[0][1]) == .Some("1.0"))
+    assert(value_text(avail.rows[0][2]) == .Some("1.0"))
+
+    let if_not_exists = fx_exec(mut db, "CREATE EXTENSION IF NOT EXISTS plpgsql")?
+    assert(fx_command(move if_not_exists) == "CREATE EXTENSION")
+    let dup = try fx_exec(mut db, "CREATE EXTENSION plpgsql")
+    assert(dup is .Err(.Runtime { code: "42710", .. }))
+    let unavailable = try fx_exec(mut db, "CREATE EXTENSION fx_missing_ext")
+    assert(unavailable is .Err(.Runtime { code: "0A000", .. }))
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION pgcrypto")?
+    let digest = fx_rows(fx_exec(mut db, "SELECT digest('abc', 'md5'), digest('abc', 'sha256')")?)
+    assert(value_text(digest.rows[0][0]) == .Some("\\x900150983cd24fb0d6963f7d28e17f72"))
+    assert(value_text(digest.rows[0][1]) == .Some("\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    let mac = fx_rows(fx_exec(mut db, "SELECT hmac('message', 'secret', 'sha256')")?)
+    assert(value_text(mac.rows[0][0]) == .Some("\\x8b5f48702995c1598c573db1e21866a9b825d4a794d169d7060a03605796360b"))
+    let uuid = fx_rows(fx_exec(mut db, "SELECT gen_random_uuid()")?)
+    let uuid_text = value_text(uuid.rows[0][0]) ?? ""
+    assert(uuid_text.len() == 36)
+    assert(uuid_text.byte(14) == 52)
+    let hash = fx_rows(fx_exec(mut db, "SELECT crypt('secret', gen_salt('md5'))")?)
+    let hash_text = value_text(hash.rows[0][0]) ?? ""
+    assert(hash_text.starts_with("$1$"))
+    let again = fx_rows(fx_exec(mut db, "SELECT crypt('secret', '${hash_text}') = '${hash_text}'")?)
+    assert(again.rows[0][0] is .Bool(true))
+    let bytes = fx_rows(fx_exec(mut db, "SELECT gen_random_bytes(8)")?)
+    let bytes_text = value_text(bytes.rows[0][0]) ?? ""
+    assert(bytes_text.starts_with("\\x"))
+    assert(bytes_text.len() == 18)
+    let bad_version = try fx_exec(mut db, r#"CREATE EXTENSION "uuid-ossp" VERSION '9.9'"#)
+    assert(bad_version is .Err(.Runtime { code: "22023", .. }))
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION \"uuid-ossp\"")?
+    let uuids = fx_rows(fx_exec(mut db, "SELECT uuid_nil(), uuid_ns_dns(), uuid_generate_v5(uuid_ns_dns(), 'example.com'), uuid_generate_v4()")?)
+    assert(value_text(uuids.rows[0][0]) == .Some("00000000-0000-0000-0000-000000000000"))
+    assert(value_text(uuids.rows[0][1]) == .Some("6ba7b810-9dad-11d1-80b4-00c04fd430c8"))
+    assert(value_text(uuids.rows[0][2]) == .Some("cfbff0d1-9375-5685-968c-48ce8b15ae17"))
+    let v4_text = value_text(uuids.rows[0][3]) ?? ""
+    assert(v4_text.byte(14) == 52)
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION unaccent")?
+    let accent = fx_rows(fx_exec(mut db, "SELECT unaccent('Hôtel Café naïve ÜBER')")?)
+    assert(value_text(accent.rows[0][0]) == .Some("Hotel Cafe naive UBER"))
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION hstore")?
+    let hs = fx_rows(fx_exec(mut db, "SELECT hstore('a', '1'), 'a=>1, b=>NULL'::hstore, hstore_to_json('a=>1, b=>x'::hstore)")?)
+    assert(value_text(hs.rows[0][0]) == .Some("\"a\"=>\"1\""))
+    assert(value_text(hs.rows[0][1]) == .Some("\"a\"=>\"1\", \"b\"=>NULL"))
+    assert(value_text(hs.rows[0][2]) == .Some("{\"a\": \"1\", \"b\": \"x\"}"))
+    let hs_checks = fx_rows(fx_exec(mut db, "SELECT exist('a=>1'::hstore, 'a'), defined('a=>1'::hstore, 'a'), defined('a=>NULL'::hstore, 'a'), delete('a=>1, b=>2'::hstore, 'a')")?)
+    assert(hs_checks.rows[0][0] is .Bool(true))
+    assert(hs_checks.rows[0][1] is .Bool(true))
+    assert(hs_checks.rows[0][2] is .Bool(false))
+    assert(value_text(hs_checks.rows[0][3]) == .Some("\"b\"=>\"2\""))
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION citext")?
+    let ci = fx_rows(fx_exec(mut db, "SELECT citext_eq('AbC', 'abc'), citext_ne('AbC', 'abc')")?)
+    assert(ci.rows[0][0] is .Bool(true))
+    assert(ci.rows[0][1] is .Bool(false))
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION tablefunc")?
+    let _ = fx_exec(mut db, "CREATE TABLE fx_ct (rowid text, attribute text, val text)")?
+    let _ = fx_exec(mut db, "INSERT INTO fx_ct VALUES ('r1','a','10'), ('r1','b','20'), ('r2','a','30')")?
+    let cross = fx_rows(fx_exec(mut db, "SELECT * FROM crosstab('SELECT rowid, attribute, val FROM fx_ct ORDER BY 1,2', 'SELECT DISTINCT attribute FROM fx_ct ORDER BY 1') AS c(rowid text, a text, b text) ORDER BY rowid")?)
+    assert(cross.rows.len() == 2)
+    assert(value_text(cross.rows[0][0]) == .Some("r1"))
+    assert(value_text(cross.rows[0][1]) == .Some("10"))
+    assert(value_text(cross.rows[0][2]) == .Some("20"))
+    assert(value_text(cross.rows[1][0]) == .Some("r2"))
+    assert(value_text(cross.rows[1][1]) == .Some("30"))
+    assert(cross.rows[1][2] is .Null)
+
+    let _ = fx_exec(mut db, "CREATE EXTENSION btree_gin")?
+    let _ = fx_exec(mut db, "CREATE EXTENSION btree_gist")?
+    let count = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_extension")?)
+    assert(value_text(count.rows[0][0]) == .Some("9"))
+
+    let paths = fx_rows(fx_exec(mut db, "SELECT source, target, path FROM pg_extension_update_paths('pgcrypto') ORDER BY source, target")?)
+    assert(paths.rows.len() == 2)
+    assert(value_text(paths.rows[0][2]) == .Some("1.3--1.4"))
+    assert(paths.rows[1][2] is .Null)
+    let pl_paths = fx_rows(fx_exec(mut db, "SELECT * FROM pg_extension_update_paths('plpgsql')")?)
+    assert(pl_paths.rows.len() == 0)
+    let _ = fx_exec(mut db, "ALTER EXTENSION pgcrypto UPDATE TO '1.3'")?
+    let updated = fx_rows(fx_exec(mut db, "SELECT extversion FROM pg_extension WHERE extname = 'pgcrypto'")?)
+    assert(value_text(updated.rows[0][0]) == .Some("1.3"))
+    let _ = fx_exec(mut db, "ALTER EXTENSION pgcrypto UPDATE")?
+    let updated_default = fx_rows(fx_exec(mut db, "SELECT extversion FROM pg_extension WHERE extname = 'pgcrypto'")?)
+    assert(value_text(updated_default.rows[0][0]) == .Some("1.4"))
+    let _ = fx_exec(mut db, "ALTER EXTENSION pgcrypto SET SCHEMA public")?
+    let set_schema_err = try fx_exec(mut db, "ALTER EXTENSION plpgsql SET SCHEMA public")
+    assert(set_schema_err is .Err(.Runtime { code: "0A000", .. }))
+
+    let dropped = fx_exec(mut db, "DROP EXTENSION pgcrypto")?
+    assert(fx_command(move dropped) == "DROP EXTENSION")
+    let gone = try fx_exec(mut db, "SELECT digest('abc', 'md5')")
+    assert(gone is .Err(.Runtime { code: "42883", .. }))
+    let dropped_if = fx_exec(mut db, "DROP EXTENSION IF EXISTS fx_missing_ext")?
+    assert(fx_command(move dropped_if) == "DROP EXTENSION")
+    let drop_missing = try fx_exec(mut db, "DROP EXTENSION fx_missing_ext")
+    assert(drop_missing is .Err(.Runtime { code: "42704", .. }))
+
+    let _ = fx_exec(mut db, r#"CREATE FUNCTION fx_pl_dep() RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN 1; END;$$"#)?
+    let dep_drop = try fx_exec(mut db, "DROP EXTENSION plpgsql")
+    assert(dep_drop is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = fx_exec(mut db, "DROP EXTENSION plpgsql CASCADE")?
+    let dep_gone = try fx_exec(mut db, "SELECT fx_pl_dep()")
+    assert(dep_gone is .Err(.Runtime { code: "42883", .. }))
+    let lang_gone = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_language WHERE lanname = 'plpgsql'")?)
+    assert(value_text(lang_gone.rows[0][0]) == .Some("0"))
+    let do_gone = try fx_exec(mut db, r#"DO $$BEGIN NULL; END;$$"#)
+    assert(do_gone is .Err(.Runtime { code: "42704", .. }))
+    let _ = fx_exec(mut db, "CREATE EXTENSION plpgsql")?
+    let recreated = fx_rows(fx_exec(mut db, "SELECT lanname FROM pg_language WHERE lanname = 'plpgsql'")?)
+    assert(recreated.rows.len() == 1)
+}
+
+test "SQL MED DDL catalogs permissions and error paths" {
+    let db = Database.new()
+    let created_fdw = fx_exec(mut db, "CREATE FOREIGN DATA WRAPPER fx_fdw OPTIONS (a '1')")?
+    assert(fx_command(move created_fdw) == "CREATE FOREIGN DATA WRAPPER")
+    let fdws = fx_rows(fx_exec(mut db, "SELECT fdwname, fdwowner, fdwhandler, fdwvalidator, fdwoptions FROM pg_foreign_data_wrapper WHERE fdwname = 'fx_fdw'")?)
+    assert(fdws.rows.len() == 1)
+    assert(value_text(fdws.rows[0][1]) == .Some("10"))
+    assert(value_text(fdws.rows[0][2]) == .Some("0"))
+    assert(value_text(fdws.rows[0][4]) == .Some("{a=1}"))
+    let dup_fdw = try fx_exec(mut db, "CREATE FOREIGN DATA WRAPPER fx_fdw")
+    assert(dup_fdw is .Err(.Runtime { code: "42710", .. }))
+
+    let altered_fdw = fx_exec(mut db, "ALTER FOREIGN DATA WRAPPER fx_fdw OPTIONS (ADD b '2', SET a '9')")?
+    assert(fx_command(move altered_fdw) == "ALTER FOREIGN DATA WRAPPER")
+    let opts = fx_rows(fx_exec(mut db, "SELECT fdwoptions FROM pg_foreign_data_wrapper WHERE fdwname = 'fx_fdw'")?)
+    assert(value_text(opts.rows[0][0]) == .Some("{a=9,b=2}"))
+    let drop_missing_opt = try fx_exec(mut db, "ALTER FOREIGN DATA WRAPPER fx_fdw OPTIONS (DROP missing)")
+    assert(drop_missing_opt is .Err(.Runtime { code: "42704", .. }))
+
+    let created_srv = fx_exec(mut db, "CREATE SERVER fx_srv TYPE 't' VERSION 'v' FOREIGN DATA WRAPPER fx_fdw OPTIONS (host 'localhost', port '5432')")?
+    assert(fx_command(move created_srv) == "CREATE SERVER")
+    let srv = fx_rows(fx_exec(mut db, "SELECT srvname, srvowner, srvtype, srvversion, srvoptions FROM pg_foreign_server WHERE srvname = 'fx_srv'")?)
+    assert(value_text(srv.rows[0][2]) == .Some("t"))
+    assert(value_text(srv.rows[0][3]) == .Some("v"))
+    assert(value_text(srv.rows[0][4]) == .Some("{host=localhost,port=5432}"))
+    let _ = fx_exec(mut db, "ALTER SERVER fx_srv VERSION 'v2' OPTIONS (SET host '127.0.0.1', ADD dbname 'postgres', DROP port)")?
+    let srv2 = fx_rows(fx_exec(mut db, "SELECT srvversion, srvoptions FROM pg_foreign_server WHERE srvname = 'fx_srv'")?)
+    assert(value_text(srv2.rows[0][0]) == .Some("v2"))
+    assert(value_text(srv2.rows[0][1]) == .Some("{host=127.0.0.1,dbname=postgres}"))
+    let _ = fx_exec(mut db, "ALTER SERVER fx_srv RENAME TO fx_srv2")?
+    let dup_srv = try fx_exec(mut db, "CREATE SERVER fx_srv2 FOREIGN DATA WRAPPER fx_fdw")
+    assert(dup_srv is .Err(.Runtime { code: "42710", .. }))
+
+    let created_map = fx_exec(mut db, "CREATE USER MAPPING FOR CURRENT_USER SERVER fx_srv2 OPTIONS (user 'u')")?
+    assert(fx_command(move created_map) == "CREATE USER MAPPING")
+    let _ = fx_exec(mut db, "CREATE USER MAPPING FOR PUBLIC SERVER fx_srv2 OPTIONS (user 'pub')")?
+    let maps = fx_rows(fx_exec(mut db, "SELECT umuser, umserver, umoptions FROM pg_user_mapping ORDER BY umuser")?)
+    assert(maps.rows.len() == 2)
+    assert(value_text(maps.rows[0][0]) == .Some("0"))
+    assert(value_text(maps.rows[0][2]) == .Some("{user=pub}"))
+    assert(value_text(maps.rows[1][0]) == .Some("10"))
+    let dup_map = try fx_exec(mut db, "CREATE USER MAPPING FOR CURRENT_USER SERVER fx_srv2")
+    assert(dup_map is .Err(.Runtime { code: "42710", .. }))
+    let _ = fx_exec(mut db, "ALTER USER MAPPING FOR PUBLIC SERVER fx_srv2 OPTIONS (SET user 'pub2', ADD password 'x')")?
+    let map2 = fx_rows(fx_exec(mut db, "SELECT umoptions FROM pg_user_mapping WHERE umuser = 0")?)
+    assert(value_text(map2.rows[0][0]) == .Some("{user=pub2,password=x}"))
+    let bad_role = try fx_exec(mut db, "CREATE USER MAPPING FOR fx_no_role SERVER fx_srv2")
+    assert(bad_role is .Err(.Runtime { code: "42704", .. }))
+
+    let created_ft = fx_exec(mut db, "CREATE FOREIGN TABLE fx_ft (id int NOT NULL, name text OPTIONS (column_name 'n')) SERVER fx_srv2 OPTIONS (filename 'x.csv')")?
+    assert(fx_command(move created_ft) == "CREATE FOREIGN TABLE")
+    let ft_class = fx_rows(fx_exec(mut db, "SELECT relkind, reltuples, relpages, relhasindex FROM pg_class WHERE relname = 'fx_ft'")?)
+    assert(value_text(ft_class.rows[0][0]) == .Some("f"))
+    assert(value_text(ft_class.rows[0][1]) == .Some("-1"))
+    assert(value_text(ft_class.rows[0][2]) == .Some("0"))
+    assert(ft_class.rows[0][3] is .Bool(false))
+    let ft_cat = fx_rows(fx_exec(mut db, "SELECT ftrelid, ftserver, ftoptions FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid WHERE c.relname = 'fx_ft'")?)
+    assert(ft_cat.rows.len() == 1)
+    assert(value_text(ft_cat.rows[0][2]) == .Some("{filename=x.csv}"))
+    let ft_attrs = fx_rows(fx_exec(mut db, "SELECT attname, attnotnull, attfdwoptions FROM pg_attribute WHERE attrelid = 'fx_ft'::regclass AND attnum > 0 ORDER BY attnum")?)
+    assert(value_text(ft_attrs.rows[0][0]) == .Some("id"))
+    assert(ft_attrs.rows[0][1] is .Bool(true))
+    assert(ft_attrs.rows[0][2] is .Null)
+    assert(value_text(ft_attrs.rows[1][2]) == .Some("{column_name=n}"))
+
+    let no_handler_select = try fx_exec(mut db, "SELECT * FROM fx_ft")
+    assert(no_handler_select is .Err(.Runtime { code: "55000", .. }))
+    let no_handler_insert = try fx_exec(mut db, "INSERT INTO fx_ft VALUES (1, 'a')")
+    assert(no_handler_insert is .Err(.Runtime { code: "55000", .. }))
+
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft OPTIONS (ADD format 'csv')")?
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft ALTER COLUMN name OPTIONS (ADD foo 'bar')")?
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft ADD COLUMN extra int")?
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft RENAME COLUMN extra TO extra2")?
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft DROP COLUMN extra2")?
+    let _ = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft RENAME TO fx_ft2")?
+    let ft2 = fx_rows(fx_exec(mut db, "SELECT ftoptions FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid WHERE c.relname = 'fx_ft2'")?)
+    assert(value_text(ft2.rows[0][0]) == .Some("{filename=x.csv,format=csv}"))
+    let ft2_attrs = fx_rows(fx_exec(mut db, "SELECT attname, attfdwoptions FROM pg_attribute WHERE attrelid = 'fx_ft2'::regclass AND attnum > 0 ORDER BY attnum")?)
+    assert(ft2_attrs.rows.len() == 2)
+    assert(value_text(ft2_attrs.rows[1][1]) == .Some("{column_name=n,foo=bar}"))
+
+    let _ = fx_exec(mut db, "CREATE SCHEMA fx_ft_schema")?
+    let moved_ft = fx_exec(mut db, "ALTER FOREIGN TABLE fx_ft2 SET SCHEMA fx_ft_schema")?
+    assert(fx_command(move moved_ft) == "ALTER FOREIGN TABLE")
+    let moved = fx_rows(fx_exec(mut db, "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'fx_ft2'")?)
+    assert(value_text(moved.rows[0][0]) == .Some("fx_ft_schema"))
+    let drop_srv_restrict = try fx_exec(mut db, "DROP SERVER fx_srv2")
+    assert(drop_srv_restrict is .Err(.Runtime { code: "2BP01", .. }))
+    let drop_fdw_restrict = try fx_exec(mut db, "DROP FOREIGN DATA WRAPPER fx_fdw")
+    assert(drop_fdw_restrict is .Err(.Runtime { code: "2BP01", .. }))
+    let drop_ft = fx_exec(mut db, "DROP FOREIGN TABLE fx_ft_schema.fx_ft2")?
+    assert(fx_command(move drop_ft) == "DROP FOREIGN TABLE")
+    let _ = fx_exec(mut db, "DROP SCHEMA fx_ft_schema")?
+    let drop_ft_missing = try fx_exec(mut db, "DROP FOREIGN TABLE fx_ft2")
+    assert(drop_ft_missing is .Err(.Runtime { code: "42704", .. }))
+    let _ = fx_exec(mut db, "DROP USER MAPPING FOR PUBLIC SERVER fx_srv2")?
+    let _ = fx_exec(mut db, "DROP USER MAPPING FOR CURRENT_USER SERVER fx_srv2")?
+    let _ = fx_exec(mut db, "DROP SERVER fx_srv2 CASCADE")?
+    let _ = fx_exec(mut db, "DROP FOREIGN DATA WRAPPER fx_fdw CASCADE")?
+
+    let _ = fx_exec(mut db, "CREATE ROLE fx_fdw_user LOGIN")?
+    let _ = fx_exec(mut db, "SET ROLE fx_fdw_user")?
+    let denied_fdw = try fx_exec(mut db, "CREATE FOREIGN DATA WRAPPER fx_bad_fdw")
+    assert(denied_fdw is .Err(.Runtime { code: "42501", .. }))
+    let _ = fx_exec(mut db, "RESET ROLE")?
+    let _ = fx_exec(mut db, "CREATE FOREIGN DATA WRAPPER fx_fdw2")?
+    let before_fdw = fx_rows(fx_exec(mut db, "SELECT has_foreign_data_wrapper_privilege('fx_fdw_user', 'fx_fdw2', 'USAGE')")?)
+    assert(before_fdw.rows[0][0] is .Bool(false))
+    let _ = fx_exec(mut db, "GRANT USAGE ON FOREIGN DATA WRAPPER fx_fdw2 TO fx_fdw_user")?
+    let after_fdw = fx_rows(fx_exec(mut db, "SELECT has_foreign_data_wrapper_privilege('fx_fdw_user', 'fx_fdw2', 'USAGE')")?)
+    assert(after_fdw.rows[0][0] is .Bool(true))
+    let _ = fx_exec(mut db, "SET ROLE fx_fdw_user")?
+    let _ = fx_exec(mut db, "CREATE SERVER fx_u_srv FOREIGN DATA WRAPPER fx_fdw2")?
+    let _ = fx_exec(mut db, "CREATE USER MAPPING FOR CURRENT_USER SERVER fx_u_srv")?
+    let _ = fx_exec(mut db, "RESET ROLE")?
+    let _ = fx_exec(mut db, "GRANT USAGE ON FOREIGN SERVER fx_u_srv TO fx_fdw_user")?
+    let after_srv = fx_rows(fx_exec(mut db, "SELECT has_server_privilege('fx_fdw_user', 'fx_u_srv', 'USAGE')")?)
+    assert(after_srv.rows[0][0] is .Bool(true))
+    let _ = fx_exec(mut db, "GRANT CREATE ON SCHEMA public TO fx_fdw_user")?
+    let _ = fx_exec(mut db, "SET ROLE fx_fdw_user")?
+    let _ = fx_exec(mut db, "CREATE FOREIGN TABLE fx_u_ft (id int) SERVER fx_u_srv")?
+    let denied_alter = try fx_exec(mut db, "ALTER FOREIGN TABLE fx_u_ft OPTIONS (ADD a '1')")
+    assert(denied_alter is .Ok(_))
+    let _ = fx_exec(mut db, "RESET ROLE")?
+    let _ = fx_exec(mut db, "CREATE ROLE fx_other LOGIN")?
+    let _ = fx_exec(mut db, "SET ROLE fx_other")?
+    let not_owner = try fx_exec(mut db, "DROP FOREIGN TABLE fx_u_ft")
+    assert(not_owner is .Err(.Runtime { code: "42501", .. }))
+    let _ = fx_exec(mut db, "RESET ROLE")?
+}
+
+test "file_fdw reads CSV and text files and persists catalogs" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let csv_path = "${dir}/fx_data.csv"
+        let csv_data = "id,name\n1,Alice\n2,\"Bob, Jr\"\n3,\n"
+        std.sys.Fs.write(csv_path.clone(), std.bytes.of_str(csv_data))?
+
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE EXTENSION file_fdw", fx_params())?
+        let _ = pdb.execute("CREATE SERVER fx_file_srv FOREIGN DATA WRAPPER file_fdw", fx_params())?
+        let _ = pdb.execute("CREATE FOREIGN TABLE fx_csv (id int, name text) SERVER fx_file_srv OPTIONS (filename '${csv_path}', format 'csv', header 'true')", fx_params())?
+        let rows = fx_rows(pdb.execute("SELECT id, name FROM fx_csv ORDER BY id", fx_params())?)
+        assert(rows.rows.len() == 3)
+        assert(value_text(rows.rows[0][1]) == .Some("Alice"))
+        assert(value_text(rows.rows[1][1]) == .Some("Bob, Jr"))
+        assert(rows.rows[2][1] is .Null)
+        let filtered = fx_rows(pdb.execute("SELECT id FROM fx_csv WHERE name = 'Alice'", fx_params())?)
+        assert(filtered.rows.len() == 1)
+        let insert_denied = try pdb.execute("INSERT INTO fx_csv VALUES (9, 'x')", fx_params())
+        assert(insert_denied is .Err(.Runtime { code: "0A000", .. }))
+        let _ = pdb.execute("CHECKPOINT", fx_params())?
+        let reopened = PersistentDb.open(dir)?
+        let persisted = fx_rows(reopened.execute("SELECT count(*) FROM fx_csv", fx_params())?)
+        assert(value_text(persisted.rows[0][0]) == .Some("3"))
+        let ext = fx_rows(reopened.execute("SELECT extname FROM pg_extension WHERE extname = 'file_fdw'", fx_params())?)
+        assert(ext.rows.len() == 1)
+        let _ = reopened.execute("CREATE FOREIGN TABLE fx_missing_file (id int) SERVER fx_file_srv OPTIONS (filename '${dir}/nope.csv')", fx_params())?
+        let missing = try reopened.execute("SELECT * FROM fx_missing_file", fx_params())
+        assert(missing is .Err(.Runtime { code: "58P01", .. }))
+    }
+}
+
+test "postgres_fdw loopback DML and import foreign schema" {
+    let db = Database.new()
+    let _ = fx_exec(mut db, "CREATE EXTENSION postgres_fdw")?
+    let _ = fx_exec(mut db, "CREATE SERVER fx_pg_srv FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'localhost', dbname 'postgres')")?
+    let _ = fx_exec(mut db, "CREATE USER MAPPING FOR CURRENT_USER SERVER fx_pg_srv")?
+    let _ = fx_exec(mut db, "CREATE TABLE fx_remote (id int PRIMARY KEY, v text)")?
+    let _ = fx_exec(mut db, "INSERT INTO fx_remote VALUES (1, 'one'), (2, 'two')")?
+    let _ = fx_exec(mut db, "CREATE FOREIGN TABLE fx_pg_ft (id int, v text) SERVER fx_pg_srv OPTIONS (schema_name 'public', table_name 'fx_remote')")?
+    let initial = fx_rows(fx_exec(mut db, "SELECT id, v FROM fx_pg_ft ORDER BY id")?)
+    assert(initial.rows.len() == 2)
+    assert(value_text(initial.rows[1][1]) == .Some("two"))
+    let _ = fx_exec(mut db, "INSERT INTO fx_pg_ft VALUES (3, 'three')")?
+    let _ = fx_exec(mut db, "UPDATE fx_pg_ft SET v = 'TWO' WHERE id = 2")?
+    let _ = fx_exec(mut db, "DELETE FROM fx_pg_ft WHERE id = 1")?
+    let remote = fx_rows(fx_exec(mut db, "SELECT id, v FROM fx_remote ORDER BY id")?)
+    assert(remote.rows.len() == 2)
+    assert(value_text(remote.rows[0][0]) == .Some("2"))
+    assert(value_text(remote.rows[0][1]) == .Some("TWO"))
+    assert(value_text(remote.rows[1][0]) == .Some("3"))
+
+    let _ = fx_exec(mut db, "CREATE FOREIGN TABLE fx_pg_mem (id int, v text) SERVER fx_pg_srv")?
+    let _ = fx_exec(mut db, "INSERT INTO fx_pg_mem VALUES (10, 'mem')")?
+    let _ = fx_exec(mut db, "UPDATE fx_pg_mem SET v = 'mem2' WHERE id = 10")?
+    let mem = fx_rows(fx_exec(mut db, "SELECT id, v FROM fx_pg_mem")?)
+    assert(value_text(mem.rows[0][1]) == .Some("mem2"))
+    let _ = fx_exec(mut db, "DELETE FROM fx_pg_mem WHERE id = 10")?
+    let mem_empty = fx_rows(fx_exec(mut db, "SELECT count(*) FROM fx_pg_mem")?)
+    assert(value_text(mem_empty.rows[0][0]) == .Some("0"))
+
+    let _ = fx_exec(mut db, "CREATE SCHEMA fx_imp_src")?
+    let _ = fx_exec(mut db, "CREATE SCHEMA fx_imp_dst")?
+    let _ = fx_exec(mut db, "CREATE TABLE fx_imp_src.t1 (id int, label text)")?
+    let _ = fx_exec(mut db, "INSERT INTO fx_imp_src.t1 VALUES (1, 'a')")?
+    let imported = fx_exec(mut db, "IMPORT FOREIGN SCHEMA fx_imp_src FROM SERVER fx_pg_srv INTO fx_imp_dst")?
+    assert(fx_command(move imported) == "IMPORT FOREIGN SCHEMA")
+    let imp_rows = fx_rows(fx_exec(mut db, "SELECT id, label FROM fx_imp_dst.t1 ORDER BY id")?)
+    assert(imp_rows.rows.len() == 1)
+    assert(value_text(imp_rows.rows[0][1]) == .Some("a"))
+    let _ = fx_exec(mut db, "INSERT INTO fx_imp_dst.t1 VALUES (2, 'b')")?
+    let src_rows = fx_rows(fx_exec(mut db, "SELECT count(*) FROM fx_imp_src.t1")?)
+    assert(value_text(src_rows.rows[0][0]) == .Some("2"))
+    let drop_fdw_dep = try fx_exec(mut db, "DROP EXTENSION postgres_fdw")
+    assert(drop_fdw_dep is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = fx_exec(mut db, "DROP EXTENSION postgres_fdw CASCADE")?
+}
+
+test "extension and foreign catalogs roll back and persist across checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let db = Database.new()
+        let _ = fx_exec(mut db, "BEGIN")?
+        let _ = fx_exec(mut db, "CREATE EXTENSION hstore")?
+        let _ = fx_exec(mut db, "CREATE FOREIGN DATA WRAPPER fx_tx_fdw")?
+        let _ = fx_exec(mut db, "CREATE SERVER fx_tx_srv FOREIGN DATA WRAPPER fx_tx_fdw")?
+        let _ = fx_exec(mut db, "CREATE FOREIGN TABLE fx_tx_ft (id int) SERVER fx_tx_srv")?
+        let _ = fx_exec(mut db, "ROLLBACK")?
+        let ext_after = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'")?)
+        assert(value_text(ext_after.rows[0][0]) == .Some("0"))
+        let fdw_after = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_foreign_data_wrapper")?)
+        assert(value_text(fdw_after.rows[0][0]) == .Some("0"))
+        let srv_after = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_foreign_server")?)
+        assert(value_text(srv_after.rows[0][0]) == .Some("0"))
+        let ft_after = fx_rows(fx_exec(mut db, "SELECT count(*) FROM pg_foreign_table")?)
+        assert(value_text(ft_after.rows[0][0]) == .Some("0"))
+
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE EXTENSION postgres_fdw", fx_params())?
+        let _ = pdb.execute("CREATE SERVER fx_p_srv FOREIGN DATA WRAPPER postgres_fdw", fx_params())?
+        let _ = pdb.execute("CREATE USER MAPPING FOR PUBLIC SERVER fx_p_srv OPTIONS (user 'u')", fx_params())?
+        let _ = pdb.execute("CREATE FOREIGN TABLE fx_p_ft (id int, v text) SERVER fx_p_srv OPTIONS (schema_name 'public', table_name 'fx_p_ft')", fx_params())?
+        let _ = pdb.execute("INSERT INTO fx_p_ft VALUES (1, 'persisted')", fx_params())?
+        let _ = pdb.execute("CHECKPOINT", fx_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = fx_rows(reopened.execute("SELECT id, v FROM fx_p_ft", fx_params())?)
+        assert(rows.rows.len() == 1)
+        assert(value_text(rows.rows[0][1]) == .Some("persisted"))
+        let srv = fx_rows(reopened.execute("SELECT srvname FROM pg_foreign_server WHERE srvname = 'fx_p_srv'", fx_params())?)
+        assert(srv.rows.len() == 1)
+        let map = fx_rows(reopened.execute("SELECT count(*) FROM pg_user_mapping", fx_params())?)
+        assert(value_text(map.rows[0][0]) == .Some("1"))
+    }
+}
+
+
+test "hstore operators in WHERE predicates and casts" {
+    let db = Database.new()
+    let _ = fx_exec(mut db, "CREATE EXTENSION hstore")?
+    let _ = fx_exec(mut db, "CREATE TABLE fx_hs (id int, h hstore)")?
+    let _ = fx_exec(mut db, "INSERT INTO fx_hs VALUES (1, 'a=>1, b=>2'), (2, 'a=>3')")?
+    let key_match = fx_rows(fx_exec(mut db, "SELECT id FROM fx_hs WHERE h ->> 'a' = '1' ORDER BY id")?)
+    assert(key_match.rows.len() == 1)
+    assert(value_text(key_match.rows[0][0]) == .Some("1"))
+    let has_key = fx_rows(fx_exec(mut db, "SELECT id FROM fx_hs WHERE h ? 'b' ORDER BY id")?)
+    assert(has_key.rows.len() == 1)
+    assert(value_text(has_key.rows[0][0]) == .Some("1"))
+    let contains = fx_rows(fx_exec(mut db, "SELECT id FROM fx_hs WHERE h @> 'b=>2'::hstore ORDER BY id")?)
+    assert(contains.rows.len() == 1)
+    assert(value_text(contains.rows[0][0]) == .Some("1"))
+}
+
+test "checkpoint persists extensions languages and custom FDW objects" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE EXTENSION pgcrypto", fx_params())?
+        let _ = pdb.execute("CREATE EXTENSION \"uuid-ossp\"", fx_params())?
+        let _ = pdb.execute("CREATE TRUSTED LANGUAGE fx_ck_lang HANDLER plpgsql_call_handler INLINE plpgsql_inline_handler", fx_params())?
+        let _ = pdb.execute(r#"CREATE FUNCTION fx_ck_fn() RETURNS int LANGUAGE fx_ck_lang AS $$BEGIN RETURN 11; END;$$"#, fx_params())?
+        let _ = pdb.execute("CREATE FOREIGN DATA WRAPPER fx_ck_fdw OPTIONS (a '1')", fx_params())?
+        let _ = pdb.execute("CREATE SERVER fx_ck_srv FOREIGN DATA WRAPPER fx_ck_fdw OPTIONS (host 'h')", fx_params())?
+        let _ = pdb.execute("CREATE USER MAPPING FOR PUBLIC SERVER fx_ck_srv OPTIONS (user 'u')", fx_params())?
+        let _ = pdb.execute("CREATE FOREIGN TABLE fx_ck_ft (id int CHECK (id > 0)) SERVER fx_ck_srv OPTIONS (filename 'x')", fx_params())?
+        let _ = pdb.execute("CHECKPOINT", fx_params())?
+        let reopened = PersistentDb.open(dir)?
+        let digest = fx_rows(reopened.execute("SELECT digest('abc', 'md5')", fx_params())?)
+        assert(value_text(digest.rows[0][0]) == .Some("\\x900150983cd24fb0d6963f7d28e17f72"))
+        let lang = fx_rows(reopened.execute("SELECT lanname, lanpltrusted FROM pg_language WHERE lanname = 'fx_ck_lang'", fx_params())?)
+        assert(lang.rows.len() == 1)
+        assert(lang.rows[0][1] is .Bool(true))
+        let fn_val = fx_rows(reopened.execute("SELECT fx_ck_fn()", fx_params())?)
+        assert(value_text(fn_val.rows[0][0]) == .Some("11"))
+        let fdw = fx_rows(reopened.execute("SELECT fdwoptions FROM pg_foreign_data_wrapper WHERE fdwname = 'fx_ck_fdw'", fx_params())?)
+        assert(value_text(fdw.rows[0][0]) == .Some("{a=1}"))
+        let srv = fx_rows(reopened.execute("SELECT srvoptions FROM pg_foreign_server WHERE srvname = 'fx_ck_srv'", fx_params())?)
+        assert(value_text(srv.rows[0][0]) == .Some("{host=h}"))
+        let map = fx_rows(reopened.execute("SELECT umuser, umoptions FROM pg_user_mapping", fx_params())?)
+        assert(map.rows.len() == 1)
+        assert(value_text(map.rows[0][1]) == .Some("{user=u}"))
+        let ft = fx_rows(reopened.execute("SELECT ftoptions FROM pg_foreign_table ft JOIN pg_class c ON c.oid = ft.ftrelid WHERE c.relname = 'fx_ck_ft'", fx_params())?)
+        assert(value_text(ft.rows[0][0]) == .Some("{filename=x}"))
+        let checks = fx_rows(reopened.execute("SELECT conname FROM pg_constraint WHERE conname = 'fx_ck_ft_id_check'", fx_params())?)
+        assert(checks.rows.len() == 1)
+    }
+}

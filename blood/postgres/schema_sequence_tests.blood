@@ -1,0 +1,427 @@
+namespace postgres.sql
+
+fn ss_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn ss_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn ss_tag(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn ss_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "schemas create drop and catalog rows" {
+    let db = Database.new()
+    assert(ss_tag(execute_statement(mut db, "CREATE SCHEMA ss_s1", ss_params())?) == "CREATE SCHEMA")
+    assert(ss_tag(execute_statement(mut db, "CREATE SCHEMA IF NOT EXISTS ss_s1", ss_params())?) == "CREATE SCHEMA")
+    let duplicate = try execute_statement(mut db, "CREATE SCHEMA ss_s1", ss_params())
+    assert(duplicate is .Err(.Runtime { code: "42P06", .. }))
+    let bad_name = try execute_statement(mut db, "CREATE SCHEMA pg_ss_bad", ss_params())
+    assert(bad_name is .Err(.Runtime { code: "42939", .. }))
+    let _ = execute_statement(mut db, "CREATE SCHEMA ss_s2 AUTHORIZATION postgres", ss_params())?
+    let names = ss_rows(execute_statement(mut db, "SELECT nspname FROM pg_namespace WHERE nspname LIKE 'ss_s%' ORDER BY nspname", ss_params())?)
+    assert(names.rows.len() == 2)
+    assert(ss_text(names, 0, 0) == "ss_s1")
+    assert(ss_text(names, 1, 0) == "ss_s2")
+    let schemas = ss_rows(execute_statement(mut db, "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'ss_s%' ORDER BY 1", ss_params())?)
+    assert(schemas.rows.len() == 2)
+    let _ = execute_statement(mut db, "CREATE TABLE ss_s1.t (id int)", ss_params())?
+    let restricted = try execute_statement(mut db, "DROP SCHEMA ss_s1", ss_params())
+    assert(restricted is .Err(.Runtime { code: "2BP01", .. }))
+    assert(ss_tag(execute_statement(mut db, "DROP SCHEMA ss_s1 CASCADE", ss_params())?) == "DROP SCHEMA")
+    assert(ss_tag(execute_statement(mut db, "DROP SCHEMA IF EXISTS ss_s1 CASCADE", ss_params())?) == "DROP SCHEMA")
+    let missing = try execute_statement(mut db, "DROP SCHEMA ss_s1", ss_params())
+    assert(missing is .Err(.Runtime { code: "3F000", .. }))
+    let _ = execute_statement(mut db, "DROP SCHEMA ss_s2", ss_params())?
+    let left = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'ss_s%'", ss_params())?)
+    assert(ss_text(left, 0, 0) == "0")
+    let undefined = try execute_statement(mut db, "CREATE TABLE ss_missing.t (id int)", ss_params())
+    assert(undefined is .Err(.Runtime { code: "3F000", .. }))
+}
+
+test "schema-qualified tables views indexes and joins resolve across search_path" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE SCHEMA ss_q", ss_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ss_q.items (id int PRIMARY KEY, label text)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_q.items VALUES (1, 'a'), (2, 'b')", ss_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW ss_q.item_view AS SELECT id, label FROM ss_q.items WHERE id > 0", ss_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX ss_q_items_idx ON ss_q.items(label)", ss_params())?
+    let by_schema = ss_rows(execute_statement(mut db, "SELECT ss_q.items.id, ss_q.item_view.label FROM ss_q.items JOIN ss_q.item_view ON ss_q.items.id = ss_q.item_view.id ORDER BY 1", ss_params())?)
+    assert(by_schema.rows.len() == 2)
+    assert(ss_text(by_schema, 1, 1) == "b")
+    let by_base = ss_rows(execute_statement(mut db, "SELECT t.id FROM ss_q.items t WHERE t.id = 2", ss_params())?)
+    assert(by_base.rows.len() == 1 && ss_text(by_base, 0, 0) == "2")
+    let joined = ss_rows(execute_statement(mut db, "SELECT n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname IN ('items','item_view','ss_q_items_idx') ORDER BY c.relkind, c.relname", ss_params())?)
+    assert(joined.rows.len() == 3)
+    for row in joined.rows {
+        assert(value_text(row[0]) == .Some("ss_q"))
+    }
+    let index_rows = ss_rows(execute_statement(mut db, "SELECT schemaname, tablename, indexname FROM pg_indexes WHERE schemaname = 'ss_q' AND indexname = 'ss_q_items_idx'", ss_params())?)
+    assert(index_rows.rows.len() == 1 && ss_text(index_rows, 0, 1) == "items")
+    let _ = execute_statement(mut db, "SET search_path TO ss_q, public", ss_params())?
+    let scoped = ss_rows(execute_statement(mut db, "SELECT * FROM item_view ORDER BY id", ss_params())?)
+    assert(scoped.rows.len() == 2)
+    let schema_name = ss_rows(execute_statement(mut db, "SELECT current_schema(), current_schemas(false), current_setting('search_path')", ss_params())?)
+    assert(ss_text(schema_name, 0, 0) == "ss_q")
+    assert(ss_text(schema_name, 0, 1) == "{ss_q,public}")
+    assert(ss_text(schema_name, 0, 2) == "ss_q, public")
+    let _ = execute_statement(mut db, "CREATE TABLE extra (x int)", ss_params())?
+    let extra_schema = ss_rows(execute_statement(mut db, "SELECT table_schema FROM information_schema.tables WHERE table_name = 'extra'", ss_params())?)
+    assert(extra_schema.rows.len() == 1 && ss_text(extra_schema, 0, 0) == "ss_q")
+    let renamed = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname = 'items'", ss_params())?)
+    assert(ss_text(renamed, 0, 0) == "1")
+    let _ = execute_statement(mut db, "ALTER TABLE ss_q.items RENAME TO items2", ss_params())?
+    let after_rename = ss_rows(execute_statement(mut db, "SELECT * FROM item_view ORDER BY id", ss_params())?)
+    assert(after_rename.rows.len() == 2)
+    let duplicate = try execute_statement(mut db, "CREATE TABLE ss_q.items2 (id int)", ss_params())
+    assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
+    let _ = execute_statement(mut db, "DROP SCHEMA ss_q CASCADE", ss_params())?
+    let leftover = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname IN ('items2','item_view','ss_q_items_idx')", ss_params())?)
+    assert(ss_text(leftover, 0, 0) == "0")
+}
+
+test "search_path transaction rollback and SET LOCAL restore" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE SCHEMA ss_a", ss_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ss_a.t (x int)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_a.t VALUES (1)", ss_params())?
+    let _ = execute_statement(mut db, "CREATE SCHEMA ss_b", ss_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ss_b.t (x int)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_b.t VALUES (2)", ss_params())?
+    let _ = execute_statement(mut db, "SET search_path TO ss_a, public", ss_params())?
+    let first = ss_rows(execute_statement(mut db, "SELECT x FROM t", ss_params())?)
+    assert(ss_text(first, 0, 0) == "1")
+    let shown = ss_rows(execute_statement(mut db, "SHOW search_path", ss_params())?)
+    assert(ss_text(shown, 0, 0) == "ss_a, public")
+    let _ = execute_statement(mut db, "SET SCHEMA 'ss_b'", ss_params())?
+    let second = ss_rows(execute_statement(mut db, "SELECT x FROM t", ss_params())?)
+    assert(ss_text(second, 0, 0) == "2")
+    let bare = ss_rows(execute_statement(mut db, "SELECT current_schema", ss_params())?)
+    assert(ss_text(bare, 0, 0) == "ss_b")
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "SET LOCAL search_path TO ss_a", ss_params())?
+    let local = ss_rows(execute_statement(mut db, "SELECT current_schema()", ss_params())?)
+    assert(ss_text(local, 0, 0) == "ss_a")
+    let _ = execute_statement(mut db, "COMMIT", ss_params())?
+    let after_local = ss_rows(execute_statement(mut db, "SELECT current_schema()", ss_params())?)
+    assert(ss_text(after_local, 0, 0) == "ss_b")
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "SET search_path TO ss_a", ss_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", ss_params())?
+    let after_rollback = ss_rows(execute_statement(mut db, "SELECT current_schema()", ss_params())?)
+    assert(ss_text(after_rollback, 0, 0) == "ss_b")
+    let _ = execute_statement(mut db, "RESET search_path", ss_params())?
+    let reset = ss_rows(execute_statement(mut db, "SELECT current_schema(), current_setting('search_path')", ss_params())?)
+    assert(ss_text(reset, 0, 0) == "public")
+    assert(ss_text(reset, 0, 1) == "\"$$user\", public")
+}
+
+test "sequences nextval currval setval lastval and per-row evaluation" {
+    let db = Database.new()
+    assert(ss_tag(execute_statement(mut db, "CREATE SEQUENCE ss_seq", ss_params())?) == "CREATE SEQUENCE")
+    let first = ss_rows(execute_statement(mut db, "SELECT nextval('ss_seq'), nextval('ss_seq'), currval('ss_seq'), lastval()", ss_params())?)
+    assert(ss_text(first, 0, 0) == "1" && ss_text(first, 0, 1) == "2")
+    assert(ss_text(first, 0, 2) == "2" && ss_text(first, 0, 3) == "2")
+    let set_ten = ss_rows(execute_statement(mut db, "SELECT setval('ss_seq', 10)", ss_params())?)
+    assert(ss_text(set_ten, 0, 0) == "10")
+    let after_ten = ss_rows(execute_statement(mut db, "SELECT nextval('ss_seq')", ss_params())?)
+    assert(ss_text(after_ten, 0, 0) == "11")
+    let _ = execute_statement(mut db, "SELECT setval('ss_seq', 20, false)", ss_params())?
+    let after_twenty = ss_rows(execute_statement(mut db, "SELECT nextval('ss_seq')", ss_params())?)
+    assert(ss_text(after_twenty, 0, 0) == "20")
+    let rows = ss_rows(execute_statement(mut db, "SELECT nextval('ss_seq') AS n FROM generate_series(1, 3)", ss_params())?)
+    assert(rows.rows.len() == 3)
+    assert(ss_text(rows, 0, 0) == "21" && ss_text(rows, 1, 0) == "22" && ss_text(rows, 2, 0) == "23")
+    let _ = execute_statement(mut db, "CREATE TABLE ss_seq_rows (x int)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_seq_rows VALUES (1), (2)", ss_params())?
+    let per_row = ss_rows(execute_statement(mut db, "SELECT nextval('ss_seq') AS n FROM ss_seq_rows ORDER BY x", ss_params())?)
+    assert(ss_text(per_row, 0, 0) == "24" && ss_text(per_row, 1, 0) == "25")
+    let relation = ss_rows(execute_statement(mut db, "SELECT last_value, is_called FROM ss_seq", ss_params())?)
+    assert(ss_text(relation, 0, 0) == "25" && ss_text(relation, 0, 1) == "t")
+    let catalog = ss_rows(execute_statement(mut db, "SELECT sequencename, data_type, start_value, min_value, max_value, increment_by, cycle, cache_size, last_value FROM pg_sequences WHERE sequencename = 'ss_seq'", ss_params())?)
+    assert(catalog.rows.len() == 1)
+    assert(ss_text(catalog, 0, 1) == "bigint" && ss_text(catalog, 0, 8) == "25")
+    let seq_catalog = ss_rows(execute_statement(mut db, "SELECT seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle FROM pg_sequence g JOIN pg_class c ON c.oid = g.seqrelid WHERE c.relname = 'ss_seq'", ss_params())?)
+    assert(seq_catalog.rows.len() == 1 && ss_text(seq_catalog, 0, 0) == "1" && ss_text(seq_catalog, 0, 5) == "f")
+}
+
+test "sequence options alter restart rename drop and errors" {
+    let db = Database.new()
+    let no_lastval = try execute_statement(mut db, "SELECT lastval()", ss_params())
+    assert(no_lastval is .Err(.Runtime { code: "55000", .. }))
+    let _ = execute_statement(mut db, "CREATE SEQUENCE ss_cyc AS integer INCREMENT BY 2 MINVALUE 5 MAXVALUE 9 START 5 CYCLE CACHE 1", ss_params())?
+    let cycled = ss_rows(execute_statement(mut db, "SELECT nextval('ss_cyc') AS n FROM generate_series(1, 4)", ss_params())?)
+    assert(ss_text(cycled, 0, 0) == "5" && ss_text(cycled, 1, 0) == "7")
+    assert(ss_text(cycled, 2, 0) == "9" && ss_text(cycled, 3, 0) == "5")
+    let _ = execute_statement(mut db, "ALTER SEQUENCE ss_cyc INCREMENT BY 1 RESTART WITH 6", ss_params())?
+    let restarted = ss_rows(execute_statement(mut db, "SELECT nextval('ss_cyc')", ss_params())?)
+    assert(ss_text(restarted, 0, 0) == "6")
+    let _ = execute_statement(mut db, "ALTER SEQUENCE ss_cyc RENAME TO ss_cyc2", ss_params())?
+    let renamed = ss_rows(execute_statement(mut db, "SELECT nextval('ss_cyc2')", ss_params())?)
+    assert(ss_text(renamed, 0, 0) == "7")
+    assert(ss_tag(execute_statement(mut db, "DROP SEQUENCE ss_cyc2", ss_params())?) == "DROP SEQUENCE")
+    let missing = try execute_statement(mut db, "DROP SEQUENCE ss_cyc2", ss_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+    let wrong = try execute_statement(mut db, "SELECT nextval('ss_notthere')", ss_params())
+    assert(wrong is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "CREATE TABLE ss_notseq (id int)", ss_params())?
+    let not_seq = try execute_statement(mut db, "SELECT nextval('ss_notseq')", ss_params())
+    assert(not_seq is .Err(.Runtime { code: "42809", .. }))
+    let _ = execute_statement(mut db, "CREATE SEQUENCE ss_fresh", ss_params())?
+    let no_currval = try execute_statement(mut db, "SELECT currval('ss_fresh')", ss_params())
+    assert(no_currval is .Err(.Runtime { code: "55000", .. }))
+    let zero_inc = try execute_statement(mut db, "CREATE SEQUENCE ss_bad INCREMENT 0", ss_params())
+    assert(zero_inc is .Err(.Runtime { code: "22023", .. }))
+    let zero_cache = try execute_statement(mut db, "CREATE SEQUENCE ss_bad CACHE 0", ss_params())
+    assert(zero_cache is .Err(.Runtime { code: "22023", .. }))
+    let bad_start = try execute_statement(mut db, "CREATE SEQUENCE ss_bad START 5 MAXVALUE 3", ss_params())
+    assert(bad_start is .Err(.Runtime { code: "22023", .. }))
+    let _ = execute_statement(mut db, "CREATE SEQUENCE ss_ovf MAXVALUE 2", ss_params())?
+    let _ = execute_statement(mut db, "SELECT nextval('ss_ovf')", ss_params())?
+    let _ = execute_statement(mut db, "SELECT nextval('ss_ovf')", ss_params())?
+    let overflow = try execute_statement(mut db, "SELECT nextval('ss_ovf')", ss_params())
+    assert(overflow is .Err(.Runtime { code: "2200H", .. }))
+    let bounds = try execute_statement(mut db, "SELECT setval('ss_ovf', 5)", ss_params())
+    assert(bounds is .Err(.Runtime { code: "22003", .. }))
+    assert(ss_tag(execute_statement(mut db, "DROP SEQUENCE IF EXISTS ss_missing", ss_params())?) == "DROP SEQUENCE")
+    let _ = execute_statement(mut db, "DROP SEQUENCE ss_fresh", ss_params())?
+    let gone = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_sequences WHERE sequencename IN ('ss_cyc2','ss_ovf')", ss_params())?)
+    assert(ss_text(gone, 0, 0) == "1")
+}
+
+test "sequence transactional behavior and dynamic defaults" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE SEQUENCE ss_tx", ss_params())?
+    let one = ss_rows(execute_statement(mut db, "SELECT nextval('ss_tx')", ss_params())?)
+    assert(ss_text(one, 0, 0) == "1")
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let two = ss_rows(execute_statement(mut db, "SELECT nextval('ss_tx')", ss_params())?)
+    assert(ss_text(two, 0, 0) == "2")
+    let _ = execute_statement(mut db, "ROLLBACK", ss_params())?
+    let three = ss_rows(execute_statement(mut db, "SELECT nextval('ss_tx')", ss_params())?)
+    assert(ss_text(three, 0, 0) == "3")
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "SELECT setval('ss_tx', 100)", ss_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", ss_params())?
+    let after_set = ss_rows(execute_statement(mut db, "SELECT nextval('ss_tx')", ss_params())?)
+    assert(ss_text(after_set, 0, 0) == "101")
+    let _ = execute_statement(mut db, "CREATE TABLE ss_default (id int DEFAULT nextval('ss_tx'))", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_default DEFAULT VALUES", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_default DEFAULT VALUES", ss_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ss_default ALTER COLUMN id SET DEFAULT nextval('ss_tx')", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_default DEFAULT VALUES", ss_params())?
+    let defaults = ss_rows(execute_statement(mut db, "SELECT * FROM ss_default ORDER BY id", ss_params())?)
+    assert(defaults.rows.len() == 3)
+    assert(ss_text(defaults, 0, 0) == "102" && ss_text(defaults, 1, 0) == "103" && ss_text(defaults, 2, 0) == "104")
+}
+
+test "materialized views create refresh drop and catalogs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ss_mv_base (id int, v text)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_mv_base VALUES (1, 'a'), (2, 'b')", ss_params())?
+    let created = execute_statement(mut db, "CREATE MATERIALIZED VIEW ss_mv AS SELECT id, v FROM ss_mv_base WHERE id > 0", ss_params())?
+    assert(ss_tag(move created) == "SELECT 2")
+    let rows = ss_rows(execute_statement(mut db, "SELECT * FROM ss_mv ORDER BY id", ss_params())?)
+    assert(rows.rows.len() == 2 && ss_text(rows, 1, 1) == "b")
+    let catalog = ss_rows(execute_statement(mut db, "SELECT relkind, relispopulated FROM pg_class WHERE relname = 'ss_mv'", ss_params())?)
+    assert(ss_text(catalog, 0, 0) == "m" && ss_text(catalog, 0, 1) == "t")
+    let matviews = ss_rows(execute_statement(mut db, "SELECT schemaname, matviewname, ispopulated, hasindexes FROM pg_matviews WHERE matviewname = 'ss_mv'", ss_params())?)
+    assert(matviews.rows.len() == 1 && ss_text(matviews, 0, 0) == "public" && ss_text(matviews, 0, 2) == "t")
+    let _ = execute_statement(mut db, "INSERT INTO ss_mv_base VALUES (3, 'c')", ss_params())?
+    let stale = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_mv", ss_params())?)
+    assert(ss_text(stale, 0, 0) == "2")
+    assert(ss_tag(execute_statement(mut db, "REFRESH MATERIALIZED VIEW ss_mv", ss_params())?) == "REFRESH MATERIALIZED VIEW")
+    let fresh = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_mv", ss_params())?)
+    assert(ss_text(fresh, 0, 0) == "3")
+    let no_data = execute_statement(mut db, "CREATE MATERIALIZED VIEW ss_mv_empty (a, b) AS SELECT id, v FROM ss_mv_base WITH NO DATA", ss_params())?
+    assert(ss_tag(move no_data) == "CREATE MATERIALIZED VIEW")
+    let unpopulated = ss_rows(execute_statement(mut db, "SELECT relispopulated FROM pg_class WHERE relname = 'ss_mv_empty'", ss_params())?)
+    assert(ss_text(unpopulated, 0, 0) == "f")
+    let blocked = try execute_statement(mut db, "SELECT * FROM ss_mv_empty", ss_params())
+    assert(blocked is .Err(.Runtime { code: "55000", .. }))
+    let _ = execute_statement(mut db, "REFRESH MATERIALIZED VIEW ss_mv_empty", ss_params())?
+    let populated = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_mv_empty", ss_params())?)
+    assert(ss_text(populated, 0, 0) == "3")
+    let _ = execute_statement(mut db, "INSERT INTO ss_mv_base VALUES (4, 'd')", ss_params())?
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "REFRESH MATERIALIZED VIEW ss_mv_empty", ss_params())?
+    let inside = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_mv_empty", ss_params())?)
+    assert(ss_text(inside, 0, 0) == "4")
+    let _ = execute_statement(mut db, "ROLLBACK", ss_params())?
+    let after_rollback = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_mv_empty", ss_params())?)
+    assert(ss_text(after_rollback, 0, 0) == "3")
+    let _ = execute_statement(mut db, "REFRESH MATERIALIZED VIEW ss_mv_empty WITH NO DATA", ss_params())?
+    let emptied = ss_rows(execute_statement(mut db, "SELECT relispopulated FROM pg_class WHERE relname = 'ss_mv_empty'", ss_params())?)
+    assert(ss_text(emptied, 0, 0) == "f")
+    let duplicate = try execute_statement(mut db, "CREATE MATERIALIZED VIEW ss_mv AS SELECT 1", ss_params())
+    assert(duplicate is .Err(.Runtime { code: "42P07", .. }))
+    let if_exists = execute_statement(mut db, "CREATE MATERIALIZED VIEW IF NOT EXISTS ss_mv AS SELECT 1", ss_params())?
+    assert(ss_tag(move if_exists) == "CREATE MATERIALIZED VIEW")
+    let wrong_drop = try execute_statement(mut db, "DROP TABLE ss_mv", ss_params())
+    assert(wrong_drop is .Err(.Runtime { code: "42809", .. }))
+    let wrong_mv_drop = try execute_statement(mut db, "DROP MATERIALIZED VIEW ss_mv_base", ss_params())
+    assert(wrong_mv_drop is .Err(.Runtime { code: "42809", .. }))
+    let missing = try execute_statement(mut db, "REFRESH MATERIALIZED VIEW ss_missing_mv", ss_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+    assert(ss_tag(execute_statement(mut db, "DROP MATERIALIZED VIEW ss_mv_empty", ss_params())?) == "DROP MATERIALIZED VIEW")
+    assert(ss_tag(execute_statement(mut db, "DROP MATERIALIZED VIEW IF EXISTS ss_missing_mv", ss_params())?) == "DROP MATERIALIZED VIEW")
+    let _ = execute_statement(mut db, "DROP MATERIALIZED VIEW ss_mv", ss_params())?
+    let left = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname IN ('ss_mv','ss_mv_empty')", ss_params())?)
+    assert(ss_text(left, 0, 0) == "0")
+}
+
+test "SELECT INTO creates tables transactionally with temp and unlogged persistence" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ss_existing (id int)", ss_params())?
+    let precheck = try execute_statement(mut db, "SELECT 1/0 INTO ss_existing", ss_params())
+    assert(precheck is .Err(.Runtime { code: "42P07", .. }))
+    let divide = try execute_statement(mut db, "SELECT 1/0 INTO ss_never", ss_params())
+    assert(divide is .Err(.DivisionByZero))
+    let left = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname = 'ss_never'", ss_params())?)
+    assert(ss_text(left, 0, 0) == "0")
+    let created = execute_statement(mut db, "SELECT 1 AS a, 'x' AS b INTO ss_into", ss_params())?
+    assert(ss_tag(move created) == "SELECT 1")
+    let rows = ss_rows(execute_statement(mut db, "SELECT * FROM ss_into", ss_params())?)
+    assert(rows.columns[0].name == "a" && rows.columns[1].name == "b")
+    assert(ss_text(rows, 0, 0) == "1" && ss_text(rows, 0, 1) == "x")
+    let persistence = ss_rows(execute_statement(mut db, "SELECT relpersistence FROM pg_class WHERE relname = 'ss_into'", ss_params())?)
+    assert(ss_text(persistence, 0, 0) == "p")
+    let _ = execute_statement(mut db, "SELECT 2 AS c INTO TEMP ss_into_temp", ss_params())?
+    let temp_rows = ss_rows(execute_statement(mut db, "SELECT * FROM ss_into_temp", ss_params())?)
+    assert(ss_text(temp_rows, 0, 0) == "2")
+    let temp_persist = ss_rows(execute_statement(mut db, "SELECT relpersistence FROM pg_class WHERE relname = 'ss_into_temp'", ss_params())?)
+    assert(ss_text(temp_persist, 0, 0) == "t")
+    let _ = execute_statement(mut db, "SELECT 3 AS d INTO UNLOGGED ss_into_unlogged", ss_params())?
+    let unlogged_ok = ss_rows(execute_statement(mut db, "SELECT relpersistence FROM pg_class WHERE relname = 'ss_into_unlogged'", ss_params())?)
+    assert(ss_text(unlogged_ok, 0, 0) == "u")
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "SELECT 4 AS e INTO ss_into_tx", ss_params())?
+    let inside = ss_rows(execute_statement(mut db, "SELECT e FROM ss_into_tx", ss_params())?)
+    assert(ss_text(inside, 0, 0) == "4")
+    let _ = execute_statement(mut db, "ROLLBACK", ss_params())?
+    let rolled_back = try execute_statement(mut db, "SELECT * FROM ss_into_tx", ss_params())
+    assert(rolled_back is .Err(.Runtime { code: "42P01", .. }))
+    let gone = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname = 'ss_into_tx'", ss_params())?)
+    assert(ss_text(gone, 0, 0) == "0")
+}
+
+test "temporary tables enforce ON COMMIT actions and TABLE shorthand" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TEMP TABLE ss_tdel (id int) ON COMMIT DELETE ROWS", ss_params())?
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_tdel VALUES (1)", ss_params())?
+    let during = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_tdel", ss_params())?)
+    assert(ss_text(during, 0, 0) == "1")
+    let _ = execute_statement(mut db, "COMMIT", ss_params())?
+    let after = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_tdel", ss_params())?)
+    assert(ss_text(after, 0, 0) == "0")
+    let _ = execute_statement(mut db, "INSERT INTO ss_tdel VALUES (2)", ss_params())?
+    let autocommit = ss_rows(execute_statement(mut db, "SELECT count(*) FROM ss_tdel", ss_params())?)
+    assert(ss_text(autocommit, 0, 0) == "0")
+    let _ = execute_statement(mut db, "CREATE TEMP TABLE ss_tdrop (id int) ON COMMIT DROP", ss_params())?
+    let dropped = try execute_statement(mut db, "SELECT * FROM ss_tdrop", ss_params())
+    assert(dropped is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "BEGIN", ss_params())?
+    let _ = execute_statement(mut db, "CREATE TEMP TABLE ss_tdrop_tx (id int) ON COMMIT DROP", ss_params())?
+    let in_tx = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname = 'ss_tdrop_tx'", ss_params())?)
+    assert(ss_text(in_tx, 0, 0) == "1")
+    let _ = execute_statement(mut db, "COMMIT", ss_params())?
+    let out_tx = ss_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class WHERE relname = 'ss_tdrop_tx'", ss_params())?)
+    assert(ss_text(out_tx, 0, 0) == "0")
+    let invalid = try execute_statement(mut db, "CREATE TABLE ss_not_temp (id int) ON COMMIT DELETE ROWS", ss_params())
+    assert(invalid is .Err(.Runtime { code: "42P16", .. }))
+    let _ = execute_statement(mut db, "CREATE TABLE ss_tbl (id int, v text)", ss_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ss_tbl VALUES (1, 'a'), (2, 'b')", ss_params())?
+    let table_rows = ss_rows(execute_statement(mut db, "TABLE ONLY ss_tbl ORDER BY id DESC", ss_params())?)
+    assert(table_rows.rows.len() == 2 && ss_text(table_rows, 0, 0) == "2")
+    let limited = ss_rows(execute_statement(mut db, "TABLE ss_tbl ORDER BY id DESC LIMIT 1", ss_params())?)
+    assert(limited.rows.len() == 1 && ss_text(limited, 0, 1) == "b")
+    let _ = execute_statement(mut db, "CREATE VIEW ss_tbl_view AS TABLE ss_tbl", ss_params())?
+    let viewed = ss_rows(execute_statement(mut db, "SELECT * FROM ss_tbl_view ORDER BY id", ss_params())?)
+    assert(viewed.rows.len() == 2)
+}
+
+test "schemas sequences matviews and temp tables persist through checkpoint and WAL" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE SCHEMA ss_p", ss_params())?
+        let _ = pdb.execute("CREATE SEQUENCE ss_p.sq", ss_params())?
+        let _ = pdb.execute("CREATE TABLE ss_p.t (id int, v text)", ss_params())?
+        let _ = pdb.execute("INSERT INTO ss_p.t VALUES (1, 'a')", ss_params())?
+        let _ = pdb.execute("CREATE MATERIALIZED VIEW ss_p.mv AS SELECT * FROM ss_p.t", ss_params())?
+        let _ = pdb.execute("INSERT INTO ss_p.t VALUES (2, 'b')", ss_params())?
+        let _ = pdb.execute("CREATE TEMP TABLE ss_p_temp (x int)", ss_params())?
+        let _ = pdb.execute("INSERT INTO ss_p_temp VALUES (7)", ss_params())?
+        let first = ss_rows(pdb.execute("SELECT nextval('ss_p.sq'), nextval('ss_p.sq')", ss_params())?)
+        assert(ss_text(first, 0, 0) == "1" && ss_text(first, 0, 1) == "2")
+        let _ = pdb.checkpoint()?
+        let reopened = PersistentDb.open(dir)?
+        let state = ss_rows(reopened.execute("SELECT last_value FROM pg_sequences WHERE sequencename = 'sq'", ss_params())?)
+        assert(ss_text(state, 0, 0) == "2")
+        let next = ss_rows(reopened.execute("SELECT nextval('ss_p.sq')", ss_params())?)
+        assert(ss_text(next, 0, 0) == "3")
+        let mv_rows = ss_rows(reopened.execute("SELECT * FROM ss_p.mv ORDER BY id", ss_params())?)
+        assert(mv_rows.rows.len() == 1 && ss_text(mv_rows, 0, 0) == "1")
+        let mv_catalog = ss_rows(reopened.execute("SELECT relkind, relispopulated FROM pg_class WHERE relname = 'mv'", ss_params())?)
+        assert(ss_text(mv_catalog, 0, 0) == "m" && ss_text(mv_catalog, 0, 1) == "t")
+        let gone_temp = try reopened.execute("SELECT * FROM ss_p_temp", ss_params())
+        assert(gone_temp is .Err(.Runtime { code: "42P01", .. }))
+        let schema_rows = ss_rows(reopened.execute("SELECT nspname FROM pg_namespace WHERE nspname = 'ss_p'", ss_params())?)
+        assert(schema_rows.rows.len() == 1)
+        let again = PersistentDb.open(dir)?
+        let wal_state = ss_rows(again.execute("SELECT last_value FROM pg_sequences WHERE sequencename = 'sq'", ss_params())?)
+        assert(ss_text(wal_state, 0, 0) == "3")
+        let wal_next = ss_rows(again.execute("SELECT nextval('ss_p.sq')", ss_params())?)
+        assert(ss_text(wal_next, 0, 0) == "4")
+        let table_rows = ss_rows(again.execute("SELECT count(*) FROM ss_p.t", ss_params())?)
+        assert(ss_text(table_rows, 0, 0) == "2")
+    }
+}
+
+test "temporary tables are isolated per session and cleaned up on release" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let s1 = DbSession.new()
+        let s2 = DbSession.new()
+        let _ = pdb.execute_session(mut s1, "CREATE TEMP TABLE ss_iso (x int)", ss_params())?
+        let _ = pdb.execute_session(mut s1, "INSERT INTO ss_iso VALUES (1)", ss_params())?
+        let hidden = try pdb.execute_session(mut s2, "SELECT * FROM ss_iso", ss_params())
+        assert(hidden is .Err(.Runtime { code: "42P01", .. }))
+        let _ = pdb.execute_session(mut s2, "CREATE TEMP TABLE ss_iso (x int)", ss_params())?
+        let _ = pdb.execute_session(mut s2, "INSERT INTO ss_iso VALUES (2)", ss_params())?
+        let r1 = ss_rows(pdb.execute_session(mut s1, "SELECT x FROM ss_iso", ss_params())?)
+        let r2 = ss_rows(pdb.execute_session(mut s2, "SELECT x FROM ss_iso", ss_params())?)
+        assert(ss_text(r1, 0, 0) == "1" && ss_text(r2, 0, 0) == "2")
+        pdb.release_session(s1)
+        let s3 = DbSession.new()
+        let cleaned = try pdb.execute_session(mut s3, "SELECT * FROM ss_iso", ss_params())
+        assert(cleaned is .Err(.Runtime { code: "42P01", .. }))
+        let still = ss_rows(pdb.execute_session(mut s2, "SELECT x FROM ss_iso", ss_params())?)
+        assert(ss_text(still, 0, 0) == "2")
+        pdb.release_session(s2)
+    }
+}

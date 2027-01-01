@@ -1,0 +1,290 @@
+namespace postgres.sql
+
+fn vd_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn vd_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn vd_exec(mut db: Database, sql: str) -> StatementResult fails { SqlError } {
+    execute_statement(mut db, sql, vd_params())?
+}
+
+test "updatable views enforce check options and report non-updatable errors" {
+    let db = Database.new()
+    let _ = vd_exec(mut db, "CREATE TABLE vd_base (id int PRIMARY KEY, v int DEFAULT 42, name text)")?
+    let _ = vd_exec(mut db, "CREATE VIEW vd_v AS SELECT id, v FROM vd_base WHERE v > 0")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_v (id) VALUES (1)")?
+    let base = vd_rows(vd_exec(mut db, "SELECT id, v FROM vd_base")?)
+    assert(base.rows.len() == 1)
+    assert(value_text(base.rows[0][1]) == .Some("42"))
+
+    let _ = vd_exec(mut db, "CREATE VIEW vd_chk AS SELECT id, v FROM vd_base WHERE v > 0 WITH CHECK OPTION")?
+    let bad_insert = try vd_exec(mut db, "INSERT INTO vd_chk VALUES (2, -1)")
+    assert(bad_insert is .Err(.Runtime { code: "44000", .. }))
+    let after_bad = vd_rows(vd_exec(mut db, "SELECT count(*) FROM vd_base WHERE id = 2")?)
+    assert(value_text(after_bad.rows[0][0]) == .Some("0"))
+    let _ = vd_exec(mut db, "INSERT INTO vd_chk VALUES (2, 5)")?
+    let bad_update = try vd_exec(mut db, "UPDATE vd_chk SET v = -3 WHERE id = 2")
+    assert(bad_update is .Err(.Runtime { code: "44000", .. }))
+    let after_bad_update = vd_rows(vd_exec(mut db, "SELECT v FROM vd_base WHERE id = 2")?)
+    assert(value_text(after_bad_update.rows[0][0]) == .Some("5"))
+
+    let _ = vd_exec(mut db, "CREATE VIEW vd_loc AS SELECT id, v FROM vd_base WHERE v > 0 WITH LOCAL CHECK OPTION")?
+    let _ = vd_exec(mut db, "CREATE VIEW vd_cas AS SELECT id, v FROM vd_loc WHERE id > 0 WITH CASCADED CHECK OPTION")?
+    let inner_fail = try vd_exec(mut db, "INSERT INTO vd_cas VALUES (3, -1)")
+    assert(inner_fail is .Err(.Runtime { code: "44000", .. }))
+    let outer_fail = try vd_exec(mut db, "INSERT INTO vd_cas VALUES (-1, 1)")
+    assert(outer_fail is .Err(.Runtime { code: "44000", .. }))
+
+    let _ = vd_exec(mut db, "CREATE VIEW vd_agg AS SELECT count(*) AS c FROM vd_base")?
+    let agg_insert = try vd_exec(mut db, "INSERT INTO vd_agg VALUES (1)")
+    assert(agg_insert is .Err(.Runtime { code: "55000", .. }))
+    let _ = vd_exec(mut db, "CREATE VIEW vd_dist AS SELECT DISTINCT v FROM vd_base")?
+    let dist_delete = try vd_exec(mut db, "DELETE FROM vd_dist")
+    assert(dist_delete is .Err(.Runtime { code: "55000", .. }))
+    let _ = vd_exec(mut db, "CREATE VIEW vd_lim AS SELECT id, v FROM vd_base LIMIT 1")?
+    let lim_update = try vd_exec(mut db, "UPDATE vd_lim SET v = 1")
+    assert(lim_update is .Err(.Runtime { code: "55000", .. }))
+    let _ = vd_exec(mut db, "CREATE VIEW vd_grp AS SELECT id, v FROM vd_base GROUP BY id, v")?
+    let grp_insert = try vd_exec(mut db, "INSERT INTO vd_grp VALUES (9, 9)")
+    assert(grp_insert is .Err(.Runtime { code: "55000", .. }))
+
+    let _ = vd_exec(mut db, "CREATE VIEW vd_expr AS SELECT id, v, v + 1 AS vp FROM vd_base")?
+    let expr_insert = try vd_exec(mut db, "INSERT INTO vd_expr (id, v, vp) VALUES (4, 5, 6)")
+    assert(expr_insert is .Err(.Runtime { code: "0A000", .. }))
+    let expr_update = try vd_exec(mut db, "UPDATE vd_expr SET vp = 5")
+    assert(expr_update is .Err(.Runtime { code: "0A000", .. }))
+    let _ = vd_exec(mut db, "INSERT INTO vd_expr (id, v) VALUES (4, 5)")?
+    let _ = vd_exec(mut db, "UPDATE vd_expr SET v = 6 WHERE id = 4")?
+    let _ = vd_exec(mut db, "DELETE FROM vd_expr WHERE id = 4")?
+
+    let _ = vd_exec(mut db, "CREATE VIEW vd_nest AS SELECT a, b FROM vd_chk AS x(a, b) WHERE a > 0")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_nest VALUES (5, 7)")?
+    let _ = vd_exec(mut db, "DELETE FROM vd_nest WHERE a = 5")?
+
+    let replace_drop = try vd_exec(mut db, "CREATE OR REPLACE VIEW vd_chk AS SELECT id FROM vd_base")
+    assert(replace_drop is .Err(.Runtime { code: "42P16", .. }))
+
+    let _ = vd_exec(mut db, "ALTER VIEW vd_v RENAME COLUMN v TO val")?
+    let renamed = vd_rows(vd_exec(mut db, "SELECT id, val FROM vd_v WHERE id = 1")?)
+    assert(value_text(renamed.rows[0][1]) == .Some("42"))
+    let _ = vd_exec(mut db, "ALTER VIEW vd_v ALTER COLUMN val SET DEFAULT 9")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_v (id) VALUES (6)")?
+    let defaulted = vd_rows(vd_exec(mut db, "SELECT val FROM vd_v WHERE id = 6")?)
+    assert(value_text(defaulted.rows[0][0]) == .Some("9"))
+}
+
+test "security_invoker views check base table permissions as invoker" {
+    let db = Database.new()
+    let _ = vd_exec(mut db, "CREATE TABLE vd_sec_base (id int)")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_sec_base VALUES (1)")?
+    let _ = vd_exec(mut db, "CREATE VIEW vd_sec_owner AS SELECT id FROM vd_sec_base")?
+    let _ = vd_exec(mut db, "CREATE VIEW vd_sec_invoker WITH (security_invoker = true) AS SELECT id FROM vd_sec_base")?
+    let _ = vd_exec(mut db, "CREATE ROLE vd_sec_user")?
+    let _ = vd_exec(mut db, "GRANT USAGE ON SCHEMA public TO vd_sec_user")?
+    let _ = vd_exec(mut db, "GRANT SELECT ON vd_sec_owner TO vd_sec_user")?
+    let _ = vd_exec(mut db, "GRANT SELECT ON vd_sec_invoker TO vd_sec_user")?
+    let _ = vd_exec(mut db, "SET ROLE vd_sec_user")?
+    let owner_rows = vd_rows(vd_exec(mut db, "SELECT id FROM vd_sec_owner")?)
+    assert(owner_rows.rows.len() == 1)
+    let denied = try vd_exec(mut db, "SELECT id FROM vd_sec_invoker")
+    assert(denied is .Err(.Runtime { code: "42501", .. }))
+    let _ = vd_exec(mut db, "RESET ROLE")?
+    let _ = vd_exec(mut db, "ALTER VIEW vd_sec_invoker RESET (security_invoker)")?
+    let _ = vd_exec(mut db, "SET ROLE vd_sec_user")?
+    let allowed = vd_rows(vd_exec(mut db, "SELECT id FROM vd_sec_invoker")?)
+    assert(allowed.rows.len() == 1)
+    let _ = vd_exec(mut db, "RESET ROLE")?
+}
+
+test "rules recursion, view rules, returning validation and pg_get_ruledef" {
+    let db = Database.new()
+    let _ = vd_exec(mut db, "CREATE TABLE vd_rt (id int, v int)")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_ru (id int, v int)")?
+    let _ = vd_exec(mut db, "CREATE VIEW vd_rv AS SELECT id, v FROM vd_rt WHERE v > 0")?
+    let _ = vd_exec(mut db, "CREATE RULE vd_rv_ins AS ON INSERT TO vd_rv DO INSTEAD INSERT INTO vd_ru VALUES (NEW.id, NEW.v)")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_rv VALUES (1, -5)")?
+    let ru = vd_rows(vd_exec(mut db, "SELECT id, v FROM vd_ru")?)
+    assert(ru.rows.len() == 1)
+    assert(value_text(ru.rows[0][1]) == .Some("-5"))
+    let rt_count = vd_rows(vd_exec(mut db, "SELECT count(*) FROM vd_rt")?)
+    assert(value_text(rt_count.rows[0][0]) == .Some("0"))
+
+    let rec = try vd_exec(mut db, "CREATE RULE vd_rec AS ON INSERT TO vd_rt DO ALSO INSERT INTO vd_rt VALUES (NEW.id, NEW.v)")
+    assert(rec is .Err(.Runtime { code: "42P17", .. }))
+    let _ = vd_exec(mut db, "CREATE TABLE vd_ra (id int)")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_rb (id int)")?
+    let _ = vd_exec(mut db, "CREATE RULE vd_r1 AS ON INSERT TO vd_ra DO ALSO INSERT INTO vd_rb VALUES (NEW.id)")?
+    let chain = try vd_exec(mut db, "CREATE RULE vd_r2 AS ON INSERT TO vd_rb DO ALSO INSERT INTO vd_ra VALUES (NEW.id)")
+    assert(chain is .Err(.Runtime { code: "42P17", .. }))
+
+    let few = try vd_exec(mut db, "CREATE RULE vd_few AS ON INSERT TO vd_rt DO INSTEAD INSERT INTO vd_ru VALUES (NEW.id, NEW.v) RETURNING id")
+    assert(few is .Err(.Runtime { code: "42P17", .. }))
+    let _ = vd_exec(mut db, "CREATE RULE vd_good AS ON INSERT TO vd_rt DO INSTEAD INSERT INTO vd_ru VALUES (NEW.id, NEW.v) RETURNING id, v")?
+    let returned = vd_rows(vd_exec(mut db, "INSERT INTO vd_rt VALUES (2, 20) RETURNING v")?)
+    assert(returned.rows.len() == 1)
+    assert(value_text(returned.rows[0][0]) == .Some("20"))
+    let _ = vd_exec(mut db, "DROP RULE vd_good ON vd_rt")?
+    let _ = vd_exec(mut db, "CREATE RULE vd_none AS ON DELETE TO vd_rt DO INSTEAD NOTHING")?
+    let nothing_ret = try vd_exec(mut db, "DELETE FROM vd_rt RETURNING *")
+    assert(nothing_ret is .Err(.Runtime { code: "0A000", .. }))
+    let _ = vd_exec(mut db, "DROP RULE vd_none ON vd_rt")?
+    let _ = vd_exec(mut db, "ALTER RULE vd_r1 ON vd_ra RENAME TO vd_r1b")?
+    let rules = vd_rows(vd_exec(mut db, "SELECT tablename, rulename FROM pg_rules WHERE schemaname = 'public' AND tablename IN ('vd_ra', 'vd_rv') ORDER BY tablename, rulename")?)
+    assert(rules.rows.len() == 2)
+    let defs = vd_rows(vd_exec(mut db, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE ev_class = (SELECT oid FROM pg_class WHERE relname = 'vd_rv') AND rulename = '_RETURN'")?)
+    assert(defs.rows.len() == 1)
+    let def_text = value_text(defs.rows[0][0]) ?? ""
+    assert(def_text.contains("vd_rv") && def_text.contains("SELECT") && def_text.contains("vd_rt"))
+}
+
+test "domains, composite types, enums and remaining DDL parity" {
+    let db = Database.new()
+    let _ = vd_exec(mut db, "CREATE DOMAIN vd_posint AS int CHECK (VALUE > 0)")?
+    let _ = vd_exec(mut db, "CREATE DOMAIN vd_defd AS int DEFAULT 7 NOT NULL")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_dt (a vd_posint, b vd_defd)")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_dt (a) VALUES (1)")?
+    let bad_check = try vd_exec(mut db, "INSERT INTO vd_dt (a) VALUES (-1)")
+    assert(bad_check is .Err(.Runtime { code: "23514", .. }))
+    let bad_null = try vd_exec(mut db, "INSERT INTO vd_dt (a, b) VALUES (2, NULL)")
+    assert(bad_null is .Err(.Runtime { code: "23502", .. }))
+    let dt = vd_rows(vd_exec(mut db, "SELECT a, b FROM vd_dt")?)
+    assert(dt.rows.len() == 1)
+    assert(value_text(dt.rows[0][1]) == .Some("7"))
+    let _ = vd_exec(mut db, "ALTER DOMAIN vd_posint ADD CONSTRAINT vd_posint_lt CHECK (VALUE < 100)")?
+    let bad_lt = try vd_exec(mut db, "INSERT INTO vd_dt (a) VALUES (200)")
+    assert(bad_lt is .Err(.Runtime { code: "23514", .. }))
+    let _ = vd_exec(mut db, "ALTER DOMAIN vd_posint DROP CONSTRAINT vd_posint_lt")?
+    let _ = vd_exec(mut db, "ALTER DOMAIN vd_posint SET NOT NULL")?
+    let domain_null = try vd_exec(mut db, "INSERT INTO vd_dt (a) VALUES (NULL)")
+    assert(domain_null is .Err(.Runtime { code: "23502", .. }))
+    let _ = vd_exec(mut db, "ALTER DOMAIN vd_posint DROP NOT NULL")?
+    let typ = vd_rows(vd_exec(mut db, "SELECT typtype, typnotnull FROM pg_type WHERE typname = 'vd_posint'")?)
+    assert(value_text(typ.rows[0][0]) == .Some("d"))
+    let dom_constraints = vd_rows(vd_exec(mut db, "SELECT conname FROM pg_constraint WHERE contypid = (SELECT oid FROM pg_type WHERE typname = 'vd_posint')")?)
+    assert(dom_constraints.rows.len() == 1)
+
+    let _ = vd_exec(mut db, "CREATE TYPE vd_pair AS (x int, y text)")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_pt OF vd_pair")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_pt VALUES (1, 'a')")?
+    let typed_alter = try vd_exec(mut db, "ALTER TYPE vd_pair ADD ATTRIBUTE z int")
+    assert(typed_alter is .Err(.Runtime { code: "2BP01", .. }))
+    let pt_cols = vd_rows(vd_exec(mut db, "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid WHERE c.relname = 'vd_pt' AND a.attnum > 0")?)
+    assert(value_text(pt_cols.rows[0][0]) == .Some("2"))
+    let _ = vd_exec(mut db, "CREATE TYPE vd_pair2 AS (x int)")?
+    let _ = vd_exec(mut db, "ALTER TYPE vd_pair2 ADD ATTRIBUTE z text")?
+    let pair2_cols = vd_rows(vd_exec(mut db, "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid WHERE c.relname = 'vd_pair2' AND a.attnum > 0")?)
+    assert(value_text(pair2_cols.rows[0][0]) == .Some("2"))
+    let _ = vd_exec(mut db, "CREATE TYPE vd_mood AS ENUM ('sad', 'ok', 'happy')")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_mt (m vd_mood)")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_mt VALUES ('ok')")?
+    let bad_enum = try vd_exec(mut db, "INSERT INTO vd_mt VALUES ('bad')")
+    assert(bad_enum is .Err(.Runtime { code: "22P02", .. }))
+    let enum_labels = vd_rows(vd_exec(mut db, "SELECT enumlabel FROM pg_enum WHERE enumtypid = (SELECT oid FROM pg_type WHERE typname = 'vd_mood') ORDER BY enumsortorder")?)
+    assert(enum_labels.rows.len() == 3)
+    assert(value_text(enum_labels.rows[2][0]) == .Some("happy"))
+
+    let _ = vd_exec(mut db, "CREATE TABLE vd_add (id int)")?
+    let _ = vd_exec(mut db, "INSERT INTO vd_add VALUES (1), (2)")?
+    let _ = vd_exec(mut db, "ALTER TABLE vd_add ADD COLUMN ident int GENERATED ALWAYS AS IDENTITY")?
+    let _ = vd_exec(mut db, "ALTER TABLE vd_add ADD COLUMN doubled int GENERATED ALWAYS AS (id * 2) STORED")?
+    let added = vd_rows(vd_exec(mut db, "SELECT ident, doubled FROM vd_add ORDER BY id")?)
+    assert(value_text(added.rows[0][0]) == .Some("1"))
+    assert(value_text(added.rows[1][1]) == .Some("4"))
+    let _ = vd_exec(mut db, "ALTER TABLE vd_add ALTER COLUMN doubled SET EXPRESSION AS (id * 3)")?
+    let recomputed = vd_rows(vd_exec(mut db, "SELECT doubled FROM vd_add WHERE id = 2")?)
+    assert(value_text(recomputed.rows[0][0]) == .Some("6"))
+    let _ = vd_exec(mut db, "ALTER TABLE vd_add ALTER COLUMN doubled DROP EXPRESSION")?
+    let not_gen = try vd_exec(mut db, "ALTER TABLE vd_add ALTER COLUMN id DROP EXPRESSION")
+    assert(not_gen is .Err(.Runtime { code: "55000", .. }))
+
+    let _ = vd_exec(mut db, "CREATE TABLE vd_like_src (a int NOT NULL DEFAULT 1, b text)")?
+    let _ = vd_exec(mut db, "COMMENT ON COLUMN vd_like_src.a IS 'like col'")?
+    let _ = vd_exec(mut db, "CREATE TABLE vd_like_dst (LIKE vd_like_src INCLUDING ALL)")?
+    let like_comment = vd_rows(vd_exec(mut db, "SELECT col_description(oid, 1) FROM pg_class WHERE relname = 'vd_like_dst'")?)
+    assert(value_text(like_comment.rows[0][0]) == .Some("like col"))
+    let _ = vd_exec(mut db, "CREATE TABLE vd_trig (id int)")?
+    let _ = vd_exec(mut db, r#"CREATE FUNCTION vd_trig_fn() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$"#)?
+    let _ = vd_exec(mut db, "CREATE TRIGGER vd_trig_t BEFORE INSERT ON vd_trig FOR EACH ROW EXECUTE FUNCTION vd_trig_fn()")?
+    let _ = vd_exec(mut db, "ALTER TABLE vd_trig DISABLE TRIGGER vd_trig_t")?
+    let disabled = vd_rows(vd_exec(mut db, "SELECT tgenabled FROM pg_trigger WHERE tgname = 'vd_trig_t'")?)
+    assert(value_text(disabled.rows[0][0]) == .Some("D"))
+    let _ = vd_exec(mut db, "ALTER TABLE vd_trig ENABLE TRIGGER vd_trig_t")?
+    let enabled = vd_rows(vd_exec(mut db, "SELECT tgenabled FROM pg_trigger WHERE tgname = 'vd_trig_t'")?)
+    assert(value_text(enabled.rows[0][0]) == .Some("O"))
+    let _ = vd_exec(mut db, "CREATE RULE vd_trig_rule AS ON DELETE TO vd_trig DO INSTEAD NOTHING")?
+    let _ = vd_exec(mut db, "ALTER TABLE vd_trig DISABLE RULE vd_trig_rule")?
+    let rule_disabled = vd_rows(vd_exec(mut db, "SELECT ev_enabled FROM pg_rewrite WHERE ev_class = (SELECT oid FROM pg_class WHERE relname = 'vd_trig') AND rulename = 'vd_trig_rule'")?)
+    assert(value_text(rule_disabled.rows[0][0]) == .Some("D"))
+}
+
+test "new catalogs persist through WAL and checkpoints and roll back" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let p = vd_params()
+        let _ = pdb.execute("CREATE DOMAIN vd_pdom AS int DEFAULT 5 CHECK (VALUE > 0)", p.clone())?
+        let _ = pdb.execute("CREATE TYPE vd_ptype AS (x int, y text)", p.clone())?
+        let _ = pdb.execute("CREATE TYPE vd_penum AS ENUM ('a', 'b')", p.clone())?
+        let _ = pdb.execute("CREATE TABLE vd_ptab OF vd_ptype", p.clone())?
+        let _ = pdb.execute("CREATE TABLE vd_pbase (id int, v int)", p.clone())?
+        let _ = pdb.execute("INSERT INTO vd_pbase VALUES (1, 10)", p.clone())?
+        let _ = pdb.execute("CREATE VIEW vd_pview WITH (security_barrier = true, check_option = local) AS SELECT id, v FROM vd_pbase WHERE v > 0", p.clone())?
+        let _ = pdb.execute("ALTER VIEW vd_pview ALTER COLUMN v SET DEFAULT 9", p.clone())?
+        let _ = pdb.execute("COMMENT ON TABLE vd_pbase IS 'persisted comment'", p.clone())?
+        let _ = pdb.execute("CREATE RULE vd_prule AS ON DELETE TO vd_pbase DO INSTEAD NOTHING", p.clone())?
+        let _ = pdb.execute("CREATE TABLE vd_prule_t (id int)", p.clone())?
+        let _ = pdb.execute("CREATE RULE vd_prule2 AS ON INSERT TO vd_prule_t DO ALSO INSERT INTO vd_pbase VALUES (NEW.id, 0)", p.clone())?
+        let _ = pdb.execute("CREATE TABLE vd_ptrig (id int)", p.clone())?
+        let _ = pdb.execute(r#"CREATE FUNCTION vd_ptrig_fn() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$"#, p.clone())?
+        let _ = pdb.execute("CREATE TRIGGER vd_ptrig_t BEFORE INSERT ON vd_ptrig FOR EACH ROW EXECUTE FUNCTION vd_ptrig_fn()", p.clone())?
+        let _ = pdb.execute("ALTER TABLE vd_ptrig DISABLE TRIGGER vd_ptrig_t", p.clone())?
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = vd_rows(reopened.execute("SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'vd_pbase'", p.clone())?)
+        assert(value_text(rows.rows[0][0]) == .Some("persisted comment"))
+        let view_rows = vd_rows(reopened.execute("SELECT reloptions FROM pg_class WHERE relname = 'vd_pview'", p.clone())?)
+        assert(view_rows.rows.len() == 1)
+        let _ = reopened.execute("CHECKPOINT", p.clone())?
+
+        let after_ckpt = PersistentDb.open(dir)?
+        let c_rows = vd_rows(after_ckpt.execute("SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'vd_pbase'", p.clone())?)
+        assert(value_text(c_rows.rows[0][0]) == .Some("persisted comment"))
+        let domain_rows = vd_rows(after_ckpt.execute("SELECT typtype FROM pg_type WHERE typname = 'vd_pdom'", p.clone())?)
+        assert(value_text(domain_rows.rows[0][0]) == .Some("d"))
+        let type_rows = vd_rows(after_ckpt.execute("SELECT count(*) FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid WHERE c.relname = 'vd_ptab' AND a.attnum > 0", p.clone())?)
+        assert(value_text(type_rows.rows[0][0]) == .Some("2"))
+        let rule_rows = vd_rows(after_ckpt.execute("SELECT rulename FROM pg_rules WHERE schemaname = 'public' AND tablename = 'vd_pbase'", p.clone())?)
+        assert(rule_rows.rows.len() == 1)
+        let trig_rows = vd_rows(after_ckpt.execute("SELECT tgenabled FROM pg_trigger WHERE tgname = 'vd_ptrig_t'", p.clone())?)
+        assert(value_text(trig_rows.rows[0][0]) == .Some("D"))
+        let _ = after_ckpt.execute("INSERT INTO vd_pview (id) VALUES (2)", p.clone())?
+        let base_rows = vd_rows(after_ckpt.execute("SELECT v FROM vd_pbase WHERE id = 2", p.clone())?)
+        assert(value_text(base_rows.rows[0][0]) == .Some("9"))
+
+        // Transaction rollback for comments, rules, domains and view options.
+        let _ = after_ckpt.execute("BEGIN", p.clone())?
+        let _ = after_ckpt.execute("COMMENT ON TABLE vd_pbase IS 'rolled back'", p.clone())?
+        let _ = after_ckpt.execute("CREATE DOMAIN vd_rbdom AS int", p.clone())?
+        let _ = after_ckpt.execute("ALTER VIEW vd_pview SET (security_invoker = true)", p.clone())?
+        let _ = after_ckpt.execute("CREATE RULE vd_rbrule AS ON UPDATE TO vd_pbase DO INSTEAD NOTHING", p.clone())?
+        let _ = after_ckpt.execute("ROLLBACK", p.clone())?
+        let rb_rows = vd_rows(after_ckpt.execute("SELECT obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'vd_pbase'", p.clone())?)
+        assert(value_text(rb_rows.rows[0][0]) == .Some("persisted comment"))
+        let rb_domain = vd_rows(after_ckpt.execute("SELECT count(*) FROM pg_type WHERE typname = 'vd_rbdom'", p.clone())?)
+        assert(value_text(rb_domain.rows[0][0]) == .Some("0"))
+        let rb_rule = vd_rows(after_ckpt.execute("SELECT count(*) FROM pg_rules WHERE schemaname = 'public' AND rulename = 'vd_rbrule'", p.clone())?)
+        assert(value_text(rb_rule.rows[0][0]) == .Some("0"))
+    }
+}

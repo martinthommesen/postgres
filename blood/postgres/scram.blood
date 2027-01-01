@@ -1,0 +1,194 @@
+namespace postgres.protocol
+
+@derive(Copy, Eq, Show)
+pub enum ScramError {
+    InvalidMechanism
+    InvalidMessage
+    InvalidProof
+    CryptoFailed
+}
+
+pub struct ScramServer {
+    pub password: str
+    pub gs2_header: str
+    pub client_first_bare: str
+    pub server_first: str
+    pub combined_nonce: str
+    pub stored_key: [u8; 32]
+    pub server_key: [u8; 32]
+    pub stage: u8
+}
+
+pub fn ScramServer.new(password: str) -> ScramServer {
+    let owned = ""
+    owned.push(password)
+    ScramServer {
+        password: owned
+        gs2_header: ""
+        client_first_bare: ""
+        server_first: ""
+        combined_nonce: ""
+        stored_key: [0u8; 32]
+        server_key: [0u8; 32]
+        stage: 0
+    }
+}
+
+pub fn ScramServer.client_first(mut scram: ScramServer, payload: [u8], salt: [u8], server_nonce: str) -> str fails { ScramError } {
+    let mechanism_end = std.bytes.find_byte(payload, 0, payload.len(), 0)
+    if mechanism_end == payload.len() {
+        fail .InvalidMessage
+    }
+    let mechanism = match own_utf8(payload[0..mechanism_end]) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    if mechanism != "SCRAM-SHA-256" {
+        fail .InvalidMechanism
+    }
+    let at = mechanism_end + 1
+    if at + 4 > payload.len() {
+        fail .InvalidMessage
+    }
+    let length = std.bytes.load_u32_be(payload, at).to_u64()
+    let data_start = at + 4
+    if length == 0xffffffff || data_start + length > payload.len() {
+        fail .InvalidMessage
+    }
+    let client_first = match own_utf8(payload[data_start..data_start + length]) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    if client_first.len() < 3 || client_first.byte(1) != 44 || client_first.byte(2) != 44 {
+        fail .InvalidMessage
+    }
+    if client_first.byte(0) != 110 && client_first.byte(0) != 121 {
+        fail .InvalidMessage
+    }
+    let gs2_header = ""
+    gs2_header.push(client_first[0..3])
+    let bare = ""
+    bare.push(client_first[3..client_first.len()])
+    let client_nonce = match scram_attr(bare, "r") {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let combined = ""
+    combined.push(client_nonce)
+    combined.push(server_nonce)
+    let salt_b64 = std.enc.base64_str(salt, std.enc.Base64.Standard)
+    let server_first = "r="
+    server_first.push(combined)
+    server_first.push(",s=")
+    server_first.push(salt_b64)
+    server_first.push(",i=4096")
+
+    let password_bytes = std.bytes.of_str(scram.password)
+    let salted = std.crypto.pbkdf2_hmac_sha256(password_bytes.view_of(), salt, 4096, 32) catch {
+        _ => fail .CryptoFailed,
+    }
+    let client_label = std.bytes.of_str("Client Key")
+    let server_label = std.bytes.of_str("Server Key")
+    let client_key = std.crypto.hmac_sha256(salted.view_of(), client_label.view_of())
+    let stored_key = std.crypto.sha256(client_key)
+    let server_key = std.crypto.hmac_sha256(salted.view_of(), server_label.view_of())
+
+    scram.gs2_header = gs2_header
+    scram.client_first_bare = bare
+    scram.server_first = server_first
+    scram.combined_nonce = combined
+    scram.stored_key = stored_key
+    scram.server_key = server_key
+    scram.stage = 1
+    let result = ""
+    result.push(scram.server_first)
+    result
+}
+
+pub fn ScramServer.client_final(mut scram: ScramServer, payload: [u8]) -> str fails { ScramError } {
+    if scram.stage != 1 {
+        fail .InvalidMessage
+    }
+    let message = match own_utf8(payload) {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let proof_marker = message.find(",p=") catch {
+        std.NotFound { .. } => fail .InvalidMessage,
+    }
+    let client_final_without_proof = message[0..proof_marker]
+    let proof_text = message[proof_marker + 3..message.len()]
+    let nonce = match scram_attr(client_final_without_proof, "r") {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    if nonce != scram.combined_nonce {
+        fail .InvalidMessage
+    }
+    let channel_binding = match scram_attr(client_final_without_proof, "c") {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let gs2_bytes = std.bytes.of_str(scram.gs2_header)
+    let expected_binding = std.enc.base64_str(gs2_bytes.view_of(), std.enc.Base64.Standard)
+    if !std.crypto.ct_eq(std.bytes.of_str(channel_binding).view_of(), std.bytes.of_str(expected_binding).view_of()) {
+        fail .InvalidMessage
+    }
+    let proof_bytes = std.bytes.of_str(proof_text)
+    let proof = std.enc.base64_decode_vec(proof_bytes.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail .InvalidMessage,
+    }
+    if proof.len() != 32 {
+        fail .InvalidProof
+    }
+    let auth_message = ""
+    auth_message.push(scram.client_first_bare)
+    auth_message.push(",")
+    auth_message.push(scram.server_first)
+    auth_message.push(",")
+    auth_message.push(client_final_without_proof)
+    let auth_bytes = std.bytes.of_str(auth_message)
+    let client_signature = std.crypto.hmac_sha256(scram.stored_key, auth_bytes.view_of())
+    let recovered = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        recovered.push(proof[i] ^ client_signature[i])
+    }
+    let recovered_hash = std.crypto.sha256(recovered.view_of())
+    if !std.crypto.ct_eq(recovered_hash, scram.stored_key) {
+        fail .InvalidProof
+    }
+    let server_signature = std.crypto.hmac_sha256(scram.server_key, auth_bytes.view_of())
+    let signature_b64 = std.enc.base64_str(server_signature, std.enc.Base64.Standard)
+    let server_final = "v="
+    server_final.push(signature_b64)
+    scram.stage = 2
+    server_final
+}
+
+fn scram_attr(message: str, key: str) -> Option<str> {
+    let at: u64 = 0
+    while at < message.len() {
+        if at + key.len() + 1 <= message.len() && message.byte(at + key.len()) == 61 {
+            let matched = for j in 0..key.len() {
+                if message.byte(at + j) != key.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                let start = at + key.len() + 1
+                let end = std.bytes.find_byte(std.bytes.of_str(message).view_of(), start, message.len(), 44)
+                let value = ""
+                value.push(message[start..end])
+                return .Some(value)
+            }
+        }
+        let comma = std.bytes.find_byte(std.bytes.of_str(message).view_of(), at, message.len(), 44)
+        if comma == message.len() {
+            break
+        }
+        at = comma + 1
+    }
+    .None
+}

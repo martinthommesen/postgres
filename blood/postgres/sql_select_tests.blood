@@ -1,0 +1,86 @@
+namespace postgres.sql
+
+fn require_select(sql: str) -> Vec<ResultColumn> {
+    eval_select(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+}
+
+fn column_text(column: view ResultColumn) -> Option<str> {
+    value_text(column.value)
+}
+
+test "selects integer, text, boolean, and null literals" {
+    let columns = require_select("SELECT 42, 'hello', true, false, NULL")
+    assert(columns.len() == 5)
+    assert(columns[0].name == "?column?")
+    assert(column_text(columns[0]) == .Some("42"))
+    assert(column_text(columns[1]) == .Some("hello"))
+    assert(column_text(columns[2]) == .Some("t"))
+    assert(column_text(columns[3]) == .Some("f"))
+    assert(column_text(columns[4]) is .None)
+    assert(value_type_oid(columns[0].value) == 23)
+    assert(value_type_size(columns[0].value) == 4)
+}
+
+test "aliases and semicolons follow select list grammar" {
+    let columns = require_select("SELECT 1 AS one, 'x' label, 3 \"Three\";")
+    assert(columns.len() == 3)
+    assert(columns[0].name == "one")
+    assert(columns[1].name == "label")
+    assert(columns[2].name == "Three")
+    assert(column_text(columns[2]) == .Some("3"))
+}
+
+test "integer arithmetic uses precedence and parentheses" {
+    let columns = require_select("SELECT 1 + 2 * 3, (1 + 2) * 3, -5 + 8, 7 / 2, 7 % 2")
+    assert(column_text(columns[0]) == .Some("7"))
+    assert(column_text(columns[1]) == .Some("9"))
+    assert(column_text(columns[2]) == .Some("3"))
+    assert(column_text(columns[3]) == .Some("3"))
+    assert(column_text(columns[4]) == .Some("1"))
+}
+
+test "large integers use int8 metadata" {
+    let columns = require_select("SELECT 2147483648, -2147483648")
+    assert(value_type_oid(columns[0].value) == 20)
+    assert(value_type_size(columns[0].value) == 8)
+    assert(value_type_oid(columns[1].value) == 23)
+    assert(value_type_size(columns[1].value) == 4)
+}
+
+test "parameters bind text and integer values" {
+    let params: [Option<Value>] = [Option.Some(Value.Int(40)), Option.Some(Value.Text("two")), Option.None]
+    let columns = eval_select_with_params("SELECT $1 + 2, $2, $3", params) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+    assert(columns.len() == 3)
+    assert(column_text(columns[0]) == .Some("42"))
+    assert(column_text(columns[1]) == .Some("two"))
+    assert(column_text(columns[2]) is .None)
+    assert((try eval_select("SELECT $1")) is .Err(.MissingParameter { index: 1 }))
+}
+
+test "float arithmetic mixes with integers and reports float8 metadata" {
+    let columns = require_select("SELECT 1.5 + 2, 10 / 4.0, -2.5 * 2, 2.0e2")
+    assert(value_type_oid(columns[0].value) == 701)
+    assert(value_type_size(columns[0].value) == 8)
+    assert(column_text(columns[0]) == .Some("3.5"))
+    assert(column_text(columns[1]) == .Some("2.5"))
+    assert(column_text(columns[2]) == .Some("-5"))
+    assert(column_text(columns[3]) == .Some("200"))
+}
+
+test "unsupported SQL and arithmetic errors are reported" {
+    assert((try eval_select("")) is .Err(.Unsupported { feature: "only SELECT is implemented", position: 0 }))
+    assert((try eval_select("SELECT 1 FROM t")) is .Err(.Unsupported { feature: "FROM", position: 9 }))
+    assert((try eval_select("SELECT 1 / 0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT 9223372036854775807 + 1")) is .Err(.NumericOverflow))
+    assert((try eval_select("SELECT 'a' + 1")) is .Err(.Unsupported { feature: "non-integer arithmetic", position: 0 }))
+}

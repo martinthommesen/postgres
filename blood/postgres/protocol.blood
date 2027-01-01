@@ -1,0 +1,214 @@
+namespace postgres.protocol
+
+// Frontend/backend protocol constants mirrored from
+// src/include/libpq/pqcomm.h and src/include/libpq/protocol.h.
+pub const PROTOCOL_V30: u32 = (3 << 16) | 0
+pub const PROTOCOL_V31: u32 = (3 << 16) | 1
+pub const PROTOCOL_V32: u32 = (3 << 16) | 2
+pub const PROTOCOL_GREASE: u32 = (3 << 16) | 9999
+pub const CANCEL_REQUEST_CODE: u32 = (1234 << 16) | 5678
+pub const SSL_REQUEST_CODE: u32 = (1234 << 16) | 5679
+pub const GSS_REQUEST_CODE: u32 = (1234 << 16) | 5680
+pub const MAX_STARTUP_PACKET_LENGTH: u64 = 10000
+pub const MAX_CANCEL_KEY_LENGTH: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    Truncated
+    InvalidLength
+    InvalidStartup
+    MissingTerminator
+    InvalidUtf8
+    InvalidMessage
+    UnknownMessage
+    UnsupportedProtocol
+}
+
+pub struct Frame {
+    pub tag: u8
+    pub payload: Vec<u8>
+}
+
+pub struct Startup {
+    pub version: u32
+    pub params: Vec<(str, str)>
+}
+
+pub struct CancelRequest {
+    pub backend_pid: u32
+    pub secret: Vec<u8>
+}
+
+pub enum StartupPacket {
+    Startup(Startup)
+    Cancel(CancelRequest)
+    SslRequest
+    GssRequest
+}
+
+pub fn encode_frame(tag: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 5)
+    out.push_byte(tag)
+    out.push_u32_be((payload.len() + 4).to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+pub fn decode_frame(raw: [u8]) -> Frame fails { ProtocolError } {
+    if raw.len() < 5 {
+        fail .Truncated
+    }
+    let declared = std.bytes.load_u32_be(raw, 1).to_u64()
+    if declared < 4 {
+        fail .InvalidLength
+    }
+    if declared + 1 > raw.len() {
+        fail .Truncated
+    }
+    if declared + 1 != raw.len() {
+        fail .InvalidLength
+    }
+    Frame { tag: raw[0], payload: raw[5..raw.len()].to_vec() }
+}
+
+pub fn encode_startup(version: u32, params: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u32_be(0)
+    out.push_u32_be(version)
+    for entry in params {
+        let (name, value) = entry
+        out.push_str(name)
+        out.push_byte(0)
+        out.push_str(value)
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    let total = out.len().to_u32()
+    out.put_u32_be(0, total)
+    out.into_vec()
+}
+
+pub fn encode_ssl_request() -> Vec<u8> {
+    encode_special_request(SSL_REQUEST_CODE)
+}
+
+pub fn encode_gss_request() -> Vec<u8> {
+    encode_special_request(GSS_REQUEST_CODE)
+}
+
+pub fn encode_cancel_request(backend_pid: u32, secret: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if secret.len() == 0 || secret.len() > MAX_CANCEL_KEY_LENGTH {
+        fail .InvalidLength
+    }
+    let out = std.bytes.Bytes.with_capacity(12 + secret.len())
+    out.push_u32_be((12 + secret.len()).to_u32())
+    out.push_u32_be(CANCEL_REQUEST_CODE)
+    out.push_u32_be(backend_pid)
+    out.push_bytes(secret)
+    out.into_vec()
+}
+
+fn encode_special_request(code: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u32_be(8)
+    out.push_u32_be(code)
+    out.into_vec()
+}
+
+pub fn decode_startup_packet(raw: [u8]) -> StartupPacket fails { ProtocolError } {
+    if raw.len() < 4 {
+        fail .Truncated
+    }
+    let declared = std.bytes.load_u32_be(raw, 0).to_u64()
+    if declared > MAX_STARTUP_PACKET_LENGTH {
+        fail .InvalidLength
+    }
+    if declared < 8 {
+        fail .InvalidLength
+    }
+    if declared > raw.len() {
+        fail .Truncated
+    }
+    if declared != raw.len() {
+        fail .InvalidLength
+    }
+
+    let code = std.bytes.load_u32_be(raw, 4)
+    if code == CANCEL_REQUEST_CODE {
+        if raw.len() < 12 {
+            fail .InvalidLength
+        }
+        let secret_len = raw.len() - 12
+        if secret_len == 0 || secret_len > MAX_CANCEL_KEY_LENGTH {
+            fail .InvalidLength
+        }
+        return .Cancel(CancelRequest {
+            backend_pid: std.bytes.load_u32_be(raw, 8)
+            secret: raw[12..raw.len()].to_vec()
+        })
+    }
+    if code == SSL_REQUEST_CODE {
+        if raw.len() != 8 {
+            fail .InvalidLength
+        }
+        return .SslRequest
+    }
+    if code == GSS_REQUEST_CODE {
+        if raw.len() != 8 {
+            fail .InvalidLength
+        }
+        return .GssRequest
+    }
+    let startup = decode_startup_body(raw, code)?
+    .Startup(startup)
+}
+
+fn decode_startup_body(raw: [u8], version: u32) -> Startup fails { ProtocolError } {
+    let at: u64 = 8
+    let params = Vec.new<(str, str)>()
+    loop {
+        if at >= raw.len() {
+            fail .MissingTerminator
+        }
+        if raw[at] == 0 {
+            at += 1
+            break
+        }
+        let name_end = std.bytes.find_byte(raw, at, raw.len(), 0)
+        if name_end == raw.len() {
+            fail .MissingTerminator
+        }
+        let name = decode_utf8(raw[at..name_end])?
+        let value_start = name_end + 1
+        if value_start >= raw.len() {
+            fail .MissingTerminator
+        }
+        let value_end = std.bytes.find_byte(raw, value_start, raw.len(), 0)
+        if value_end == raw.len() {
+            fail .MissingTerminator
+        }
+        let value = decode_utf8(raw[value_start..value_end])?
+        params.push((name, value))
+        at = value_end + 1
+    }
+    if at != raw.len() {
+        fail .InvalidStartup
+    }
+    Startup { version, params }
+}
+
+pub fn own_utf8(bytes: [u8]) -> Option<str> {
+    let borrowed = std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let owned = ""
+    owned.push(borrowed)
+    .Some(owned)
+}
+
+fn decode_utf8(bytes: [u8]) -> str fails { ProtocolError } {
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .InvalidUtf8,
+    }
+}

@@ -1,0 +1,10 @@
+CREATE TABLE diff_la (id integer PRIMARY KEY, grp text, b boolean, i integer, big bigint);
+INSERT INTO diff_la VALUES (1,'a',true,12,6),(2,'a',true,10,3),(3,'a',NULL,NULL,NULL),(4,'b',false,5,-1),(5,'b',true,3,1),(6,'b',NULL,NULL,NULL),(7,'c',NULL,NULL,NULL);
+SELECT bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM diff_la;
+SELECT grp, bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM diff_la GROUP BY grp ORDER BY grp;
+SELECT bit_and(i) FILTER (WHERE b), bool_or(b) FILTER (WHERE NOT b), bit_xor(i) FILTER (WHERE i >= 10), bool_and(b) FILTER (WHERE id > 99) FROM diff_la;
+SELECT bit_xor(DISTINCT i), bool_and(DISTINCT b), bit_or(DISTINCT big), every(DISTINCT b) FROM diff_la;
+SELECT grp FROM diff_la GROUP BY grp HAVING bool_or(b) AND bit_and(big) = 1 ORDER BY grp;
+SELECT bool_and(b), every(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM diff_la WHERE id > 99;
+SELECT bool_and(b), bool_or(b), bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM diff_la WHERE grp = 'c';
+SELECT bit_and(i), bit_or(i), bit_xor(i), bit_and(big), bit_or(big), bit_xor(big) FROM diff_la WHERE grp = 'b';

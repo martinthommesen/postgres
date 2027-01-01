@@ -1,0 +1,974 @@
+namespace postgres.sql
+
+fn no_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn storage_require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn storage_require_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn append_torn_record(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, [0, 0, 0, 50, 1, 2, 3])?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+fn truncate_wal_to(path: str, length: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, length)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+fn wal_marker_size(marker: str) -> u64 {
+    WAL_RECORD_HEADER + encode_record(marker, no_params()).len()
+}
+
+fn opens_bad_header(dir: str) -> bool needs { std.sys.Fs } {
+    let opened = PersistentDb.open(dir) catch {
+        StorageError.BadHeader => return true,
+        std.sys.IoError { .. } => return false,
+        SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return false,
+    }
+    let _ = opened
+    false
+}
+
+test "WAL persists DDL and autocommit inserts across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        assert(storage_require_command(pdb.execute("CREATE TABLE users (id int, name text)", no_params())?) == "CREATE TABLE")
+        assert(storage_require_command(pdb.execute("INSERT INTO users VALUES (1, 'alice'), (2, 'bob')", no_params())?) == "INSERT 0 2")
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, name FROM users", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][1]) == .Some("alice"))
+        assert(value_text(result.rows[1][1]) == .Some("bob"))
+    }
+}
+
+test "WAL records only committed transactions and preserves parameters" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, label text, flag bool)", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'rolled back', true)", no_params())?
+        let _ = pdb.execute("ROLLBACK", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, 'committed', false)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(3)), Option.Some(Value.Text("dave")), Option.None]
+        let _ = pdb.execute("INSERT INTO t (id, label, flag) VALUES ($1, $2, $3)", params)?
+        let _ = pdb.execute("UPDATE t SET label = 'updated' WHERE id = 2", no_params())?
+        let _ = pdb.execute("DELETE FROM t WHERE id = 3", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (4, 'erin', true)", no_params())?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, label, flag FROM t", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][0]) == .Some("2"))
+        assert(value_text(result.rows[0][1]) == .Some("updated"))
+        assert(value_text(result.rows[1][0]) == .Some("4"))
+        assert(value_text(result.rows[1][1]) == .Some("erin"))
+    }
+}
+
+test "WAL recovery truncates a torn trailing record and keeps prior commits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (7)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        append_torn_record(wal_path)?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("7"))
+
+        let reopened_again = PersistentDb.open(dir)?
+        let again = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(again.rows.len() == 1)
+        assert(value_text(again.rows[0][0]) == .Some("7"))
+    }
+}
+
+test "WAL recovery discards incomplete explicit transaction and truncates to committed prefix" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let committed_len = std.sys.Fs.read(wal_path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - wal_marker_size("COMMIT"))?
+        assert(std.sys.Fs.read(wal_path)?.len() > committed_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        assert(std.sys.Fs.read(wal_path)?.len() == committed_len)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+
+        let reopened_again = PersistentDb.open(dir)?
+        assert(reopened_again.wal.next_lsn == 3)
+        let again = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(again.rows.len() == 1)
+        assert(value_text(again.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "WAL recovery allows appending after discarded transaction and survives reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - wal_marker_size("COMMIT"))?
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        let _ = reopened.execute("INSERT INTO t VALUES (3)", no_params())?
+        assert(reopened.wal.next_lsn == 4)
+        let _ = reopened.execute("BEGIN", no_params())?
+        let _ = reopened.execute("INSERT INTO t VALUES (4)", no_params())?
+        let _ = reopened.execute("COMMIT", no_params())?
+        assert(reopened.wal.next_lsn == 7)
+
+        let reopened_again = PersistentDb.open(dir)?
+        assert(reopened_again.wal.next_lsn == 7)
+        let result = storage_require_rows(reopened_again.execute("SELECT a FROM t ORDER BY a", no_params())?)
+        assert(result.rows.len() == 3)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+        assert(value_text(result.rows[1][0]) == .Some("3"))
+        assert(value_text(result.rows[2][0]) == .Some("4"))
+        let records = reopened_again.replication_records(1)?
+        assert(records.len() == 6)
+        assert(records[2].lsn == 3)
+        assert(records[5].lsn == 6)
+    }
+}
+
+test "WAL recovery discards explicit transaction with torn COMMIT" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let committed_len = std.sys.Fs.read(wal_path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let after_commit_len = std.sys.Fs.read(wal_path)?.len()
+        truncate_wal_to(wal_path, after_commit_len - 10)?
+        assert(std.sys.Fs.read(wal_path)?.len() > committed_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        assert(std.sys.Fs.read(wal_path)?.len() == committed_len)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+
+        let _ = reopened.execute("INSERT INTO t VALUES (3)", no_params())?
+        let reopened_again = PersistentDb.open(dir)?
+        let final_result = storage_require_rows(reopened_again.execute("SELECT a FROM t ORDER BY a", no_params())?)
+        assert(final_result.rows.len() == 2)
+        assert(value_text(final_result.rows[0][0]) == .Some("1"))
+        assert(value_text(final_result.rows[1][0]) == .Some("3"))
+    }
+}
+
+test "replication_records starting midtransaction reads without startup recovery" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let wal_len = std.sys.Fs.read(wal_path)?.len()
+
+        let mid_records = pdb.replication_records(4)?
+        assert(mid_records.len() == 2)
+        assert(mid_records[0].lsn == 4)
+        assert(mid_records[0].sql == "INSERT INTO t VALUES (2)")
+        assert(mid_records[1].lsn == 5)
+        assert(std.sys.Fs.read(wal_path)?.len() == wal_len)
+
+        truncate_wal_to(wal_path, wal_len - wal_marker_size("COMMIT"))?
+        let incomplete_len = std.sys.Fs.read(wal_path)?.len()
+        let raw_records = pdb.replication_records(3)?
+        assert(raw_records.len() == 2)
+        assert(raw_records[0].lsn == 3)
+        assert(raw_records[1].lsn == 4)
+        assert(std.sys.Fs.read(wal_path)?.len() == incomplete_len)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "WAL recovery discards a lone BEGIN following a checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let next_lsn = pdb.wal.next_lsn
+        let path = "${dir}/wal.log"
+        let prefix = std.sys.Fs.read(path)?.len()
+        let _ = pdb.execute("BEGIN", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let _ = pdb.execute("COMMIT", no_params())?
+        truncate_wal_to(path, prefix + wal_marker_size("BEGIN"))?
+        let db = PersistentDb.open(dir)?
+        assert(db.wal.next_lsn == next_lsn)
+        assert(!db.db.in_transaction)
+        assert(std.sys.Fs.read(path)?.len() == prefix)
+    }
+}
+
+test "checkpoint compacts WAL and replays snapshot plus later WAL records" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, label text, flag bool)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'it''s quoted', true), (2, NULL, false)", no_params())?
+        assert(storage_require_command(pdb.execute("CHECKPOINT", no_params())?) == "CHECKPOINT")
+        let wal_path = "${dir}/wal.log"
+        assert(std.sys.Fs.read(wal_path)?.len() == 8)
+        assert(std.sys.Fs.exists("${dir}/checkpoint.pgsnap")?)
+
+        let _ = pdb.execute("INSERT INTO t VALUES (3, 'after checkpoint', true)", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT id, label, flag FROM t", no_params())?)
+        assert(result.rows.len() == 3)
+        assert(value_text(result.rows[0][1]) == .Some("it's quoted"))
+        assert(value_text(result.rows[1][1]) is .None)
+        assert(value_text(result.rows[2][1]) == .Some("after checkpoint"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve views" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE vt (id int, v int)", no_params())?
+        let _ = pdb.execute("INSERT INTO vt VALUES (1,10),(2,20),(3,30)", no_params())?
+        let _ = pdb.execute("CREATE VIEW vv AS SELECT id, v FROM vt WHERE v >= 20", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("CREATE VIEW vv2 AS SELECT id FROM vv WHERE v > 20", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let first = storage_require_rows(reopened.execute("SELECT count(*), sum(v) FROM vv", no_params())?)
+        assert(value_text(first.rows[0][0]) == .Some("2"))
+        assert(value_text(first.rows[0][1]) == .Some("50"))
+        let second = storage_require_rows(reopened.execute("SELECT id FROM vv2", no_params())?)
+        assert(second.rows.len() == 1)
+        assert(value_text(second.rows[0][0]) == .Some("3"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve float8 values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, value double precision)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Float(2.75))]
+        let _ = pdb.execute("INSERT INTO t VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, 3.5)", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, value FROM t ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("2.75"))
+        assert(value_text(rows.rows[1][1]) == .Some("3.5"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve date values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE dates (id int PRIMARY KEY, d date)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Date(0))]
+        let _ = pdb.execute("INSERT INTO dates VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO dates VALUES (2, DATE '2024-02-29')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, d FROM dates ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("1970-01-01"))
+        assert(value_text(rows.rows[1][1]) == .Some("2024-02-29"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve timestamp values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE times (id int PRIMARY KEY, ts timestamp)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Timestamp(0))]
+        let _ = pdb.execute("INSERT INTO times VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO times VALUES (2, TIMESTAMP '2024-02-29 12:34:56.5')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, ts FROM times ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("1970-01-01 00:00:00"))
+        assert(value_text(rows.rows[1][1]) == .Some("2024-02-29 12:34:56.5"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve bytea values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE blobs (id int PRIMARY KEY, data bytea)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Bytea([0u8, 1u8, 255u8].to_vec()))]
+        let _ = pdb.execute("INSERT INTO blobs VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO blobs VALUES (2, BYTEA '\\xdeadbeef')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, data FROM blobs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("\\x0001ff"))
+        assert(value_text(rows.rows[1][1]) == .Some("\\xdeadbeef"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve time values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE times (id int PRIMARY KEY, t time)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Time(0))]
+        let _ = pdb.execute("INSERT INTO times VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO times VALUES (2, TIME '23:59:59.5')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, t FROM times ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("00:00:00"))
+        assert(value_text(rows.rows[1][1]) == .Some("23:59:59.5"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve json values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE docs (id int PRIMARY KEY, doc json)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Json("[1, 2]"))]
+        let _ = pdb.execute("INSERT INTO docs VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO docs VALUES (2, JSON '[3, 4]')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, doc FROM docs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("[1, 2]"))
+        assert(value_text(rows.rows[1][1]) == .Some("[3, 4]"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve numeric values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE amounts (id int PRIMARY KEY, n numeric)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Numeric("123.450"))]
+        let _ = pdb.execute("INSERT INTO amounts VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (2, NUMERIC '-0.0010')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, n FROM amounts ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("123.450"))
+        assert(value_text(rows.rows[1][1]) == .Some("-0.0010"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve jsonb values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE docs (id int PRIMARY KEY, doc jsonb)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Jsonb("[1, 2]"))]
+        let _ = pdb.execute("INSERT INTO docs VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO docs VALUES (2, JSONB '{\"b\": 2, \"a\": 1}')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, doc FROM docs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("[1, 2]"))
+        assert(value_text(rows.rows[1][1]) == .Some("{\"a\": 1, \"b\": 2}"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve interval values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE spans (id int PRIMARY KEY, span interval)", no_params())?
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Interval(1, 2, 3_000_000))]
+        let _ = pdb.execute("INSERT INTO spans VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO spans VALUES (2, INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, span FROM spans ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("1 mon 2 days 00:00:03"))
+        assert(value_text(rows.rows[1][1]) == .Some("1 year 2 mons 3 days 04:05:06"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve array values" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE arrs (id int PRIMARY KEY, nums int[], words text[])", no_params())?
+        let nums = [Value.Int(1), Value.Int(2), Value.Null].to_vec()
+        let words = [Value.Text("a b"), Value.Text("c")].to_vec()
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.Array(nums, 23)), Option.Some(Value.Array(words, 25))]
+        let _ = pdb.execute("INSERT INTO arrs VALUES ($1, $2, $3)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO arrs VALUES (2, ARRAY[3,4], ARRAY['x','NULL'])", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, nums, words FROM arrs ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("{1,2,NULL}"))
+        assert(value_text(rows.rows[0][2]) == .Some("{\"a b\",c}"))
+        assert(value_text(rows.rows[1][1]) == .Some("{3,4}"))
+        assert(value_text(rows.rows[1][2]) == .Some("{x,\"NULL\"}"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve numeric typmods" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE amounts (id int PRIMARY KEY, n numeric(5,2))", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (1, '12.345')", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO amounts VALUES (2, '-0.005')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, n FROM amounts ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("12.35"))
+        assert(value_text(rows.rows[1][1]) == .Some("-0.01"))
+        assert(rows.columns[1].type_modifier == encode_numeric_typmod(5, 2))
+        let overflow = try reopened.execute("INSERT INTO amounts VALUES (3, '1234.5')", no_params())
+        assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve multidimensional arrays" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE matrices (id int PRIMARY KEY, m int[][])", no_params())?
+        let row1 = [Value.Int(1), Value.Int(2)].to_vec()
+        let row2 = [Value.Int(3), Value.Int(4)].to_vec()
+        let nested = [Value.Array(row1, 23), Value.Array(row2, 23)].to_vec()
+        let matrix = Value.Array(nested, 23)
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(matrix)]
+        let _ = pdb.execute("INSERT INTO matrices VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO matrices VALUES (2, ARRAY[[5,6],[7,8]])", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, m FROM matrices ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("{{1,2},{3,4}}"))
+        assert(value_text(rows.rows[1][1]) == .Some("{{5,6},{7,8}}"))
+    }
+}
+
+test "WAL and checkpoint snapshots preserve array lower bounds" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, a int[])", no_params())?
+        let elements = [Value.Int(10), Value.Int(20)].to_vec()
+        let lowers = [0i64].to_vec()
+        let params: [Option<Value>] = [Option.Some(Value.Int(1)), Option.Some(Value.BoundedArray(elements, 23, lowers))]
+        let _ = pdb.execute("INSERT INTO t VALUES ($1, $2)", params)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (2, '[2:3]={10,20}')", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id, a FROM t ORDER BY id", no_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("[0:1]={10,20}"))
+        assert(value_text(rows.rows[1][1]) == .Some("[2:3]={10,20}"))
+    }
+}
+
+test "checkpoint snapshots preserve ON UPDATE CASCADE" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (id int PRIMARY KEY)", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id) ON UPDATE CASCADE)", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1)", no_params())?
+        let _ = pdb.execute("INSERT INTO c VALUES (1, 1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let _ = reopened.execute("UPDATE p SET id = 2 WHERE id = 1", no_params())?
+        let rows = storage_require_rows(reopened.execute("SELECT pid FROM c", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("2"))
+    }
+}
+
+test "checkpoint snapshots preserve composite foreign keys and cascade" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (a int, b int, PRIMARY KEY (a, b))", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES p (a, b) ON DELETE CASCADE)", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1, 1)", no_params())?
+        let _ = pdb.execute("INSERT INTO c VALUES (1, 1, 1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let invalid = try reopened.execute("INSERT INTO c VALUES (2, 9, 9)", no_params())
+        assert(invalid is .Err(.Runtime { code: "23503", .. }))
+        let _ = reopened.execute("DELETE FROM p WHERE a = 1", no_params())?
+        let rows = storage_require_rows(reopened.execute("SELECT count(*) FROM c", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("0"))
+    }
+}
+
+test "checkpoint snapshots preserve composite unique constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int, b int, c int, PRIMARY KEY (a, b), UNIQUE (c))", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 1, 10)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let dup_pk = try reopened.execute("INSERT INTO t VALUES (1, 1, 20)", no_params())
+        assert(dup_pk is .Err(.Runtime { code: "23505", .. }))
+        let dup_unique = try reopened.execute("INSERT INTO t VALUES (2, 2, 10)", no_params())
+        assert(dup_unique is .Err(.Runtime { code: "23505", .. }))
+        let rows = storage_require_rows(reopened.execute("SELECT count(*) FROM t", no_params())?)
+        assert(value_text(rows.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "checkpoint snapshots preserve foreign keys" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE p (id int PRIMARY KEY)", no_params())?
+        let _ = pdb.execute("CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id))", no_params())?
+        let _ = pdb.execute("INSERT INTO p VALUES (1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let invalid = try reopened.execute("INSERT INTO c VALUES (1, 9)", no_params())
+        assert(invalid is .Err(.Runtime { code: "23503", .. }))
+        let _ = reopened.execute("INSERT INTO c VALUES (1, 1)", no_params())?
+        let restricted = try reopened.execute("DELETE FROM p WHERE id = 1", no_params())
+        assert(restricted is .Err(.Runtime { code: "23503", .. }))
+        let rows = storage_require_rows(reopened.execute("SELECT id FROM c", no_params())?)
+        assert(rows.rows.len() == 1)
+    }
+}
+
+test "checkpoint snapshots preserve defaults and check constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, status text DEFAULT 'new', qty int DEFAULT 1 CHECK (qty >= 0))", no_params())?
+        let _ = pdb.execute("INSERT INTO t (id) VALUES (1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let _ = reopened.execute("INSERT INTO t (id) VALUES (2)", no_params())?
+        let rejected = try reopened.execute("INSERT INTO t (id, qty) VALUES (3, -1)", no_params())
+        assert(rejected is .Err(.Runtime { code: "23514", .. }))
+        let result = storage_require_rows(reopened.execute("SELECT status, qty FROM t ORDER BY id", no_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[1][0]) == .Some("new"))
+        assert(value_text(result.rows[1][1]) == .Some("1"))
+    }
+}
+
+test "checkpoint snapshots preserve explicit indexes" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, code text)", no_params())?
+        let _ = pdb.execute("CREATE UNIQUE INDEX uq_code ON t (code)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'a')", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let duplicate = try reopened.execute("INSERT INTO t VALUES (2, 'a')", no_params())
+        assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+        let found = storage_require_rows(reopened.execute("SELECT id FROM t WHERE code = 'a'", no_params())?)
+        assert(found.rows.len() == 1)
+    }
+}
+
+test "checkpoint snapshots preserve table constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int PRIMARY KEY, label text NOT NULL UNIQUE)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 'one')", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let duplicate = try reopened.execute("INSERT INTO t VALUES (1, 'two')", no_params())
+        assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+        let missing = try reopened.execute("INSERT INTO t VALUES (2, NULL)", no_params())
+        assert(missing is .Err(.Runtime { code: "23502", .. }))
+        let result = storage_require_rows(reopened.execute("SELECT id, label FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+    }
+}
+
+test "checkpoint recovery ignores WAL records already covered by base LSN" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1)", no_params())?
+        let wal_path = "${dir}/wal.log"
+        let old_wal = std.sys.Fs.read(wal_path)?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        std.sys.Fs.write_durable(wal_path, old_wal, std.os.SyncMode.Stable)?
+
+        let reopened = PersistentDb.open(dir)?
+        let result = storage_require_rows(reopened.execute("SELECT a FROM t", no_params())?)
+        assert(result.rows.len() == 1)
+        assert(value_text(result.rows[0][0]) == .Some("1"))
+        let _ = reopened.execute("INSERT INTO t VALUES (2)", no_params())?
+
+        let reopened_again = PersistentDb.open(dir)?
+        let final_result = storage_require_rows(reopened_again.execute("SELECT a FROM t", no_params())?)
+        assert(final_result.rows.len() == 2)
+        assert(value_text(final_result.rows[1][0]) == .Some("2"))
+    }
+}
+
+test "checkpoint is rejected inside a transaction block" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("BEGIN", no_params())?
+        let rejected = try pdb.execute("CHECKPOINT", no_params())
+        assert(rejected is .Err(.Runtime { code: "25001", .. }))
+        let _ = pdb.execute("ROLLBACK", no_params())?
+    }
+}
+
+test "WAL rejects a file with a corrupt header" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let wal_path = "${dir}/wal.log"
+        std.sys.Fs.write_durable(wal_path, [1, 2, 3, 4, 5, 6, 7, 8], std.os.SyncMode.Stable)?
+        assert(opens_bad_header(dir))
+    }
+}
+
+test "replication slots advance durably across checkpoint and reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE slot_t (id int)", no_params())?
+        let persistent = ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 1, temporary: false }
+        assert(replication_slot_add(mut pdb, move persistent)?)
+        let temporary = ReplicationSlot { name: "tmp", logical: true, plugin: "pgoutput", lsn: 1, temporary: true }
+        assert(replication_slot_add(mut pdb, move temporary)?)
+        assert(replication_slot_advance(mut pdb, "s1", 5)?)
+        assert(!replication_slot_advance(mut pdb, "s1", 4)?)
+        assert(!replication_slot_advance(mut pdb, "s1", 5)?)
+        assert(!replication_slot_advance(mut pdb, "missing", 9)?)
+
+        let reopened = PersistentDb.open(dir)?
+        match replication_slot_index(reopened, "s1") {
+            .Some(index) => assert(reopened.slots[index].lsn == 5),
+            .None => assert(false),
+        }
+        assert(replication_slot_index(reopened, "tmp") is .None)
+        assert(reopened.slots.len() == 1)
+
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let after_checkpoint = PersistentDb.open(dir)?
+        match replication_slot_index(after_checkpoint, "s1") {
+            .Some(index) => assert(after_checkpoint.slots[index].lsn == 5 && after_checkpoint.slots[index].logical),
+            .None => assert(false),
+        }
+        assert(replication_slot_index(after_checkpoint, "tmp") is .None)
+    }
+}
+
+test "logical messages are durable WAL records skipped by data replay" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE lm (id int)", no_params())?
+        let before = pdb.wal.next_lsn
+        let lsn = pdb.emit_logical_message(false, "pre", [1, 2, 3])?
+        assert(lsn == before)
+        assert(pdb.wal.next_lsn == before + 1)
+
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == before + 1)
+        let records = reopened.replication_records(1)?
+        assert(records.len() == 2)
+        let last = records[1]
+        assert(last.sql == LOGICAL_MESSAGE_SQL)
+        assert(last.params.len() == 3)
+        let rows = storage_require_rows(reopened.execute("SELECT count(*) FROM lm", no_params())?)
+        assert(rows.rows[0][0] is .Int(0))
+    }
+}
+
+test "checkpoint retains WAL needed by active replication slots until they advance" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let slot = ReplicationSlot { name: "keep", logical: true, plugin: "pgoutput", lsn: 1, temporary: false }
+        assert(replication_slot_add(mut pdb, move slot)?)
+        let _ = pdb.execute("CREATE TABLE kept (id int)", no_params())?
+        let _ = pdb.execute("INSERT INTO kept VALUES (1)", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        assert(std.sys.Fs.read("${dir}/wal.log")?.len() > 8)
+        let reopened = PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == 3)
+        let rows = storage_require_rows(reopened.execute("SELECT id FROM kept", no_params())?)
+        assert(rows.rows.len() == 1 && rows.rows[0][0] is .Int(1))
+        let records = reopened.replication_records(1)?
+        assert(records.len() == 2)
+
+        assert(replication_slot_advance(mut reopened, "keep", 3)?)
+        let _ = reopened.execute("CHECKPOINT", no_params())?
+        assert(std.sys.Fs.read("${dir}/wal.log")?.len() == 8)
+        let after = PersistentDb.open(dir)?
+        let again = storage_require_rows(after.execute("SELECT id FROM kept", no_params())?)
+        assert(again.rows.len() == 1 && again.rows[0][0] is .Int(1))
+    }
+}
+
+fn opens_bad_slots(dir: str) -> bool needs { std.sys.Fs } {
+    let opened = PersistentDb.open(dir) catch {
+        StorageError.BadHeader => return true,
+        std.sys.IoError { .. } => return false,
+        SqlError.Syntax { .. } | SqlError.InvalidNumber { .. } | SqlError.Unsupported { .. } | SqlError.DivisionByZero | SqlError.NumericOverflow | SqlError.MissingParameter { .. } | SqlError.Runtime { .. } => return false,
+    }
+    let _ = opened
+    false
+}
+
+test "corrupt replication slot files fail startup instead of silently dropping slots" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let slot = ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 3, temporary: false }
+        assert(replication_slot_add(mut pdb, move slot)?)
+        let slot_path = "${dir}/replication_slots.pgslots"
+        let original = std.sys.Fs.read(slot_path)?
+        std.sys.Fs.write_durable(slot_path, original[0..original.len() - 1], std.os.SyncMode.Stable)?
+        assert(opens_bad_slots(dir))
+    }
+}
+
+test "transactional logical messages join explicit WAL transactions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let session = DbSession.new()
+        let _ = pdb.execute_session(mut session, "CREATE TABLE lmt (id int)", no_params())?
+        let _ = pdb.execute_session(mut session, "BEGIN", no_params())?
+        assert(pdb.emit_session_logical_message(mut session, true, "txmsg", [4, 5])?)
+        let _ = pdb.execute_session(mut session, "INSERT INTO lmt VALUES (1)", no_params())?
+        let _ = pdb.execute_session(mut session, "COMMIT", no_params())?
+        let records = pdb.replication_records(1)?
+        assert(records.len() == 5)
+        assert(records[1].sql == "BEGIN")
+        assert(records[2].sql == LOGICAL_MESSAGE_SQL)
+        assert(records[3].sql == "INSERT INTO lmt VALUES (1)")
+        assert(records[4].sql == "COMMIT")
+
+        let before_rollback = std.sys.Fs.read("${dir}/wal.log")?.len()
+        let _ = pdb.execute_session(mut session, "BEGIN", no_params())?
+        assert(pdb.emit_session_logical_message(mut session, true, "drop", [6])?)
+        let _ = pdb.execute_session(mut session, "ROLLBACK", no_params())?
+        assert(std.sys.Fs.read("${dir}/wal.log")?.len() == before_rollback)
+        let reopened = PersistentDb.open(dir)?
+        let rows = storage_require_rows(reopened.execute("SELECT id FROM lmt", no_params())?)
+        assert(rows.rows.len() == 1 && rows.rows[0][0] is .Int(1))
+    }
+}
+
+test "checkpoint snapshots preserve row checks, partial indexes, exclusions, and NOT VALID constraints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE t (id int, lo int, hi int, code text, active bool, CONSTRAINT t_range CHECK (lo IS NULL OR hi IS NULL OR lo <= hi), CONSTRAINT t_code_ex EXCLUDE USING btree (code WITH =) WHERE (active))", no_params())?
+        let _ = pdb.execute("CREATE UNIQUE INDEX t_active_id ON t (id) WHERE active", no_params())?
+        let _ = pdb.execute("INSERT INTO t VALUES (1, 1, 2, 'a', true), (2, 1, 2, 'a', false), (3, NULL, NULL, 'b', false)", no_params())?
+        let _ = pdb.execute("ALTER TABLE t RENAME CONSTRAINT t_range TO t_range2", no_params())?
+        let _ = pdb.execute("CREATE TABLE nv (a int)", no_params())?
+        let _ = pdb.execute("INSERT INTO nv VALUES (-1)", no_params())?
+        let _ = pdb.execute("ALTER TABLE nv ADD CONSTRAINT nv_pos CHECK (a > 0) NOT VALID", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let bad_range = try reopened.execute("INSERT INTO t VALUES (4, 9, 1, 'c', false)", no_params())
+        assert(bad_range is .Err(.Runtime { code: "23514", .. }))
+        let duplicate_active_id = try reopened.execute("INSERT INTO t VALUES (1, 1, 2, 'd', true)", no_params())
+        assert(duplicate_active_id is .Err(.Runtime { code: "23505", .. }))
+        let duplicate_active_code = try reopened.execute("INSERT INTO t VALUES (5, 1, 2, 'a', true)", no_params())
+        assert(duplicate_active_code is .Err(.Runtime { code: "23P01", .. }))
+        let _ = reopened.execute("INSERT INTO t VALUES (4, 1, 2, 'a', false)", no_params())?
+        let old_name = try reopened.execute("ALTER TABLE t DROP CONSTRAINT t_range", no_params())
+        assert(old_name is .Err(.Runtime { code: "42704", .. }))
+        let _ = reopened.execute("ALTER TABLE t DROP CONSTRAINT t_range2", no_params())?
+        let bad_new_row = try reopened.execute("INSERT INTO nv VALUES (-2)", no_params())
+        assert(bad_new_row is .Err(.Runtime { code: "23514", .. }))
+        let validate_bad = try reopened.execute("ALTER TABLE nv VALIDATE CONSTRAINT nv_pos", no_params())
+        assert(validate_bad is .Err(.Runtime { code: "23514", .. }))
+        let _ = reopened.execute("DELETE FROM nv WHERE a = -1", no_params())?
+        let _ = reopened.execute("ALTER TABLE nv VALIDATE CONSTRAINT nv_pos", no_params())?
+        let _ = reopened.execute("ALTER TABLE nv RENAME CONSTRAINT nv_pos TO nv_positive", no_params())?
+        let bad_after_rename = try reopened.execute("INSERT INTO nv VALUES (0)", no_params())
+        assert(bad_after_rename is .Err(.Runtime { code: "23514", .. }))
+    }
+}
+
+test "checkpoint snapshots preserve identity sequences and generated columns" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE idgen (a int GENERATED ALWAYS AS IDENTITY, b int GENERATED ALWAYS AS (a * 2) STORED)", no_params())?
+        let _ = pdb.execute("INSERT INTO idgen DEFAULT VALUES", no_params())?
+        let _ = pdb.execute("INSERT INTO idgen DEFAULT VALUES", no_params())?
+        let _ = pdb.execute("CHECKPOINT", no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let before = storage_require_rows(reopened.execute("SELECT a, b FROM idgen ORDER BY a", no_params())?)
+        assert(before.rows.len() == 2)
+        assert(value_text(before.rows[0][0]) == .Some("1"))
+        assert(value_text(before.rows[0][1]) == .Some("2"))
+        assert(value_text(before.rows[1][0]) == .Some("2"))
+        assert(value_text(before.rows[1][1]) == .Some("4"))
+        let _ = reopened.execute("INSERT INTO idgen DEFAULT VALUES", no_params())?
+        let after = storage_require_rows(reopened.execute("SELECT a, b FROM idgen WHERE a = 3", no_params())?)
+        assert(after.rows.len() == 1)
+        assert(value_text(after.rows[0][1]) == .Some("6"))
+    }
+}

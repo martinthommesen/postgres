@@ -1,0 +1,2687 @@
+namespace postgres.sql
+
+pub fn catalog_context(db: Database) -> Database {
+    let out = Database.new()
+    out.types = db.types.clone()
+    out.casts = db.casts.clone()
+    out.operators = db.operators.clone()
+    out.opclasses = db.opclasses.clone()
+    out
+}
+
+pub fn user_type_index_by_name(types: [UserType], name: str) -> Option<u64> {
+    for i in 0..types.len() {
+        if types[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn user_type_index_by_array_oid(types: [UserType], array_oid: u32) -> Option<u64> {
+    for i in 0..types.len() {
+        if types[i].array_oid == array_oid && array_oid != 0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn construct_user_range_or_multirange(db: Database, ut: view UserType, args: [Value]) -> Option<Value> fails { SqlError } {
+    if ut.kind == 3 {
+        if args.len() < 2 || args.len() > 3 {
+            fail .Runtime { code: "42883", message: "function ${ut.name} does not exist" }
+        }
+        let bounds = if args.len() == 3 {
+            match args[2] {
+                .Text(text) => text.clone(),
+                .Null => return .Some(.Null),
+                _ => fail .Runtime { code: "42883", message: "range bounds must be text" },
+            }
+        } else {
+            "[)".clone()
+        }
+        return .Some(make_range_value(db, ut.oid, ut.subtype_oid, ut.subtype_typmod, clone_value(args[0]), clone_value(args[1]), bounds)?)
+    }
+    if ut.kind == 5 {
+        let items = Vec.new<Value>()
+        for i in 0..args.len() {
+            if args[i] is .Null {
+                return .Some(.Null)
+            }
+            items.push(clone_value(args[i]))
+        }
+        return .Some(make_multirange_value(db, ut.oid, ut.range_oid, ut.subtype_oid, ut.subtype_typmod, items)?)
+    }
+    .None
+}
+
+pub fn user_type_index_by_oid(types: [UserType], oid: u32) -> Option<u64> {
+    for i in 0..types.len() {
+        if types[i].oid == oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn builtin_type_start_name(name: str) -> bool {
+    name == "int" || name == "integer" || name == "int4" || name == "bigint" || name == "int8"
+        || name == "double" || name == "float8" || name == "float" || name == "text" || name == "varchar"
+        || name == "bool" || name == "boolean" || name == "date" || name == "timestamp" || name == "bytea"
+        || name == "time" || name == "json" || name == "numeric" || name == "decimal" || name == "jsonb"
+        || name == "interval" || name == "jsonpath" || name == "uuid" || name == "inet" || name == "cidr"
+        || name == "macaddr" || name == "macaddr8" || name == "bit" || name == "varbit" || name == "money"
+        || name == "xml" || name == "timestamptz" || name == "timetz" || name == "character" || name == "char" || name == "record"
+        || name == "int4range" || name == "int8range" || name == "numrange" || name == "daterange" || name == "tsrange" || name == "tstzrange" || name == "tsvector" || name == "tsquery" || name == "regconfig" || name == "regdictionary" || name == "hstore" || name == "citext"
+        || name == "int4multirange" || name == "int8multirange" || name == "nummultirange" || name == "datemultirange" || name == "tsmultirange" || name == "tstzmultirange"
+        || name == "point" || name == "lseg" || name == "line" || name == "box" || name == "path" || name == "polygon" || name == "circle"
+        || name == "regtype" || name == "regclass" || name == "name" || name == "oid" || name == "void"
+}
+
+pub fn resolve_type_spec_db(db: Database, tokens: [Token], at: u64) -> (u32, i32, u64) fails { SqlError } {
+    let (first, after_first) = read_name(tokens, at)?
+    let mut_name = first.clone()
+    let mut_cursor = after_first
+    if first == "public" && tokens[after_first].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, after_first + 1)?
+        mut_name = second.clone()
+        mut_cursor = after_second
+    }
+    if first == "public" || !builtin_type_start_name(first) {
+        let found = match user_type_index_by_name(db.types, mut_name) {
+            .Some(index) => index,
+            .None => {
+                let message = "type \"${mut_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let type_oid = db.types[found].oid
+        let array_oid = db.types[found].array_oid
+        let mut_result = type_oid
+        let mut_cursor2 = mut_cursor
+        let first_array = true
+        while tokens[mut_cursor2].kind == .Symbol(91) && tokens[mut_cursor2 + 1].kind == .Symbol(93) {
+            if first_array {
+                if array_oid == 0 {
+                    fail .Unsupported { feature: "array type", position: tokens[mut_cursor2].start }
+                }
+                mut_result = array_oid
+                first_array = false
+            }
+            mut_cursor2 += 2
+        }
+        return (mut_result, -1, mut_cursor2)
+    }
+    parse_type_spec(tokens, at)?
+}
+
+pub fn coerce_cast_value_db(db: Database, move value: Value, type_oid: u32, typmod: i32, explicit: bool) -> Value fails { SqlError } {
+    if type_oid == 2205 {
+        return resolve_regclass_value(db, value)?
+    }
+    let pure_range_subtype = range_subtype_oid_pure(type_oid)
+    if pure_range_subtype != 0 {
+        match value {
+            .Null => return .Null,
+            .Range(value_oid, flags, lower, upper) => {
+                if value_oid == type_oid {
+                    return .Range(value_oid, flags, lower, upper)
+                }
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            },
+            .Text(text) => {
+                return match parse_range_text_db(db, text, pure_range_subtype, -1, type_oid)? {
+                    .Some(range_value) => range_value,
+                    .None => {
+                        let message = "malformed range literal: \"${text}\""
+                        fail .Runtime { code: "22P02", message }
+                    },
+                }
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if type_oid == 1560 {
+        match value {
+            .Int(number) => {
+                let target_len: u64 = if typmod > 0 { typmod.to_u64() } else { 1 }
+                return .Bit(target_len, int_to_bits(number, target_len))
+            },
+            _ => (),
+        }
+    }
+    let coerced = coerce_value_types(db, value, type_oid, typmod, explicit)?
+    apply_type_typmod(coerced, type_oid, typmod, explicit)?
+}
+
+pub fn coerce_value_types(db: Database, move value: Value, type_oid: u32, typmod: i32, explicit: bool) -> Value fails { SqlError } {
+    if user_type_index_by_oid(db.types, type_oid) is .Some(index) {
+        let ut = db.types[index]
+        if ut.kind == 1 {
+            match value {
+                .Null => return .Null,
+                .Enum(value_oid, ordinal, label) => {
+                    if value_oid == type_oid {
+                        return .Enum(value_oid, ordinal, label)
+                    }
+                    fail .Runtime { code: "42804", message: "column type mismatch" }
+                },
+                .Text(label) => {
+                    let found: Option<u64> = .None
+                    for i in 0..ut.labels.len() {
+                        if ut.labels[i] == label {
+                            found = .Some(i)
+                            break
+                        }
+                    }
+                    match found {
+                        .Some(ordinal) => return .Enum(type_oid, ordinal.to_i64(), label),
+                        .None => {
+                            let message = "invalid input value for enum ${ut.name}: \"${label}\""
+                            fail .Runtime { code: "22P02", message }
+                        },
+                    }
+                },
+                _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+            }
+        }
+        if ut.kind == 2 {
+            match value {
+                .Null => return .Null,
+                .Composite(value_oid, fields) => {
+                    if value_oid == type_oid {
+                        let converted = Vec.with_capacity<Value>(fields.len())
+                        for i in 0..fields.len() {
+                            let field_def = ut.fields[i]
+                            converted.push(coerce_cast_value_db(db, clone_value(fields[i]), field_def.type_oid, field_def.typmod, false)?)
+                        }
+                        return .Composite(type_oid, converted)
+                    }
+                    if value_oid != 0 {
+                        fail .Runtime { code: "42804", message: "column type mismatch" }
+                    }
+                    if fields.len() != ut.fields.len() {
+                        fail .Runtime { code: "42804", message: "cannot cast record to composite type" }
+                    }
+                    let converted = Vec.with_capacity<Value>(fields.len())
+                    for i in 0..fields.len() {
+                        let field_def = ut.fields[i]
+                        converted.push(coerce_cast_value_db(db, clone_value(fields[i]), field_def.type_oid, field_def.typmod, false)?)
+                    }
+                    return .Composite(type_oid, converted)
+                },
+                .Text(text) => {
+                    let parsed = match parse_composite_text_fields(text) {
+                        .Some(fields) => fields,
+                        .None => {
+                            let message = "malformed record literal: \"${text}\""
+                            fail .Runtime { code: "22P02", message }
+                        },
+                    }
+                    if parsed.len() != ut.fields.len() {
+                        fail .Runtime { code: "42804", message: "cannot cast record to composite type" }
+                    }
+                    let converted = Vec.with_capacity<Value>(ut.fields.len())
+                    for i in 0..parsed.len() {
+                        let field_def = ut.fields[i]
+                        match parsed[i] {
+                            .None => converted.push(.Null),
+                            .Some(field_text) => converted.push(coerce_cast_value_db(db, .Text(field_text.clone()), field_def.type_oid, field_def.typmod, false)?),
+                        }
+                    }
+                    return .Composite(type_oid, converted)
+                },
+                _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+            }
+        }
+        if ut.kind == 3 {
+            match value {
+                .Null => return .Null,
+                .Range(value_oid, flags, lower, upper) => {
+                    if value_oid == type_oid {
+                        return .Range(value_oid, flags, lower, upper)
+                    }
+                    fail .Runtime { code: "42804", message: "column type mismatch" }
+                },
+                .Text(text) => {
+                    return match parse_range_text_db(db, text, ut.subtype_oid, ut.subtype_typmod, type_oid)? {
+                        .Some(range_value) => range_value,
+                        .None => {
+                            let message = "malformed range literal: \"${text}\""
+                            fail .Runtime { code: "22P02", message }
+                        },
+                    }
+                },
+                _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+            }
+        }
+        if ut.kind == 5 {
+            match value {
+                .Null => return .Null,
+                .Multirange(value_oid, ranges) => {
+                    if value_oid == type_oid {
+                        return .Multirange(value_oid, ranges)
+                    }
+                    fail .Runtime { code: "42804", message: "column type mismatch" }
+                },
+                .Range(value_oid, flags, lower, upper) => {
+                    if value_oid == ut.range_oid {
+                        let single = Vec.with_capacity<Value>(1)
+                        single.push(.Range(value_oid, flags, lower, upper))
+                        let canonical = canonicalize_multirange(ut.range_oid, ut.subtype_oid, single)
+                        return .Multirange(type_oid, canonical)
+                    }
+                    fail .Runtime { code: "42804", message: "column type mismatch" }
+                },
+                .Text(text) => {
+                    return match parse_multirange_text_db(db, text, type_oid, ut.range_oid, ut.subtype_oid, ut.subtype_typmod)? {
+                        .Some(multirange_value) => multirange_value,
+                        .None => {
+                            let message = "malformed multirange literal: \"${text}\""
+                            fail .Runtime { code: "22P02", message }
+                        },
+                    }
+                },
+                _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+            }
+        }
+        if ut.kind == 4 {
+            let base_typmod = if ut.subtype_typmod != -1 { ut.subtype_typmod } else { typmod }
+            let converted = coerce_cast_value_db(db, value, ut.subtype_oid, base_typmod, explicit)?
+            if converted is .Null {
+                if ut.domain_notnull {
+                    let message = "domain ${ut.name} does not allow null values"
+                    fail .Runtime { code: "23502", message }
+                }
+                return .Null
+            }
+            for i in 0..ut.domain_checks.len() {
+                let check = ut.domain_checks[i]
+                let source = single_value_source("value", ut.subtype_oid)
+                let params = Vec.new<Option<Value>>()
+                let row_values = Vec.with_capacity<Value>(1)
+                row_values.push(clone_value(converted))
+                let result = eval_boolean_tokens(db, check.tokens, params, source, row_values)?
+                if result is .Some(false) {
+                    let message = "value for domain ${ut.name} violates check constraint \"${check.name}\""
+                    fail .Runtime { code: "23514", message }
+                }
+            }
+            return converted
+        }
+    }
+    if user_type_index_by_array_oid(db.types, type_oid) is .Some(array_index) {
+        let element_oid = db.types[array_index].oid
+        match value {
+            .Null => return .Null,
+            .Array(elements, _) => {
+                let converted = Vec.with_capacity<Value>(elements.len())
+                for i in 0..elements.len() {
+                    converted.push(coerce_cast_value_db(db, clone_value(elements[i]), element_oid, -1, explicit)?)
+                }
+                return .Array(converted, element_oid)
+            },
+            .BoundedArray(elements, _, lowers) => {
+                let converted = Vec.with_capacity<Value>(elements.len())
+                for i in 0..elements.len() {
+                    converted.push(coerce_cast_value_db(db, clone_value(elements[i]), element_oid, -1, explicit)?)
+                }
+                return .BoundedArray(converted, element_oid, lowers)
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if element_oid_for_array(type_oid) is .Some(element_oid) {
+        if user_type_index_by_oid(db.types, element_oid) is .Some(_) {
+            match value {
+                .Null => return .Null,
+                .Array(elements, existing_oid) => {
+                    let converted = Vec.with_capacity<Value>(elements.len())
+                    for i in 0..elements.len() {
+                        converted.push(coerce_cast_value_db(db, clone_value(elements[i]), element_oid, -1, explicit)?)
+                    }
+                    return .Array(converted, element_oid)
+                },
+                .BoundedArray(elements, existing_oid, lowers) => {
+                    let converted = Vec.with_capacity<Value>(elements.len())
+                    for i in 0..elements.len() {
+                        converted.push(coerce_cast_value_db(db, clone_value(elements[i]), element_oid, -1, explicit)?)
+                    }
+                    return .BoundedArray(converted, element_oid, lowers)
+                },
+                _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+            }
+        }
+    }
+    coerce_cast_value(value, type_oid, typmod, explicit)?
+}
+
+fn single_value_source(name: str, type_oid: u32) -> JoinSourceData {
+    let columns = Vec.with_capacity<ColumnDef>(1)
+    columns.push(ColumnDef {
+        name: name.clone()
+        type_oid
+        type_size: type_size_for_oid(type_oid)
+        typmod: -1
+        nullable: true
+        unique: false
+        primary_key: false
+        default_value: .None
+        default_tokens: .None
+        references: .None
+        identity: 0
+        identity_next: 1
+        generated_tokens: .None
+        collation_oid: 0
+        system: false
+    })
+    JoinSourceData {
+        table: ""
+        alias: ""
+        columns: columns
+        rows: Vec.new<Vec<Value>>()
+        extra_table: ""
+        extra_alias: ""
+        extra_columns: Vec.new<ColumnDef>()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: .None
+    }
+}
+
+fn parse_composite_text_fields(text: str) -> Option<Vec<Option<str>>> {
+    let len = text.len()
+    let mut_start: u64 = 0
+    let mut_end = len
+    while mut_start < mut_end && boolean_input_space(text.byte(mut_start)) {
+        mut_start += 1
+    }
+    while mut_end > mut_start && boolean_input_space(text.byte(mut_end - 1)) {
+        mut_end -= 1
+    }
+    if mut_end - mut_start < 2 || text.byte(mut_start) != 40 || text.byte(mut_end - 1) != 41 {
+        return .None
+    }
+    let inner_start = mut_start + 1
+    let inner_end = mut_end - 1
+    let fields = Vec.new<Option<str>>()
+    if inner_start == inner_end {
+        return .Some(fields)
+    }
+    let at = inner_start
+    loop {
+        while at < inner_end && boolean_input_space(text.byte(at)) {
+            at += 1
+        }
+        let field: Option<str> = .None
+        if at < inner_end && text.byte(at) == 34 {
+            at += 1
+            let out = ""
+            let closed = false
+            while at < inner_end {
+                let b = text.byte(at)
+                if b == 34 {
+                    if at + 1 < inner_end && text.byte(at + 1) == 34 {
+                        out.push("\"")
+                        at += 2
+                        continue
+                    }
+                    at += 1
+                    closed = true
+                    break
+                } else if b == 92 && at + 1 < inner_end {
+                    at += 1
+                    out.push(text[at..at + 1])
+                    at += 1
+                } else {
+                    out.push(text[at..at + 1])
+                    at += 1
+                }
+            }
+            if !closed {
+                return .None
+            }
+            while at < inner_end && boolean_input_space(text.byte(at)) {
+                at += 1
+            }
+            field = .Some(out)
+        } else {
+            let field_start = at
+            while at < inner_end && text.byte(at) != 44 {
+                at += 1
+            }
+            let mut_field_end = at
+            while mut_field_end > field_start && boolean_input_space(text.byte(mut_field_end - 1)) {
+                mut_field_end -= 1
+            }
+            if mut_field_end > field_start {
+                field = .Some(text[field_start..mut_field_end].clone())
+            }
+        }
+        fields.push(field)
+        if at >= inner_end {
+            break
+        }
+        if text.byte(at) != 44 {
+            return .None
+        }
+        at += 1
+    }
+    .Some(fields)
+}
+
+pub fn extract_composite_field_db(db: Database, value: view Value, field_name: str) -> Value fails { SqlError } {
+    match value {
+        .Null => .Null,
+        .Composite(type_oid, fields) => {
+            if type_oid == 0 || type_oid == 2249 {
+                if field_name.len() >= 2 && field_name.byte(0) == 102 {
+                    let parsed = std.num.parse_i64(field_name[1..field_name.len()]) catch {
+                        _ => fail .Runtime { code: "42703", message: "column \"${field_name}\" does not exist" },
+                    }
+                    if parsed >= 1 && parsed.to_u64() <= fields.len() {
+                        return clone_value(fields[(parsed - 1).to_u64()])
+                    }
+                }
+                let message = "column \"${field_name}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            }
+            let index = match user_type_index_by_oid(db.types, type_oid) {
+                .Some(found) => found,
+                .None => {
+                    let message = "cannot extract field from a non-composite value"
+                    fail .Runtime { code: "42804", message }
+                },
+            }
+            let ut = db.types[index]
+            for i in 0..ut.fields.len() {
+                if ut.fields[i].name == field_name {
+                    if i < fields.len() {
+                        return clone_value(fields[i])
+                    }
+                    return .Null
+                }
+            }
+            let message = "field \"${field_name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        },
+        _ => {
+            let message = "cannot extract field from a non-composite value"
+            fail .Runtime { code: "42804", message }
+        },
+    }
+}
+
+fn range_increment_value(value: Value, subtype_oid: u32) -> Value {
+    let _ = subtype_oid
+    match value {
+        .Int(number) => .Int(number + 1),
+        .Date(days) => .Date(days + 1),
+        other => clone_value(other),
+    }
+}
+
+pub fn canonicalize_range(range_oid: u32, subtype_oid: u32, flags: u8, lower: Vec<Value>, upper: Vec<Value>) -> (u8, Vec<Value>, Vec<Value>) {
+    if (flags & 1) != 0 {
+        return (1, Vec.new<Value>(), Vec.new<Value>())
+    }
+    let mut_flags = flags
+    if (mut_flags & 8) != 0 {
+        mut_flags = mut_flags & (255 - 2)
+    }
+    if (mut_flags & 16) != 0 {
+        mut_flags = mut_flags & (255 - 4)
+    }
+    let out_lower = Vec.with_capacity<Value>(lower.len())
+    for i in 0..lower.len() {
+        out_lower.push(clone_value(lower[i]))
+    }
+    let out_upper = Vec.with_capacity<Value>(upper.len())
+    for i in 0..upper.len() {
+        out_upper.push(clone_value(upper[i]))
+    }
+    let discrete = (range_oid == 3904 && subtype_oid == 23) || (range_oid == 3926 && subtype_oid == 20) || (range_oid == 3912 && subtype_oid == 1082)
+    if discrete {
+        if out_lower.len() > 0 && (mut_flags & 2) == 0 {
+            out_lower[0] = range_increment_value(clone_value(out_lower[0]), subtype_oid)
+            mut_flags = mut_flags | 2
+        }
+        if out_upper.len() > 0 && (mut_flags & 4) != 0 {
+            out_upper[0] = range_increment_value(clone_value(out_upper[0]), subtype_oid)
+            mut_flags = mut_flags & (255 - 4)
+        }
+    }
+    if out_lower.len() > 0 && out_upper.len() > 0 {
+        let greater = compare_values(out_lower[0], 4, out_upper[0])
+        let equal = compare_values(out_lower[0], 0, out_upper[0])
+        let both_inclusive = (mut_flags & 2) != 0 && (mut_flags & 4) != 0
+        if greater || (equal && !both_inclusive) {
+            return (1, Vec.new<Value>(), Vec.new<Value>())
+        }
+    }
+    (mut_flags, out_lower, out_upper)
+}
+
+pub fn parse_range_text_db(db: Database, text: str, subtype_oid: u32, subtype_typmod: i32, range_oid: u32) -> Option<Value> fails { SqlError } {
+    let len = text.len()
+    let mut_start: u64 = 0
+    let mut_end = len
+    while mut_start < mut_end && boolean_input_space(text.byte(mut_start)) {
+        mut_start += 1
+    }
+    while mut_end > mut_start && boolean_input_space(text.byte(mut_end - 1)) {
+        mut_end -= 1
+    }
+    let body = text[mut_start..mut_end].clone()
+    if std.text.ascii_lower_str(body) == "empty" {
+        return .Some(.Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>()))
+    }
+    if body.len() < 3 {
+        return .None
+    }
+    let first = body.byte(0)
+    let last = body.byte(body.len() - 1)
+    if (first != 91 && first != 40) || (last != 93 && last != 41) {
+        return .None
+    }
+    let comma = body.len()
+    let quoted = false
+    for i in 1..body.len() - 1 {
+        let b = body.byte(i)
+        if b == 34 {
+            quoted = !quoted
+        } else if b == 44 && !quoted {
+            comma = i
+            break
+        }
+    }
+    if comma >= body.len() - 1 {
+        return .None
+    }
+    let mut_flags: u8 = 0
+    if first == 91 {
+        mut_flags = mut_flags | 2
+    }
+    if last == 93 {
+        mut_flags = mut_flags | 4
+    }
+    let lower_text = body[1..comma]
+    let upper_text = body[comma + 1..body.len() - 1]
+    let lower_trim = trim_range_bound(lower_text)
+    let upper_trim = trim_range_bound(upper_text)
+    let lower = Vec.new<Value>()
+    let upper = Vec.new<Value>()
+    if lower_trim.len() == 0 {
+        mut_flags = mut_flags | 8
+    } else {
+        let raw = unquote_range_bound(lower_trim)?
+        lower.push(coerce_cast_value_db(db, .Text(raw), subtype_oid, subtype_typmod, false)?)
+    }
+    if upper_trim.len() == 0 {
+        mut_flags = mut_flags | 16
+    } else {
+        let raw = unquote_range_bound(upper_trim)?
+        upper.push(coerce_cast_value_db(db, .Text(raw), subtype_oid, subtype_typmod, false)?)
+    }
+    let canonical = canonicalize_range(range_oid, subtype_oid, mut_flags, lower, upper)
+    .Some(.Range(range_oid, canonical.0, canonical.1, canonical.2))
+}
+
+fn trim_range_bound(text: str) -> str {
+    let mut_start: u64 = 0
+    let mut_end = text.len()
+    while mut_start < mut_end && boolean_input_space(text.byte(mut_start)) {
+        mut_start += 1
+    }
+    while mut_end > mut_start && boolean_input_space(text.byte(mut_end - 1)) {
+        mut_end -= 1
+    }
+    text[mut_start..mut_end].clone()
+}
+
+fn unquote_range_bound(text: str) -> Option<str> {
+    if text.len() >= 2 && text.byte(0) == 34 && text.byte(text.len() - 1) == 34 {
+        let out = ""
+        let at: u64 = 1
+        while at < text.len() - 1 {
+            let b = text.byte(at)
+            if b == 34 {
+                if at + 1 < text.len() - 1 && text.byte(at + 1) == 34 {
+                    out.push("\"")
+                    at += 2
+                    continue
+                }
+                return .None
+            }
+            if b == 92 && at + 1 < text.len() - 1 {
+                at += 1
+                out.push(text[at..at + 1])
+                at += 1
+                continue
+            }
+            out.push(text[at..at + 1])
+            at += 1
+        }
+        return .Some(out)
+    }
+    .Some(text.clone())
+}
+
+pub fn range_subtype_oid_pure(range_oid: u32) -> u32 {
+    if range_oid == 3904 {
+        23
+    } else if range_oid == 3906 {
+        1700
+    } else if range_oid == 3908 {
+        1114
+    } else if range_oid == 3910 {
+        1184
+    } else if range_oid == 3912 {
+        1082
+    } else if range_oid == 3926 {
+        20
+    } else {
+        0
+    }
+}
+
+pub fn make_range_value(db: Database, range_oid: u32, subtype_oid: u32, subtype_typmod: i32, move lower_value: Value, move upper_value: Value, bounds: str) -> Value fails { SqlError } {
+    let mut_flags: u8 = 0
+    if bounds.len() != 2 || (bounds.byte(0) != 91 && bounds.byte(0) != 40) || (bounds.byte(1) != 93 && bounds.byte(1) != 41) {
+        let message = "invalid range bound flags"
+        fail .Runtime { code: "42601", message }
+    }
+    if bounds.byte(0) == 91 {
+        mut_flags = mut_flags | 2
+    }
+    if bounds.byte(1) == 93 {
+        mut_flags = mut_flags | 4
+    }
+    let lower = Vec.new<Value>()
+    let upper = Vec.new<Value>()
+    if lower_value is .Null {
+        mut_flags = mut_flags | 8
+    } else {
+        lower.push(coerce_cast_value_db(db, lower_value, subtype_oid, subtype_typmod, false)?)
+    }
+    if upper_value is .Null {
+        mut_flags = mut_flags | 16
+    } else {
+        upper.push(coerce_cast_value_db(db, upper_value, subtype_oid, subtype_typmod, false)?)
+    }
+    let canonical = canonicalize_range(range_oid, subtype_oid, mut_flags, lower, upper)
+    .Range(range_oid, canonical.0, canonical.1, canonical.2)
+}
+
+fn alloc_user_type_oids(mut db: Database) -> (u32, u32) {
+    let oid = db.next_type_oid
+    let array_oid = oid + 1
+    db.next_type_oid += 2
+    (oid, array_oid)
+}
+
+fn empty_user_type(oid: u32, array_oid: u32, move name: str, kind: u8) -> UserType {
+    UserType {
+        oid
+        array_oid
+        name
+        kind
+        labels: Vec.new<str>()
+        enum_oids: Vec.new<u32>()
+        enum_orders: Vec.new<f64>()
+        fields: Vec.new<CompositeField>()
+        subtype_oid: 0
+        subtype_typmod: -1
+        domain_notnull: false
+        domain_default: .None
+        domain_checks: Vec.new<CheckConstraint>()
+        multirange_oid: 0
+        multirange_array_oid: 0
+        multirange_name: ""
+        range_oid: 0
+    }
+}
+
+fn vec_insert_str(values: [str], at: u64, move item: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(values.len() + 1)
+    for i in 0..values.len() + 1 {
+        if i == at {
+            out.push(item.clone())
+        }
+        if i < values.len() {
+            out.push(values[i].clone())
+        }
+    }
+    out
+}
+
+fn vec_insert_u32(values: [u32], at: u64, item: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(values.len() + 1)
+    for i in 0..values.len() + 1 {
+        if i == at {
+            out.push(item)
+        }
+        if i < values.len() {
+            out.push(values[i])
+        }
+    }
+    out
+}
+
+fn vec_insert_f64(values: [f64], at: u64, item: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(values.len() + 1)
+    for i in 0..values.len() + 1 {
+        if i == at {
+            out.push(item)
+        }
+        if i < values.len() {
+            out.push(values[i])
+        }
+    }
+    out
+}
+
+fn vec_insert_field(values: [CompositeField], at: u64, item: CompositeField) -> Vec<CompositeField> {
+    let out = Vec.with_capacity<CompositeField>(values.len() + 1)
+    for i in 0..values.len() + 1 {
+        if i == at {
+            out.push(CompositeField { name: item.name.clone(), type_oid: item.type_oid, typmod: item.typmod })
+        }
+        if i < values.len() {
+            out.push(CompositeField { name: values[i].name.clone(), type_oid: values[i].type_oid, typmod: values[i].typmod })
+        }
+    }
+    out
+}
+
+fn find_enum_label(labels: [str], label: str) -> Option<u64> {
+    for i in 0..labels.len() {
+        if labels[i] == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn rewrite_enum_value(move value: Value, type_oid: u32, labels: [str], rename: bool, old_label: str, new_label: str) -> Value {
+    match value {
+        .Enum(oid, ordinal, label) => {
+            if oid != type_oid {
+                return .Enum(oid, ordinal, label)
+            }
+            if rename {
+                if label == old_label {
+                    return .Enum(oid, ordinal, new_label.clone())
+                }
+                return .Enum(oid, ordinal, label)
+            }
+            match find_enum_label(labels, label) {
+                .Some(index) => .Enum(oid, index.to_i64(), label),
+                .None => .Enum(oid, ordinal, label),
+            }
+        },
+        .Composite(oid, fields) => {
+            let out = Vec.with_capacity<Value>(fields.len())
+            for i in 0..fields.len() {
+                out.push(rewrite_enum_value(clone_value(fields[i]), type_oid, labels, rename, old_label, new_label))
+            }
+            .Composite(oid, out)
+        },
+        .Range(oid, flags, lower, upper) => {
+            let out_lower = Vec.with_capacity<Value>(lower.len())
+            for i in 0..lower.len() {
+                out_lower.push(rewrite_enum_value(clone_value(lower[i]), type_oid, labels, rename, old_label, new_label))
+            }
+            let out_upper = Vec.with_capacity<Value>(upper.len())
+            for i in 0..upper.len() {
+                out_upper.push(rewrite_enum_value(clone_value(upper[i]), type_oid, labels, rename, old_label, new_label))
+            }
+            .Range(oid, flags, out_lower, out_upper)
+        },
+        .Array(elements, element_oid) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(rewrite_enum_value(clone_value(elements[i]), type_oid, labels, rename, old_label, new_label))
+            }
+            .Array(out, element_oid)
+        },
+        .BoundedArray(elements, element_oid, lowers) => {
+            let out = Vec.with_capacity<Value>(elements.len())
+            for i in 0..elements.len() {
+                out.push(rewrite_enum_value(clone_value(elements[i]), type_oid, labels, rename, old_label, new_label))
+            }
+            .BoundedArray(out, element_oid, lowers)
+        },
+        other => other,
+    }
+}
+
+fn rewrite_db_enum_values(mut db: Database, type_oid: u32, labels: [str], rename: bool, old_label: str, new_label: str) {
+    for t in 0..db.tables.len() {
+        for c in 0..db.tables[t].columns.len() {
+            if db.tables[t].columns[c].default_value is .Some(default_value) {
+                let replaced = rewrite_enum_value(clone_value(default_value), type_oid, labels, rename, old_label, new_label)
+                db.tables[t].columns[c].default_value = .Some(replaced)
+            }
+        }
+        for r in 0..db.tables[t].rows.len() {
+            for c in 0..db.tables[t].columns.len() {
+                let current = db.tables[t].rows[r].values[c]
+                let replaced = rewrite_enum_value(clone_value(current), type_oid, labels, rename, old_label, new_label)
+                db.tables[t].rows[r].values[c] = replaced
+            }
+        }
+    }
+    for t in 0..db.types.len() {
+        if db.types[t].domain_default is .Some(default_value) {
+            let replaced = rewrite_enum_value(clone_value(default_value), type_oid, labels, rename, old_label, new_label)
+            db.types[t].domain_default = .Some(replaced)
+        }
+    }
+}
+
+fn make_multirange_type_name(range_name: str) -> str {
+    let out = ""
+    if range_name.len() > 5 && std.text.eq_ignore_ascii_case(range_name[range_name.len() - 5..range_name.len()], "range") {
+        out.push(range_name[0..range_name.len() - 5])
+        out.push("multirange")
+        return out
+    }
+    out.push(range_name)
+    out.push("_multirange")
+    out
+}
+
+pub fn execute_create_type(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 2)?
+    if user_type_index_by_name(db.types, name) is .Some(_) {
+        let message = "type \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if tokens[after_name].kind != .Ident("as") {
+        fail .Unsupported { feature: "base type definitions", position: tokens[after_name].start }
+    }
+    let body = after_name + 1
+    let ut = empty_user_type(0, 0, name.clone(), 0)
+    if tokens[body].kind == .Ident("enum") {
+        if tokens[body + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after ENUM", position: tokens[body + 1].start }
+        }
+        let cursor = body + 2
+        let labels = Vec.new<str>()
+        if tokens[cursor].kind != .Symbol(41) {
+            loop {
+                let label = match tokens[cursor].kind {
+                    .String(text) => text.clone(),
+                    _ => fail .Syntax { message: "expected string literal in ENUM", position: tokens[cursor].start },
+                }
+                if find_enum_label(labels, label) is .Some(_) {
+                    let message = "enum label \"${label}\" specified more than once"
+                    fail .Runtime { code: "42710", message }
+                }
+                labels.push(label)
+                cursor += 1
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in ENUM", position: tokens[cursor].start }
+            }
+        } else {
+            cursor += 1
+        }
+        finish_statement(tokens, cursor)?
+        let (oid, array_oid) = alloc_user_type_oids(mut db)
+        ut.oid = oid
+        ut.array_oid = array_oid
+        ut.kind = 1
+        ut.labels = labels
+        for i in 0..ut.labels.len() {
+            ut.enum_oids.push(oid * 1000 + i.to_u32())
+            ut.enum_orders.push((i + 1).to_f64())
+        }
+        db.types.push(ut)
+        return .Command("CREATE TYPE")
+    }
+    if tokens[body].kind == .Symbol(40) {
+        let cursor = body + 1
+        let fields = Vec.new<CompositeField>()
+        if tokens[cursor].kind == .Symbol(41) {
+            cursor += 1
+        } else {
+            loop {
+                let (field_name, after_field) = read_name(tokens, cursor)?
+                cursor = after_field
+                let (field_oid, field_typmod, after_field_type) = resolve_type_spec_db(db, tokens, cursor)?
+                cursor = after_field_type
+                for i in 0..fields.len() {
+                    if fields[i].name == field_name {
+                        let message = "column \"${field_name}\" specified more than once"
+                        fail .Runtime { code: "42701", message }
+                    }
+                }
+                fields.push(CompositeField { name: field_name, type_oid: field_oid, typmod: field_typmod })
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in composite type", position: tokens[cursor].start }
+            }
+        }
+        finish_statement(tokens, cursor)?
+        let (oid, array_oid) = alloc_user_type_oids(mut db)
+        ut.oid = oid
+        ut.array_oid = array_oid
+        ut.kind = 2
+        ut.fields = fields
+        db.types.push(ut)
+        return .Command("CREATE TYPE")
+    }
+    if tokens[body].kind == .Ident("range") {
+        if tokens[body + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after RANGE", position: tokens[body + 1].start }
+        }
+        let cursor = body + 2
+        let subtype_oid: u32 = 0
+        let subtype_typmod: i32 = -1
+        if tokens[cursor].kind == .Symbol(41) {
+            cursor += 1
+        } else {
+            loop {
+                let (option_name, after_option) = read_name(tokens, cursor)?
+                cursor = after_option
+                if tokens[cursor].kind != .Symbol(61) {
+                    fail .Syntax { message: "expected = in RANGE option", position: tokens[cursor].start }
+                }
+                cursor += 1
+                if option_name == "subtype" {
+                    let parsed = resolve_type_spec_db(db, tokens, cursor)?
+                    subtype_oid = parsed.0
+                    subtype_typmod = parsed.1
+                    cursor = parsed.2
+                } else {
+                    while tokens[cursor].kind != .Symbol(44) && tokens[cursor].kind != .Symbol(41) && tokens[cursor].kind != .End && tokens[cursor].kind != .Symbol(59) {
+                        cursor += 1
+                    }
+                }
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in RANGE", position: tokens[cursor].start }
+            }
+        }
+        finish_statement(tokens, cursor)?
+        if subtype_oid == 0 {
+            fail .Runtime { code: "42601", message: "RANGE type requires a subtype" }
+        }
+        let (oid, array_oid) = alloc_user_type_oids(mut db)
+        let (multi_oid, multi_array_oid) = alloc_user_type_oids(mut db)
+        let multi_name = make_multirange_type_name(name)
+        ut.oid = oid
+        ut.array_oid = array_oid
+        ut.kind = 3
+        ut.subtype_oid = subtype_oid
+        ut.subtype_typmod = subtype_typmod
+        ut.multirange_oid = multi_oid
+        ut.multirange_array_oid = multi_array_oid
+        ut.multirange_name = multi_name.clone()
+        db.types.push(ut)
+        let mut_multi = empty_user_type(multi_oid, multi_array_oid, multi_name, 5)
+        mut_multi.subtype_oid = subtype_oid
+        mut_multi.subtype_typmod = subtype_typmod
+        mut_multi.range_oid = oid
+        db.types.push(mut_multi)
+        return .Command("CREATE TYPE")
+    }
+    fail .Unsupported { feature: "CREATE TYPE form", position: tokens[body].start }
+}
+
+pub fn execute_create_domain(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 2)?
+    if user_type_index_by_name(db.types, name) is .Some(_) {
+        let message = "type \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    let mut_cursor = after_name
+    if tokens[mut_cursor].kind == .Ident("as") {
+        mut_cursor += 1
+    }
+    let parsed_type = resolve_type_spec_db(db, tokens, mut_cursor)?
+    let base_oid = parsed_type.0
+    let base_typmod = parsed_type.1
+    mut_cursor = parsed_type.2
+    let ut = empty_user_type(0, 0, name.clone(), 4)
+    ut.subtype_oid = base_oid
+    ut.subtype_typmod = base_typmod
+    let pending_name = ""
+    let check_count: u64 = 0
+    while tokens[mut_cursor].kind != .End && tokens[mut_cursor].kind != .Symbol(59) {
+        if tokens[mut_cursor].kind == .Ident("constraint") {
+            let (constraint_name, after_constraint) = read_name(tokens, mut_cursor + 1)?
+            pending_name = constraint_name
+            mut_cursor = after_constraint
+            continue
+        }
+        if tokens[mut_cursor].kind == .Ident("not") && tokens[mut_cursor + 1].kind == .Ident("null") {
+            ut.domain_notnull = true
+            pending_name = ""
+            mut_cursor += 2
+            continue
+        }
+        if tokens[mut_cursor].kind == .Ident("null") {
+            ut.domain_notnull = false
+            pending_name = ""
+            mut_cursor += 1
+            continue
+        }
+        if tokens[mut_cursor].kind == .Ident("default") {
+            let evaluated = eval_expression_db(db, tokens, mut_cursor + 1, params)?
+            let converted = coerce_cast_value_db(db, evaluated.0, base_oid, base_typmod, false)?
+            ut.domain_default = .Some(converted)
+            pending_name = ""
+            mut_cursor = evaluated.1
+            continue
+        }
+        if tokens[mut_cursor].kind == .Ident("check") {
+            let parsed_check = parse_check_expression(tokens, mut_cursor + 1)?
+            let check_name = if pending_name != "" {
+                pending_name.clone()
+            } else if check_count == 0 {
+                "${name}_check".clone()
+            } else {
+                "${name}_check${check_count}".clone()
+            }
+            ut.domain_checks.push(CheckConstraint { name: check_name, tokens: parsed_check.0, validated: true })
+            check_count += 1
+            pending_name = ""
+            mut_cursor = parsed_check.1
+            continue
+        }
+        fail .Syntax { message: "unexpected token in CREATE DOMAIN", position: tokens[mut_cursor].start }
+    }
+    finish_statement(tokens, mut_cursor)?
+    let (oid, array_oid) = alloc_user_type_oids(mut db)
+    ut.oid = oid
+    ut.array_oid = array_oid
+    db.types.push(ut)
+    .Command("CREATE DOMAIN")
+}
+
+pub fn user_type_used_by_columns(db: Database, type_oid: u32, array_oid: u32) -> bool {
+    for t in 0..db.tables.len() {
+        for c in 0..db.tables[t].columns.len() {
+            let oid = db.tables[t].columns[c].type_oid
+            if oid == type_oid || (array_oid != 0 && oid == array_oid) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn validate_domain_not_null(db: Database, domain_oid: u32, subtype_oid: u32, xid: u64, snapshot: Snapshot) -> () fails { SqlError } {
+    let source = single_value_source("value", subtype_oid)
+    let params = Vec.new<Option<Value>>()
+    for t in 0..db.tables.len() {
+        for c in 0..db.tables[t].columns.len() {
+            if db.tables[t].columns[c].type_oid == domain_oid {
+                for r in 0..db.tables[t].rows.len() {
+                    if !row_visible(db, db.tables[t].rows[r], snapshot, xid) {
+                        continue
+                    }
+                    let value = db.tables[t].rows[r].values[c]
+                    if value is .Null {
+                        let message = "column \"${db.tables[t].columns[c].name}\" of table \"${db.tables[t].name}\" contains null values"
+                        fail .Runtime { code: "23502", message }
+                    }
+                }
+            }
+        }
+    }
+    let _ = source
+    let _ = params
+}
+
+fn validate_domain_check(db: Database, domain_oid: u32, subtype_oid: u32, check: view CheckConstraint, xid: u64, snapshot: Snapshot) -> () fails { SqlError } {
+    let source = single_value_source("value", subtype_oid)
+    let params = Vec.new<Option<Value>>()
+    for t in 0..db.tables.len() {
+        for c in 0..db.tables[t].columns.len() {
+            if db.tables[t].columns[c].type_oid == domain_oid {
+                for r in 0..db.tables[t].rows.len() {
+                    if !row_visible(db, db.tables[t].rows[r], snapshot, xid) {
+                        continue
+                    }
+                    let value = db.tables[t].rows[r].values[c]
+                    if value is .Null {
+                        continue
+                    }
+                    let row_values = Vec.with_capacity<Value>(1)
+                    row_values.push(clone_value(value))
+                    let result = eval_boolean_tokens(db, check.tokens, params, source, row_values)?
+                    if result is .Some(false) {
+                        let message = "column \"${db.tables[t].columns[c].name}\" of table \"${db.tables[t].name}\" contains values that violate the new constraint"
+                        fail .Runtime { code: "23514", message }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn execute_alter_type(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 2)?
+    let index = match user_type_index_by_name(db.types, name) {
+        .Some(found) => found,
+        .None => {
+            let message = "type \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let cursor = after_name
+    let mut_is_attr = (tokens[cursor].kind == .Ident("add") && tokens[cursor + 1].kind == .Ident("attribute")) || (tokens[cursor].kind == .Ident("drop") && tokens[cursor + 1].kind == .Ident("attribute")) || (tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("attribute")) || (tokens[cursor].kind == .Ident("alter") && tokens[cursor + 1].kind == .Ident("attribute"))
+    if mut_is_attr {
+        let type_name = db.types[index].name.clone()
+        let mut_cascade = false
+        for t in cursor..tokens.len() {
+            if tokens[t].kind is .Ident(word) && word == "cascade" {
+                mut_cascade = true
+            }
+        }
+        for ot in 0..db.table_of_types.len() {
+            if db.table_of_types[ot].1 == type_name && !mut_cascade {
+                let message = "cannot alter type \"${name}\" because it is the type of a typed table"
+                fail .Runtime { code: "2BP01", message }
+            }
+        }
+    }
+    if tokens[cursor].kind == .Ident("add") && tokens[cursor + 1].kind == .Ident("value") {
+        if db.types[index].kind != 1 {
+            let message = "\"${name}\" is not an enum"
+            fail .Runtime { code: "42809", message }
+        }
+        let mut_at = cursor + 2
+        let if_not_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("not") && tokens[mut_at + 2].kind == .Ident("exists")
+        if if_not_exists {
+            mut_at += 3
+        }
+        let new_label = match tokens[mut_at].kind {
+            .String(text) => text.clone(),
+            _ => fail .Syntax { message: "expected string literal after ADD VALUE", position: tokens[mut_at].start },
+        }
+        mut_at += 1
+        let mut_before = false
+        let neighbor = ""
+        if tokens[mut_at].kind == .Ident("before") || tokens[mut_at].kind == .Ident("after") {
+            mut_before = tokens[mut_at].kind == .Ident("before")
+            mut_at += 1
+            neighbor = match tokens[mut_at].kind {
+                .String(text) => text.clone(),
+                _ => fail .Syntax { message: "expected existing enum label", position: tokens[mut_at].start },
+            }
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        if find_enum_label(db.types[index].labels, new_label) is .Some(_) {
+            if if_not_exists {
+                return .Command("ALTER TYPE")
+            }
+            let message = "enum label \"${new_label}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        let insert_at: u64 = db.types[index].labels.len()
+        if neighbor != "" {
+            match find_enum_label(db.types[index].labels, neighbor) {
+                .Some(neighbor_index) => {
+                    insert_at = if mut_before { neighbor_index } else { neighbor_index + 1 }
+                },
+                .None => {
+                    let message = "\"${neighbor}\" is not an existing enum label"
+                    fail .Runtime { code: "22023", message }
+                },
+            }
+        }
+        let type_oid = db.types[index].oid
+        let new_label_oid = type_oid * 1000 + 500 + db.types[index].labels.len().to_u32()
+        let count = db.types[index].labels.len()
+        let new_order: f64 = if count == 0 {
+            1.0
+        } else if insert_at == 0 {
+            if db.types[index].enum_orders.len() > 0 { db.types[index].enum_orders[0] - 1.0 } else { 1.0 }
+        } else if insert_at >= count {
+            if db.types[index].enum_orders.len() >= count { db.types[index].enum_orders[count - 1] + 1.0 } else { count.to_f64() + 1.0 }
+        } else if db.types[index].enum_orders.len() > insert_at {
+            (db.types[index].enum_orders[insert_at - 1] + db.types[index].enum_orders[insert_at]) / 2.0
+        } else {
+            insert_at.to_f64() + 0.5
+        }
+        let new_labels = vec_insert_str(db.types[index].labels, insert_at, new_label.clone())
+        let new_oids = vec_insert_u32(db.types[index].enum_oids, insert_at, new_label_oid)
+        let new_orders = vec_insert_f64(db.types[index].enum_orders, insert_at, new_order)
+        db.types[index].labels = new_labels
+        db.types[index].enum_oids = new_oids
+        db.types[index].enum_orders = new_orders
+        let labels_copy = db.types[index].labels.clone()
+        rewrite_db_enum_values(mut db, type_oid, labels_copy, false, "", "")
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("value") {
+        if db.types[index].kind != 1 {
+            let message = "\"${name}\" is not an enum"
+            fail .Runtime { code: "42809", message }
+        }
+        let old_label = match tokens[cursor + 2].kind {
+            .String(text) => text.clone(),
+            _ => fail .Syntax { message: "expected string literal after RENAME VALUE", position: tokens[cursor + 2].start },
+        }
+        if tokens[cursor + 3].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO in RENAME VALUE", position: tokens[cursor + 3].start }
+        }
+        let new_label = match tokens[cursor + 4].kind {
+            .String(text) => text.clone(),
+            _ => fail .Syntax { message: "expected new enum label", position: tokens[cursor + 4].start },
+        }
+        finish_statement(tokens, cursor + 5)?
+        let found = match find_enum_label(db.types[index].labels, old_label) {
+            .Some(position) => position,
+            .None => {
+                let message = "\"${old_label}\" is not an existing enum label"
+                fail .Runtime { code: "22023", message }
+            },
+        }
+        if new_label != old_label && find_enum_label(db.types[index].labels, new_label) is .Some(_) {
+            let message = "enum label \"${new_label}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.types[index].labels[found] = new_label.clone()
+        let type_oid = db.types[index].oid
+        let labels_copy = db.types[index].labels.clone()
+        rewrite_db_enum_values(mut db, type_oid, labels_copy, true, old_label, new_label)
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, cursor + 2)?
+        finish_statement(tokens, after_new)?
+        if new_name != name && user_type_index_by_name(db.types, new_name) is .Some(_) {
+            let message = "type \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.types[index].name = new_name
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("attribute") {
+        if db.types[index].kind != 2 {
+            let message = "\"${name}\" is not a composite type"
+            fail .Runtime { code: "42809", message }
+        }
+        let (old_field, after_old) = read_name(tokens, cursor + 2)?
+        if tokens[after_old].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO in RENAME ATTRIBUTE", position: tokens[after_old].start }
+        }
+        let (new_field, after_new) = read_name(tokens, after_old + 1)?
+        let mut_at = after_new
+        if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        let found = for i in 0..db.types[index].fields.len() {
+            if db.types[index].fields[i].name == old_field { break i }
+        } else {
+            let message = "column \"${old_field}\" of relation \"${name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+        for i in 0..db.types[index].fields.len() {
+            if db.types[index].fields[i].name == new_field && i != found {
+                let message = "column \"${new_field}\" of relation \"${name}\" already exists"
+                fail .Runtime { code: "42701", message }
+            }
+        }
+        db.types[index].fields[found].name = new_field
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("add") && tokens[cursor + 1].kind == .Ident("attribute") {
+        if db.types[index].kind != 2 {
+            let message = "\"${name}\" is not a composite type"
+            fail .Runtime { code: "42809", message }
+        }
+        let (field_name, after_field) = read_name(tokens, cursor + 2)?
+        let parsed = resolve_type_spec_db(db, tokens, after_field)?
+        let mut_at = parsed.2
+        if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        for i in 0..db.types[index].fields.len() {
+            if db.types[index].fields[i].name == field_name {
+                let message = "column \"${field_name}\" of relation \"${name}\" already exists"
+                fail .Runtime { code: "42701", message }
+            }
+        }
+        db.types[index].fields.push(CompositeField { name: field_name, type_oid: parsed.0, typmod: parsed.1 })
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("drop") && tokens[cursor + 1].kind == .Ident("attribute") {
+        if db.types[index].kind != 2 {
+            let message = "\"${name}\" is not a composite type"
+            fail .Runtime { code: "42809", message }
+        }
+        let (field_name, after_field) = read_name(tokens, cursor + 2)?
+        let mut_at = after_field
+        if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        let found = for i in 0..db.types[index].fields.len() {
+            if db.types[index].fields[i].name == field_name { break i }
+        } else {
+            let message = "column \"${field_name}\" of relation \"${name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+        let _ = std.Vec.try_remove(mut db.types[index].fields, found)
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("alter") && tokens[cursor + 1].kind == .Ident("attribute") {
+        if db.types[index].kind != 2 {
+            let message = "\"${name}\" is not a composite type"
+            fail .Runtime { code: "42809", message }
+        }
+        let (field_name, after_field) = read_name(tokens, cursor + 2)?
+        let mut_at = after_field
+        if tokens[mut_at].kind == .Ident("set") && tokens[mut_at + 1].kind == .Ident("data") {
+            mut_at += 2
+        }
+        if tokens[mut_at].kind != .Ident("type") {
+            fail .Syntax { message: "expected TYPE in ALTER ATTRIBUTE", position: tokens[mut_at].start }
+        }
+        let parsed = resolve_type_spec_db(db, tokens, mut_at + 1)?
+        mut_at = parsed.2
+        if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        let found = for i in 0..db.types[index].fields.len() {
+            if db.types[index].fields[i].name == field_name { break i }
+        } else {
+            let message = "column \"${field_name}\" of relation \"${name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+        db.types[index].fields[found].type_oid = parsed.0
+        db.types[index].fields[found].typmod = parsed.1
+        return .Command("ALTER TYPE")
+    }
+    if tokens[cursor].kind == .Ident("owner") && tokens[cursor + 1].kind == .Ident("to") {
+        let mut_at = cursor + 2
+        while tokens[mut_at].kind != .End && tokens[mut_at].kind != .Symbol(59) {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        return .Command("ALTER TYPE")
+    }
+    fail .Unsupported { feature: "ALTER TYPE action", position: tokens[cursor].start }
+}
+
+pub fn execute_alter_domain(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 2)?
+    let index = match user_type_index_by_name(db.types, name) {
+        .Some(found) => found,
+        .None => {
+            let message = "type \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    if db.types[index].kind != 4 {
+        let message = "\"${name}\" is not a domain"
+        fail .Runtime { code: "42809", message }
+    }
+    let cursor = after_name
+    if tokens[cursor].kind == .Ident("add") {
+        let mut_at = cursor + 1
+        let constraint_name = ""
+        if tokens[mut_at].kind == .Ident("constraint") {
+            let parsed_name = read_name(tokens, mut_at + 1)?
+            constraint_name = parsed_name.0
+            mut_at = parsed_name.1
+        }
+        if tokens[mut_at].kind != .Ident("check") {
+            fail .Unsupported { feature: "ALTER DOMAIN ADD", position: tokens[mut_at].start }
+        }
+        let parsed_check = parse_check_expression(tokens, mut_at + 1)?
+        mut_at = parsed_check.1
+        let not_valid = tokens[mut_at].kind == .Ident("not") && tokens[mut_at + 1].kind == .Ident("valid")
+        if not_valid {
+            mut_at += 2
+        }
+        finish_statement(tokens, mut_at)?
+        let check_name = if constraint_name != "" {
+            constraint_name.clone()
+        } else {
+            let base = "${name}_check"
+            let count: u64 = 0
+            for i in 0..db.types[index].domain_checks.len() {
+                if db.types[index].domain_checks[i].name == base {
+                    count += 1
+                }
+            }
+            if count == 0 { base.clone() } else { "${base}${count}" }
+        }
+        for i in 0..db.types[index].domain_checks.len() {
+            if db.types[index].domain_checks[i].name == check_name {
+                let message = "constraint \"${check_name}\" for domain \"${name}\" already exists"
+                fail .Runtime { code: "42710", message }
+            }
+        }
+        let check = CheckConstraint { name: check_name, tokens: parsed_check.0, validated: !not_valid }
+        let domain_oid = db.types[index].oid
+        let subtype_oid = db.types[index].subtype_oid
+        if !not_valid {
+            validate_domain_check(db, domain_oid, subtype_oid, check, xid, snapshot)?
+        }
+        db.types[index].domain_checks.push(check)
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("drop") && tokens[cursor + 1].kind == .Ident("constraint") {
+        let mut_at = cursor + 2
+        let if_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("exists")
+        if if_exists {
+            mut_at += 3
+        }
+        let (constraint_name, after_constraint) = read_name(tokens, mut_at)?
+        mut_at = after_constraint
+        if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        let found = for i in 0..db.types[index].domain_checks.len() {
+            if db.types[index].domain_checks[i].name == constraint_name { break i }
+        } else {
+            if if_exists {
+                return .Command("ALTER DOMAIN")
+            }
+            let message = "constraint \"${constraint_name}\" of domain \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        let _ = std.Vec.try_remove(mut db.types[index].domain_checks, found)
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("constraint") {
+        let (old_name, after_old) = read_name(tokens, cursor + 2)?
+        if tokens[after_old].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO in RENAME CONSTRAINT", position: tokens[after_old].start }
+        }
+        let (new_name, after_new) = read_name(tokens, after_old + 1)?
+        finish_statement(tokens, after_new)?
+        let found = for i in 0..db.types[index].domain_checks.len() {
+            if db.types[index].domain_checks[i].name == old_name { break i }
+        } else {
+            let message = "constraint \"${old_name}\" of domain \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        db.types[index].domain_checks[found].name = new_name
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("set") && tokens[cursor + 1].kind == .Ident("not") && tokens[cursor + 2].kind == .Ident("null") {
+        finish_statement(tokens, cursor + 3)?
+        let domain_oid = db.types[index].oid
+        let subtype_oid = db.types[index].subtype_oid
+        validate_domain_not_null(db, domain_oid, subtype_oid, xid, snapshot)?
+        db.types[index].domain_notnull = true
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("drop") && tokens[cursor + 1].kind == .Ident("not") && tokens[cursor + 2].kind == .Ident("null") {
+        finish_statement(tokens, cursor + 3)?
+        db.types[index].domain_notnull = false
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("set") && tokens[cursor + 1].kind == .Ident("default") {
+        let evaluated = eval_expression_db(db, tokens, cursor + 2, params)?
+        finish_statement(tokens, evaluated.1)?
+        let subtype_oid = db.types[index].subtype_oid
+        let subtype_typmod = db.types[index].subtype_typmod
+        let converted = coerce_cast_value_db(db, evaluated.0, subtype_oid, subtype_typmod, false)?
+        db.types[index].domain_default = .Some(converted)
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("drop") && tokens[cursor + 1].kind == .Ident("default") {
+        finish_statement(tokens, cursor + 2)?
+        db.types[index].domain_default = .None
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("validate") && tokens[cursor + 1].kind == .Ident("constraint") {
+        let (constraint_name, after_constraint) = read_name(tokens, cursor + 2)?
+        finish_statement(tokens, after_constraint)?
+        let found = for i in 0..db.types[index].domain_checks.len() {
+            if db.types[index].domain_checks[i].name == constraint_name { break i }
+        } else {
+            let message = "constraint \"${constraint_name}\" of domain \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        let check = db.types[index].domain_checks[found]
+        let domain_oid = db.types[index].oid
+        let subtype_oid = db.types[index].subtype_oid
+        validate_domain_check(db, domain_oid, subtype_oid, check, xid, snapshot)?
+        db.types[index].domain_checks[found].validated = true
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("rename") && tokens[cursor + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, cursor + 2)?
+        finish_statement(tokens, after_new)?
+        if new_name != name && user_type_index_by_name(db.types, new_name) is .Some(_) {
+            let message = "type \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.types[index].name = new_name
+        return .Command("ALTER DOMAIN")
+    }
+    if tokens[cursor].kind == .Ident("owner") && tokens[cursor + 1].kind == .Ident("to") {
+        let mut_at = cursor + 2
+        while tokens[mut_at].kind != .End && tokens[mut_at].kind != .Symbol(59) {
+            mut_at += 1
+        }
+        finish_statement(tokens, mut_at)?
+        return .Command("ALTER DOMAIN")
+    }
+    fail .Unsupported { feature: "ALTER DOMAIN action", position: tokens[cursor].start }
+}
+
+pub fn execute_drop_type(mut db: Database, tokens: [Token], is_domain: bool) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 2
+    let if_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("exists")
+    if if_exists {
+        mut_at += 3
+    }
+    let names = Vec.new<str>()
+    let cascade = false
+    loop {
+        if tokens[mut_at].kind == .Ident("cascade") {
+            cascade = true
+            mut_at += 1
+            break
+        }
+        if tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+            break
+        }
+        let (name, after_name) = read_name(tokens, mut_at)?
+        names.push(name)
+        mut_at = after_name
+        if tokens[mut_at].kind == .Symbol(44) {
+            mut_at += 1
+            continue
+        }
+        if tokens[mut_at].kind == .Ident("cascade") {
+            cascade = true
+            mut_at += 1
+        } else if tokens[mut_at].kind == .Ident("restrict") {
+            mut_at += 1
+        }
+        break
+    }
+    finish_statement(tokens, mut_at)?
+    for n in 0..names.len() {
+        let name = names[n]
+        let found = user_type_index_by_name(db.types, name)
+        if found is .None {
+            if if_exists {
+                continue
+            }
+            let message = "type \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        let index = match found {
+            .Some(value) => value,
+            .None => 0,
+        }
+        if is_domain && db.types[index].kind != 4 {
+            let message = "\"${name}\" is not a domain"
+            fail .Runtime { code: "42809", message }
+        }
+        if !is_domain && db.types[index].kind == 4 {
+            let message = "\"${name}\" is a domain"
+            fail .Runtime { code: "42809", message }
+        }
+        let type_oid = db.types[index].oid
+        let array_oid = db.types[index].array_oid
+        if user_type_used_by_columns(db, type_oid, array_oid) {
+            let message = "cannot drop type ${name} because other objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if cascade {
+            let _ = cascade
+        }
+        let drop_multi_oid: u32 = if db.types[index].kind == 3 { db.types[index].multirange_oid } else { 0 }
+        let _ = std.Vec.try_remove(mut db.types, index)
+        if drop_multi_oid != 0 {
+            let mut_m = 0
+            while mut_m < db.types.len() {
+                if db.types[mut_m].oid == drop_multi_oid {
+                    let _ = std.Vec.try_remove(mut db.types, mut_m)
+                } else {
+                    mut_m += 1
+                }
+            }
+        }
+        let mut_c = 0
+        while mut_c < db.casts.len() {
+            if db.casts[mut_c].source_oid == type_oid || db.casts[mut_c].target_oid == type_oid {
+                let _ = std.Vec.try_remove(mut db.casts, mut_c)
+            } else {
+                mut_c += 1
+            }
+        }
+        let mut_o = 0
+        while mut_o < db.operators.len() {
+            if db.operators[mut_o].left_oid == type_oid || db.operators[mut_o].right_oid == type_oid || db.operators[mut_o].result_oid == type_oid {
+                let _ = std.Vec.try_remove(mut db.operators, mut_o)
+            } else {
+                mut_o += 1
+            }
+        }
+    }
+    if is_domain {
+        .Command("DROP DOMAIN")
+    } else {
+        .Command("DROP TYPE")
+    }
+}
+
+pub fn type_name_db(db: Database, oid: u32) -> str {
+    if user_type_index_by_oid(db.types, oid) is .Some(index) {
+        return db.types[index].name.clone()
+    }
+    if oid == 23 {
+        "integer"
+    } else if oid == 20 {
+        "bigint"
+    } else if oid == 21 {
+        "smallint"
+    } else if oid == 16 {
+        "boolean"
+    } else if oid == 25 {
+        "text"
+    } else if oid == 1043 {
+        "character varying"
+    } else if oid == 701 {
+        "double precision"
+    } else if oid == 700 {
+        "real"
+    } else if oid == 1700 {
+        "numeric"
+    } else if oid == 1082 {
+        "date"
+    } else if oid == 1083 {
+        "time without time zone"
+    } else if oid == 1114 {
+        "timestamp without time zone"
+    } else if oid == 1184 {
+        "timestamp with time zone"
+    } else if oid == 1266 {
+        "time with time zone"
+    } else if oid == 1186 {
+        "interval"
+    } else if oid == 17 {
+        "bytea"
+    } else if oid == 114 {
+        "json"
+    } else if oid == 3802 {
+        "jsonb"
+    } else if oid == 2950 {
+        "uuid"
+    } else if oid == 869 {
+        "inet"
+    } else if oid == 650 {
+        "cidr"
+    } else if oid == 829 {
+        "macaddr"
+    } else if oid == 774 {
+        "macaddr8"
+    } else if oid == 1560 {
+        "bit"
+    } else if oid == 1562 {
+        "bit varying"
+    } else if oid == 790 {
+        "money"
+    } else if oid == 142 {
+        "xml"
+    } else if oid == 4072 {
+        "jsonpath"
+    } else if oid == 3904 {
+        "int4range"
+    } else if oid == 3906 {
+        "numrange"
+    } else if oid == 3908 {
+        "tsrange"
+    } else if oid == 3910 {
+        "tstzrange"
+    } else if oid == 3912 {
+        "daterange"
+    } else if oid == 3926 {
+        "int8range"
+    } else if oid == 4451 {
+        "int4multirange"
+    } else if oid == 4532 {
+        "nummultirange"
+    } else if oid == 4533 {
+        "tsmultirange"
+    } else if oid == 4534 {
+        "tstzmultirange"
+    } else if oid == 4535 {
+        "datemultirange"
+    } else if oid == 4536 {
+        "int8multirange"
+    } else if oid == 600 {
+        "point"
+    } else if oid == 601 {
+        "lseg"
+    } else if oid == 602 {
+        "path"
+    } else if oid == 603 {
+        "box"
+    } else if oid == 604 {
+        "polygon"
+    } else if oid == 628 {
+        "line"
+    } else if oid == 718 {
+        "circle"
+    } else {
+        "unknown"
+    }
+}
+
+fn read_routine_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let mut_at = at
+    let (mut_name, after_first) = read_name(tokens, mut_at)?
+    mut_at = after_first
+    while tokens[mut_at].kind == .Symbol(46) {
+        let (part, after_part) = read_name(tokens, mut_at + 1)?
+        mut_name = part
+        mut_at = after_part
+    }
+    if tokens[mut_at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_at)?
+        mut_at = close + 1
+    }
+    (mut_name, mut_at)
+}
+
+fn builtin_operator_result_oid(function_name: str, fallback: u32) -> u32 {
+    if function_name == "int4pl" || function_name == "int4mi" || function_name == "int4mul" || function_name == "int4div" || function_name == "int4mod" {
+        23
+    } else if function_name == "int8pl" || function_name == "int8mi" || function_name == "int8mul" || function_name == "int8div" || function_name == "int8mod" {
+        20
+    } else if function_name == "int4eq" || function_name == "int4ne" || function_name == "int4lt" || function_name == "int4le" || function_name == "int4gt" || function_name == "int4ge" || function_name == "texteq" || function_name == "textne" || function_name == "text_lt" || function_name == "text_le" || function_name == "text_gt" || function_name == "text_ge" {
+        16
+    } else if function_name == "textcat" {
+        25
+    } else if function_name == "float8pl" || function_name == "float8mi" || function_name == "float8mul" || function_name == "float8div" {
+        701
+    } else {
+        fallback
+    }
+}
+
+pub fn execute_create_cast(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    if tokens[2].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after CREATE CAST", position: tokens[2].start }
+    }
+    let close = find_matching_paren(tokens, 2)?
+    let source_parsed = resolve_type_spec_db(db, tokens, 3)?
+    let source_oid = source_parsed.0
+    let after_source = source_parsed.2
+    if after_source >= close || tokens[after_source].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in CREATE CAST", position: tokens[after_source].start }
+    }
+    let target_parsed = resolve_type_spec_db(db, tokens, after_source + 1)?
+    let target_oid = target_parsed.0
+    if target_parsed.2 != close {
+        fail .Syntax { message: "expected ) after CAST target type", position: tokens[target_parsed.2].start }
+    }
+    let cursor = close + 1
+    if tokens[cursor].kind != .Ident("with") {
+        fail .Syntax { message: "expected WITH in CREATE CAST", position: tokens[cursor].start }
+    }
+    let method_kind = match tokens[cursor + 1].kind {
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected cast method", position: tokens[cursor + 1].start },
+    }
+    let mut_at = cursor + 2
+    let func_name = ""
+    let method: u8 = 0
+    if method_kind == "function" {
+        let parsed = read_routine_name(tokens, mut_at)?
+        func_name = parsed.0
+        mut_at = parsed.1
+        method = 0
+    } else if method_kind == "inout" {
+        method = 2
+    } else {
+        fail .Syntax { message: "expected FUNCTION or INOUT in CREATE CAST", position: tokens[cursor + 1].start }
+    }
+    let context: u8 = 0
+    if tokens[mut_at].kind == .Ident("as") {
+        if tokens[mut_at + 1].kind == .Ident("assignment") {
+            context = 1
+            mut_at += 2
+        } else if tokens[mut_at + 1].kind == .Ident("implicit") {
+            context = 2
+            mut_at += 2
+        } else {
+            fail .Syntax { message: "expected ASSIGNMENT or IMPLICIT after AS", position: tokens[mut_at + 1].start }
+        }
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..db.casts.len() {
+        if db.casts[i].source_oid == source_oid && db.casts[i].target_oid == target_oid {
+            let message = "cast from type ${type_name_db(db, source_oid)} to type ${type_name_db(db, target_oid)} already exists"
+            fail .Runtime { code: "42710", message }
+        }
+    }
+    db.casts.push(UserCast {
+        oid: 50000 + db.casts.len().to_u32()
+        source_oid
+        target_oid
+        func_name
+        context
+        method
+    })
+    .Command("CREATE CAST")
+}
+
+pub fn execute_drop_cast(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 2
+    let if_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("exists")
+    if if_exists {
+        mut_at += 3
+    }
+    if tokens[mut_at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( in DROP CAST", position: tokens[mut_at].start }
+    }
+    let close = find_matching_paren(tokens, mut_at)?
+    let source_parsed = resolve_type_spec_db(db, tokens, mut_at + 1)?
+    let source_oid = source_parsed.0
+    let after_source = source_parsed.2
+    if after_source >= close || tokens[after_source].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in DROP CAST", position: tokens[after_source].start }
+    }
+    let target_parsed = resolve_type_spec_db(db, tokens, after_source + 1)?
+    let target_oid = target_parsed.0
+    if target_parsed.2 != close {
+        fail .Syntax { message: "expected ) after DROP CAST target", position: tokens[target_parsed.2].start }
+    }
+    mut_at = close + 1
+    if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..db.casts.len() {
+        if db.casts[i].source_oid == source_oid && db.casts[i].target_oid == target_oid {
+            let _ = std.Vec.try_remove(mut db.casts, i)
+            return .Command("DROP CAST")
+        }
+    }
+    if if_exists {
+        return .Command("DROP CAST")
+    }
+    let message = "cast from type ${type_name_db(db, source_oid)} to type ${type_name_db(db, target_oid)} does not exist"
+    fail .Runtime { code: "42704", message }
+}
+
+fn read_operator_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let out = ""
+    let cursor = at
+    while tokens[cursor].kind is .Symbol(byte) && byte != 40 && byte != 41 && byte != 44 && byte != 59 {
+        out.push(sql_symbol_text(byte))
+        cursor += 1
+    }
+    if cursor == at {
+        fail .Syntax { message: "expected operator name", position: tokens[at].start }
+    }
+    (out, cursor)
+}
+
+pub fn execute_create_operator(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let parsed_name = read_operator_name(tokens, 2)?
+    let name = parsed_name.0
+    let mut_at = parsed_name.1
+    if tokens[mut_at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after operator name", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    let left_oid: u32 = 0
+    let right_oid: u32 = 0
+    let function_name = ""
+    let commutator = ""
+    let negator = ""
+    let can_merge = false
+    let can_hash = false
+    if tokens[mut_at].kind != .Symbol(41) {
+        loop {
+            let (option_name, after_option) = read_name(tokens, mut_at)?
+            mut_at = after_option
+            if option_name == "hashes" || option_name == "merges" {
+                if option_name == "hashes" {
+                    can_hash = true
+                } else {
+                    can_merge = true
+                }
+            } else {
+                if tokens[mut_at].kind != .Symbol(61) {
+                    fail .Syntax { message: "expected = in CREATE OPERATOR option", position: tokens[mut_at].start }
+                }
+                mut_at += 1
+                if option_name == "leftarg" {
+                    let parsed = resolve_type_spec_db(db, tokens, mut_at)?
+                    left_oid = parsed.0
+                    mut_at = parsed.2
+                } else if option_name == "rightarg" {
+                    let parsed = resolve_type_spec_db(db, tokens, mut_at)?
+                    right_oid = parsed.0
+                    mut_at = parsed.2
+                } else if option_name == "function" || option_name == "procedure" {
+                    let parsed = read_routine_name(tokens, mut_at)?
+                    function_name = parsed.0
+                    mut_at = parsed.1
+                } else if option_name == "commutator" || option_name == "negator" {
+                    let parsed = read_operator_name(tokens, mut_at)?
+                    if option_name == "commutator" {
+                        commutator = parsed.0
+                    } else {
+                        negator = parsed.0
+                    }
+                    mut_at = parsed.1
+                } else if option_name == "restrict" || option_name == "join" {
+                    let parsed = read_routine_name(tokens, mut_at)?
+                    mut_at = parsed.1
+                } else {
+                    fail .Unsupported { feature: "CREATE OPERATOR option", position: tokens[mut_at].start }
+                }
+            }
+            if tokens[mut_at].kind == .Symbol(44) {
+                mut_at += 1
+                continue
+            }
+            if tokens[mut_at].kind == .Symbol(41) {
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in CREATE OPERATOR", position: tokens[mut_at].start }
+        }
+    }
+    if tokens[mut_at].kind == .Symbol(41) {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    if function_name == "" {
+        fail .Syntax { message: "CREATE OPERATOR requires FUNCTION", position: tokens[0].start }
+    }
+    let fallback = if right_oid != 0 { right_oid } else { left_oid }
+    let result_oid = builtin_operator_result_oid(function_name, fallback)
+    for i in 0..db.operators.len() {
+        if db.operators[i].name == name && db.operators[i].left_oid == left_oid && db.operators[i].right_oid == right_oid {
+            let message = "operator ${name} already exists"
+            fail .Runtime { code: "42710", message }
+        }
+    }
+    db.operators.push(UserOperator {
+        oid: 60000 + db.operators.len().to_u32()
+        name
+        left_oid
+        right_oid
+        result_oid
+        function_name
+        commutator
+        negator
+        can_merge
+        can_hash
+    })
+    .Command("CREATE OPERATOR")
+}
+
+pub fn execute_drop_operator(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 2
+    let if_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("exists")
+    if if_exists {
+        mut_at += 3
+    }
+    let parsed_name = read_operator_name(tokens, mut_at)?
+    let name = parsed_name.0
+    mut_at = parsed_name.1
+    if tokens[mut_at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( in DROP OPERATOR", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    let left_oid: u32 = 0
+    if tokens[mut_at].kind == .Ident("none") {
+        mut_at += 1
+    } else {
+        let parsed = resolve_type_spec_db(db, tokens, mut_at)?
+        left_oid = parsed.0
+        mut_at = parsed.2
+    }
+    if tokens[mut_at].kind != .Symbol(44) {
+        fail .Syntax { message: "expected comma in DROP OPERATOR", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    let right_oid: u32 = 0
+    if tokens[mut_at].kind == .Ident("none") {
+        mut_at += 1
+    } else {
+        let parsed = resolve_type_spec_db(db, tokens, mut_at)?
+        right_oid = parsed.0
+        mut_at = parsed.2
+    }
+    if tokens[mut_at].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) in DROP OPERATOR", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..db.operators.len() {
+        if db.operators[i].name == name && db.operators[i].left_oid == left_oid && db.operators[i].right_oid == right_oid {
+            let _ = std.Vec.try_remove(mut db.operators, i)
+            return .Command("DROP OPERATOR")
+        }
+    }
+    if if_exists {
+        return .Command("DROP OPERATOR")
+    }
+    let message = "operator ${name} does not exist"
+    fail .Runtime { code: "42704", message }
+}
+
+pub fn execute_create_opclass(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let (name, after_name) = read_name(tokens, 3)?
+    let mut_at = after_name
+    let is_default = tokens[mut_at].kind == .Ident("default")
+    if is_default {
+        mut_at += 1
+    }
+    if tokens[mut_at].kind != .Ident("for") || tokens[mut_at + 1].kind != .Ident("type") {
+        fail .Syntax { message: "expected FOR TYPE in CREATE OPERATOR CLASS", position: tokens[mut_at].start }
+    }
+    let parsed_type = resolve_type_spec_db(db, tokens, mut_at + 2)?
+    let intype_oid = parsed_type.0
+    mut_at = parsed_type.2
+    if tokens[mut_at].kind != .Ident("using") {
+        fail .Syntax { message: "expected USING in CREATE OPERATOR CLASS", position: tokens[mut_at].start }
+    }
+    let (am_name, after_am) = read_name(tokens, mut_at + 1)?
+    mut_at = after_am
+    let family_name = name.clone()
+    if tokens[mut_at].kind == .Ident("family") {
+        let parsed_family = read_name(tokens, mut_at + 1)?
+        family_name = parsed_family.0
+        mut_at = parsed_family.1
+    }
+    if tokens[mut_at].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in CREATE OPERATOR CLASS", position: tokens[mut_at].start }
+    }
+    mut_at += 1
+    if tokens[mut_at].kind == .End || tokens[mut_at].kind == .Symbol(59) {
+        fail .Syntax { message: "expected operator class items after AS", position: tokens[mut_at].start }
+    }
+    let depth: u64 = 0
+    while tokens[mut_at].kind != .End && tokens[mut_at].kind != .Symbol(59) {
+        if tokens[mut_at].kind == .Symbol(40) {
+            depth += 1
+        } else if tokens[mut_at].kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..db.opclasses.len() {
+        if db.opclasses[i].name == name && db.opclasses[i].am_name == am_name {
+            let message = "operator class \"${name}\" for access method \"${am_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+    }
+    db.opclasses.push(UserOpClass {
+        oid: 70000 + db.opclasses.len().to_u32()
+        name
+        am_name
+        intype_oid
+        family_name
+        is_default
+    })
+    .Command("CREATE OPERATOR CLASS")
+}
+
+pub fn execute_drop_opclass(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_at: u64 = 3
+    let if_exists = tokens[mut_at].kind == .Ident("if") && tokens[mut_at + 1].kind == .Ident("exists")
+    if if_exists {
+        mut_at += 3
+    }
+    let (name, after_name) = read_name(tokens, mut_at)?
+    mut_at = after_name
+    if tokens[mut_at].kind != .Ident("using") {
+        fail .Syntax { message: "expected USING in DROP OPERATOR CLASS", position: tokens[mut_at].start }
+    }
+    let (am_name, after_am) = read_name(tokens, mut_at + 1)?
+    mut_at = after_am
+    if tokens[mut_at].kind == .Ident("cascade") || tokens[mut_at].kind == .Ident("restrict") {
+        mut_at += 1
+    }
+    finish_statement(tokens, mut_at)?
+    for i in 0..db.opclasses.len() {
+        if db.opclasses[i].name == name && db.opclasses[i].am_name == am_name {
+            let _ = std.Vec.try_remove(mut db.opclasses, i)
+            return .Command("DROP OPERATOR CLASS")
+        }
+    }
+    if if_exists {
+        return .Command("DROP OPERATOR CLASS")
+    }
+    let message = "operator class \"${name}\" for access method \"${am_name}\" does not exist"
+    fail .Runtime { code: "42704", message }
+}
+
+fn range_bound_cmp(left: view Value, right: view Value) -> i64 {
+    if compare_values(left, 0, right) {
+        0
+    } else if compare_values(left, 2, right) {
+        -1
+    } else {
+        1
+    }
+}
+
+fn range_lower_flags(flags: u8) -> (bool, bool) {
+    // returns (infinite, inclusive)
+    ((flags & 8) != 0, (flags & 2) != 0)
+}
+
+fn range_upper_flags(flags: u8) -> (bool, bool) {
+    ((flags & 16) != 0, (flags & 4) != 0)
+}
+
+pub fn range_contains_value(flags: u8, lower: [Value], upper: [Value], value: view Value) -> bool {
+    if (flags & 1) != 0 || value is .Null {
+        return false
+    }
+    if (flags & 8) == 0 && lower.len() > 0 {
+        let cmp = range_bound_cmp(value, lower[0])
+        if cmp < 0 || (cmp == 0 && (flags & 2) == 0) {
+            return false
+        }
+    }
+    if (flags & 16) == 0 && upper.len() > 0 {
+        let cmp = range_bound_cmp(value, upper[0])
+        if cmp > 0 || (cmp == 0 && (flags & 4) == 0) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn range_contains_range(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 {
+        return false
+    }
+    if (flags2 & 1) != 0 {
+        return true
+    }
+    // lower1 <= lower2
+    if (flags1 & 8) == 0 {
+        if (flags2 & 8) != 0 {
+            return false
+        }
+        let cmp = range_bound_cmp(lower1[0], lower2[0])
+        if cmp > 0 {
+            return false
+        }
+        if cmp == 0 && (flags1 & 2) == 0 && (flags2 & 2) != 0 {
+            return false
+        }
+    }
+    // upper1 >= upper2
+    if (flags1 & 16) == 0 {
+        if (flags2 & 16) != 0 {
+            return false
+        }
+        let cmp = range_bound_cmp(upper1[0], upper2[0])
+        if cmp < 0 {
+            return false
+        }
+        if cmp == 0 && (flags1 & 4) == 0 && (flags2 & 4) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn range_before(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return false
+    }
+    if (flags1 & 16) != 0 || (flags2 & 8) != 0 {
+        return false
+    }
+    let cmp = range_bound_cmp(upper1[0], lower2[0])
+    if cmp < 0 {
+        return true
+    }
+    if cmp > 0 {
+        return false
+    }
+    !((flags1 & 4) != 0 && (flags2 & 2) != 0)
+}
+
+pub fn range_overlaps(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return false
+    }
+    range_before(flags1, lower1, upper1, flags2, lower2, upper2) == false && range_before(flags2, lower2, upper2, flags1, lower1, upper1) == false
+}
+
+fn range_contiguous(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return true
+    }
+    if range_overlaps(flags1, lower1, upper1, flags2, lower2, upper2) {
+        return true
+    }
+    if range_before(flags1, lower1, upper1, flags2, lower2, upper2) {
+        if (flags1 & 16) != 0 || (flags2 & 8) != 0 {
+            return false
+        }
+        if range_bound_cmp(upper1[0], lower2[0]) != 0 {
+            return false
+        }
+        return (flags1 & 4) != 0 || (flags2 & 2) != 0
+    }
+    if range_before(flags2, lower2, upper2, flags1, lower1, upper1) {
+        if (flags2 & 16) != 0 || (flags1 & 8) != 0 {
+            return false
+        }
+        if range_bound_cmp(upper2[0], lower1[0]) != 0 {
+            return false
+        }
+        return (flags2 & 4) != 0 || (flags1 & 2) != 0
+    }
+    false
+}
+
+pub fn range_merge_value(db: Database, range_oid: u32, subtype_oid: u32, flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> Value fails { SqlError } {
+    if (flags1 & 1) != 0 {
+        return .Range(range_oid, flags2, clone_range_values(lower2), clone_range_values(upper2))
+    }
+    if (flags2 & 1) != 0 {
+        return .Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1))
+    }
+    if !range_contiguous(flags1, lower1, upper1, flags2, lower2, upper2) {
+        fail .Runtime { code: "22000", message: "result of range union would not be contiguous" }
+    }
+    let mut_flags: u8 = 0
+    let out_lower = Vec.new<Value>()
+    let out_upper = Vec.new<Value>()
+    if (flags1 & 8) != 0 || (flags2 & 8) != 0 {
+        mut_flags = mut_flags | 8
+    } else {
+        let cmp = range_bound_cmp(lower1[0], lower2[0])
+        if cmp < 0 {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else if cmp > 0 {
+            out_lower.push(clone_value(lower2[0]))
+            if (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 || (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        }
+    }
+    if (flags1 & 16) != 0 || (flags2 & 16) != 0 {
+        mut_flags = mut_flags | 16
+    } else {
+        let cmp = range_bound_cmp(upper1[0], upper2[0])
+        if cmp > 0 {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else if cmp < 0 {
+            out_upper.push(clone_value(upper2[0]))
+            if (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 || (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        }
+    }
+    let canonical = canonicalize_range(range_oid, subtype_oid, mut_flags, out_lower, out_upper)
+    .Range(range_oid, canonical.0, canonical.1, canonical.2)
+}
+
+pub fn range_intersect_value(db: Database, range_oid: u32, subtype_oid: u32, flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> Value fails { SqlError } {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return .Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>())
+    }
+    let mut_flags: u8 = 0
+    let out_lower = Vec.new<Value>()
+    let out_upper = Vec.new<Value>()
+    if (flags1 & 8) != 0 {
+        if (flags2 & 8) != 0 {
+            mut_flags = mut_flags | 8
+        } else {
+            out_lower.push(clone_value(lower2[0]))
+            if (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        }
+    } else if (flags2 & 8) != 0 {
+        out_lower.push(clone_value(lower1[0]))
+        if (flags1 & 2) != 0 { mut_flags = mut_flags | 2 }
+    } else {
+        let cmp = range_bound_cmp(lower1[0], lower2[0])
+        if cmp > 0 {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else if cmp < 0 {
+            out_lower.push(clone_value(lower2[0]))
+            if (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 && (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        }
+    }
+    if (flags1 & 16) != 0 {
+        if (flags2 & 16) != 0 {
+            mut_flags = mut_flags | 16
+        } else {
+            out_upper.push(clone_value(upper2[0]))
+            if (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        }
+    } else if (flags2 & 16) != 0 {
+        out_upper.push(clone_value(upper1[0]))
+        if (flags1 & 4) != 0 { mut_flags = mut_flags | 4 }
+    } else {
+        let cmp = range_bound_cmp(upper1[0], upper2[0])
+        if cmp < 0 {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else if cmp > 0 {
+            out_upper.push(clone_value(upper2[0]))
+            if (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 && (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        }
+    }
+    let canonical = canonicalize_range(range_oid, subtype_oid, mut_flags, out_lower, out_upper)
+    .Range(range_oid, canonical.0, canonical.1, canonical.2)
+}
+
+fn clone_range_values(values: [Value]) -> Vec<Value> {
+    let out = Vec.with_capacity<Value>(values.len())
+    for i in 0..values.len() {
+        out.push(clone_value(values[i]))
+    }
+    out
+}
+
+pub fn range_difference_value(db: Database, range_oid: u32, subtype_oid: u32, flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> Value fails { SqlError } {
+    let _ = db
+    if (flags1 & 1) != 0 {
+        return .Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>())
+    }
+    if (flags2 & 1) != 0 {
+        return .Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1))
+    }
+    if !range_overlaps(flags1, lower1, upper1, flags2, lower2, upper2) {
+        return .Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1))
+    }
+    if range_contains_range(flags2, lower2, upper2, flags1, lower1, upper1) {
+        return .Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>())
+    }
+    let lower_inf1 = (flags1 & 8) != 0
+    let upper_inf1 = (flags1 & 16) != 0
+    let lower_inf2 = (flags2 & 8) != 0
+    let upper_inf2 = (flags2 & 16) != 0
+    let left_exists = !lower_inf2 && (lower_inf1 || range_bound_cmp(lower1[0], lower2[0]) < 0)
+    let right_exists = !upper_inf2 && (upper_inf1 || range_bound_cmp(upper1[0], upper2[0]) > 0)
+    if left_exists && right_exists {
+        fail .Runtime { code: "22000", message: "result of range difference would not be contiguous" }
+    }
+    if left_exists {
+        let left_flags: u8 = if lower_inf1 { 8 } else if (flags1 & 2) != 0 { 2 } else { 0 }
+        let out_flags = left_flags
+        if (flags2 & 2) == 0 {
+            out_flags = out_flags | 4
+        }
+        let out_lower = Vec.new<Value>()
+        if !lower_inf1 {
+            out_lower.push(clone_value(lower1[0]))
+        }
+        let out_upper = Vec.new<Value>()
+        out_upper.push(clone_value(lower2[0]))
+        let canonical = canonicalize_range(range_oid, subtype_oid, out_flags, out_lower, out_upper)
+        return .Range(range_oid, canonical.0, canonical.1, canonical.2)
+    }
+    if right_exists {
+        let out_flags: u8 = 0
+        if (flags2 & 4) == 0 {
+            out_flags = out_flags | 2
+        }
+        let out_flags2 = out_flags
+        if upper_inf1 {
+            out_flags2 = out_flags2 | 16
+        } else if (flags1 & 4) != 0 {
+            out_flags2 = out_flags2 | 4
+        }
+        let out_lower = Vec.new<Value>()
+        out_lower.push(clone_value(upper2[0]))
+        let out_upper = Vec.new<Value>()
+        if !upper_inf1 {
+            out_upper.push(clone_value(upper1[0]))
+        }
+        let canonical = canonicalize_range(range_oid, subtype_oid, out_flags2, out_lower, out_upper)
+        return .Range(range_oid, canonical.0, canonical.1, canonical.2)
+    }
+    .Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>())
+}
+
+pub fn range_subtype_for_oid(db: Database, range_oid: u32) -> u32 {
+    let pure = range_subtype_oid_pure(range_oid)
+    if pure != 0 {
+        return pure
+    }
+    if user_type_index_by_oid(db.types, range_oid) is .Some(index) {
+        return db.types[index].subtype_oid
+    }
+    0
+}
+
+fn cat_quote_text(text: str) -> str {
+    let escaped = text.replace("'", "''")
+    let out = "'"
+    out.push(escaped)
+    out.push("'")
+    out
+}
+
+pub fn append_sql_literal_db(db: Database, mut out: str, value: view Value) {
+    match value {
+        .Enum(type_oid, _, label) => {
+            out.push(cat_quote_text(label))
+            out.push("::")
+            out.push(format_type_name_db(db, type_oid, -1))
+        },
+        .Composite(type_oid, fields) => {
+            let text = format_composite(fields)
+            out.push(cat_quote_text(text))
+            if type_oid != 0 {
+                out.push("::")
+                out.push(format_type_name_db(db, type_oid, -1))
+            }
+        },
+        .Range(type_oid, flags, lower, upper) => {
+            let text = format_range(flags, lower, upper)
+            out.push(cat_quote_text(text))
+            out.push("::")
+            out.push(format_type_name_db(db, type_oid, -1))
+        },
+        other => append_sql_literal(mut out, other),
+    }
+}
+
+pub fn dump_user_type_statements(db: Database) -> Vec<str> {
+    let statements = Vec.new<str>()
+    for t in 0..db.types.len() {
+        let ut = db.types[t]
+        let statement = ""
+        if ut.kind == 1 {
+            statement.push("CREATE TYPE ")
+            statement.push(quote_ident(ut.name))
+            statement.push(" AS ENUM (")
+            for i in 0..ut.labels.len() {
+                if i > 0 {
+                    statement.push(", ")
+                }
+                statement.push(cat_quote_text(ut.labels[i]))
+            }
+            statement.push(");")
+            statements.push(statement)
+        } else if ut.kind == 2 {
+            statement.push("CREATE TYPE ")
+            statement.push(quote_ident(ut.name))
+            statement.push(" AS (")
+            for i in 0..ut.fields.len() {
+                if i > 0 {
+                    statement.push(", ")
+                }
+                let field = ut.fields[i]
+                statement.push(quote_ident(field.name))
+                statement.push(" ")
+                statement.push(format_type_name_db(db, field.type_oid, field.typmod))
+            }
+            statement.push(");")
+            statements.push(statement)
+        } else if ut.kind == 5 {
+            // Multirange types are created and dropped together with their
+            // owning range type.
+        } else if ut.kind == 3 {
+            statement.push("CREATE TYPE ")
+            statement.push(quote_ident(ut.name))
+            statement.push(" AS RANGE (subtype = ")
+            statement.push(format_type_name_db(db, ut.subtype_oid, ut.subtype_typmod))
+            statement.push(");")
+            statements.push(statement)
+        } else if ut.kind == 4 {
+            statement.push("CREATE DOMAIN ")
+            statement.push(quote_ident(ut.name))
+            statement.push(" AS ")
+            statement.push(format_type_name_db(db, ut.subtype_oid, ut.subtype_typmod))
+            if ut.domain_notnull {
+                statement.push(" NOT NULL")
+            }
+            if ut.domain_default is .Some(default_value) {
+                statement.push(" DEFAULT ")
+                append_sql_literal_db(db, mut statement, default_value)
+            }
+            for c in 0..ut.domain_checks.len() {
+                let check = ut.domain_checks[c]
+                statement.push(" CONSTRAINT ")
+                statement.push(quote_ident(check.name))
+                statement.push(" CHECK (")
+                statement.push(render_tokens_sql(check.tokens))
+                statement.push(")")
+            }
+            statement.push(";")
+            statements.push(statement)
+        }
+    }
+    for c in 0..db.casts.len() {
+        let cast = db.casts[c]
+        let statement = "CREATE CAST ("
+        statement.push(format_type_name_db(db, cast.source_oid, -1))
+        statement.push(" AS ")
+        statement.push(format_type_name_db(db, cast.target_oid, -1))
+        statement.push(")")
+        if cast.method == 0 {
+            statement.push(" WITH FUNCTION ")
+            statement.push(cast.func_name)
+        } else if cast.method == 1 {
+            statement.push(" WITHOUT FUNCTION")
+        } else {
+            statement.push(" WITH INOUT")
+        }
+        if cast.context == 1 {
+            statement.push(" AS ASSIGNMENT")
+        } else if cast.context == 2 {
+            statement.push(" AS IMPLICIT")
+        }
+        statement.push(";")
+        statements.push(statement)
+    }
+    for o in 0..db.operators.len() {
+        let op = db.operators[o]
+        let statement = "CREATE OPERATOR "
+        statement.push(op.name)
+        statement.push(" (")
+        let first = true
+        if op.left_oid != 0 {
+            statement.push("LEFTARG = ")
+            statement.push(format_type_name_db(db, op.left_oid, -1))
+            first = false
+        }
+        if op.right_oid != 0 {
+            if !first {
+                statement.push(", ")
+            }
+            statement.push("RIGHTARG = ")
+            statement.push(format_type_name_db(db, op.right_oid, -1))
+            first = false
+        }
+        if !first {
+            statement.push(", ")
+        }
+        statement.push("FUNCTION = ")
+        statement.push(op.function_name)
+        if op.commutator != "" {
+            statement.push(", COMMUTATOR = ")
+            statement.push(op.commutator)
+        }
+        if op.negator != "" {
+            statement.push(", NEGATOR = ")
+            statement.push(op.negator)
+        }
+        if op.can_hash {
+            statement.push(", HASHES")
+        }
+        if op.can_merge {
+            statement.push(", MERGES")
+        }
+        statement.push(");")
+        statements.push(statement)
+    }
+    for o in 0..db.opclasses.len() {
+        let opclass = db.opclasses[o]
+        let statement = "CREATE OPERATOR CLASS "
+        statement.push(quote_ident(opclass.name))
+        if opclass.is_default {
+            statement.push(" DEFAULT")
+        }
+        statement.push(" FOR TYPE ")
+        statement.push(format_type_name_db(db, opclass.intype_oid, -1))
+        statement.push(" USING ")
+        statement.push(opclass.am_name)
+        statement.push(" FAMILY ")
+        statement.push(quote_ident(opclass.family_name))
+        statement.push(" AS OPERATOR 1 =;")
+        statements.push(statement)
+    }
+    statements
+}

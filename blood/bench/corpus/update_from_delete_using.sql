@@ -1,0 +1,14 @@
+CREATE TABLE diff_uf_target (id integer PRIMARY KEY, val integer, note text);
+CREATE TABLE diff_uf_source (id integer, delta integer, label text);
+INSERT INTO diff_uf_target VALUES (1,10,'a'),(2,20,'b'),(3,30,'c');
+INSERT INTO diff_uf_source VALUES (1,5,'x'),(2,-5,'y'),(4,100,'z');
+UPDATE diff_uf_target SET val = diff_uf_target.val + diff_uf_source.delta, note = diff_uf_source.label FROM diff_uf_source WHERE diff_uf_target.id = diff_uf_source.id;
+SELECT id, val, note FROM diff_uf_target ORDER BY id;
+UPDATE diff_uf_target SET note = s.label FROM diff_uf_source AS s WHERE diff_uf_target.id = s.id AND s.delta > 0;
+SELECT id, note FROM diff_uf_target ORDER BY id;
+CREATE TABLE diff_du_target (id integer PRIMARY KEY, v integer);
+CREATE TABLE diff_du_source (id integer, keep boolean);
+INSERT INTO diff_du_target VALUES (1,10),(2,20),(3,30);
+INSERT INTO diff_du_source VALUES (1,false),(3,true);
+DELETE FROM diff_du_target USING diff_du_source s WHERE diff_du_target.id = s.id AND s.keep = false;
+SELECT id FROM diff_du_target ORDER BY id;

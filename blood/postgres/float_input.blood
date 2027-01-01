@@ -1,0 +1,335 @@
+namespace postgres.sql
+
+// Apple's strtod accepts a parenthesized NaN identifier and consumes through
+// the first ')'. Only an all-decimal or lowercase 0x-hex identifier contributes
+// the low 51 significand bits; every other payload still parses as NaN(0).
+fn float8_nan_payload(text: str) -> u64 {
+    if text.len() > 2 && text.byte(0) == 48 && text.byte(1) == 120 {
+        let number: u64 = 0
+        for i in 2..text.len() {
+            let byte = text.byte(i)
+            let digit: u64 = if byte >= 48 && byte <= 57 {
+                (byte - 48).to_u64()
+            } else if byte >= 65 && byte <= 70 {
+                (byte - 55).to_u64()
+            } else if byte >= 97 && byte <= 102 {
+                (byte - 87).to_u64()
+            } else {
+                return 0
+            }
+            number = (number * 16 + digit) & 0x0007_ffff_ffff_ffff
+        }
+        return number
+    }
+    let number: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return 0
+        }
+        number = (number * 10 + (byte - 48).to_u64()) & 0x0007_ffff_ffff_ffff
+    }
+    number
+}
+
+fn float8_hex_digit(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 {
+        return .Some((byte - 48).to_u64())
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some((byte - 55).to_u64())
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some((byte - 87).to_u64())
+    }
+    .None
+}
+
+// Convert significand * 2^exponent to IEEE-754 binary64 bits with one
+// round-to-nearest-even step. Status 0 is finite/zero, 1 is overflow, and 2 is
+// underflow to zero (PostgreSQL treats both range cases as SQLSTATE 22003).
+fn float8_hex_convert(significand: std.bigint.BigInt, exponent: i64, negative: bool) -> (u64, u8) {
+    let sign_bits: u64 = if negative { 0x8000_0000_0000_0000 } else { 0 }
+    if significand.is_zero() {
+        return (sign_bits, 0)
+    }
+    let length = significand.bit_len()
+    let top = std.i64.saturating_add((length - 1).to_i64(), exponent)
+    if top >= -1022 {
+        if top > 1023 {
+            return (0, 1)
+        }
+        let value: u64 = 0
+        let mut_exp = top
+        if length >= 53 {
+            let shift = length - 53
+            let q = significand.shr(shift)
+            value = q.to_u64_wrapping()
+            if shift > 0 {
+                let remainder = significand.sub(q.shl(shift))
+                let round_up = false
+                if !remainder.is_zero() {
+                    let rem_len = remainder.bit_len()
+                    if rem_len > shift {
+                        round_up = true
+                    } else if rem_len == shift {
+                        if !remainder.is_power_of_two() {
+                            round_up = true
+                        } else if (value & 1) != 0 {
+                            round_up = true
+                        }
+                    }
+                }
+                if round_up {
+                    value += 1
+                }
+            }
+        } else {
+            value = significand.to_u64_wrapping() << (53 - length)
+        }
+        if value == 0x0020_0000_0000_0000 {
+            value >>= 1
+            mut_exp += 1
+        }
+        if mut_exp > 1023 {
+            return (0, 1)
+        }
+        let exponent_field = (mut_exp + 1023).to_u64()
+        let bits = sign_bits | (exponent_field << 52) | (value & 0x000f_ffff_ffff_ffff)
+        return (bits, 0)
+    }
+    let subnormal_shift = std.i64.saturating_add(exponent, 1074)
+    if subnormal_shift >= 0 {
+        let value = significand.shl(subnormal_shift.to_u64()).to_u64_wrapping()
+        if value == 0 {
+            return (0, 2)
+        }
+        return (sign_bits | value, 0)
+    }
+    let shift = std.i64.unsigned_abs(subnormal_shift)
+    let value: u64 = 0
+    let round_up = false
+    if shift < length {
+        let q = significand.shr(shift)
+        value = q.to_u64_wrapping()
+        let remainder = significand.sub(q.shl(shift))
+        if !remainder.is_zero() {
+            let rem_len = remainder.bit_len()
+            if rem_len > shift {
+                round_up = true
+            } else if rem_len == shift {
+                if !remainder.is_power_of_two() {
+                    round_up = true
+                } else if (value & 1) != 0 {
+                    round_up = true
+                }
+            }
+        }
+    } else {
+        let rem_len = significand.bit_len()
+        if rem_len > shift {
+            round_up = true
+        } else if rem_len == shift && !significand.is_power_of_two() {
+            round_up = true
+        }
+    }
+    if round_up {
+        value += 1
+    }
+    if value == 0 {
+        return (0, 2)
+    }
+    (sign_bits | value, 0)
+}
+
+fn parse_hex_float8_token(text: str, token: str, body_start: u64, negative: bool) -> f64 fails { SqlError } {
+    let cursor = body_start + 2
+    let seen_dot = false
+    let digits: u64 = 0
+    let frac_digits: u64 = 0
+    let significand = std.bigint.BigInt.zero()
+    while cursor < token.len() {
+        let byte = token.byte(cursor)
+        let digit = match float8_hex_digit(byte) {
+            .Some(value) => value,
+            .None => {
+                if byte == 46 && !seen_dot {
+                    seen_dot = true
+                    cursor += 1
+                    continue
+                }
+                break
+            },
+        }
+        significand = significand.shl(4).add(std.bigint.BigInt.from_u64(digit))
+        digits += 1
+        if seen_dot {
+            frac_digits += 1
+        }
+        cursor += 1
+    }
+    if digits == 0 {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    let exp_value: i64 = 0
+    let exp_negative = false
+    if cursor < token.len() && (token.byte(cursor) == 112 || token.byte(cursor) == 80) {
+        let probe = cursor + 1
+        let probe_negative = false
+        if probe < token.len() && (token.byte(probe) == 43 || token.byte(probe) == 45) {
+            probe_negative = token.byte(probe) == 45
+            probe += 1
+        }
+        let exp_digits: u64 = 0
+        let value: i64 = 0
+        while probe < token.len() {
+            let byte = token.byte(probe)
+            if byte < 48 || byte > 57 {
+                break
+            }
+            if value < 1_000_000_000_000 {
+                value = value * 10 + (byte - 48).to_i64()
+                if value > 1_000_000_000_000 {
+                    value = 1_000_000_000_000
+                }
+            }
+            exp_digits += 1
+            probe += 1
+        }
+        if exp_digits > 0 {
+            exp_negative = probe_negative
+            exp_value = value
+            cursor = probe
+        }
+    }
+    let signed_exponent = if exp_negative { -exp_value } else { exp_value }
+    let exponent = std.i64.saturating_sub(signed_exponent, std.i64.saturating_mul(frac_digits.to_i64(), 4))
+    let (bits, status) = float8_hex_convert(significand, exponent, negative)
+    if status == 1 || status == 2 {
+        let prefix = token[0..cursor]
+        fail .Runtime { code: "22003", message: "\"${prefix}\" is out of range for type double precision" }
+    }
+    if cursor != token.len() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    std.f64.from_bits(bits)
+}
+
+fn float8_decimal_prefix_end(token: str, start: u64) -> u64 {
+    let cursor = start
+    let digits: u64 = 0
+    while cursor < token.len() {
+        let byte = token.byte(cursor)
+        if byte < 48 || byte > 57 {
+            break
+        }
+        digits += 1
+        cursor += 1
+    }
+    if cursor < token.len() && token.byte(cursor) == 46 {
+        cursor += 1
+        while cursor < token.len() {
+            let byte = token.byte(cursor)
+            if byte < 48 || byte > 57 {
+                break
+            }
+            digits += 1
+            cursor += 1
+        }
+    }
+    if digits == 0 {
+        return start
+    }
+    if cursor < token.len() && (token.byte(cursor) == 101 || token.byte(cursor) == 69) {
+        let save = cursor
+        let probe = cursor + 1
+        if probe < token.len() && (token.byte(probe) == 43 || token.byte(probe) == 45) {
+            probe += 1
+        }
+        let exp_digits: u64 = 0
+        while probe < token.len() {
+            let byte = token.byte(probe)
+            if byte < 48 || byte > 57 {
+                break
+            }
+            exp_digits += 1
+            probe += 1
+        }
+        if exp_digits > 0 {
+            cursor = probe
+        } else {
+            cursor = save
+        }
+    }
+    cursor
+}
+
+fn float8_nonzero_significand(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 101 || byte == 69 { break }
+        if byte >= 49 && byte <= 57 { return true }
+    }
+    false
+}
+
+pub fn parse_float8_value(text: str) -> f64 fails { SqlError } {
+    let (start, end) = numeric_trim_whitespace(text)
+    let token = text[start..end]
+    if token.is_empty() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    let negative = token.byte(0) == 45
+    let offset: u64 = if negative || token.byte(0) == 43 { 1 } else { 0 }
+    if offset == token.len() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    let rest = token[offset..token.len()]
+    if std.text.eq_ignore_ascii_case(rest, "inf") || std.text.eq_ignore_ascii_case(rest, "infinity") {
+        return if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let nan_bits: u64 = if negative { 0xfff8_0000_0000_0000 } else { 0x7ff8_0000_0000_0000 }
+    if rest.len() >= 3 && std.text.eq_ignore_ascii_case(rest[0..3], "nan") {
+        if rest.len() == 3 {
+            return std.f64.from_bits(nan_bits)
+        }
+        if rest.byte(3) != 40 {
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+        }
+        let close: Option<u64> = .None
+        let scan: u64 = 4
+        while scan < rest.len() {
+            if rest.byte(scan) == 41 {
+                close = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        if close is .Some(index) && index + 1 == rest.len() {
+            let payload = float8_nan_payload(rest[4..index])
+            return std.f64.from_bits(nan_bits | payload)
+        }
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    if rest.len() >= 2 && rest.byte(0) == 48 && (rest.byte(1) == 120 || rest.byte(1) == 88) {
+        return parse_hex_float8_token(text, token, offset, negative)?
+    }
+    let prefix_end = float8_decimal_prefix_end(token, offset)
+    if prefix_end == offset {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    let prefix = token[0..prefix_end]
+    let number = std.num.parse_f64(prefix) catch {
+        _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    if std.f64.is_nan(number) {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    if std.f64.is_infinite(number) || (number == 0.0 && float8_nonzero_significand(prefix)) {
+        fail .Runtime { code: "22003", message: "\"${prefix}\" is out of range for type double precision" }
+    }
+    if prefix_end != token.len() {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type double precision: \"${text}\"" }
+    }
+    number
+}

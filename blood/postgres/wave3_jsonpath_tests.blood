@@ -1,0 +1,119 @@
+namespace postgres.sql
+
+test "JSONPath arithmetic and subscript expressions" {
+    let rows = eval_select("SELECT jsonb_path_query_first('{\"a\":1,\"b\":2}', '$.a + $.b'), jsonb_path_query_first('{\"a\":5}', '($.a + 1) * 2'), jsonb_path_query_first('{\"a\":5}', '-$.a'), jsonb_path_query_first('{\"a\":5}', '$.a / 2'), jsonb_path_query_first('{\"a\":5}', '$.a % 2')")?
+    assert(value_text(rows[0].value) == .Some("3"))
+    assert(value_text(rows[1].value) == .Some("12"))
+    assert(value_text(rows[2].value) == .Some("-5"))
+    assert(value_text(rows[3].value) == .Some("2.5000000000000000"))
+    assert(value_text(rows[4].value) == .Some("1"))
+    let filtered = eval_select("SELECT jsonb_path_query_array('[1,2,3]', '$[*] ? (@ * 2 >= 4 && @ - 1 < 3)'), jsonb_path_query_array('[1,2,3]', '$[*] ? (-@ < -2)'), jsonb_path_query_array('[1,2,3]', '$[*] ? (@ % 2 == 1)')")?
+    assert(value_text(filtered[0].value) == .Some("[2, 3]"))
+    assert(value_text(filtered[1].value) == .Some("[3]"))
+    assert(value_text(filtered[2].value) == .Some("[1, 3]"))
+    let subscripts = eval_select("SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[0 + 1]'), jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[last - 1]')")?
+    assert(value_text(subscripts[0].value) == .Some("2"))
+    assert(value_text(subscripts[1].value) == .Some("2"))
+    let suppressed = eval_select("SELECT jsonb_path_query_first('{\"a\":5}', '$.a / 0 == 1'), jsonb_path_query_array('[1,2]', '$[*] ? (@ / 0 == 1)')")?
+    assert(value_text(suppressed[0].value) == .Some("null"))
+    assert(value_text(suppressed[1].value) == .Some("[]"))
+}
+
+test "JSONPath keyvalue object identity ids" {
+    let nested = eval_select("SELECT jsonb_path_query_array('{\"a\":{\"x\":1},\"b\":{\"y\":2}}', '$.keyvalue().value.keyvalue()')")?
+    assert(value_text(nested[0].value) == .Some("[{\"id\": 20000000048, \"key\": \"x\", \"value\": 1}, {\"id\": 40000000048, \"key\": \"y\", \"value\": 2}]"))
+    let variable = eval_select("SELECT jsonb_path_query_array('{\"a\":{\"x\":1}}', '$$v.keyvalue()', '{\"v\":{\"x\":1}}')")?
+    assert(value_text(variable[0].value) == .Some("[{\"id\": 10000000016, \"key\": \"x\", \"value\": 1}]"))
+    let escaped = eval_select("SELECT jsonb_path_query_array('{\"a\":\"x\",\"b\":[1,2]}', '$.keyvalue()')")?
+    assert(value_text(escaped[0].value) == .Some("[{\"id\": 0, \"key\": \"a\", \"value\": \"x\"}, {\"id\": 0, \"key\": \"b\", \"value\": [1, 2]}]"))
+}
+
+test "regexp_instr and regexp_replace occurrence options" {
+    let rows = eval_select("SELECT regexp_instr('foobar', 'bar'), regexp_instr('abc123def456', '[0-9]+', 1, 2), regexp_instr('abc123def456', '[0-9]+', 1, 2, 1), regexp_instr('abc123', 'xyz', 1, 1, 0), regexp_instr('abc123', '([a-z]+)([0-9]+)', 1, 1, 0, '', 2)")?
+    assert(value_text(rows[0].value) == .Some("4"))
+    assert(value_text(rows[1].value) == .Some("10"))
+    assert(value_text(rows[2].value) == .Some("13"))
+    assert(value_text(rows[3].value) == .Some("0"))
+    assert(value_text(rows[4].value) == .Some("4"))
+    let replaces = eval_select("SELECT regexp_replace('abc123def456', '[0-9]+', '#', 1, 2), regexp_replace('abc123def456', '[0-9]+', '#', 1, 0), regexp_replace('abc123def456', '[0-9]+', '#', 5, 1)")?
+    assert(value_text(replaces[0].value) == .Some("abc123def#"))
+    assert(value_text(replaces[1].value) == .Some("abc#def#"))
+    assert(value_text(replaces[2].value) == .Some("abc1#def456"))
+}
+
+test "scalar date hashing and encoding functions" {
+    let ages = eval_select("SELECT age(timestamp '2024-03-15 10:30:00', timestamp '2023-01-20 08:15:00'), age(date '2024-01-01', date '2024-03-03')")?
+    assert(value_text(ages[0].value) == .Some("1 year 1 mon 26 days 02:15:00"))
+    assert(value_text(ages[1].value) == .Some("-2 mons -2 days"))
+    let chars = eval_select("SELECT to_char(timestamp '2024-01-03 12:34:56.789', 'YYYY-MM-DD HH24:MI:SS.MS'), to_char(1234.5, '9,999.99'), to_char(-42, '999')")?
+    assert(value_text(chars[0].value) == .Some("2024-01-03 12:34:56.789"))
+    assert(value_text(chars[1].value) == .Some(" 1,234.50"))
+    assert(value_text(chars[2].value) == .Some(" -42"))
+    let enc = eval_select("SELECT encode('abc'::bytea, 'hex'), encode('abc'::bytea, 'base64'), decode('616263', 'hex'), md5('abc'), sha256('abc'::bytea), factorial(20)")?
+    assert(value_text(enc[0].value) == .Some("616263"))
+    assert(value_text(enc[1].value) == .Some("YWJj"))
+    assert(value_text(enc[2].value) == .Some("\\x616263"))
+    assert(value_text(enc[3].value) == .Some("900150983cd24fb0d6963f7d28e17f72"))
+    assert(value_text(enc[4].value) == .Some("\\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    assert(value_text(enc[5].value) == .Some("2432902008176640000"))
+    let ts = eval_select("SELECT '2024-01-01'::timestamp, to_date('03/01/2024', 'DD/MM/YYYY')")?
+    assert(value_text(ts[0].value) == .Some("2024-01-01 00:00:00"))
+    assert(value_text(ts[1].value) == .Some("2024-01-03"))
+    let db = Database.new()
+    let series = require_rows(move execute_statement(mut db, "SELECT generate_series('2024-01-01 00:00:00'::timestamp, '2024-01-03 00:00:00'::timestamp, '1 day'::interval)", empty_params())?)
+    assert(series.rows.len() == 3)
+    assert(value_text(series.rows[2][0]) == .Some("2024-01-03 00:00:00"))
+}
+
+test "SQL/JSON value query exists and constructors" {
+    let rows = eval_select("SELECT json_value('{\"a\":1}', '$.a' RETURNING int), json_value('{\"a\":[1,2]}', '$.a' RETURNING jsonb DEFAULT '[]' ON ERROR), json_value('{\"a\":1}', '$.b' DEFAULT 42 ON EMPTY), json_value('{\"a\":1}', '$.a == $$x' PASSING 1 AS x RETURNING boolean)")?
+    assert(value_text(rows[0].value) == .Some("1"))
+    assert(value_text(rows[1].value) == .Some("[]"))
+    assert(value_text(rows[2].value) == .Some("42"))
+    assert(value_text(rows[3].value) == .Some("t"))
+    let queries = eval_select("SELECT json_query('{\"a\":[1,2]}', '$.a' WITH WRAPPER), json_query('{\"a\":\"hi\"}', '$.a' RETURNING text OMIT QUOTES), json_query('{\"a\":1}', '$.a' RETURNING text KEEP QUOTES), json_exists('{\"a\":1}', '$.a == $$x' PASSING 1 AS x)")?
+    assert(value_text(queries[0].value) == .Some("[[1, 2]]"))
+    assert(value_text(queries[1].value) == .Some("hi"))
+    assert(value_text(queries[2].value) == .Some("1"))
+    assert(value_text(queries[3].value) == .Some("t"))
+    let constructors = eval_select("SELECT json_array(SELECT x FROM generate_series(1,3) x), json_array(SELECT x FROM generate_series(1,3) x RETURNING jsonb), JSON('{ \"a\" : 1 }'), JSON_SCALAR('x'), JSON_SERIALIZE('{\"a\":1}'::jsonb RETURNING bytea)")?
+    assert(value_text(constructors[0].value) == .Some("[1, 2, 3]"))
+    assert(value_text(constructors[1].value) == .Some("[1, 2, 3]"))
+    assert(value_text(constructors[2].value) == .Some("{ \"a\" : 1 }"))
+    assert(value_text(constructors[3].value) == .Some("\"x\""))
+    assert(value_text(constructors[4].value) == .Some("\\x7b2261223a20317d"))
+}
+
+test "JSON_TABLE rows, nested columns, ordinality and errors" {
+    let db = Database.new()
+    let simple = require_rows(move execute_statement(mut db, "SELECT * FROM json_table('{\"a\":[1,2]}', '$.a[*]' COLUMNS (v int PATH '$', ord FOR ORDINALITY))", empty_params())?)
+    assert(simple.rows.len() == 2)
+    assert(value_text(simple.rows[0][0]) == .Some("1"))
+    assert(value_text(simple.rows[1][1]) == .Some("2"))
+    let nested = require_rows(move execute_statement(mut db, "SELECT * FROM json_table('{\"a\":[{\"x\":1},{\"x\":2}]}', '$' COLUMNS (NESTED PATH '$.a[*]' COLUMNS (x int PATH '$.x')))", empty_params())?)
+    assert(nested.rows.len() == 2)
+    assert(value_text(nested.rows[1][0]) == .Some("2"))
+    let empty = require_rows(move execute_statement(mut db, "SELECT * FROM json_table('{\"a\":[]}', '$' COLUMNS (id int PATH '$.missing', NESTED PATH '$.a[*]' COLUMNS (x int PATH '$.x')))", empty_params())?)
+    assert(empty.rows.len() == 1)
+    assert(empty.rows[0][0] is .Null)
+    let joined = require_rows(move execute_statement(mut db, "SELECT jt.v FROM json_table('{\"a\":[1,2,3]}', '$.a[*]' COLUMNS (v int PATH '$')) jt WHERE v % 2 = 1 ORDER BY v", empty_params())?)
+    assert(joined.rows.len() == 2)
+    assert(value_text(joined.rows[1][0]) == .Some("3"))
+}
+
+test "COMMENT ON and CREATE STATISTICS catalog metadata" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE noted (id int PRIMARY KEY, name text)", empty_params())?
+    let _ = execute_statement(mut db, "COMMENT ON TABLE noted IS 'demo table'", empty_params())?
+    let _ = execute_statement(mut db, "COMMENT ON COLUMN noted.name IS 'demo name'", empty_params())?
+    let _ = execute_statement(mut db, "CREATE STATISTICS noted_stats (ndistinct, dependencies, mcv) ON id, name FROM noted", empty_params())?
+    let descriptions = require_rows(move execute_statement(mut db, "SELECT description FROM pg_description WHERE objsubid = 0 AND description = 'demo table'", empty_params())?)
+    assert(descriptions.rows.len() == 1)
+    let stats = require_rows(move execute_statement(mut db, "SELECT stxname, stxkind FROM pg_statistic_ext", empty_params())?)
+    assert(stats.rows.len() == 1)
+    assert(value_text(stats.rows[0][0]) == .Some("noted_stats"))
+    assert(value_text(stats.rows[0][1]) == .Some("{d,f,m}"))
+    let comments = require_rows(move execute_statement(mut db, "SELECT col_description(oid, 2), obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'noted'", empty_params())?)
+    assert(value_text(comments.rows[0][0]) == .Some("demo name"))
+    assert(value_text(comments.rows[0][1]) == .Some("demo table"))
+}

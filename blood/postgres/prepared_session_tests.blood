@@ -1,0 +1,220 @@
+namespace postgres.protocol
+
+test "SQL EXECUTE logs the stored query and evaluated parameters, never the session command" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let dbs = postgres.sql.DbSession.new()
+        let session = ExtendedSession.new()
+        let _ = pdb.execute("CREATE TABLE p (id integer PRIMARY KEY, note text)", [])?
+        let initial = pdb.wal.next_lsn
+        let query = "INSERT INTO p VALUES ($1, $2) RETURNING id"
+        let prepare = session.simple_query("PREPARE write_row AS ${query}")?
+        let _ = prepare.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(session.statements.len() == 1 && pdb.wal.next_lsn == initial)
+        let batch = session.simple_query("BEGIN; EXECUTE write_row(1 + 2, 'a;b'); EXECUTE write_row(4, NULL)")?
+        let _ = batch.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(er_frame(batch.frames, 7).payload[0] == TX_IN_TRANSACTION)
+        assert(dbs.pending.len() == 2 && dbs.pending[0].sql == query)
+        assert(dbs.pending[0].params[0] is .Some(.Int(3)))
+        assert(dbs.pending[1].params[1] is .None)
+        let finish = session.simple_query("DEALLOCATE write_row; COMMIT")?
+        let _ = finish.run_in_session(mut session, mut pdb, mut dbs, [])?
+        assert(pdb.wal.next_lsn == initial + 4 && session.statements.is_empty())
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let result = reopened.execute("SELECT * FROM p ORDER BY id", [])?
+        if result is .Rows(set) {
+            assert(set.rows.len() == 2 && set.rows[0][0] is .Int(3) && set.rows[0][1] is .Text("a;b"))
+            assert(set.rows[1][0] is .Int(4) && set.rows[1][1] is .Null)
+        } else { assert(false) }
+    }
+}
+
+test "failed EXECUTE aborts the implicit batch but preserves the named statement" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TABLE p (n int PRIMARY KEY)", [])?
+    let frames = session.statement_responses(mut db, "PREPARE put AS INSERT INTO p VALUES ($1); EXECUTE put(1); EXECUTE put(1); DEALLOCATE ALL", [])?
+    assert(er_error_code(er_frame(frames, 2)) == "23505")
+    assert(er_frame(frames, 3).payload[0] == TX_IDLE)
+    assert(session.statements.len() == 1)
+    let retry = session.statement_responses(mut db, "EXECUTE put(1)", [])?
+    assert(std.bytes.eq(er_frame(retry, 0).payload, encode_command_complete("INSERT 0 1")?))
+    let _ = session.statement_responses(mut db, "BEGIN", [])?
+    let missing = session.statement_responses(mut db, "EXECUTE absent", [])?
+    assert(er_error_code(er_frame(missing, 0)) == "26000" && er_frame(missing, 1).payload[0] == TX_FAILED)
+    let blocked = session.statement_responses(mut db, "DEALLOCATE ALL", [])?
+    assert(er_error_code(er_frame(blocked, 0)) == "25P02" && session.statements.len() == 1)
+    let _ = session.statement_responses(mut db, "ROLLBACK", [])?
+}
+
+test "prepared UPDATE rechecks assignment targets before RETURNING metadata" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = session.statement_responses(mut db, "CREATE TABLE p (id int, label text); PREPARE change AS UPDATE p SET label = 'changed' RETURNING *", [])?
+    let duplicate = session.statement_responses(mut db, "PREPARE bad AS UPDATE p SET id = 1, id = 2", [])?
+    assert(er_error_code(er_frame(duplicate, 0)) == "42601")
+    let _ = session.statement_responses(mut db, "ALTER TABLE p DROP COLUMN label", [])?
+    let missing = session.statement_responses(mut db, "EXECUTE change", [])?
+    assert(er_error_code(er_frame(missing, 0)) == "42703")
+}
+
+test "DEALLOCATE ALL through a portal keeps the unnamed statement" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = handle_extended(mut session, mut db, er_parse("", "SELECT 1", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, er_parse("drop", "DEALLOCATE ALL", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, er_bind("drop_portal", "drop", Vec.new<Option<Vec<u8>>>()))?
+    let dropped = handle_extended(mut session, mut db, er_execute("drop_portal"))?
+    assert(dropped.len() == 1 && er_frame(dropped, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(er_frame(dropped, 0).payload, encode_command_complete("DEALLOCATE ALL")?))
+    assert(session.statements.len() == 1 && session.statements[0].name == "")
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+
+    let _ = handle_extended(mut session, mut db, er_bind("unnamed_portal", "", Vec.new<Option<Vec<u8>>>()))?
+    let executed = handle_extended(mut session, mut db, er_execute("unnamed_portal"))?
+    assert(executed.len() == 2 && er_frame(executed, 0).tag == MSG_DATA_ROW)
+    assert(er_frame(executed, 1).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(er_frame(executed, 1).payload, encode_command_complete("SELECT 1")?))
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+}
+
+test "column rename invalidates cached prepared result names" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = session.statement_responses(mut db, "CREATE TABLE p (id int); INSERT INTO p VALUES (1); PREPARE select_p AS SELECT * FROM p", [])?
+    let _ = session.statement_responses(mut db, "ALTER TABLE p RENAME COLUMN id TO renamed", [])?
+    let frames = session.statement_responses(mut db, "EXECUTE select_p", [])?
+    assert(er_error_code(er_frame(frames, 0)) == "0A000")
+    assert(er_frame(frames, 1).payload[0] == TX_IDLE)
+}
+
+test "EXECUTE missing target is NoData at Parse, binds, then fails 26000 at Execute" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = handle_extended(mut session, mut db, er_parse("missing", "EXECUTE absent", Vec.new<u32>()))?
+    let described = handle_extended(mut session, mut db, er_describe(83, "missing"))?
+    assert(described.len() == 2 && er_frame(described, 0).tag == MSG_PARAMETER_DESCRIPTION)
+    assert(er_frame(described, 1).tag == MSG_NO_DATA)
+    let bound_missing = handle_extended(mut session, mut db, er_bind("missing_portal", "missing", Vec.new<Option<Vec<u8>>>()))?
+    assert(bound_missing.len() == 1 && er_frame(bound_missing, 0).tag == MSG_BIND_COMPLETE)
+    let executed_missing = handle_extended(mut session, mut db, er_execute("missing_portal"))?
+    assert(executed_missing.len() == 1 && er_error_code(er_frame(executed_missing, 0)) == "26000")
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+
+    let _ = session.statement_responses(mut db, "PREPARE target AS SELECT 1", [])?
+    let _ = handle_extended(mut session, mut db, er_parse("bound", "EXECUTE target", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    let _ = session.statement_responses(mut db, "DEALLOCATE target", [])?
+    let bound = handle_extended(mut session, mut db, er_bind("bound_portal", "bound", Vec.new<Option<Vec<u8>>>()))?
+    assert(bound.len() == 1 && er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+    let executed = handle_extended(mut session, mut db, er_execute("bound_portal"))?
+    assert(executed.len() == 1 && er_error_code(er_frame(executed, 0)) == "26000")
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+}
+
+test "nested EXECUTE resolves utility layers and preserves tags" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = session.statement_responses(mut db, "PREPARE base AS SELECT 5", [])?
+    let _ = handle_extended(mut session, mut db, er_parse("layer", "EXECUTE base", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, er_parse("outer", "EXECUTE layer", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    let _ = handle_extended(mut session, mut db, er_bind("outer_portal", "outer", Vec.new<Option<Vec<u8>>>()))?
+    let executed = handle_extended(mut session, mut db, er_execute("outer_portal"))?
+    assert(executed.len() == 2 && er_frame(executed, 0).tag == MSG_DATA_ROW)
+    assert(std.bytes.eq(er_frame(executed, 0).payload, [0, 1, 0, 0, 0, 1, 53]))
+    assert(er_frame(executed, 1).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(er_frame(executed, 1).payload, encode_command_complete("SELECT 1")?))
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+
+    let _ = handle_extended(mut session, mut db, er_parse("maker", "PREPARE nested AS SELECT 9", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    let made = session.statement_responses(mut db, "EXECUTE maker", [])?
+    assert(er_frame(made, 0).tag == MSG_COMMAND_COMPLETE)
+    assert(std.bytes.eq(er_frame(made, 0).payload, encode_command_complete("PREPARE")?))
+    let rows = session.statement_responses(mut db, "EXECUTE nested", [])?
+    assert(std.bytes.eq(er_frame(rows, 1).payload, [0, 1, 0, 0, 0, 1, 57]))
+    assert(std.bytes.eq(er_frame(rows, 2).payload, encode_command_complete("SELECT 1")?))
+
+    let _ = handle_extended(mut session, mut db, er_parse("dropper", "DEALLOCATE nested", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    let dropped = session.statement_responses(mut db, "EXECUTE dropper", [])?
+    assert(std.bytes.eq(er_frame(dropped, 0).payload, encode_command_complete("DEALLOCATE")?))
+    let missing = session.statement_responses(mut db, "EXECUTE nested", [])?
+    assert(er_error_code(er_frame(missing, 0)) == "26000")
+}
+
+test "recursive prepared utility cycles stop at the depth limit" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = handle_extended(mut session, mut db, er_parse("loop", "EXECUTE loop", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+    let _ = handle_extended(mut session, mut db, er_bind("loop_portal", "loop", Vec.new<Option<Vec<u8>>>()))?
+    let executed = handle_extended(mut session, mut db, er_execute("loop_portal"))?
+    assert(executed.len() == 1 && er_error_code(er_frame(executed, 0)) == "54001")
+    let _ = handle_extended(mut session, mut db, FrontendMessage.Sync)?
+}
+
+test "nested SQL EXECUTE preserves WAL replay and DML tags" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let dbs = postgres.sql.DbSession.new()
+        let session = ExtendedSession.new()
+        let _ = pdb.execute("CREATE TABLE p (id integer PRIMARY KEY, note text)", [])?
+        let initial = pdb.wal.next_lsn
+        let query = "INSERT INTO p VALUES ($1, $2)"
+        let prepare = session.simple_query("PREPARE write_row AS ${query}")?
+        let _ = prepare.run_in_session(mut session, mut pdb, mut dbs, [])?
+        let parsed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("nested_write", "EXECUTE write_row(7, 'nested')", Vec.new<u32>()))?
+        assert(er_frame(parsed, 0).tag == MSG_PARSE_COMPLETE)
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("nested_portal", "nested_write", Vec.new<Option<Vec<u8>>>()))?
+        let executed = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("nested_portal"))?
+        assert(executed.len() == 1 && er_frame(executed, 0).tag == MSG_COMMAND_COMPLETE)
+        assert(std.bytes.eq(er_frame(executed, 0).payload, encode_command_complete("INSERT 0 1")?))
+        assert(dbs.pending.len() == 1 && dbs.pending[0].sql == query)
+        assert(dbs.pending[0].params[0] is .Some(.Int(7)))
+        assert(dbs.pending[0].params[1] is .Some(.Text("nested")))
+        let synced = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        assert(er_frame(synced, 0).payload[0] == TX_IDLE)
+        assert(pdb.wal.next_lsn == initial + 3)
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let result = reopened.execute("SELECT * FROM p", [])?
+        if result is .Rows(set) {
+            assert(set.rows.len() == 1 && set.rows[0][0] is .Int(7) && set.rows[0][1] is .Text("nested"))
+        } else { assert(false) }
+    }
+}
+
+fn ps_row_text(frame: Frame) -> str {
+    let payload = frame.payload
+    let length = std.bytes.load_u32_be(payload, 2).to_u64()
+    std.bytes.to_str(payload[6..6 + length]) catch { _ => "" }
+}
+
+fn ps_plan_contains(frames: [Vec<u8>], needle: str) -> bool {
+    for i in 0..frames.len() {
+        let frame = frame_at(frames, i)
+        if frame.tag == MSG_DATA_ROW && ps_row_text(frame).contains(needle.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+test "EXPLAIN EXECUTE uses custom parameters unless generic plan mode is forced" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TABLE p (id int PRIMARY KEY, v int)", [])?
+    let _ = postgres.sql.execute_statement(mut db, "INSERT INTO p VALUES (1,10),(2,20)", [])?
+    let _ = session.statement_responses(mut db, "PREPARE get_p(int) AS SELECT id, v FROM p WHERE id = $1", [])?
+    let custom = session.statement_responses(mut db, "EXPLAIN (COSTS OFF) EXECUTE get_p(1)", [])?
+    assert(ps_plan_contains(custom, "(id = 1)"))
+    let _ = session.statement_responses(mut db, "SET plan_cache_mode = force_generic_plan", [])?
+    let generic = session.statement_responses(mut db, "EXPLAIN (COSTS OFF) EXECUTE get_p(1)", [])?
+    assert(ps_plan_contains(generic, "(id = $1)"))
+    let _ = session.statement_responses(mut db, "RESET plan_cache_mode; DEALLOCATE get_p", [])?
+}

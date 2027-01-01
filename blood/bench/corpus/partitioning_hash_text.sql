@@ -1,0 +1,13 @@
+CREATE TABLE pht (a text) PARTITION BY HASH (a);
+CREATE TABLE pht0 PARTITION OF pht FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE pht1 PARTITION OF pht FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE pht2 PARTITION OF pht FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE pht3 PARTITION OF pht FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+INSERT INTO pht VALUES ('a'),('b'),('c'),('d'),('e'),('f'),('g'),('h'),('hello'),('world');
+SELECT tableoid::regclass, a FROM pht ORDER BY a;
+SELECT partclass, partcollation FROM pg_partitioned_table WHERE partrelid='pht'::regclass;
+SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname IN ('pht0','pht1') ORDER BY relname;
+CREATE TABLE ppd (a int) PARTITION BY RANGE (a);
+CREATE TABLE ppd1 PARTITION OF ppd FOR VALUES FROM (1) TO (10);
+CREATE TABLE ppd_d PARTITION OF ppd DEFAULT;
+SELECT partdefid::regclass FROM pg_partitioned_table WHERE partrelid='ppd'::regclass;

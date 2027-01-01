@@ -1,0 +1,139 @@
+namespace postgres.sql
+
+@derive(Copy)
+struct ConstantSelectClauses {
+    pub body_end: u64
+    pub where_start: Option<u64>
+    pub where_end: u64
+    pub trailing_start: u64
+}
+
+fn constant_clause_keyword(name: str) -> bool {
+    name == "where" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "window"
+}
+
+fn constant_where_boundary(name: str) -> bool {
+    constant_clause_keyword(name) || name == "group" || name == "having" || name == "union" || name == "intersect" || name == "except" || name == "for" || name == "returning"
+}
+
+fn follows_as_alias(tokens: [Token], at: u64) -> bool {
+    if at == 0 {
+        return false
+    }
+    tokens[at - 1].kind == .Ident("as")
+}
+
+fn find_constant_where_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .End => break,
+            .Ident(name) => {
+                if depth == 0 && !follows_as_alias(tokens, i) && constant_where_boundary(name) {
+                    break
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn find_constant_select_clauses(tokens: [Token]) -> Option<ConstantSelectClauses> {
+    let depth: u64 = 0
+    let first: u64 = 0
+    let found = false
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .End => break,
+            .Ident(name) => {
+                if depth == 0 && !follows_as_alias(tokens, i) && constant_clause_keyword(name) {
+                    first = i
+                    found = true
+                    break
+                }
+            },
+            _ => (),
+        }
+    }
+    if !found {
+        return .None
+    }
+    if tokens[first].kind == .Ident("where") {
+        let where_start = first + 1
+        let where_end = find_constant_where_end(tokens, where_start)
+        return .Some(ConstantSelectClauses {
+            body_end: first
+            where_start: .Some(where_start)
+            where_end
+            trailing_start: where_end
+        })
+    }
+    .Some(ConstantSelectClauses {
+        body_end: first
+        where_start: .None
+        where_end: 0
+        trailing_start: first
+    })
+}
+
+fn constant_select_body_tokens(tokens: [Token], end: u64) -> Vec<Token> {
+    let body = Vec.with_capacity<Token>(end + 1)
+    for i in 0..end {
+        body.push(clone_token(tokens[i]))
+    }
+    let end_position = if end < tokens.len() { tokens[end].start } else { tokens[tokens.len() - 1].start }
+    body.push(Token { kind: .End, start: end_position, end: end_position })
+    body
+}
+
+fn eval_constant_select_result(db: Database, tokens: [Token], params: [Option<Value>]) -> ResultSet fails { SqlError } {
+    let clauses = find_constant_select_clauses(tokens)
+    let evaluated = match clauses {
+        .Some(found) => eval_select_set_tokens_db(db, constant_select_body_tokens(tokens, found.body_end), params)?,
+        .None => eval_select_set_tokens_db(db, tokens, params)?,
+    }
+    let info = Vec.with_capacity<ResultColumnInfo>(evaluated.columns.len())
+    for column in evaluated.columns {
+        info.push(ResultColumnInfo {
+            name: column.name.clone()
+            type_oid: column.type_oid
+            type_size: column.type_size
+            type_modifier: -1
+        })
+    }
+    let rows = evaluated.rows
+    let result = match clauses {
+        .Some(found) => {
+            if found.where_start is .Some(where_start) {
+                if where_start >= found.where_end {
+                    fail .Syntax { message: "expected expression in WHERE", position: tokens[where_start].start }
+                }
+                let source = empty_group_source()
+                source.db = source_db(db)
+                let row = Vec.new<Value>()
+                let (keep, after) = eval_row_predicate_or(db, tokens, where_start, params, source, row)?
+                if after != found.where_end {
+                    fail .Syntax { message: "unexpected token in WHERE", position: tokens[after].start }
+                }
+                if !(keep is .Some(true)) {
+                    rows = Vec.new<Vec<Value>>()
+                }
+            }
+            ResultSet { columns: info, rows }
+        },
+        .None => ResultSet { columns: info, rows },
+    }
+    match clauses {
+        .Some(found) => apply_set_trailing_clause(db, tokens, found.trailing_start, params, move result)?,
+        .None => result,
+    }
+}

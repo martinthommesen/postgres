@@ -1,0 +1,16 @@
+SELECT unnest('{1,2,3}'::int[]);
+SELECT unnest('{}'::int[]);
+SELECT unnest(NULL::int[]);
+SELECT unnest(ARRAY[10,20]), unnest(ARRAY['a','b']);
+SELECT unnest(ARRAY[1,2,3]), unnest(ARRAY['a','b']);
+SELECT unnest('[0:1]={10,20}'::int[]);
+SELECT unnest('{{1,2},{3,4}}'::int[][]);
+SELECT unnest(ARRAY['x,y', NULL, 'z']);
+CREATE TABLE diff_unnest (id integer PRIMARY KEY, a integer[]);
+INSERT INTO diff_unnest VALUES (1, '{10,20}'), (2, '{}'), (3, NULL), (4, '{30}');
+SELECT id, unnest(a) FROM diff_unnest WHERE id = 1;
+SELECT unnest(a) FROM diff_unnest WHERE id = 1;
+SELECT id, unnest(a) FROM diff_unnest WHERE id = 2;
+SELECT id, unnest(a) FROM diff_unnest WHERE id = 3;
+SELECT id, unnest(a) FROM diff_unnest WHERE id = 4;
+SELECT id, unnest(a), unnest(ARRAY['x','y']) FROM diff_unnest WHERE id = 1;

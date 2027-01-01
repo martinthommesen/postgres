@@ -1,0 +1,669 @@
+namespace postgres.protocol
+
+// PostgreSQL v3 binary result value encoders for the Value/type OIDs
+// understood by Blood. Null cells are represented by DataRow itself and are
+// never passed here.
+pub fn binary_result_value(value: view postgres.sql.Value, oid: u32) -> Vec<u8> fails { postgres.sql.SqlError } {
+    if postgres.sql.element_oid_for_array(oid) is .Some(element_oid) {
+        return encode_binary_array(value, element_oid)?
+    }
+    if oid == 16 {
+        return match value {
+            .Bool(flag) => {
+                let out = std.bytes.Bytes.with_capacity(1)
+                out.push_byte(if flag { 1 } else { 0 })
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 23 {
+        return match value {
+            .Int(number) => {
+                if number < -2147483648 || number > 2147483647 {
+                    fail .Runtime { code: "22003", message: "integer out of range" }
+                }
+                let out = std.bytes.Bytes.with_capacity(4)
+                out.push_u32_be(std.i32.to_u32(number.to_i32()))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 20 {
+        return match value {
+            .Int(number) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.i64.cast_unsigned(number))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 701 {
+        return match value {
+            .Float(number) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.f64.to_bits(number))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 25 || oid == 0 || oid == 705 {
+        return match value {
+            .Text(text) => {
+                let out = std.bytes.Bytes.with_capacity(text.len())
+                out.push_str(text)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 17 {
+        return match value {
+            .Bytea(data) => {
+                let out = std.bytes.Bytes.with_capacity(data.len())
+                out.push_bytes(data)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1082 {
+        return match value {
+            .Date(days) => {
+                let pg_days = std.i64.checked_sub(days, 10957) catch {
+                    _ => fail .Runtime { code: "22008", message: "date out of range" },
+                }
+                if pg_days < -2147483648 || pg_days > 2147483647 {
+                    fail .Runtime { code: "22008", message: "date out of range" }
+                }
+                let out = std.bytes.Bytes.with_capacity(4)
+                out.push_u32_be(std.i32.to_u32(pg_days.to_i32()))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1114 {
+        return match value {
+            .Timestamp(micros) => {
+                let pg_micros = std.i64.checked_sub(micros, 946_684_800_000_000) catch {
+                    _ => fail .Runtime { code: "22008", message: "timestamp out of range" },
+                }
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.i64.cast_unsigned(pg_micros))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1083 {
+        return match value {
+            .Time(micros) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.i64.cast_unsigned(micros))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1186 {
+        return match value {
+            .Interval(months, days, micros) => {
+                if months < -2147483648 || months > 2147483647 || days < -2147483648 || days > 2147483647 {
+                    fail .Runtime { code: "22015", message: "interval out of range" }
+                }
+                let out = std.bytes.Bytes.with_capacity(16)
+                out.push_u64_be(std.i64.cast_unsigned(micros))
+                out.push_u32_be(std.i32.to_u32(days.to_i32()))
+                out.push_u32_be(std.i32.to_u32(months.to_i32()))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 114 {
+        return match value {
+            .Json(text) => {
+                if !postgres.sql.validate_json_text(text) {
+                    fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+                }
+                let out = std.bytes.Bytes.with_capacity(text.len())
+                out.push_str(text)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 3802 {
+        return match value {
+            .Jsonb(text) => {
+                let canonical = match postgres.sql.parse_jsonb_text(text) {
+                    .Some(parsed) => parsed,
+                    .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonb" },
+                }
+                let out = std.bytes.Bytes.with_capacity(canonical.len() + 1)
+                out.push_byte(1)
+                out.push_str(canonical)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1700 {
+        return match value {
+            .Numeric(text) => encode_binary_numeric(text)?,
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 2950 {
+        return match value {
+            .Uuid(hi, lo) => {
+                let out = std.bytes.Bytes.with_capacity(16)
+                out.push_u64_be(hi)
+                out.push_u64_be(lo)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 869 || oid == 650 {
+        return match value {
+            .Inet(family, bits, _, addr) => {
+                let out = std.bytes.Bytes.with_capacity(addr.len() + 4)
+                out.push_byte(if family == 6 { 3 } else { 2 })
+                out.push_byte(bits)
+                out.push_byte(if oid == 650 { 1 } else { 0 })
+                out.push_byte(addr.len().to_u8())
+                for i in 0..addr.len() {
+                    out.push_byte(addr[i])
+                }
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 829 {
+        return match value {
+            .Macaddr(number) => {
+                let out = std.bytes.Bytes.with_capacity(6)
+                for i in 0..6 {
+                    out.push_byte(((number >> ((5 - i) * 8)) & 0xff).to_u8())
+                }
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 774 {
+        return match value {
+            .Macaddr8(number) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                for i in 0..8 {
+                    out.push_byte(((number >> ((7 - i) * 8)) & 0xff).to_u8())
+                }
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1560 || oid == 1562 {
+        return match value {
+            .Bit(bit_len, bytes) => {
+                let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+                out.push_u32_be(bit_len.to_u32())
+                out.push_bytes(bytes)
+                out.into_vec()
+            },
+            .Varbit(bit_len, bytes) => {
+                let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+                out.push_u32_be(bit_len.to_u32())
+                out.push_bytes(bytes)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 790 {
+        return match value {
+            .Money(cents) => {
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.i64.cast_unsigned(cents))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 142 {
+        return match value {
+            .Xml(text) => {
+                let out = std.bytes.Bytes.with_capacity(text.len())
+                out.push_str(text)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1184 {
+        return match value {
+            .TimestampTz(micros) => {
+                let pg_micros = std.i64.checked_sub(micros, 946_684_800_000_000) catch {
+                    _ => fail .Runtime { code: "22008", message: "timestamp out of range" },
+                }
+                let out = std.bytes.Bytes.with_capacity(8)
+                out.push_u64_be(std.i64.cast_unsigned(pg_micros))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 1266 {
+        return match value {
+            .Timetz(micros, zone) => {
+                let out = std.bytes.Bytes.with_capacity(12)
+                out.push_u64_be(std.i64.cast_unsigned(micros))
+                out.push_u32_be(std.i32.to_u32(zone))
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if oid == 4072 {
+        return match value {
+            .Jsonpath(text) => {
+                let out = std.bytes.Bytes.with_capacity(text.len() + 1)
+                out.push_byte(1)
+                out.push_str(text)
+                out.into_vec()
+            },
+            _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+        }
+    }
+    if value is .Point(x, y) {
+        let out = std.bytes.Bytes.with_capacity(16)
+        out.push_u64_be(std.f64.to_bits(x))
+        out.push_u64_be(std.f64.to_bits(y))
+        return out.into_vec()
+    }
+    if value is .Lseg(x1, y1, x2, y2) {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_u64_be(std.f64.to_bits(x1))
+        out.push_u64_be(std.f64.to_bits(y1))
+        out.push_u64_be(std.f64.to_bits(x2))
+        out.push_u64_be(std.f64.to_bits(y2))
+        return out.into_vec()
+    }
+    if value is .Line(a, b, c) {
+        let out = std.bytes.Bytes.with_capacity(24)
+        out.push_u64_be(std.f64.to_bits(a))
+        out.push_u64_be(std.f64.to_bits(b))
+        out.push_u64_be(std.f64.to_bits(c))
+        return out.into_vec()
+    }
+    if value is .Box(hx, hy, lx, ly) {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_u64_be(std.f64.to_bits(hx))
+        out.push_u64_be(std.f64.to_bits(hy))
+        out.push_u64_be(std.f64.to_bits(lx))
+        out.push_u64_be(std.f64.to_bits(ly))
+        return out.into_vec()
+    }
+    if value is .Path(closed, points) {
+        let out = std.bytes.Bytes.with_capacity(5 + points.len() * 16)
+        out.push_byte(if closed { 1 } else { 0 })
+        out.push_u32_be(points.len().to_u32())
+        for i in 0..points.len() {
+            out.push_u64_be(std.f64.to_bits(points[i].x))
+            out.push_u64_be(std.f64.to_bits(points[i].y))
+        }
+        return out.into_vec()
+    }
+    if value is .Polygon(points) {
+        let out = std.bytes.Bytes.with_capacity(4 + points.len() * 16)
+        out.push_u32_be(points.len().to_u32())
+        for i in 0..points.len() {
+            out.push_u64_be(std.f64.to_bits(points[i].x))
+            out.push_u64_be(std.f64.to_bits(points[i].y))
+        }
+        return out.into_vec()
+    }
+    if value is .Circle(cx, cy, radius) {
+        let out = std.bytes.Bytes.with_capacity(24)
+        out.push_u64_be(std.f64.to_bits(cx))
+        out.push_u64_be(std.f64.to_bits(cy))
+        out.push_u64_be(std.f64.to_bits(radius))
+        return out.into_vec()
+    }
+    if value is .Multirange(_, ranges) {
+        let out = std.bytes.Bytes.with_capacity(4 + ranges.len() * 16)
+        out.push_u32_be(ranges.len().to_u32())
+        for i in 0..ranges.len() {
+            let encoded = binary_result_value(ranges[i], 99999)?
+            out.push_u32_be(encoded.len().to_u32())
+            out.push_bytes(encoded)
+        }
+        return out.into_vec()
+    }
+    if value is .Enum(_, _, label) {
+        let out = std.bytes.Bytes.with_capacity(label.len())
+        out.push_str(label)
+        return out.into_vec()
+    }
+    if value is .Composite(_, fields) {
+        let out = std.bytes.Bytes.with_capacity(16)
+        out.push_u32_be(fields.len().to_u32())
+        for i in 0..fields.len() {
+            let field = fields[i]
+            let field_oid = if field is .Null { 25 } else { postgres.sql.value_type_oid(field) }
+            out.push_u32_be(field_oid)
+            if field is .Null {
+                out.push_u32_be(0xffffffff)
+            } else {
+                let encoded = binary_result_value(field, field_oid)?
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+            }
+        }
+        return out.into_vec()
+    }
+    if value is .Range(range_oid, flags, lower, upper) {
+        let out = std.bytes.Bytes.with_capacity(24)
+        out.push_byte(flags)
+        let mut_subtype = postgres.sql.range_subtype_oid_pure(range_oid)
+        if mut_subtype == 0 {
+            if lower.len() > 0 {
+                mut_subtype = postgres.sql.value_type_oid(lower[0])
+            } else if upper.len() > 0 {
+                mut_subtype = postgres.sql.value_type_oid(upper[0])
+            }
+        }
+        if (flags & 8) == 0 && lower.len() > 0 {
+            let bound = binary_result_value(lower[0], mut_subtype)?
+            out.push_u32_be(bound.len().to_u32())
+            out.push_bytes(bound)
+        }
+        if (flags & 16) == 0 && upper.len() > 0 {
+            let bound = binary_result_value(upper[0], mut_subtype)?
+            out.push_u32_be(bound.len().to_u32())
+            out.push_bytes(bound)
+        }
+        return out.into_vec()
+    }
+    if oid >= 40000 && oid % 2 == 0 {
+        let effective = postgres.sql.value_type_oid(value)
+        if effective != oid {
+            return binary_result_value(value, effective)?
+        }
+    }
+    fail .Runtime { code: "22P03", message: "unsupported binary result type" }
+}
+
+fn encode_binary_numeric_special(sign: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(sign)
+    // numeric_send reads the short-header scale bits, including the
+    // infinity flag, even for a value with no stored digits.
+    out.push_u16_be(if sign == 0xc000 { 0 } else { 32 })
+    out.into_vec()
+}
+
+fn encode_binary_numeric(text: str) -> Vec<u8> fails { postgres.sql.SqlError } {
+    if text == "NaN" {
+        return encode_binary_numeric_special(0xc000)
+    }
+    if text == "Infinity" {
+        return encode_binary_numeric_special(0xd000)
+    }
+    if text == "-Infinity" {
+        return encode_binary_numeric_special(0xf000)
+    }
+    let len = text.len()
+    if len == 0 {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type numeric" }
+    }
+    let at: u64 = 0
+    let negative = false
+    if text.byte(0) == 45 {
+        negative = true
+        at = 1
+    } else if text.byte(0) == 43 {
+        at = 1
+    }
+    let int_start = at
+    while at < len && text.byte(at) >= 48 && text.byte(at) <= 57 {
+        at += 1
+    }
+    let int_end = at
+    let frac_start = at
+    let frac_end = at
+    if at < len && text.byte(at) == 46 {
+        at += 1
+        frac_start = at
+        while at < len && text.byte(at) >= 48 && text.byte(at) <= 57 {
+            at += 1
+        }
+        frac_end = at
+    }
+    if at != len || (int_end == int_start && frac_end == frac_start) {
+        fail .Runtime { code: "22P02", message: "invalid input syntax for type numeric" }
+    }
+    let int_digits = int_end - int_start
+    let frac_digits = frac_end - frac_start
+    let int_pad = (4 - (int_digits % 4)) % 4
+    let frac_pad = (4 - (frac_digits % 4)) % 4
+    let padded = ""
+    for _ in 0..int_pad {
+        padded.push("0")
+    }
+    padded.push(text[int_start..int_end])
+    padded.push(text[frac_start..frac_end])
+    for _ in 0..frac_pad {
+        padded.push("0")
+    }
+    let total_groups = padded.len() / 4
+    let groups = Vec.with_capacity<u16>(total_groups)
+    for group in 0..total_groups {
+        let base = group * 4
+        let d0 = (padded.byte(base) - 48).to_u64()
+        let d1 = (padded.byte(base + 1) - 48).to_u64()
+        let d2 = (padded.byte(base + 2) - 48).to_u64()
+        let d3 = (padded.byte(base + 3) - 48).to_u64()
+        let value = (((d0 * 10 + d1) * 10 + d2) * 10 + d3).to_u16()
+        groups.push(value)
+    }
+    let integer_groups = (int_digits + int_pad) / 4
+    let weight = integer_groups.to_i64() - 1
+    let first: u64 = 0
+    while first < total_groups && groups[first] == 0 {
+        first += 1
+        weight -= 1
+    }
+    if first == total_groups {
+        weight = 0
+    }
+    let end = total_groups
+    while end > first && groups[end - 1] == 0 {
+        end -= 1
+    }
+    let ndigits = end - first
+    if ndigits > 32767 || weight < -32768 || weight > 32767 || frac_digits > 16383 {
+        fail .Runtime { code: "22003", message: "numeric field overflow" }
+    }
+    let sign: u16 = if negative && ndigits > 0 { 0x4000 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(8 + ndigits * 2)
+    out.push_u16_be((ndigits & 0xffff).to_u16())
+    out.push_u16_be((weight & 0xffff).to_u16())
+    out.push_u16_be(sign)
+    out.push_u16_be((frac_digits & 0xffff).to_u16())
+    for i in first..end {
+        out.push_u16_be(groups[i])
+    }
+    out.into_vec()
+}
+
+fn encode_binary_array(value: view postgres.sql.Value, expected_element_oid: u32) -> Vec<u8> fails { postgres.sql.SqlError } {
+    match value {
+        .Array(elements, element_oid) => {
+            if element_oid != expected_element_oid {
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+            let no_lowers = Vec.new<i64>()
+            encode_binary_array_parts(elements, element_oid, no_lowers, false)?
+        },
+        .BoundedArray(elements, element_oid, lowers) => {
+            if element_oid != expected_element_oid {
+                fail .Runtime { code: "42804", message: "column type mismatch" }
+            }
+            encode_binary_array_parts(elements, element_oid, lowers, true)?
+        },
+        _ => fail .Runtime { code: "42804", message: "column type mismatch" },
+    }
+}
+
+fn binary_array_shape_equal(left: [u64], right: [u64]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn binary_array_shape(elements: [postgres.sql.Value]) -> Option<Vec<u64>> {
+    let shape = Vec.new<u64>()
+    shape.push(elements.len())
+    if elements.len() == 0 {
+        return .Some(shape)
+    }
+    let first_nested = elements[0] is .Array(_, _) || elements[0] is .BoundedArray(_, _, _)
+    if first_nested {
+        let first_inner = match elements[0] {
+            .Array(inner, _) => inner,
+            .BoundedArray(inner, _, _) => inner,
+            _ => return .None,
+        }
+        let inner_shape = match binary_array_shape(first_inner) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        for i in 1..elements.len() {
+            let inner = match elements[i] {
+                .Array(inner, _) => inner,
+                .BoundedArray(inner, _, _) => inner,
+                _ => return .None,
+            }
+            let current_shape = match binary_array_shape(inner) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            if !binary_array_shape_equal(inner_shape, current_shape) {
+                return .None
+            }
+        }
+        for i in 0..inner_shape.len() {
+            shape.push(inner_shape[i])
+        }
+    } else {
+        for i in 1..elements.len() {
+            if elements[i] is .Array(_, _) || elements[i] is .BoundedArray(_, _, _) {
+                return .None
+            }
+        }
+    }
+    .Some(shape)
+}
+
+fn binary_array_has_null(elements: [postgres.sql.Value]) -> bool {
+    for i in 0..elements.len() {
+        let element = elements[i]
+        if element is .Null {
+            return true
+        }
+        if element is .Array(inner, _) {
+            if binary_array_has_null(inner) {
+                return true
+            }
+        } else if element is .BoundedArray(inner, _, _) {
+            if binary_array_has_null(inner) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn encode_binary_array_parts(elements: [postgres.sql.Value], element_oid: u32, lowers: [i64], use_lowers: bool) -> Vec<u8> fails { postgres.sql.SqlError } {
+    let shape = match binary_array_shape(elements) {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "22P03", message: "malformed binary array" },
+    }
+    let has_zero = elements.len() == 0
+    for i in 0..shape.len() {
+        if shape[i] == 0 {
+            has_zero = true
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    if has_zero {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(element_oid)
+        return out.into_vec()
+    }
+    let ndim = shape.len()
+    if ndim == 0 || ndim > 6 {
+        fail .Runtime { code: "22P03", message: "malformed binary array" }
+    }
+    if use_lowers && lowers.len() != ndim {
+        fail .Runtime { code: "22P03", message: "malformed binary array" }
+    }
+    let has_null = binary_array_has_null(elements)
+    out.push_u32_be(std.i32.to_u32(ndim.to_i32()))
+    out.push_u32_be(if has_null { 1u32 } else { 0u32 })
+    out.push_u32_be(element_oid)
+    for i in 0..ndim {
+        let length = shape[i]
+        if length > 2147483647 {
+            fail .Runtime { code: "54000", message: "array size exceeds the maximum allowed" }
+        }
+        let lower: i64 = if use_lowers { lowers[i] } else { 1 }
+        if lower < -2147483648 || lower > 2147483647 {
+            fail .Runtime { code: "22003", message: "array lower bound out of range" }
+        }
+        out.push_u32_be(std.i32.to_u32(length.to_i32()))
+        out.push_u32_be(std.i32.to_u32(lower.to_i32()))
+    }
+    encode_binary_array_level(mut out, elements, 0, ndim, element_oid)?
+    out.into_vec()
+}
+
+fn encode_binary_array_level(mut out: std.bytes.Bytes, elements: [postgres.sql.Value], depth: u64, ndim: u64, element_oid: u32) -> () fails { postgres.sql.SqlError } {
+    if depth + 1 == ndim {
+        for i in 0..elements.len() {
+            let element = elements[i]
+            if element is .Null {
+                out.push_u32_be(0xffffffffu32)
+            } else {
+                let encoded = binary_result_value(element, element_oid)?
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+            }
+        }
+        return
+    }
+    for i in 0..elements.len() {
+        let child = match elements[i] {
+            .Array(inner, _) => inner,
+            .BoundedArray(inner, _, _) => inner,
+            _ => fail .Runtime { code: "22P03", message: "malformed binary array" },
+        }
+        encode_binary_array_level(mut out, child, depth + 1, ndim, element_oid)?
+    }
+}

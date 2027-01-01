@@ -1,0 +1,13 @@
+CREATE TABLE diff_cat_noted (id int PRIMARY KEY, name text NOT NULL DEFAULT 'x');
+COMMENT ON TABLE diff_cat_noted IS 'demo table';
+COMMENT ON COLUMN diff_cat_noted.name IS 'demo name';
+CREATE STATISTICS diff_cat_stats (ndistinct, dependencies, mcv) ON id, name FROM diff_cat_noted;
+SELECT stxname, stxkind FROM pg_statistic_ext WHERE stxname = 'diff_cat_stats';
+SELECT objsubid, description FROM pg_description WHERE description IN ('demo table', 'demo name') ORDER BY objsubid, description;
+SELECT col_description(oid, 2), obj_description(oid, 'pg_class') FROM pg_class WHERE relname = 'diff_cat_noted';
+SELECT pg_get_statisticsobjdef_columns(oid) FROM pg_statistic_ext WHERE stxname = 'diff_cat_stats';
+DROP STATISTICS diff_cat_stats;
+SELECT count(*) FROM pg_statistic_ext WHERE stxname = 'diff_cat_stats';
+COMMENT ON TABLE diff_cat_noted IS NULL;
+COMMENT ON COLUMN diff_cat_noted.name IS NULL;
+SELECT count(*) FROM pg_description WHERE description IN ('demo table', 'demo name');

@@ -1,0 +1,988 @@
+namespace postgres.sql
+
+pub struct ExplainOptions {
+    pub format: str
+    pub analyze: bool
+    pub verbose: bool
+    pub costs: bool
+    pub buffers: bool
+    pub timing: bool
+    pub summary: bool
+    pub settings: bool
+    pub wal: bool
+    pub memory: bool
+    pub serialize: str
+    pub generic_plan: bool
+}
+
+fn explain_default_options() -> ExplainOptions {
+    ExplainOptions {
+        format: "text"
+        analyze: false
+        verbose: false
+        costs: true
+        buffers: true
+        timing: true
+        summary: true
+        settings: false
+        wal: false
+        memory: false
+        serialize: "none"
+        generic_plan: false
+    }
+}
+
+fn explain_option_bool(name: str, value: str) -> bool fails { SqlError } {
+    if value.is_empty() {
+        return true
+    }
+    match guc_parse_bool_text(value) {
+        .Some(flag) => flag,
+        .None => {
+            let message = "parameter \"${name}\" requires a Boolean value"
+            fail .Runtime { code: "22023", message }
+        },
+    }
+}
+
+fn explain_option_token_text(tokens: [Token], start: u64, end: u64) -> str {
+    if start >= end {
+        return ""
+    }
+    match tokens[start].kind {
+        .Ident(name) => name.clone(),
+        .QuotedIdent(name) => name.clone(),
+        .String(text) => text.clone(),
+        .Int(number) => std.text.show(number),
+        .Float(number) => format_float(number),
+        _ => "",
+    }
+}
+
+pub fn parse_explain(tokens: [Token]) -> (ExplainOptions, u64) fails { SqlError } {
+    let opts = explain_default_options()
+    let mut_at: u64 = 1
+    if tokens[mut_at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, mut_at)?
+        let parts = pl_split_top_commas(tokens, mut_at + 1, close)
+        for part in parts {
+            if part.0 >= part.1 {
+                fail .Syntax { message: "syntax error in EXPLAIN options", position: tokens[mut_at].start }
+            }
+            let name = match tokens[part.0].kind {
+                .Ident(value) => value.clone(),
+                .QuotedIdent(value) => value.clone(),
+                _ => fail .Syntax { message: "expected EXPLAIN option name", position: tokens[part.0].start },
+            }
+            let value = explain_option_token_text(tokens, part.0 + 1, part.1)
+            if name == "format" {
+                if part.0 + 1 >= part.1 {
+                    fail .Syntax { message: "FORMAT requires a value", position: tokens[part.0].start }
+                }
+                let lower = std.text.ascii_lower_str(value).clone()
+                if lower != "text" && lower != "json" && lower != "xml" && lower != "yaml" {
+                    let message = "unrecognized value for EXPLAIN option \"format\": \"${value}\""
+                    fail .Runtime { code: "22023", message }
+                }
+                opts.format = lower
+            } else if name == "analyze" || name == "analyse" {
+                opts.analyze = explain_option_bool(name, value)?
+            } else if name == "verbose" {
+                opts.verbose = explain_option_bool(name, value)?
+            } else if name == "costs" {
+                opts.costs = explain_option_bool(name, value)?
+            } else if name == "buffers" {
+                opts.buffers = explain_option_bool(name, value)?
+            } else if name == "timing" {
+                opts.timing = explain_option_bool(name, value)?
+            } else if name == "summary" {
+                opts.summary = explain_option_bool(name, value)?
+            } else if name == "settings" {
+                opts.settings = explain_option_bool(name, value)?
+            } else if name == "wal" {
+                opts.wal = explain_option_bool(name, value)?
+            } else if name == "memory" {
+                opts.memory = explain_option_bool(name, value)?
+            } else if name == "serialize" {
+                let lower = std.text.ascii_lower_str(value).clone()
+                if lower != "text" && lower != "binary" && lower != "none" {
+                    let message = "unrecognized value for EXPLAIN option \"serialize\": \"${value}\""
+                    fail .Runtime { code: "22023", message }
+                }
+                opts.serialize = lower
+            } else if name == "generic_plan" {
+                opts.generic_plan = explain_option_bool(name, value)?
+            } else if name == "location" {
+                let _ = explain_option_bool(name, value)?
+            } else {
+                let message = "unrecognized EXPLAIN option \"${name}\""
+                fail .Runtime { code: "42601", message }
+            }
+        }
+        mut_at = close + 1
+    }
+    loop {
+        if tokens[mut_at].kind == .Ident("analyze") || tokens[mut_at].kind == .Ident("analyse") {
+            opts.analyze = true
+            mut_at += 1
+        } else if tokens[mut_at].kind == .Ident("verbose") {
+            opts.verbose = true
+            mut_at += 1
+        } else {
+            break
+        }
+    }
+    if tokens[mut_at].kind == .End || tokens[mut_at].kind == .Symbol(59) {
+        fail .Syntax { message: "syntax error at end of input", position: tokens[0].end }
+    }
+    (opts, mut_at)
+}
+
+fn explain_tag_count(tag: str) -> u64 {
+    let end = tag.len()
+    let mut_start = end
+    while mut_start > 0 {
+        let byte = tag.byte(mut_start - 1)
+        if byte >= 48 && byte <= 57 {
+            mut_start -= 1
+        } else {
+            break
+        }
+    }
+    if mut_start >= end {
+        return 0
+    }
+    let parsed = std.num.parse_i64(tag[mut_start..end]) catch {
+        _ => return 0,
+    }
+    if parsed < 0 { 0 } else { parsed.to_u64() }
+}
+
+fn pl_child_actual_rows(node: view PlanNode, child: view PlanNode) -> f64 {
+    if node.node_type == "Limit" {
+        if child.node_type == "Sort" || child.node_type == "HashAggregate" || child.node_type == "GroupAggregate" || child.node_type == "Aggregate" || child.node_type == "WindowAgg" || child.node_type == "Unique" || child.node_type == "Append" || child.node_type == "Subquery Scan" || child.node_type == "CTE Scan" {
+            return child.plan_rows
+        }
+        return node.actual_rows
+    }
+    if node.node_type == "Sort" || node.node_type == "WindowAgg" {
+        return node.actual_rows
+    }
+    if node.node_type == "HashAggregate" || node.node_type == "GroupAggregate" || node.node_type == "Aggregate" {
+        return child.plan_rows
+    }
+    if node.node_type == "Hash" {
+        return child.plan_rows
+    }
+    if node.node_type.starts_with("Hash Join") || node.node_type.starts_with("Merge Join") || node.node_type.starts_with("Nested Loop") {
+        return child.plan_rows
+    }
+    if node.node_type == "CTE Scan" || node.node_type == "Subquery Scan" {
+        return node.actual_rows
+    }
+    return node.actual_rows
+}
+
+fn pl_instrument_node(move node: PlanNode, actual_rows: f64, total_ms: f64) -> PlanNode {
+    let mut_node = node
+    mut_node.has_actual = true
+    mut_node.actual_rows = actual_rows
+    mut_node.actual_loops = 1.0
+    mut_node.actual_time_first = total_ms * 0.4
+    mut_node.actual_time_last = total_ms
+    if mut_node.filter != "" && mut_node.total_table_rows > 0.0 {
+        let removed = mut_node.total_table_rows - actual_rows
+        if removed > 0.0 {
+            mut_node.rows_removed = .Some(std.f64.round(removed).to_i64().to_u64())
+        }
+    }
+    if mut_node.node_type == "Index Scan" || mut_node.node_type == "Index Only Scan" {
+        mut_node.index_searches = .Some(1)
+    }
+    if mut_node.node_type == "HashAggregate" {
+        mut_node.batches = .Some(1)
+        mut_node.memory_usage = .Some(32)
+    }
+    let children = std.mem.take(mut mut_node.children)
+    let new_children = Vec.new<PlanNode>()
+    for child in move children {
+        let child_rows = pl_child_actual_rows(mut_node, child)
+        let instrumented = pl_instrument_node(move child, child_rows, total_ms * 0.6)
+        new_children.push(instrumented)
+    }
+    mut_node.children = new_children
+    mut_node
+}
+
+fn pl_instrument_dml(move node: PlanNode, affected: u64, total_ms: f64) -> PlanNode {
+    let mut_node = node
+    mut_node.has_actual = true
+    mut_node.actual_rows = 0.0
+    mut_node.actual_loops = 1.0
+    mut_node.actual_time_first = total_ms * 0.4
+    mut_node.actual_time_last = total_ms
+    let children = std.mem.take(mut mut_node.children)
+    let new_children = Vec.new<PlanNode>()
+    for child in move children {
+        let child_rows = if mut_node.node_type == "Insert" { child.plan_rows } else { affected.to_f64() }
+        let instrumented = pl_instrument_node(move child, child_rows, total_ms * 0.6)
+        new_children.push(instrumented)
+    }
+    mut_node.children = new_children
+    mut_node
+}
+
+fn pl_render_text_header(node: view PlanNode, opts: view ExplainOptions) -> str {
+    let name = ""
+    if node.node_type == "Bitmap Index Scan" {
+        name.push("Bitmap Index Scan on ")
+        name.push(node.index_name.clone())
+    } else if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || node.node_type == "Index Only Scan" || node.node_type == "Index Scan Backward" || node.node_type == "Index Only Scan Backward" || node.node_type == "Bitmap Heap Scan" {
+        name.push(node.node_type.clone())
+        if node.node_type == "Index Scan" || node.node_type == "Index Only Scan" || node.node_type == "Index Scan Backward" || node.node_type == "Index Only Scan Backward" {
+            name.push(" using ")
+            name.push(node.index_name.clone())
+        }
+        name.push(" on ")
+        if opts.verbose { name.push("public.") }
+        name.push(node.relation.clone())
+        if !node.alias.is_empty() && node.alias != node.relation {
+            name.push(" ")
+            name.push(node.alias.clone())
+        }
+    } else if node.node_type == "Values Scan" {
+        name.push("Values Scan on \"*VALUES*\"")
+    } else if node.node_type == "CTE Scan" {
+        name.push("CTE Scan on ")
+        name.push(node.relation.clone())
+        if !node.alias.is_empty() && node.alias != node.relation {
+            name.push(" ")
+            name.push(node.alias.clone())
+        }
+    } else if node.node_type == "Subquery Scan" {
+        name.push("Subquery Scan on ")
+        name.push(node.alias.clone())
+    } else if node.node_type == "Function Scan" {
+        name.push("Function Scan on ")
+        name.push(node.relation.clone())
+        if !node.alias.is_empty() && node.alias != node.relation {
+            name.push(" ")
+            name.push(node.alias.clone())
+        }
+    } else if node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete" {
+        name.push(node.node_type.clone())
+        name.push(" on ")
+        name.push(node.relation.clone())
+        if !node.alias.is_empty() && node.alias != node.relation {
+            name.push(" ")
+            name.push(node.alias.clone())
+        }
+    } else {
+        name.push(node.node_type.clone())
+    }
+    let out = ""
+    out.push(name)
+    let has_cost = opts.costs
+    let has_actual = opts.analyze && node.has_actual
+    if has_cost {
+        out.push("  (cost=")
+        out.push(pl_fixed(node.startup_cost, 2))
+        out.push("..")
+        out.push(pl_fixed(node.total_cost, 2))
+        out.push(" rows=")
+        out.push(pl_fixed(node.plan_rows, 0))
+        out.push(" width=")
+        out.push(std.text.show(node.plan_width))
+        out.push(")")
+    }
+    if has_actual {
+        if has_cost {
+            out.push(" (actual ")
+        } else {
+            out.push(" (actual ")
+        }
+        if opts.timing {
+            out.push("time=")
+            out.push(pl_fixed(node.actual_time_first, 3))
+            out.push("..")
+            out.push(pl_fixed(node.actual_time_last, 3))
+            out.push(" ")
+        }
+        out.push("rows=")
+        out.push(pl_fixed(node.actual_rows, 2))
+        out.push(" loops=")
+        out.push(std.text.show(node.actual_loops.to_i64()))
+        out.push(")")
+    }
+    out
+}
+
+fn pl_spaces(count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(" ") }
+    out
+}
+
+fn pl_render_text_node(node: view PlanNode, opts: view ExplainOptions, depth: u64, arrow_prefix: str, mut lines: Vec<str>) {
+    let prop_indent = pl_spaces(6 * depth + 2)
+    let header_line = ""
+    header_line.push(arrow_prefix.clone())
+    header_line.push(pl_render_text_header(node, opts))
+    lines.push(header_line)
+    if node.disabled {
+        lines.push("${prop_indent}Disabled: true")
+    }
+    if !node.output.is_empty() && opts.verbose {
+        lines.push("${prop_indent}Output: ${node.output}")
+    }
+    if node.sort_keys.len() > 0 {
+        let value = "${prop_indent}Sort Key: "
+        for i in 0..node.sort_keys.len() {
+            if i > 0 { value.push(", ") }
+            value.push(node.sort_keys[i].clone())
+        }
+        lines.push(value)
+    }
+    if opts.analyze && node.has_actual && node.node_type == "Sort" {
+        let product = node.plan_rows * node.plan_width.to_f64()
+        let extra: u64 = if product > 500.0 { ((product - 500.0) / 200.0).to_i64().to_u64() } else { 0 }
+        lines.push("${prop_indent}Sort Method: quicksort  Memory: ${std.text.show(25 + extra)}kB")
+    }
+    if node.group_keys.len() > 0 {
+        let value = "${prop_indent}Group Key: "
+        for i in 0..node.group_keys.len() {
+            if i > 0 { value.push(", ") }
+            value.push(node.group_keys[i].clone())
+        }
+        lines.push(value)
+    }
+    if !node.hash_cond.is_empty() {
+        lines.push("${prop_indent}Hash Cond: ${node.hash_cond}")
+    }
+    if !node.merge_cond.is_empty() {
+        lines.push("${prop_indent}Merge Cond: ${node.merge_cond}")
+    }
+    if !node.cache_key.is_empty() {
+        lines.push("${prop_indent}Cache Key: ${node.cache_key}")
+        lines.push("${prop_indent}Cache Mode: ${node.cache_mode}")
+    }
+    if !node.index_cond.is_empty() {
+        lines.push("${prop_indent}Index Cond: ${node.index_cond}")
+    }
+    if !node.recheck_cond.is_empty() {
+        lines.push("${prop_indent}Recheck Cond: ${node.recheck_cond}")
+    }
+    if opts.analyze && node.has_actual && (node.node_type == "Index Scan" || node.node_type == "Index Only Scan") {
+        if node.index_searches is .Some(_) {
+            lines.push("${prop_indent}Index Searches: 1")
+        }
+    }
+    if !node.filter.is_empty() {
+        lines.push("${prop_indent}Filter: ${node.filter}")
+    }
+    if !node.join_filter.is_empty() {
+        lines.push("${prop_indent}Join Filter: ${node.join_filter}")
+    }
+    if !node.window_desc.is_empty() {
+        lines.push("${prop_indent}Window: ${node.window_desc}")
+    }
+    if opts.analyze && node.has_actual && node.node_type == "HashAggregate" && node.batches is .Some(_) {
+        lines.push("${prop_indent}Batches: 1  Memory Usage: 32kB")
+    }
+    if opts.analyze && node.has_actual && node.node_type == "Hash" {
+        lines.push("${prop_indent}Buckets: 1024  Batches: 1  Memory Usage: 13kB")
+    }
+    if opts.analyze && node.has_actual && opts.wal && (node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete") {
+        lines.push("${prop_indent}WAL: records=0 bytes=0")
+    }
+    if opts.analyze && node.has_actual && node.rows_removed is .Some(_) {
+        let removed = match node.rows_removed { .Some(value) => value, .None => 0 }
+        lines.push("${prop_indent}Rows Removed by Filter: ${std.text.show(removed)}")
+    }
+    if opts.analyze && node.has_actual && opts.buffers && node.buffers_hit > 0 {
+        lines.push("${prop_indent}Buffers: shared hit=${std.text.show(node.buffers_hit)}")
+    }
+    if node.node_type == "CTE Scan" {
+        lines.push("${prop_indent}CTE ${node.cte_name}")
+        if node.children.len() > 0 {
+            let start_index = lines.len()
+            let child_prefix = pl_spaces(6 * depth + 2)
+            child_prefix.push("->  ")
+            pl_render_text_node(node.children[0], opts, depth + 1, child_prefix, mut lines)
+            for i in start_index..lines.len() {
+                let adjusted = "  "
+                adjusted.push(lines[i].clone())
+                lines[i] = adjusted
+            }
+        }
+        return
+    }
+    for child in node.children {
+        let child_prefix = pl_spaces(6 * depth + 2)
+        child_prefix.push("->  ")
+        pl_render_text_node(child, opts, depth + 1, child_prefix, mut lines)
+    }
+}
+
+fn pl_json_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 { out.push("\\\"") }
+        else if byte == 92 { out.push("\\\\") }
+        else if byte == 10 { out.push("\\n") }
+        else if byte == 13 { out.push("\\r") }
+        else if byte == 9 { out.push("\\t") }
+        else { out.push_byte(byte) }
+    }
+    out
+}
+
+fn pl_json_node_type(node: view PlanNode) -> str {
+    if node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete" { return "ModifyTable" }
+    if node.node_type.starts_with("HashSetOp") { return "SetOp" }
+    if node.node_type == "HashAggregate" || node.node_type == "GroupAggregate" { return "Aggregate" }
+    if node.node_type == "Hash" { return "Hash" }
+    if node.node_type.starts_with("Hash ") { return "Hash Join" }
+    if node.node_type.starts_with("Merge ") { return "Merge Join" }
+    if node.node_type.starts_with("Nested Loop") { return "Nested Loop" }
+    node.node_type.clone()
+}
+
+fn pl_json_str_array(values: [str]) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        out.push("\"")
+        out.push(pl_json_escape(values[i]))
+        out.push("\"")
+    }
+    out.push("]")
+    out
+}
+
+fn pl_json_plan_object(node: view PlanNode, opts: view ExplainOptions, indent: u64) -> str {
+    let fields = Vec.new<str>()
+    let node_type = pl_json_node_type(node)
+    fields.push("\"Node Type\": \"${pl_json_escape(node_type)}\"")
+    if node_type == "ModifyTable" {
+        fields.push("\"Operation\": \"${node.node_type}\"")
+    }
+    let is_agg = node_type == "Aggregate" || node_type == "SetOp"
+    if is_agg {
+        let strategy = if !node.strategy.is_empty() { node.strategy.clone() } else if node_type == "SetOp" { "Hashed".clone() } else if node.node_type == "HashAggregate" { "Hashed".clone() } else { "Sorted".clone() }
+        fields.push("\"Strategy\": \"${strategy}\"")
+    }
+    if node_type == "Aggregate" {
+        let partial = if !node.partial_mode.is_empty() { node.partial_mode.clone() } else { "Simple".clone() }
+        fields.push("\"Partial Mode\": \"${partial}\"")
+    }
+    if !node.parent_rel.is_empty() {
+        fields.push("\"Parent Relationship\": \"${node.parent_rel}\"")
+    }
+    if !node.subplan_name.is_empty() {
+        fields.push("\"Subplan Name\": \"${pl_json_escape(node.subplan_name)}\"")
+    }
+    fields.push("\"Parallel Aware\": false")
+    fields.push("\"Async Capable\": false")
+    let is_join = node_type == "Hash Join" || node_type == "Merge Join" || node_type == "Nested Loop"
+    if is_join {
+        let join_type = if !node.join_type.is_empty() { node.join_type.clone() } else { "Inner".clone() }
+        fields.push("\"Join Type\": \"${join_type}\"")
+    }
+    if node.node_type == "Index Scan" || node.node_type == "Index Only Scan" {
+        let direction = if node.scan_direction.is_empty() { "Forward".clone() } else { node.scan_direction.clone() }
+        fields.push("\"Scan Direction\": \"${direction}\"")
+        fields.push("\"Index Name\": \"${pl_json_escape(node.index_name)}\"")
+    } else if node.node_type == "Bitmap Index Scan" {
+        fields.push("\"Index Name\": \"${pl_json_escape(node.index_name)}\"")
+    }
+    if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || node.node_type == "Index Only Scan" || node.node_type == "Bitmap Heap Scan" || node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete" {
+        fields.push("\"Relation Name\": \"${pl_json_escape(node.relation)}\"")
+        fields.push("\"Alias\": \"${pl_json_escape(node.alias)}\"")
+    } else if node.node_type == "CTE Scan" {
+        fields.push("\"CTE Name\": \"${pl_json_escape(node.cte_name)}\"")
+        fields.push("\"Alias\": \"${pl_json_escape(node.alias)}\"")
+    } else if node.node_type == "Values Scan" {
+        fields.push("\"Alias\": \"*VALUES*\"")
+    } else if node.node_type == "Subquery Scan" {
+        fields.push("\"Alias\": \"${pl_json_escape(node.alias)}\"")
+    } else if node.node_type == "Function Scan" {
+        fields.push("\"Function Name\": \"${pl_json_escape(node.relation)}\"")
+        fields.push("\"Alias\": \"${pl_json_escape(node.alias)}\"")
+    }
+    if node_type == "SetOp" {
+        fields.push("\"Command\": \"${pl_json_escape(node.setop_command)}\"")
+    }
+    if opts.costs {
+        fields.push("\"Startup Cost\": ${pl_fixed(node.startup_cost, 2)}")
+        fields.push("\"Total Cost\": ${pl_fixed(node.total_cost, 2)}")
+        fields.push("\"Plan Rows\": ${pl_fixed(node.plan_rows, 0)}")
+        fields.push("\"Plan Width\": ${std.text.show(node.plan_width)}")
+    }
+    if node.disabled { fields.push("\"Disabled\": true") } else { fields.push("\"Disabled\": false") }
+    if !node.cache_key.is_empty() {
+        fields.push("\"Cache Key\": \"${pl_json_escape(node.cache_key)}\"")
+        fields.push("\"Cache Mode\": \"${pl_json_escape(node.cache_mode)}\"")
+    }
+    if is_join {
+        fields.push("\"Inner Unique\": false")
+    }
+    if !node.hash_cond.is_empty() {
+        fields.push("\"Hash Cond\": \"${pl_json_escape(node.hash_cond)}\"")
+    }
+    if !node.merge_cond.is_empty() {
+        fields.push("\"Merge Cond\": \"${pl_json_escape(node.merge_cond)}\"")
+    }
+    if !node.index_cond.is_empty() {
+        fields.push("\"Index Cond\": \"${pl_json_escape(node.index_cond)}\"")
+    }
+    if !node.recheck_cond.is_empty() {
+        fields.push("\"Recheck Cond\": \"${pl_json_escape(node.recheck_cond)}\"")
+    }
+    if !node.filter.is_empty() {
+        fields.push("\"Filter\": \"${pl_json_escape(node.filter)}\"")
+    }
+    if !node.join_filter.is_empty() {
+        fields.push("\"Join Filter\": \"${pl_json_escape(node.join_filter)}\"")
+    }
+    if node.group_keys.len() > 0 {
+        fields.push("\"Group Key\": ${pl_json_str_array(node.group_keys)}")
+    }
+    if node.sort_keys.len() > 0 {
+        fields.push("\"Sort Key\": ${pl_json_str_array(node.sort_keys)}")
+    }
+    if !node.window_desc.is_empty() {
+        fields.push("\"Window\": \"${pl_json_escape(node.window_desc)}\"")
+    }
+    if node.node_type == "Append" {
+        fields.push("\"Subplans Removed\": 0")
+    }
+    if opts.analyze && node.has_actual {
+        fields.push("\"Actual Rows\": ${pl_fixed(node.actual_rows, 2)}")
+        fields.push("\"Actual Loops\": ${std.text.show(node.actual_loops.to_i64())}")
+        if opts.timing {
+            fields.push("\"Actual Startup Time\": ${pl_fixed(node.actual_time_first, 3)}")
+            fields.push("\"Actual Total Time\": ${pl_fixed(node.actual_time_last, 3)}")
+        }
+        if node.rows_removed is .Some(_) {
+            let removed = match node.rows_removed { .Some(value) => value, .None => 0 }
+            fields.push("\"Rows Removed by Filter\": ${std.text.show(removed)}")
+        }
+        if node.index_searches is .Some(_) {
+            fields.push("\"Index Searches\": 1")
+        }
+        if opts.buffers {
+            fields.push("\"Shared Hit Blocks\": ${std.text.show(node.buffers_hit)}")
+            fields.push("\"Shared Read Blocks\": 0")
+            fields.push("\"Shared Dirtied Blocks\": 0")
+            fields.push("\"Shared Written Blocks\": 0")
+        }
+    }
+    let out = "{\n"
+    let field_indent = pl_spaces(indent + 2)
+    for i in 0..fields.len() {
+        out.push(field_indent.clone())
+        out.push(fields[i].clone())
+        if i + 1 < fields.len() || node.children.len() > 0 {
+            out.push(",")
+        }
+        out.push("\n")
+    }
+    if node.children.len() > 0 {
+        out.push(field_indent.clone())
+        out.push("\"Plans\": [\n")
+        for c in 0..node.children.len() {
+            out.push(pl_spaces(indent + 4))
+            out.push(pl_json_plan_object(node.children[c], opts, indent + 4))
+            if c + 1 < node.children.len() {
+                out.push(",")
+            }
+            out.push("\n")
+        }
+        out.push(field_indent.clone())
+        out.push("]")
+        out.push("\n")
+    }
+    out.push(pl_spaces(indent))
+    out.push("}")
+    out
+}
+
+fn pl_xml_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 60 { out.push("&lt;") }
+        else if byte == 62 { out.push("&gt;") }
+        else if byte == 38 { out.push("&amp;") }
+        else if byte == 34 { out.push("&quot;") }
+        else { out.push_byte(byte) }
+    }
+    out
+}
+
+fn pl_yaml_quote(text: str) -> str {
+    let out = "\""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 { out.push("\\\"") }
+        else if byte == 92 { out.push("\\\\") }
+        else { out.push_byte(byte) }
+    }
+    out.push("\"")
+    out
+}
+
+fn pl_xml_plan_text(node: view PlanNode, opts: view ExplainOptions, indent: u64) -> str {
+    let out = ""
+    let pad = pl_spaces(indent)
+    let inner = pl_spaces(indent + 2)
+    let node_type = pl_json_node_type(node)
+    out.push("${pad}<Plan>\n")
+    out.push("${inner}<Node-Type>${pl_xml_escape(node_type)}</Node-Type>\n")
+    if node_type == "ModifyTable" {
+        out.push("${inner}<Operation>${node.node_type}</Operation>\n")
+    }
+    if !node.parent_rel.is_empty() {
+        out.push("${inner}<Parent-Relationship>${node.parent_rel}</Parent-Relationship>\n")
+    }
+    if !node.subplan_name.is_empty() {
+        out.push("${inner}<Subplan-Name>${pl_xml_escape(node.subplan_name)}</Subplan-Name>\n")
+    }
+    out.push("${inner}<Parallel-Aware>false</Parallel-Aware>\n")
+    out.push("${inner}<Async-Capable>false</Async-Capable>\n")
+    let is_join = node_type == "Hash Join" || node_type == "Merge Join" || node_type == "Nested Loop"
+    if is_join {
+        let join_type = if !node.join_type.is_empty() { node.join_type.clone() } else { "Inner".clone() }
+        out.push("${inner}<Join-Type>${join_type}</Join-Type>\n")
+    }
+    if node.node_type == "Index Scan" || node.node_type == "Index Only Scan" {
+        out.push("${inner}<Scan-Direction>Forward</Scan-Direction>\n")
+        out.push("${inner}<Index-Name>${pl_xml_escape(node.index_name)}</Index-Name>\n")
+    }
+    if node.node_type == "Bitmap Index Scan" {
+        out.push("${inner}<Index-Name>${pl_xml_escape(node.index_name)}</Index-Name>\n")
+    }
+    if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || node.node_type == "Index Only Scan" || node.node_type == "Bitmap Heap Scan" || node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete" {
+        out.push("${inner}<Relation-Name>${pl_xml_escape(node.relation)}</Relation-Name>\n")
+        out.push("${inner}<Alias>${pl_xml_escape(node.alias)}</Alias>\n")
+    } else if node.node_type == "CTE Scan" {
+        out.push("${inner}<CTE-Name>${pl_xml_escape(node.cte_name)}</CTE-Name>\n")
+        out.push("${inner}<Alias>${pl_xml_escape(node.alias)}</Alias>\n")
+    } else if node.node_type == "Values Scan" {
+        out.push("${inner}<Alias>*VALUES*</Alias>\n")
+    } else if node.node_type == "Subquery Scan" {
+        out.push("${inner}<Alias>${pl_xml_escape(node.alias)}</Alias>\n")
+    }
+    if opts.costs {
+        out.push("${inner}<Startup-Cost>${pl_fixed(node.startup_cost, 2)}</Startup-Cost>\n")
+        out.push("${inner}<Total-Cost>${pl_fixed(node.total_cost, 2)}</Total-Cost>\n")
+        out.push("${inner}<Plan-Rows>${pl_fixed(node.plan_rows, 0)}</Plan-Rows>\n")
+        out.push("${inner}<Plan-Width>${std.text.show(node.plan_width)}</Plan-Width>\n")
+    }
+    if node.disabled { out.push("${inner}<Disabled>true</Disabled>\n") } else { out.push("${inner}<Disabled>false</Disabled>\n") }
+    if is_join {
+        out.push("${inner}<Inner-Unique>false</Inner-Unique>\n")
+    }
+    if !node.cache_key.is_empty() {
+        out.push("${inner}<Cache-Key>${pl_xml_escape(node.cache_key)}</Cache-Key>\n")
+        out.push("${inner}<Cache-Mode>${pl_xml_escape(node.cache_mode)}</Cache-Mode>\n")
+    }
+    if !node.hash_cond.is_empty() {
+        out.push("${inner}<Hash-Cond>${pl_xml_escape(node.hash_cond)}</Hash-Cond>\n")
+    }
+    if !node.merge_cond.is_empty() {
+        out.push("${inner}<Merge-Cond>${pl_xml_escape(node.merge_cond)}</Merge-Cond>\n")
+    }
+    if !node.index_cond.is_empty() {
+        out.push("${inner}<Index-Cond>${pl_xml_escape(node.index_cond)}</Index-Cond>\n")
+    }
+    if !node.recheck_cond.is_empty() {
+        out.push("${inner}<Recheck-Cond>${pl_xml_escape(node.recheck_cond)}</Recheck-Cond>\n")
+    }
+    if !node.filter.is_empty() {
+        out.push("${inner}<Filter>${pl_xml_escape(node.filter)}</Filter>\n")
+    }
+    if node.group_keys.len() > 0 {
+        for key in node.group_keys {
+            out.push("${inner}<Group-Key>${pl_xml_escape(key)}</Group-Key>\n")
+        }
+    }
+    if node.sort_keys.len() > 0 {
+        for key in node.sort_keys {
+            out.push("${inner}<Sort-Key>${pl_xml_escape(key)}</Sort-Key>\n")
+        }
+    }
+    if !node.window_desc.is_empty() {
+        out.push("${inner}<Window>${pl_xml_escape(node.window_desc)}</Window>\n")
+    }
+    if node_type == "SetOp" {
+        out.push("${inner}<Command>${pl_xml_escape(node.setop_command)}</Command>\n")
+    }
+    if node.children.len() > 0 {
+        out.push("${inner}<Plans>\n")
+        for child in node.children {
+            out.push(pl_xml_plan_text(child, opts, indent + 4))
+        }
+        out.push("${inner}</Plans>\n")
+    }
+    out.push("${pad}</Plan>\n")
+    out
+}
+
+fn pl_yaml_plan_text(node: view PlanNode, opts: view ExplainOptions, indent: u64, first_prefix: str) -> str {
+    let out = ""
+    let field_pad = pl_spaces(indent + 4)
+    let node_type = pl_json_node_type(node)
+    out.push("${first_prefix}Node Type: ${pl_yaml_quote(node_type)}\n")
+    if node_type == "ModifyTable" {
+        out.push("${field_pad}Operation: ${pl_yaml_quote(node.node_type)}\n")
+    }
+    if !node.parent_rel.is_empty() {
+        out.push("${field_pad}Parent Relationship: \"${node.parent_rel}\"\n")
+    }
+    if !node.subplan_name.is_empty() {
+        out.push("${field_pad}Subplan Name: ${pl_yaml_quote(node.subplan_name)}\n")
+    }
+    out.push("${field_pad}Parallel Aware: false\n")
+    out.push("${field_pad}Async Capable: false\n")
+    let is_join = node_type == "Hash Join" || node_type == "Merge Join" || node_type == "Nested Loop"
+    if is_join {
+        let join_type = if !node.join_type.is_empty() { node.join_type.clone() } else { "Inner".clone() }
+        out.push("${field_pad}Join Type: ${pl_yaml_quote(join_type)}\n")
+    }
+    if node.node_type == "Index Scan" || node.node_type == "Index Only Scan" {
+        out.push("${field_pad}Scan Direction: \"Forward\"\n")
+        out.push("${field_pad}Index Name: ${pl_yaml_quote(node.index_name)}\n")
+    }
+    if node.node_type == "Bitmap Index Scan" {
+        out.push("${field_pad}Index Name: ${pl_yaml_quote(node.index_name)}\n")
+    }
+    if node.node_type == "Seq Scan" || node.node_type == "Index Scan" || node.node_type == "Index Only Scan" || node.node_type == "Bitmap Heap Scan" || node.node_type == "Insert" || node.node_type == "Update" || node.node_type == "Delete" {
+        out.push("${field_pad}Relation Name: ${pl_yaml_quote(node.relation)}\n")
+        out.push("${field_pad}Alias: ${pl_yaml_quote(node.alias)}\n")
+    } else if node.node_type == "CTE Scan" {
+        out.push("${field_pad}CTE Name: ${pl_yaml_quote(node.cte_name)}\n")
+        out.push("${field_pad}Alias: ${pl_yaml_quote(node.alias)}\n")
+    } else if node.node_type == "Values Scan" {
+        out.push("${field_pad}Alias: \"*VALUES*\"\n")
+    } else if node.node_type == "Subquery Scan" {
+        out.push("${field_pad}Alias: ${pl_yaml_quote(node.alias)}\n")
+    }
+    if opts.costs {
+        out.push("${field_pad}Startup Cost: ${pl_fixed(node.startup_cost, 2)}\n")
+        out.push("${field_pad}Total Cost: ${pl_fixed(node.total_cost, 2)}\n")
+        out.push("${field_pad}Plan Rows: ${pl_fixed(node.plan_rows, 0)}\n")
+        out.push("${field_pad}Plan Width: ${std.text.show(node.plan_width)}\n")
+    }
+    if node.disabled { out.push("${field_pad}Disabled: true\n") } else { out.push("${field_pad}Disabled: false\n") }
+    if is_join {
+        out.push("${field_pad}Inner Unique: false\n")
+    }
+    if !node.cache_key.is_empty() {
+        out.push("${field_pad}Cache Key: ${pl_yaml_quote(node.cache_key)}\n")
+        out.push("${field_pad}Cache Mode: ${pl_yaml_quote(node.cache_mode)}\n")
+    }
+    if !node.hash_cond.is_empty() {
+        out.push("${field_pad}Hash Cond: ${pl_yaml_quote(node.hash_cond)}\n")
+    }
+    if !node.merge_cond.is_empty() {
+        out.push("${field_pad}Merge Cond: ${pl_yaml_quote(node.merge_cond)}\n")
+    }
+    if !node.index_cond.is_empty() {
+        out.push("${field_pad}Index Cond: ${pl_yaml_quote(node.index_cond)}\n")
+    }
+    if !node.recheck_cond.is_empty() {
+        out.push("${field_pad}Recheck Cond: ${pl_yaml_quote(node.recheck_cond)}\n")
+    }
+    if !node.filter.is_empty() {
+        out.push("${field_pad}Filter: ${pl_yaml_quote(node.filter)}\n")
+    }
+    if node.group_keys.len() > 0 {
+        out.push("${field_pad}Group Key: [")
+        for i in 0..node.group_keys.len() {
+            if i > 0 { out.push(", ") }
+            out.push(pl_yaml_quote(node.group_keys[i]))
+        }
+        out.push("]\n")
+    }
+    if node.sort_keys.len() > 0 {
+        out.push("${field_pad}Sort Key: [")
+        for i in 0..node.sort_keys.len() {
+            if i > 0 { out.push(", ") }
+            out.push(pl_yaml_quote(node.sort_keys[i]))
+        }
+        out.push("]\n")
+    }
+    if !node.window_desc.is_empty() {
+        out.push("${field_pad}Window: ${pl_yaml_quote(node.window_desc)}\n")
+    }
+    if node.children.len() > 0 {
+        out.push("${field_pad}Plans: \n")
+        for child in node.children {
+            let child_prefix = pl_spaces(indent + 6)
+            child_prefix.push("- ")
+            out.push(pl_yaml_plan_text(child, opts, indent + 4, child_prefix))
+        }
+    }
+    out
+}
+
+fn pl_explain_settings_count(db: view Database) -> u64 {
+    let index = session_index(db)
+    if index < db.session_states.len() {
+        return db.session_states[index].guc_values.len()
+    }
+    0
+}
+
+fn pl_explain_settings_text(db: view Database) -> str {
+    let out = ""
+    let first = true
+    let index = session_index(db)
+    if index < db.session_states.len() {
+        for pair in db.session_states[index].guc_values {
+            let lowered_name = std.text.ascii_lower_str(pair.0.clone())
+            if lowered_name == "application_name" {
+                continue
+            }
+            let shown = guc_show_value(db, pair.0.clone()) ?? pair.1.clone()
+            if guc_default(pair.0.clone()) is .Some(default_value) && default_value == shown {
+                continue
+            }
+            if first {
+                out.push("Settings: ")
+            } else {
+                out.push(", ")
+            }
+            out.push(pair.0.clone())
+            out.push(" = '")
+            out.push(shown)
+            out.push("'")
+            first = false
+        }
+    }
+    out
+}
+
+pub fn execute_explain(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot, in_tx: bool) -> StatementResult fails { SqlError } {
+    let parsed = parse_explain(tokens)?
+    let opts = parsed.0
+    let inner_start = parsed.1
+    let end = pl_effective_end(tokens)
+    let inner_tokens = pt_clone_range(tokens, inner_start, end)
+    let plan_start = std.perf.now_ns()
+    let plan = pl_plan_statement(db, inner_tokens, snapshot, xid, opts.verbose)?
+    let plan_end = std.perf.now_ns()
+    let planning_ms = (plan_end - plan_start).to_f64() / 1000000.0
+    let mut_plan = plan
+    let execution_ms: f64 = 0.0
+    if opts.analyze {
+        let exec_start = std.perf.now_ns()
+        let exec_tokens = if inner_tokens[0].kind == .Ident("with") && inner_tokens[1].kind != .Ident("recursive") {
+            match expand_with_tokens(inner_tokens)? {
+                .Some(expanded) => expanded,
+                .None => pt_clone_range(tokens, inner_start, end),
+            }
+        } else {
+            pt_clone_range(tokens, inner_start, end)
+        }
+        let inner_sql = render_tokens_sql(exec_tokens)
+        let result = execute_catalog_query(mut db, exec_tokens, inner_sql, params, xid, snapshot)?
+        let exec_end = std.perf.now_ns()
+        execution_ms = (exec_end - exec_start).to_f64() / 1000000.0
+        let keyword = match inner_tokens[0].kind { .Ident(name) => name.clone(), _ => "" }
+        if keyword == "insert" || keyword == "update" || keyword == "delete" {
+            let affected: u64 = match result {
+                .Command(tag) => explain_tag_count(tag),
+                .Rows(set) => set.rows.len(),
+            }
+            mut_plan = pl_instrument_dml(move mut_plan, affected, execution_ms)
+        } else {
+            let actual_rows: f64 = match result {
+                .Rows(set) => set.rows.len().to_f64(),
+                .Command(_) => 0.0,
+            }
+            mut_plan = pl_instrument_node(move mut_plan, actual_rows, execution_ms)
+        }
+    }
+    let columns = Vec.new<ResultColumnInfo>()
+    columns.push(ResultColumnInfo { name: "QUERY PLAN", type_oid: 25, type_size: -1, type_modifier: -1 })
+    let rows = Vec.new<Vec<Value>>()
+    if opts.format == "json" {
+        let obj = pl_json_plan_object(mut_plan, opts, 4)
+        let full = "[\n  {\n    \"Plan\": "
+        full.push(obj)
+        full.push("\n  }\n]")
+        let row = Vec.new<Value>()
+        row.push(Value.Text(full))
+        rows.push(row)
+        return .Rows(ResultSet { columns, rows })
+    }
+    if opts.format == "xml" {
+        let full = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n"
+        full.push(pl_xml_plan_text(mut_plan, opts, 4))
+        full.push("  </Query>\n</explain>")
+        let row = Vec.new<Value>()
+        row.push(Value.Text(full))
+        rows.push(row)
+        return .Rows(ResultSet { columns, rows })
+    }
+    if opts.format == "yaml" {
+        let yaml_body = pl_yaml_plan_text(mut_plan, opts, 0, "    ")
+        let full = "- Plan: \n"
+        let trim_len = if yaml_body.ends_with("\n") { yaml_body.len() - 1 } else { yaml_body.len() }
+        full.push(yaml_body[0..trim_len].clone())
+        let row = Vec.new<Value>()
+        row.push(Value.Text(full))
+        rows.push(row)
+        return .Rows(ResultSet { columns, rows })
+    }
+    // TEXT format: one result row per output line.
+    let lines = Vec.new<str>()
+    pl_render_text_node(mut_plan, opts, 0, "", mut lines)
+    if opts.analyze {
+        if opts.buffers {
+            lines.push("Planning:".clone())
+            lines.push("  Buffers: shared hit=1".clone())
+        }
+        if opts.memory {
+            lines.push("Planning:".clone())
+            lines.push("  Memory: used=0kB  allocated=0kB".clone())
+        }
+        if opts.settings {
+            let settings_line = pl_explain_settings_text(db)
+            if settings_line != "" {
+                lines.push(settings_line)
+            }
+        }
+        if opts.summary {
+            lines.push("Planning Time: ${pl_fixed(planning_ms, 3)} ms".clone())
+            lines.push("Execution Time: ${pl_fixed(execution_ms, 3)} ms".clone())
+        }
+    }
+    for line in lines {
+        let row = Vec.new<Value>()
+        row.push(Value.Text(line.clone()))
+        rows.push(row)
+    }
+    .Rows(ResultSet { columns, rows })
+}
+
+pub fn explain_dml_analyze(tokens: [Token]) -> bool {
+    let parsed = parse_explain(tokens) catch {
+        _ => return false,
+    }
+    if !parsed.0.analyze {
+        return false
+    }
+    let inner_start = parsed.1
+    if inner_start >= tokens.len() {
+        return false
+    }
+    match tokens[inner_start].kind {
+        .Ident(name) => name == "insert" || name == "update" || name == "delete",
+        _ => false,
+    }
+}

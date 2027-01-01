@@ -1,0 +1,17 @@
+CREATE TABLE diff_do (a int, b int, c int);
+INSERT INTO diff_do VALUES (1, 10, 1), (1, 20, 2), (2, 10, 3), (2, 30, 4), (NULL, 10, 5), (NULL, 20, 6), (3, NULL, 7);
+SELECT DISTINCT ON (a) a, b FROM diff_do ORDER BY a NULLS LAST, b;
+SELECT DISTINCT ON (a) a, b FROM diff_do ORDER BY a DESC NULLS LAST, b DESC;
+SELECT DISTINCT ON (a) a, b FROM diff_do ORDER BY a NULLS FIRST, b DESC NULLS LAST LIMIT 4 OFFSET 1;
+SELECT DISTINCT ON (a) a AS x, b FROM diff_do ORDER BY x DESC NULLS LAST, b;
+SELECT DISTINCT ON (a + 1) a, b FROM diff_do ORDER BY a + 1, b DESC;
+SELECT DISTINCT ON (a) * FROM diff_do ORDER BY 1 NULLS LAST, 2;
+SELECT DISTINCT ON (a) a, b FROM diff_do ORDER BY a NULLS LAST, b DESC NULLS LAST;
+CREATE TABLE diff_do2 (a int, d text);
+INSERT INTO diff_do2 VALUES (1, 'x'), (1, 'y'), (2, 'z'), (NULL, 'n');
+SELECT DISTINCT ON (l.a) l.a, l.b, r.d FROM diff_do l LEFT JOIN diff_do2 r ON l.a = r.a ORDER BY l.a NULLS LAST, l.b, r.d;
+SELECT DISTINCT ON (s.a) s.a, s.b FROM (SELECT a, b FROM diff_do WHERE c > 1) AS s ORDER BY s.a NULLS LAST, s.b DESC;
+SELECT DISTINCT ON (a) a, sum(b) FROM diff_do GROUP BY a ORDER BY a NULLS LAST;
+SELECT DISTINCT ON (a) a, b, sum(c) FROM diff_do GROUP BY GROUPING SETS ((a, b), (a)) ORDER BY a NULLS LAST, grouping(a, b), b NULLS LAST;
+SELECT DISTINCT ON (a) a, b, row_number() OVER (ORDER BY b, c) FROM diff_do ORDER BY a NULLS LAST, b;
+SELECT DISTINCT ON (a) a, sum(sum(c)) OVER (ORDER BY a NULLS LAST) FROM diff_do GROUP BY ROLLUP (a) ORDER BY a NULLS LAST, grouping(a);

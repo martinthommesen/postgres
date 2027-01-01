@@ -1,0 +1,225 @@
+namespace postgres.sql
+
+fn cf_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn cf_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn cf_float_bits(value: view Value) -> u64 {
+    match value {
+        .Float(number) => std.f64.to_bits(number),
+        _ => {
+            assert(false)
+            0
+        },
+    }
+}
+
+fn cf_assert_mixed_array_bits(value: view Value, b0: u64, b1: u64, b2: u64) {
+    let ok = match value {
+        .Array(elements, element_oid) => {
+            elements.len() == 4 && element_oid == 701 && cf_float_bits(elements[0]) == b0 && elements[1] is .Null && cf_float_bits(elements[2]) == b1 && cf_float_bits(elements[3]) == b2
+        },
+        _ => false,
+    }
+    assert(ok)
+}
+
+fn cf_assert_array_bits(value: view Value, expected: [u64]) {
+    let matched = match value {
+        .Array(elements, element_oid) => {
+            if element_oid != 701 || elements.len() != expected.len() {
+                false
+            } else {
+                let ok = true
+                for i in 0..expected.len() {
+                    if cf_float_bits(elements[i]) != expected[i] {
+                        ok = false
+                    }
+                }
+                ok
+            }
+        },
+        _ => false,
+    }
+    assert(matched)
+}
+
+test "checkpoint preserves float8 scalar NaN sign and payload bits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE ckpt_f8_scalar (id int PRIMARY KEY, v double precision)", cf_params())?
+        let bits: [u64; 8] = [
+            0x7ff8_0000_0000_0000,
+            0xfff8_0000_0000_0000,
+            0x7ff8_0000_0000_0001,
+            0xfff8_0000_0000_0001,
+            0x7ff8_0000_0000_0042,
+            0xfff8_1234_5678_9abc,
+            0x7fff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]
+        for i in 0..bits.len() {
+            let params: [Option<Value>] = [
+                Option.Some(Value.Int(i.to_i64() + 1)),
+                Option.Some(Value.Float(std.f64.from_bits(bits[i]))),
+            ]
+            let _ = pdb.execute("INSERT INTO ckpt_f8_scalar VALUES ($1, $2)", params)?
+        }
+        let _ = pdb.checkpoint()?
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = cf_rows(reopened.execute("SELECT id, v FROM ckpt_f8_scalar ORDER BY id", cf_params())?)
+        assert(rows.rows.len() == bits.len())
+        for i in 0..bits.len() {
+            assert(cf_float_bits(rows.rows[i][1]) == bits[i])
+            assert(value_text(rows.rows[i][1]) == .Some("NaN"))
+        }
+
+        let _ = reopened.checkpoint()?
+        let reopened_again = PersistentDb.open(dir)?
+        let again = cf_rows(reopened_again.execute("SELECT id, v FROM ckpt_f8_scalar ORDER BY id", cf_params())?)
+        assert(again.rows.len() == bits.len())
+        for i in 0..bits.len() {
+            assert(cf_float_bits(again.rows[i][1]) == bits[i])
+            assert(value_text(again.rows[i][1]) == .Some("NaN"))
+        }
+    }
+}
+
+test "checkpoint preserves float8 array NaN sign and payload bits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE ckpt_f8_arrays (id int PRIMARY KEY, a double precision[], m double precision[][], b double precision[])", cf_params())?
+        let bits: [u64; 6] = [
+            0x7ff8_0000_0000_0001,
+            0xfff8_0000_0000_0002,
+            0x7ff8_0000_0000_0042,
+            0xfff8_1234_5678_9abc,
+            0x7fff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]
+        let arr = [
+            Value.Float(std.f64.from_bits(bits[0])),
+            Value.Null,
+            Value.Float(std.f64.from_bits(bits[1])),
+            Value.Float(std.f64.from_bits(bits[2])),
+        ].to_vec()
+        let row1 = [
+            Value.Float(std.f64.from_bits(bits[3])),
+            Value.Float(std.f64.from_bits(bits[4])),
+        ].to_vec()
+        let row2 = [
+            Value.Float(std.f64.from_bits(bits[5])),
+            Value.Float(std.f64.from_bits(bits[0])),
+        ].to_vec()
+        let matrix = [
+            Value.Array(row1, 701),
+            Value.Array(row2, 701),
+        ].to_vec()
+        let bounded_elements = [
+            Value.Float(std.f64.from_bits(bits[4])),
+            Value.Float(std.f64.from_bits(bits[1])),
+        ].to_vec()
+        let lowers = [2i64].to_vec()
+        let params: [Option<Value>] = [
+            Option.Some(Value.Int(1)),
+            Option.Some(Value.Array(arr, 701)),
+            Option.Some(Value.Array(matrix, 701)),
+            Option.Some(Value.BoundedArray(bounded_elements, 701, lowers)),
+        ]
+        let _ = pdb.execute("INSERT INTO ckpt_f8_arrays VALUES ($1, $2, $3, $4)", params)?
+        let _ = pdb.checkpoint()?
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = cf_rows(reopened.execute("SELECT id, a, m, b FROM ckpt_f8_arrays ORDER BY id", cf_params())?)
+        assert(rows.rows.len() == 1)
+        cf_assert_mixed_array_bits(rows.rows[0][1], bits[0], bits[1], bits[2])
+        assert(value_text(rows.rows[0][1]) == .Some("{NaN,NULL,NaN,NaN}"))
+        let matrix_ok = match rows.rows[0][2] {
+            .Array(outer, _) => {
+                if outer.len() != 2 {
+                    false
+                } else {
+                    match outer[0] {
+                        .Array(first, _) => {
+                            if first.len() != 2 || cf_float_bits(first[0]) != bits[3] || cf_float_bits(first[1]) != bits[4] {
+                                false
+                            } else {
+                                match outer[1] {
+                                    .Array(second, _) => second.len() == 2 && cf_float_bits(second[0]) == bits[5] && cf_float_bits(second[1]) == bits[0],
+                                    _ => false,
+                                }
+                            }
+                        },
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        }
+        assert(matrix_ok)
+        assert(value_text(rows.rows[0][2]) == .Some("{{NaN,NaN},{NaN,NaN}}"))
+        let bounded_ok = match rows.rows[0][3] {
+            .BoundedArray(elements, _, got_lowers) => {
+                elements.len() == 2 && got_lowers.len() == 1 && got_lowers[0] == 2 && cf_float_bits(elements[0]) == bits[4] && cf_float_bits(elements[1]) == bits[1]
+            },
+            _ => false,
+        }
+        assert(bounded_ok)
+        assert(value_text(rows.rows[0][3]) == .Some("[2:3]={NaN,NaN}"))
+
+        let _ = reopened.checkpoint()?
+        let reopened_again = PersistentDb.open(dir)?
+        let again = cf_rows(reopened_again.execute("SELECT id, a, m, b FROM ckpt_f8_arrays ORDER BY id", cf_params())?)
+        assert(again.rows.len() == 1)
+        cf_assert_mixed_array_bits(again.rows[0][1], bits[0], bits[1], bits[2])
+        assert(value_text(again.rows[0][1]) == .Some("{NaN,NULL,NaN,NaN}"))
+    }
+}
+
+test "previous checkpoints with plain NaN float literals remain readable" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let statements = [
+            "CREATE TABLE old_f8_ckpt (id int PRIMARY KEY, v double precision, a double precision[]);",
+            "INSERT INTO old_f8_ckpt VALUES (1, 'NaN'::double precision, '{NaN,Infinity,-Infinity}'::double precision[]);",
+            "INSERT INTO old_f8_ckpt VALUES (2, '-0'::double precision, '{-0,0}'::double precision[]);",
+        ].to_vec()
+        write_checkpoint(dir, "${dir}/checkpoint.pgsnap", 0, statements)?
+
+        let pdb = PersistentDb.open(dir)?
+        let rows = cf_rows(pdb.execute("SELECT id, v, a FROM old_f8_ckpt ORDER BY id", cf_params())?)
+        assert(rows.rows.len() == 2)
+        assert(cf_float_bits(rows.rows[0][1]) == 0x7ff8_0000_0000_0000)
+        assert(value_text(rows.rows[0][1]) == .Some("NaN"))
+        cf_assert_array_bits(rows.rows[0][2], [0x7ff8_0000_0000_0000, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000])
+        assert(value_text(rows.rows[0][2]) == .Some("{NaN,Infinity,-Infinity}"))
+        assert(cf_float_bits(rows.rows[1][1]) == 0x8000_0000_0000_0000)
+        cf_assert_array_bits(rows.rows[1][2], [0x8000_0000_0000_0000, 0x0000_0000_0000_0000])
+
+        let _ = pdb.checkpoint()?
+        let reopened = PersistentDb.open(dir)?
+        let again = cf_rows(reopened.execute("SELECT id, v, a FROM old_f8_ckpt ORDER BY id", cf_params())?)
+        assert(again.rows.len() == 2)
+        assert(cf_float_bits(again.rows[0][1]) == 0x7ff8_0000_0000_0000)
+        cf_assert_array_bits(again.rows[0][2], [0x7ff8_0000_0000_0000, 0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000])
+    }
+}

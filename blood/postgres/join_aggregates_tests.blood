@@ -1,0 +1,313 @@
+namespace postgres.sql
+
+test "join aggregates count inner and left outer rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let inner = require_rows(execute_statement(mut db, "SELECT count(*) AS n, count(l.val) AS lv, count(r.val) AS rv FROM ja_l l JOIN ja_r r ON l.id = r.id", empty_params())?)
+    assert(inner.rows.len() == 1)
+    assert(value_text(inner.rows[0][0]) == .Some("6"))
+    assert(value_text(inner.rows[0][1]) == .Some("5"))
+    assert(value_text(inner.rows[0][2]) == .Some("5"))
+
+    let left_total = require_rows(execute_statement(mut db, "SELECT count(*) AS n FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id", empty_params())?)
+    assert(left_total.rows.len() == 1)
+    assert(value_text(left_total.rows[0][0]) == .Some("7"))
+
+    let left = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, count(r.val) AS hits, count(*) FILTER (WHERE r.val IS NULL) AS missing FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(left.rows.len() == 4)
+    assert(value_text(left.rows[0][0]) == .Some("a"))
+    assert(value_text(left.rows[0][1]) == .Some("3"))
+    assert(value_text(left.rows[0][2]) == .Some("3"))
+    assert(value_text(left.rows[0][3]) == .Some("0"))
+    assert(value_text(left.rows[1][0]) == .Some("b"))
+    assert(value_text(left.rows[1][1]) == .Some("2"))
+    assert(value_text(left.rows[1][2]) == .Some("1"))
+    assert(value_text(left.rows[1][3]) == .Some("1"))
+    assert(value_text(left.rows[2][0]) == .Some("c"))
+    assert(value_text(left.rows[2][1]) == .Some("1"))
+    assert(value_text(left.rows[2][2]) == .Some("1"))
+    assert(value_text(left.rows[2][3]) == .Some("0"))
+    assert(value_text(left.rows[3][0]) == .Some("d"))
+    assert(value_text(left.rows[3][1]) == .Some("1"))
+    assert(value_text(left.rows[3][2]) == .Some("0"))
+    assert(value_text(left.rows[3][3]) == .Some("1"))
+}
+
+test "join aggregates group qualified keys arguments and HAVING" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let left = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, count(r.val) AS hits, sum(l.val) AS lsum, sum(r.val) AS rsum FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY 1", empty_params())?)
+    assert(left.rows.len() == 4)
+    assert(value_text(left.rows[0][0]) == .Some("a"))
+    assert(value_text(left.rows[0][1]) == .Some("3"))
+    assert(value_text(left.rows[0][2]) == .Some("3"))
+    assert(value_text(left.rows[0][3]) == .Some("40"))
+    assert(value_text(left.rows[0][4]) == .Some("320"))
+    assert(value_text(left.rows[1][0]) == .Some("b"))
+    assert(value_text(left.rows[1][1]) == .Some("2"))
+    assert(value_text(left.rows[1][2]) == .Some("1"))
+    assert(value_text(left.rows[1][3]) == .Some("60"))
+    assert(value_text(left.rows[1][4]) == .Some("30"))
+    assert(value_text(left.rows[2][0]) == .Some("c"))
+    assert(value_text(left.rows[2][1]) == .Some("1"))
+    assert(value_text(left.rows[2][2]) == .Some("1"))
+    assert(value_text(left.rows[2][3]) is .None)
+    assert(value_text(left.rows[2][4]) == .Some("40"))
+    assert(value_text(left.rows[3][0]) == .Some("d"))
+    assert(value_text(left.rows[3][1]) == .Some("1"))
+    assert(value_text(left.rows[3][2]) == .Some("0"))
+    assert(value_text(left.rows[3][3]) == .Some("50"))
+    assert(value_text(left.rows[3][4]) is .None)
+
+    let having = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, sum(r.val) AS rsum FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp HAVING count(r.val) > 1 OR sum(r.val) >= 40 ORDER BY grp", empty_params())?)
+    assert(having.rows.len() == 2)
+    assert(value_text(having.rows[0][0]) == .Some("a"))
+    assert(value_text(having.rows[0][1]) == .Some("3"))
+    assert(value_text(having.rows[0][2]) == .Some("320"))
+    assert(value_text(having.rows[1][0]) == .Some("c"))
+    assert(value_text(having.rows[1][1]) == .Some("1"))
+    assert(value_text(having.rows[1][2]) == .Some("40"))
+}
+
+test "join aggregates FILTER over left right and both sides" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let filtered = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, count(*) FILTER (WHERE r.active = true) AS ractive, sum(l.val) FILTER (WHERE l.val >= 20) AS lhigh, count(r.val) FILTER (WHERE l.grp = 'a' AND r.active = true) AS both_active FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(filtered.rows.len() == 3)
+    assert(value_text(filtered.rows[0][0]) == .Some("a"))
+    assert(value_text(filtered.rows[0][1]) == .Some("3"))
+    assert(value_text(filtered.rows[0][2]) == .Some("2"))
+    assert(value_text(filtered.rows[0][3]) == .Some("20"))
+    assert(value_text(filtered.rows[0][4]) == .Some("2"))
+    assert(value_text(filtered.rows[1][0]) == .Some("b"))
+    assert(value_text(filtered.rows[1][1]) == .Some("2"))
+    assert(value_text(filtered.rows[1][2]) == .Some("1"))
+    assert(value_text(filtered.rows[1][3]) == .Some("60"))
+    assert(value_text(filtered.rows[1][4]) == .Some("0"))
+    assert(value_text(filtered.rows[2][0]) == .Some("c"))
+    assert(value_text(filtered.rows[2][1]) == .Some("1"))
+    assert(value_text(filtered.rows[2][2]) == .Some("0"))
+    assert(value_text(filtered.rows[2][3]) is .None)
+    assert(value_text(filtered.rows[2][4]) == .Some("0"))
+
+    let having = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) FILTER (WHERE r.active = true) AS active_n FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp HAVING count(*) FILTER (WHERE r.active = true) >= 1 ORDER BY grp", empty_params())?)
+    assert(having.rows.len() == 2)
+    assert(value_text(having.rows[0][0]) == .Some("a"))
+    assert(value_text(having.rows[0][1]) == .Some("2"))
+    assert(value_text(having.rows[1][0]) == .Some("b"))
+    assert(value_text(having.rows[1][1]) == .Some("1"))
+}
+
+test "join aggregates handle empty joins and ON true" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let empty = require_rows(execute_statement(mut db, "SELECT count(*) AS n, sum(l.val) AS total FROM ja_l l JOIN ja_r r ON false", empty_params())?)
+    assert(empty.rows.len() == 1)
+    assert(value_text(empty.rows[0][0]) == .Some("0"))
+    assert(value_text(empty.rows[0][1]) is .None)
+
+    let empty_groups = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n FROM ja_l l JOIN ja_r r ON false GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(empty_groups.rows.len() == 0)
+
+    let empty_left = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, count(r.val) AS hits FROM ja_l l LEFT JOIN ja_r r ON false GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(empty_left.rows.len() == 4)
+    assert(value_text(empty_left.rows[0][0]) == .Some("a"))
+    assert(value_text(empty_left.rows[0][1]) == .Some("2"))
+    assert(value_text(empty_left.rows[0][2]) == .Some("0"))
+    assert(value_text(empty_left.rows[3][0]) == .Some("d"))
+    assert(value_text(empty_left.rows[3][1]) == .Some("1"))
+    assert(value_text(empty_left.rows[3][2]) == .Some("0"))
+
+    let all_rows = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n FROM ja_l l JOIN ja_r r ON true GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(all_rows.rows.len() == 4)
+    assert(value_text(all_rows.rows[0][0]) == .Some("a"))
+    assert(value_text(all_rows.rows[0][1]) == .Some("14"))
+    assert(value_text(all_rows.rows[1][0]) == .Some("b"))
+    assert(value_text(all_rows.rows[1][1]) == .Some("7"))
+    assert(value_text(all_rows.rows[2][0]) == .Some("c"))
+    assert(value_text(all_rows.rows[2][1]) == .Some("7"))
+    assert(value_text(all_rows.rows[3][0]) == .Some("d"))
+    assert(value_text(all_rows.rows[3][1]) == .Some("7"))
+}
+
+test "join aggregates with derived tables and table functions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let derived = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, sum(d.val) AS dsum FROM ja_l l JOIN (SELECT id, val FROM ja_r WHERE active = true) AS d ON l.id = d.id GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(derived.rows.len() == 2)
+    assert(value_text(derived.rows[0][0]) == .Some("a"))
+    assert(value_text(derived.rows[0][1]) == .Some("2"))
+    assert(value_text(derived.rows[0][2]) == .Some("120"))
+    assert(value_text(derived.rows[1][0]) == .Some("b"))
+    assert(value_text(derived.rows[1][1]) == .Some("1"))
+    assert(value_text(derived.rows[1][2]) is .None)
+
+    let function_left = require_rows(execute_statement(mut db, "SELECT g.x AS slot, count(*) AS n, count(l.id) AS hits, sum(l.val) AS lsum FROM generate_series(1,6) AS g(x) LEFT JOIN ja_l l ON g.x = l.id GROUP BY g.x ORDER BY slot", empty_params())?)
+    assert(function_left.rows.len() == 6)
+    assert(value_text(function_left.rows[0][0]) == .Some("1"))
+    assert(value_text(function_left.rows[0][1]) == .Some("1"))
+    assert(value_text(function_left.rows[0][2]) == .Some("1"))
+    assert(value_text(function_left.rows[0][3]) == .Some("10"))
+    assert(value_text(function_left.rows[3][0]) == .Some("4"))
+    assert(value_text(function_left.rows[3][2]) == .Some("1"))
+    assert(value_text(function_left.rows[3][3]) is .None)
+    assert(value_text(function_left.rows[5][0]) == .Some("6"))
+    assert(value_text(function_left.rows[5][1]) == .Some("1"))
+    assert(value_text(function_left.rows[5][2]) == .Some("0"))
+    assert(value_text(function_left.rows[5][3]) is .None)
+
+    let function_inner = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n FROM ja_l l JOIN generate_series(1,3) AS g(x) ON l.id = g.x GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(function_inner.rows.len() == 2)
+    assert(value_text(function_inner.rows[0][0]) == .Some("a"))
+    assert(value_text(function_inner.rows[0][1]) == .Some("2"))
+    assert(value_text(function_inner.rows[1][0]) == .Some("b"))
+    assert(value_text(function_inner.rows[1][1]) == .Some("1"))
+}
+
+test "join aggregates alias self join and DISTINCT groups" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let self_join = require_rows(execute_statement(mut db, "SELECT a.grp AS grp, count(*) AS n, sum(a.val) AS asum, sum(b.val) AS bsum, count(b.val) AS bcount FROM ja_l a JOIN ja_l b ON a.grp = b.grp GROUP BY a.grp ORDER BY grp", empty_params())?)
+    assert(self_join.rows.len() == 4)
+    assert(value_text(self_join.rows[0][0]) == .Some("a"))
+    assert(value_text(self_join.rows[0][1]) == .Some("4"))
+    assert(value_text(self_join.rows[0][2]) == .Some("60"))
+    assert(value_text(self_join.rows[0][3]) == .Some("60"))
+    assert(value_text(self_join.rows[0][4]) == .Some("4"))
+    assert(value_text(self_join.rows[1][0]) == .Some("b"))
+    assert(value_text(self_join.rows[1][1]) == .Some("1"))
+    assert(value_text(self_join.rows[2][0]) == .Some("c"))
+    assert(value_text(self_join.rows[2][1]) == .Some("1"))
+    assert(value_text(self_join.rows[2][2]) is .None)
+    assert(value_text(self_join.rows[2][4]) == .Some("0"))
+    assert(value_text(self_join.rows[3][0]) == .Some("d"))
+    assert(value_text(self_join.rows[3][1]) == .Some("1"))
+
+    let distinct_counts = require_rows(execute_statement(mut db, "SELECT DISTINCT count(*) AS n FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY n", empty_params())?)
+    assert(distinct_counts.rows.len() == 3)
+    assert(value_text(distinct_counts.rows[0][0]) == .Some("1"))
+    assert(value_text(distinct_counts.rows[1][0]) == .Some("2"))
+    assert(value_text(distinct_counts.rows[2][0]) == .Some("3"))
+
+    let distinct_groups = require_rows(execute_statement(mut db, "SELECT DISTINCT l.grp AS grp, count(*) AS n FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(distinct_groups.rows.len() == 4)
+    assert(value_text(distinct_groups.rows[0][0]) == .Some("a"))
+    assert(value_text(distinct_groups.rows[0][1]) == .Some("3"))
+    assert(value_text(distinct_groups.rows[1][1]) == .Some("2"))
+    assert(value_text(distinct_groups.rows[3][0]) == .Some("d"))
+    assert(value_text(distinct_groups.rows[3][1]) == .Some("1"))
+
+    let distinct_args = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(DISTINCT r.val) AS dv, sum(DISTINCT r.val) AS ds FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(distinct_args.rows.len() == 3)
+    assert(value_text(distinct_args.rows[0][0]) == .Some("a"))
+    assert(value_text(distinct_args.rows[0][1]) == .Some("3"))
+    assert(value_text(distinct_args.rows[0][2]) == .Some("320"))
+    assert(value_text(distinct_args.rows[1][0]) == .Some("b"))
+    assert(value_text(distinct_args.rows[1][1]) == .Some("1"))
+    assert(value_text(distinct_args.rows[1][2]) == .Some("30"))
+    assert(value_text(distinct_args.rows[2][0]) == .Some("c"))
+    assert(value_text(distinct_args.rows[2][1]) == .Some("1"))
+    assert(value_text(distinct_args.rows[2][2]) == .Some("40"))
+}
+
+test "join aggregates apply WHERE and LIMIT OFFSET" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let both_sides = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, sum(l.val) AS lsum FROM ja_l l JOIN ja_r r ON l.id = r.id WHERE l.val >= 20 AND r.active = true GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(both_sides.rows.len() == 2)
+    assert(value_text(both_sides.rows[0][0]) == .Some("a"))
+    assert(value_text(both_sides.rows[0][1]) == .Some("1"))
+    assert(value_text(both_sides.rows[0][2]) == .Some("20"))
+    assert(value_text(both_sides.rows[1][0]) == .Some("b"))
+    assert(value_text(both_sides.rows[1][1]) == .Some("1"))
+    assert(value_text(both_sides.rows[1][2]) == .Some("30"))
+
+    let left_side = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n, count(r.val) AS hits FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id WHERE l.id >= 4 GROUP BY l.grp ORDER BY grp", empty_params())?)
+    assert(left_side.rows.len() == 2)
+    assert(value_text(left_side.rows[0][0]) == .Some("c"))
+    assert(value_text(left_side.rows[0][1]) == .Some("1"))
+    assert(value_text(left_side.rows[0][2]) == .Some("1"))
+    assert(value_text(left_side.rows[1][0]) == .Some("d"))
+    assert(value_text(left_side.rows[1][1]) == .Some("1"))
+    assert(value_text(left_side.rows[1][2]) == .Some("0"))
+
+    let page = require_rows(execute_statement(mut db, "SELECT l.grp AS grp, count(*) AS n FROM ja_l l LEFT JOIN ja_r r ON l.id = r.id GROUP BY l.grp ORDER BY grp LIMIT 2 OFFSET 1", empty_params())?)
+    assert(page.rows.len() == 2)
+    assert(value_text(page.rows[0][0]) == .Some("b"))
+    assert(value_text(page.rows[0][1]) == .Some("2"))
+    assert(value_text(page.rows[1][0]) == .Some("c"))
+    assert(value_text(page.rows[1][1]) == .Some("1"))
+}
+
+test "join aggregates reject ambiguous bare references with 42702" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ja_l (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ja_r (id int, val int, active bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_l VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL),(5,'d',50)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ja_r VALUES (1,100,true),(1,200,false),(2,20,true),(3,NULL,true),(3,30,false),(4,40,false),(6,60,true)", empty_params())?
+
+    let unique = require_rows(execute_statement(mut db, "SELECT grp, count(r.val) AS hits FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY grp ORDER BY grp", empty_params())?)
+    assert(unique.rows.len() == 3)
+    assert(value_text(unique.rows[0][0]) == .Some("a"))
+    assert(value_text(unique.rows[0][1]) == .Some("3"))
+    assert(value_text(unique.rows[1][0]) == .Some("b"))
+    assert(value_text(unique.rows[1][1]) == .Some("1"))
+    assert(value_text(unique.rows[2][0]) == .Some("c"))
+    assert(value_text(unique.rows[2][1]) == .Some("1"))
+
+    let select_error = try execute_statement(mut db, "SELECT id, count(*) FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp", empty_params())
+    assert(select_error is .Err(.Runtime { code: "42702", .. }))
+    let group_error = try execute_statement(mut db, "SELECT l.grp, count(*) FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY val", empty_params())
+    assert(group_error is .Err(.Runtime { code: "42702", .. }))
+    let aggregate_error = try execute_statement(mut db, "SELECT l.grp, count(val) FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp", empty_params())
+    assert(aggregate_error is .Err(.Runtime { code: "42702", .. }))
+    let having_error = try execute_statement(mut db, "SELECT l.grp, count(*) FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp HAVING sum(val) > 0", empty_params())
+    assert(having_error is .Err(.Runtime { code: "42702", .. }))
+    let filter_error = try execute_statement(mut db, "SELECT l.grp, count(*) FILTER (WHERE val > 0) FROM ja_l l JOIN ja_r r ON l.id = r.id GROUP BY l.grp", empty_params())
+    assert(filter_error is .Err(.Runtime { code: "42702", .. }))
+    let where_error = try execute_statement(mut db, "SELECT l.grp, count(*) FROM ja_l l JOIN ja_r r ON l.id = r.id WHERE val > 0 GROUP BY l.grp", empty_params())
+    assert(where_error is .Err(.Runtime { code: "42702", .. }))
+    let empty_filter = try execute_statement(mut db, "SELECT count(*) FILTER (WHERE val > 0) FROM ja_l l JOIN ja_r r ON false", empty_params())
+    assert(empty_filter is .Err(.Runtime { code: "42702", .. }))
+}
+
+test "group binding separates SQL type names and fields from input column names" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE shadow (g int, d date, date text, year int, precision int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO shadow VALUES (2, '2024-04-01', 'other', 2000, 3)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT date '2024-01-01', extract(year FROM d), g::double precision, \"count\"(*) FROM shadow GROUP BY g,d", empty_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("2024-01-01"))
+    assert(value_text(rows.rows[0][1]) == .Some("2024"))
+    assert(rows.rows[0][2] is .Float(n) && n == 2.0)
+    assert(rows.rows[0][3] is .Int(1))
+    let alias = require_rows(execute_statement(mut db, "SELECT g AS having FROM shadow ORDER BY g", empty_params())?)
+    assert(alias.columns[0].name == "having")
+}

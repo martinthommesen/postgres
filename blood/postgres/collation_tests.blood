@@ -1,0 +1,169 @@
+namespace postgres.sql
+
+fn col_test_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn col_test_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn col_test_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "built-in collations and actual versions" {
+    let db = Database.new()
+    let builtins = col_test_rows(execute_statement(mut db, "SELECT oid, collname, collprovider, collisdeterministic, collencoding FROM pg_collation WHERE collname IN ('default', 'C', 'POSIX', 'C.UTF-8', 'ucs_basic') ORDER BY oid", col_test_params())?)
+    assert(builtins.rows.len() == 5)
+    assert(col_test_text(builtins, 0, 0) == "100")
+    assert(col_test_text(builtins, 0, 1) == "default")
+    assert(col_test_text(builtins, 0, 2) == "d")
+    assert(col_test_text(builtins, 0, 3) == "t")
+    assert(col_test_text(builtins, 0, 4) == "-1")
+    assert(col_test_text(builtins, 1, 1) == "C")
+    assert(col_test_text(builtins, 1, 2) == "c")
+    assert(col_test_text(builtins, 1, 4) == "-1")
+    assert(col_test_text(builtins, 2, 1) == "POSIX")
+    assert(col_test_text(builtins, 3, 1) == "ucs_basic")
+    assert(col_test_text(builtins, 4, 1) == "C.UTF-8")
+    let versions = col_test_rows(execute_statement(mut db, "SELECT pg_collation_actual_version(100), pg_collation_actual_version(950), pg_collation_actual_version(811)", col_test_params())?)
+    assert(versions.rows[0][0] is .Null)
+    assert(versions.rows[0][1] is .Null)
+    assert(col_test_text(versions, 0, 2) == "1")
+    let literal = col_test_rows(execute_statement(mut db, "SELECT collation for ('x'), collation for ('x'::text), collation for ('x' COLLATE \"C\")", col_test_params())?)
+    assert(literal.rows[0][0] is .Null)
+    assert(col_test_text(literal, 0, 1) == "\"default\"")
+    assert(col_test_text(literal, 0, 2) == "\"C\"")
+    let bad_type = try execute_statement(mut db, "SELECT collation for (1)", col_test_params())
+    assert(bad_type is .Err(.Runtime { code: "42804", .. }))
+}
+
+test "CREATE ALTER DROP COLLATION and catalogs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE COLLATION col_my (locale = 'C')", col_test_params())?
+    let _ = execute_statement(mut db, "CREATE COLLATION IF NOT EXISTS col_my (locale = 'C')", col_test_params())?
+    let duplicate = try execute_statement(mut db, "CREATE COLLATION col_my (locale = 'C')", col_test_params())
+    assert(duplicate is .Err(.Runtime { code: "42710", .. }))
+    let _ = execute_statement(mut db, "CREATE COLLATION col_from FROM \"C\"", col_test_params())?
+    let rows = col_test_rows(execute_statement(mut db, "SELECT collname, collprovider, collisdeterministic, collencoding, collcollate, collctype FROM pg_collation WHERE collname IN ('col_my', 'col_from') ORDER BY collname", col_test_params())?)
+    assert(rows.rows.len() == 2)
+    assert(col_test_text(rows, 0, 0) == "col_from")
+    assert(col_test_text(rows, 0, 1) == "c")
+    assert(col_test_text(rows, 0, 2) == "t")
+    assert(col_test_text(rows, 0, 3) == "-1")
+    assert(col_test_text(rows, 0, 4) == "C")
+    assert(col_test_text(rows, 1, 0) == "col_my")
+    assert(col_test_text(rows, 1, 3) == "6")
+    assert(col_test_text(rows, 1, 4) == "C")
+    let bad_deterministic = try execute_statement(mut db, "CREATE COLLATION col_bad (locale = 'C', deterministic = false)", col_test_params())
+    assert(bad_deterministic is .Err(.Runtime { code: "0A000", .. }))
+    let _ = execute_statement(mut db, "CREATE COLLATION col_icu (provider = icu, locale = 'und-u-ks-level2', deterministic = false)", col_test_params())?
+    let icu = col_test_rows(execute_statement(mut db, "SELECT collprovider, collisdeterministic, colllocale FROM pg_collation WHERE collname = 'col_icu'", col_test_params())?)
+    assert(col_test_text(icu, 0, 0) == "i")
+    assert(col_test_text(icu, 0, 1) == "f")
+    assert(col_test_text(icu, 0, 2) == "und-u-ks-level2")
+    let named = col_test_rows(execute_statement(mut db, "SELECT collation for ('x' COLLATE col_my), collation for ('x' COLLATE col_from)", col_test_params())?)
+    assert(col_test_text(named, 0, 0) == "col_my")
+    assert(col_test_text(named, 0, 1) == "col_from")
+    let _ = execute_statement(mut db, "ALTER COLLATION col_my RENAME TO col_renamed", col_test_params())?
+    let renamed = col_test_rows(execute_statement(mut db, "SELECT collname FROM pg_collation WHERE collname = 'col_renamed'", col_test_params())?)
+    assert(renamed.rows.len() == 1)
+    let _ = execute_statement(mut db, "CREATE SCHEMA col_sch", col_test_params())?
+    let _ = execute_statement(mut db, "ALTER COLLATION col_renamed SET SCHEMA col_sch", col_test_params())?
+    let moved = col_test_rows(execute_statement(mut db, "SELECT n.nspname, c.collname FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace WHERE c.collname = 'col_renamed'", col_test_params())?)
+    assert(moved.rows.len() == 1)
+    assert(col_test_text(moved, 0, 0) == "col_sch")
+    let _ = execute_statement(mut db, "DROP SCHEMA col_sch CASCADE", col_test_params())?
+    let gone = col_test_rows(execute_statement(mut db, "SELECT count(*) FROM pg_collation WHERE collname = 'col_renamed'", col_test_params())?)
+    assert(col_test_text(gone, 0, 0) == "0")
+    let builtin_drop = try execute_statement(mut db, "DROP COLLATION \"C\"", col_test_params())
+    assert(builtin_drop is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = execute_statement(mut db, "DROP COLLATION col_from", col_test_params())?
+    let _ = execute_statement(mut db, "DROP COLLATION IF EXISTS col_from", col_test_params())?
+}
+
+test "collation columns collation for and collation-aware queries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE COLLATION col_custom (locale = 'C')", col_test_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE col_t (id int, t text COLLATE col_custom, u text COLLATE \"C\", v text)", col_test_params())?
+    let _ = execute_statement(mut db, "INSERT INTO col_t VALUES (1, 'b', 'b', 'b'), (2, 'A', 'A', 'A'), (3, 'a', 'a', 'a'), (4, 'B', 'B', 'B'), (5, 'ä', 'ä', 'ä')", col_test_params())?
+    let attrs = col_test_rows(execute_statement(mut db, "SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'col_t'::regclass AND attnum > 0 ORDER BY attnum", col_test_params())?)
+    assert(attrs.rows.len() == 4)
+    assert(col_test_text(attrs, 0, 0) == "id")
+    assert(col_test_text(attrs, 0, 1) == "0")
+    assert(col_test_text(attrs, 1, 0) == "t")
+    assert(col_test_text(attrs, 1, 1) != "0")
+    assert(col_test_text(attrs, 2, 1) == "950")
+    assert(col_test_text(attrs, 3, 1) == "100")
+    let info = col_test_rows(execute_statement(mut db, "SELECT column_name, collation_catalog, collation_schema, collation_name FROM information_schema.columns WHERE table_name = 'col_t' ORDER BY ordinal_position", col_test_params())?)
+    assert(info.rows.len() == 4)
+    assert(col_test_text(info, 1, 1) == "postgres")
+    assert(col_test_text(info, 1, 2) == "public")
+    assert(col_test_text(info, 1, 3) == "col_custom")
+    assert(col_test_text(info, 2, 2) == "pg_catalog")
+    assert(col_test_text(info, 2, 3) == "C")
+    assert(info.rows[3][3] is .Null)
+    let for_cols = col_test_rows(execute_statement(mut db, "SELECT collation for (t), collation for (u), collation for (v) FROM col_t LIMIT 1", col_test_params())?)
+    assert(col_test_text(for_cols, 0, 0) == "col_custom")
+    assert(col_test_text(for_cols, 0, 1) == "\"C\"")
+    assert(col_test_text(for_cols, 0, 2) == "\"default\"")
+    let bad_col = try execute_statement(mut db, "SELECT collation for (id) FROM col_t LIMIT 1", col_test_params())
+    assert(bad_col is .Err(.Runtime { code: "42804", .. }))
+    let ordered = col_test_rows(execute_statement(mut db, "SELECT id FROM col_t ORDER BY u COLLATE \"C\"", col_test_params())?)
+    assert(ordered.rows.len() == 5)
+    assert(col_test_text(ordered, 0, 0) == "2")
+    assert(col_test_text(ordered, 1, 0) == "4")
+    assert(col_test_text(ordered, 2, 0) == "3")
+    assert(col_test_text(ordered, 3, 0) == "1")
+    assert(col_test_text(ordered, 4, 0) == "5")
+    let filtered = col_test_rows(execute_statement(mut db, "SELECT id FROM col_t WHERE u COLLATE \"C\" = 'a' ORDER BY id", col_test_params())?)
+    assert(filtered.rows.len() == 1 && col_test_text(filtered, 0, 0) == "3")
+    let grouped = col_test_rows(execute_statement(mut db, "SELECT u COLLATE \"C\" AS uc, count(*) FROM col_t GROUP BY u COLLATE \"C\" ORDER BY u COLLATE \"C\"", col_test_params())?)
+    assert(grouped.rows.len() == 5)
+    assert(col_test_text(grouped, 0, 0) == "A")
+    let distinct = col_test_rows(execute_statement(mut db, "SELECT DISTINCT u COLLATE \"C\" AS uc FROM col_t ORDER BY u COLLATE \"C\"", col_test_params())?)
+    assert(distinct.rows.len() == 5)
+    assert(col_test_text(distinct, 0, 0) == "A")
+    let pattern = col_test_rows(execute_statement(mut db, "SELECT id FROM col_t WHERE u COLLATE \"C\" LIKE 'a' ORDER BY id", col_test_params())?)
+    assert(pattern.rows.len() == 1 && col_test_text(pattern, 0, 0) == "3")
+}
+
+test "collation conversion and aggregate persist through checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE COLLATION col_p (locale = 'C')", col_test_params())?
+        let _ = pdb.execute("CREATE COLLATION col_pf FROM \"C\"", col_test_params())?
+        let _ = pdb.execute("CREATE TABLE col_pt (id int, t text COLLATE col_pf)", col_test_params())?
+        let _ = pdb.execute("INSERT INTO col_pt VALUES (1, 'a')", col_test_params())?
+        let _ = pdb.execute("CREATE FUNCTION col_add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'", col_test_params())?
+        let _ = pdb.execute("CREATE AGGREGATE col_agg(int) (SFUNC = col_add, STYPE = int, INITCOND = '0')", col_test_params())?
+        let _ = pdb.execute("CREATE CONVERSION col_conv FOR 'UTF8' TO 'LATIN1' FROM col_add", col_test_params())?
+        let before = col_test_rows(pdb.execute("SELECT col_agg(id) FROM col_pt GROUP BY t", col_test_params())?)
+        assert(col_test_text(before, 0, 0) == "1")
+        let before_coll = col_test_rows(pdb.execute("SELECT collation for (t) FROM col_pt LIMIT 1", col_test_params())?)
+        assert(col_test_text(before_coll, 0, 0) == "col_pf")
+        let _ = pdb.checkpoint()?
+        let reopened = PersistentDb.open(dir)?
+        let after = col_test_rows(reopened.execute("SELECT col_agg(id) FROM col_pt GROUP BY t", col_test_params())?)
+        assert(col_test_text(after, 0, 0) == "1")
+        let after_coll = col_test_rows(reopened.execute("SELECT collation for (t) FROM col_pt LIMIT 1", col_test_params())?)
+        assert(col_test_text(after_coll, 0, 0) == "col_pf")
+        let collations = col_test_rows(reopened.execute("SELECT collname FROM pg_collation WHERE collname IN ('col_p', 'col_pf') ORDER BY collname", col_test_params())?)
+        assert(collations.rows.len() == 2)
+        let conv = col_test_rows(reopened.execute("SELECT conname FROM pg_conversion WHERE conname = 'col_conv'", col_test_params())?)
+        assert(conv.rows.len() == 1)
+        let attr = col_test_rows(reopened.execute("SELECT attcollation FROM pg_attribute WHERE attrelid = 'col_pt'::regclass AND attname = 't'", col_test_params())?)
+        assert(attr.rows.len() == 1)
+        assert(col_test_text(attr, 0, 0) != "0")
+    }
+}

@@ -1,0 +1,135 @@
+namespace postgres.protocol
+
+struct BatchStep {
+    sql: str
+    internal: bool
+}
+
+pub struct SimpleBatch {
+    statements: Vec<str>
+    cursor: u64
+    implicit: bool
+    stopped: bool
+    pub frames: Vec<Vec<u8>>
+}
+
+pub fn SimpleBatch.new(sql: str) -> SimpleBatch fails { postgres.sql.SqlError } {
+    SimpleBatch {
+        statements: postgres.sql.split_statements(sql)?
+        cursor: 0
+        implicit: false
+        stopped: false
+        frames: Vec.new<Vec<u8>>()
+    }
+}
+
+// A Query arriving without Sync continues the open implicit block. The batch
+// now owns its commit/rollback, including while waiting for COPY input.
+pub fn ExtendedSession.simple_query(mut session: ExtendedSession, sql: str) -> SimpleBatch fails { postgres.sql.SqlError } {
+    session.drop_unnamed()
+    let batch = SimpleBatch.new(sql)?
+    batch.implicit = session.implicit
+    session.implicit = false
+    batch
+}
+
+// A Query with multiple statements starts an implicit block whenever it
+// resumes outside a transaction. A user BEGIN promotes that block to explicit.
+fn SimpleBatch.next(mut batch: SimpleBatch, idle: bool) -> Option<BatchStep> {
+    if batch.stopped { return .None }
+    if batch.cursor == batch.statements.len() {
+        batch.stopped = true
+        if batch.implicit { return .Some(BatchStep { sql: "COMMIT", internal: true }) }
+        return .None
+    }
+    if idle && batch.statements.len() > 1 {
+        batch.implicit = true
+        return .Some(BatchStep { sql: "BEGIN", internal: true })
+    }
+    let sql = std.mem.replace(mut batch.statements[batch.cursor], "")
+    batch.cursor += 1
+    .Some(BatchStep { sql, internal: false })
+}
+
+fn SimpleBatch.accept(mut batch: SimpleBatch, sql: str, move result: postgres.sql.StatementResult, fmt: postgres.sql.ValueFormat) -> () fails { ProtocolError } {
+    if result is .Command(tag) && (tag == "BEGIN" || tag == "COMMIT" || tag == "ROLLBACK") {
+        batch.implicit = false
+    }
+    append_result_frames(mut batch.frames, sql, move result, fmt)?
+}
+
+fn SimpleBatch.finish(mut batch: SimpleBatch, status: u8) -> () fails { ProtocolError } {
+    if batch.statements.len() == 0 {
+        batch.frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response()))
+    }
+    push_ready(mut batch.frames, status)?
+}
+
+fn SimpleBatch.abort(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
+    pdb.fail_session(mut dbs)
+    if batch.implicit { postgres.sql.session_abort_transaction(mut dbs) }
+    batch.stopped = true
+}
+
+fn SimpleBatch.reject(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> () fails { ProtocolError } {
+    batch.abort(mut pdb, mut dbs)
+    batch.frames.push(encode_sql_error(error)?)
+}
+
+// COPY helpers also serve standalone requests. In a batch, only the outer
+// Query emits ReadyForQuery, after all statements and transaction cleanup.
+pub fn SimpleBatch.accept_copy(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move frames: Vec<Vec<u8>>) {
+    for frame in move frames {
+        if frame[0] == MSG_READY_FOR_QUERY { continue }
+        if frame[0] == MSG_ERROR_RESPONSE { batch.abort(mut pdb, mut dbs) }
+        batch.frames.push(frame)
+    }
+}
+
+// Stop at COPY IN so the caller can read the client stream without holding
+// the database mutex. A subsequent call resumes with the next statement.
+pub fn SimpleBatch.run(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, params: [Option<postgres.sql.Value>]) -> Option<postgres.sql.CopySpec> needs { std.sys.Fs } fails { ProtocolError } {
+    let session = ExtendedSession.new()
+    batch.run_in_session(mut session, mut pdb, mut dbs, params)?
+}
+
+pub fn SimpleBatch.run_in_session(mut batch: SimpleBatch, mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, params: [Option<postgres.sql.Value>]) -> Option<postgres.sql.CopySpec> needs { std.sys.Fs } fails { ProtocolError } {
+    let previous_tx = dbs.tx
+    while batch.next(dbs.tx is .None) is .Some(step) {
+        if !step.internal && !dbs.failed {
+            let copy = postgres.sql.parse_copy(step.sql) catch {
+                error => {
+                    batch.reject(mut pdb, mut dbs, error)?
+                    break
+                },
+            }
+            if copy is .Some(spec) {
+                if spec.direction == 0 {
+                    let out = copy_out_responses(mut pdb, mut dbs, spec)?
+                    batch.accept_copy(mut pdb, mut dbs, move out)
+                } else {
+                    let (ready, start) = copy_in_start_frames(mut pdb, mut dbs, spec)?
+                    batch.accept_copy(mut pdb, mut dbs, move start)
+                    if ready {
+                        if dbs.tx != previous_tx { session.portals.clear() }
+                        return .Some(spec)
+                    }
+                }
+                continue
+            }
+        }
+        let result = run_persistent_query(mut session.statements, mut pdb, mut dbs, mut step.sql, params) catch {
+            error => {
+                batch.reject(mut pdb, mut dbs, error)?
+                break
+            },
+        }
+        if !step.internal {
+            let fmt = postgres.sql.value_format_for_db(pdb.db)
+            batch.accept(step.sql, move result, fmt)?
+        }
+    }
+    if dbs.tx is .None || dbs.failed || dbs.tx != previous_tx { session.portals.clear() }
+    batch.finish(session_tx_status(dbs))?
+    .None
+}

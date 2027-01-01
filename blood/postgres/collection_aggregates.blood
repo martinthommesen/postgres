@@ -1,0 +1,67 @@
+namespace postgres.sql
+
+fn is_collection_aggregate(name: str) -> bool {
+    name == "array_agg" || name == "json_agg" || name == "jsonb_agg"
+}
+
+fn collection_aggregate_oid(name: str, input_oid: u32) -> u32 fails { SqlError } {
+    if name == "json_agg" {
+        return 114
+    }
+    if name == "jsonb_agg" {
+        return 3802
+    }
+    if name == "array_agg" {
+        match array_oid_for_element(input_oid) {
+            .Some(oid) => return oid,
+            .None => fail .Runtime { code: "42883", message: "function array_agg does not accept this column type" },
+        }
+    }
+    fail .Runtime { code: "42883", message: "function ${name} does not exist" }
+}
+
+fn collection_json_element(value: view Value, canonical_json: bool) -> str {
+    match value {
+        .Json(text) => {
+            if canonical_json {
+                match parse_jsonb_text(text) {
+                    .Some(canonical) => canonical,
+                    .None => jsonb_serialize_value(value),
+                }
+            } else {
+                text.clone()
+            }
+        },
+        _ => jsonb_serialize_value(value),
+    }
+}
+
+fn compute_collection_aggregate(name: str, input_oid: u32, column: u64, rows: [Vec<Value>]) -> Value fails { SqlError } {
+    let _ = collection_aggregate_oid(name, input_oid)?
+    if rows.len() == 0 {
+        return .Null
+    }
+    if name == "array_agg" {
+        let elements = Vec.with_capacity<Value>(rows.len())
+        for row in rows {
+            elements.push(clone_value(row[column]))
+        }
+        return .Array(elements, input_oid)
+    }
+    let canonical = name == "jsonb_agg"
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(collection_json_element(rows[i][column], canonical))
+    }
+    out.push("]")
+    if canonical {
+        match parse_jsonb_text(out) {
+            .Some(text) => return .Jsonb(text),
+            .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonb" },
+        }
+    }
+    .Json(out)
+}

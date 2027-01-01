@@ -1,0 +1,205 @@
+namespace postgres.protocol
+
+const MAX_PREPARED_EXECUTE_DEPTH: u64 = 64
+
+// SQL PREPARE and protocol Parse use one connection-local namespace. A
+// transaction rollback discards writes, but leaves this namespace intact.
+fn analyze_statement(mut statements: Vec<PreparedStatement>, db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], move command: ParseCommand) -> PreparedStatement fails { postgres.sql.SqlError } {
+    let statement = new_statement(mut statements, command)?
+    let utility = postgres.sql.parse_prepared_sql(statement.query)?
+    // Placeholders inside PREPARE belong to its body, not the Parse message
+    // that submitted the utility command.
+    if utility is .None {
+        statement.param_types = postgres.sql.infer_parameter_types(db, xid, statement.query, statement.param_types)?
+    }
+    statement.columns = .Some(statement_columns(statements, db, xid, cursors, statement, utility)?)
+    statement
+}
+
+fn statement_columns(statements: [PreparedStatement], db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], statement: view PreparedStatement, utility: view Option<postgres.sql.PreparedSql>) -> Vec<postgres.sql.ResultColumnInfo> fails { postgres.sql.SqlError } {
+    if utility is .None {
+        if postgres.sql.cursor_fetch_columns(cursors, statement.query)? is .Some(columns) {
+            return columns
+        }
+        return postgres.sql.describe_query(db, xid, statement.query, statement.param_types)?
+    }
+    if utility is .Some(.Execute { name, .. }) && find_statement(statements, name) is .Some(index) {
+        if statements[index].columns is .Some(columns) { return columns.clone() }
+    }
+    Vec.new<postgres.sql.ResultColumnInfo>()
+}
+
+fn validate_statement(statements: [PreparedStatement], db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], statement: view PreparedStatement) -> () fails { postgres.sql.SqlError } {
+    if statement.columns is .Some(original) {
+        let utility = postgres.sql.parse_prepared_sql(statement.query)?
+        // A missing EXECUTE target is reported at execution, not at Bind.
+        if utility is .Some(.Execute { name, .. }) && find_statement(statements, name) is .None {
+            return
+        }
+        let current = statement_columns(statements, db, xid, cursors, statement, utility)?
+        if original.len() == current.len() {
+            let matches = for i in 0..current.len() {
+                if current[i].name != original[i].name || current[i].type_oid != original[i].type_oid || current[i].type_modifier != original[i].type_modifier {
+                    break false
+                }
+            } else { true }
+            if matches { return }
+        }
+        fail .Runtime { code: "0A000", message: "cached plan must not change result type" }
+    }
+}
+
+fn require_statement(statements: [PreparedStatement], name: str) -> u64 fails { postgres.sql.SqlError } {
+    match find_statement(statements, name) {
+        .Some(index) => index,
+        .None => fail .Runtime { code: "26000", message: "prepared statement \"${name}\" does not exist" },
+    }
+}
+
+fn explain_execute_rewrite(statements: [PreparedStatement], db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], sql: str, params: [Option<postgres.sql.Value>], plan_mode: str) -> Option<(str, Vec<Option<postgres.sql.Value>>)> fails { postgres.sql.SqlError } {
+    let tokens = postgres.sql.lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("explain") {
+        return .None
+    }
+    let parsed = postgres.sql.parse_explain(tokens) catch {
+        _ => return .None,
+    }
+    let inner_start = parsed.1
+    if inner_start >= tokens.len() || tokens[inner_start].kind != .Ident("execute") {
+        return .None
+    }
+    let command = postgres.sql.parse_execute_at(tokens, inner_start)?
+    match command {
+        .Execute { name, args } => {
+            let index = require_statement(statements, name)?
+            let statement = statements[index]
+            validate_statement(statements, db, xid, cursors, statement)?
+            let bound = postgres.sql.evaluate_execute_args(args, statement.param_types, params)?
+            let generic = plan_mode == "force_generic_plan"
+            let inner_sql = if generic {
+                statement.query.clone()
+            } else {
+                postgres.sql.substitute_query_params(statement.query, bound)?
+            }
+            let prefix = sql[0..tokens[inner_start].start].clone()
+            prefix.push(inner_sql)
+            .Some((prefix, bound))
+        },
+        _ => .None,
+    }
+}
+
+enum SessionAction {
+    Direct
+    Complete(str)
+    Execute { params: Vec<Option<postgres.sql.Value>>, columns: Option<Vec<postgres.sql.ResultColumnInfo>> }
+}
+
+// For EXECUTE both the WAL writer and CommandComplete need the underlying
+// query. Store the evaluated arguments alongside that query for replay.
+fn resolve_session_action(mut statements: Vec<PreparedStatement>, db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], mut sql: str, params: [Option<postgres.sql.Value>], plan_mode: str) -> SessionAction fails { postgres.sql.SqlError } {
+    let depth: u64 = 0
+    let executed = false
+    let bound = Vec.new<Option<postgres.sql.Value>>()
+    let columns: Option<Vec<postgres.sql.ResultColumnInfo>> = .None
+    loop {
+        let command = match postgres.sql.parse_prepared_sql(sql)? {
+            .Some(value) => value,
+            .None => {
+                if !executed {
+                    match explain_execute_rewrite(statements, db, xid, cursors, sql, params, plan_mode)? {
+                        .Some(rewritten) => {
+                            sql = rewritten.0
+                            bound = rewritten.1
+                            executed = true
+                            continue
+                        },
+                        .None => return .Direct,
+                    }
+                }
+                if is_empty_query(sql) {
+                    return .Complete("EXECUTE")
+                }
+                return .Execute { params: bound, columns }
+            },
+        }
+        match move command {
+            .Prepare { name, query, param_types } => {
+                let statement = analyze_statement(mut statements, db, xid, cursors, ParseCommand { statement: name, query, param_types })?
+                statements.push(statement)
+                return .Complete("PREPARE")
+            },
+            .Deallocate { name: .Some(name) } => {
+                let index = require_statement(statements, name)?
+                let _ = Vec.try_remove(mut statements, index)
+                return .Complete("DEALLOCATE")
+            },
+            .Deallocate { name: .None } => {
+                let index: u64 = 0
+                while index < statements.len() {
+                    if statements[index].name != "" {
+                        let _ = Vec.try_remove(mut statements, index)
+                    } else {
+                        index += 1
+                    }
+                }
+                return .Complete("DEALLOCATE ALL")
+            },
+            .Execute { name, args } => {
+                if depth >= MAX_PREPARED_EXECUTE_DEPTH {
+                    fail .Runtime { code: "54001", message: "prepared statement recursion limit exceeded" }
+                }
+                let index = require_statement(statements, name)?
+                let statement = statements[index]
+                validate_statement(statements, db, xid, cursors, statement)?
+                let next_bound = if executed {
+                    postgres.sql.evaluate_execute_args(args, statement.param_types, bound)?
+                } else {
+                    postgres.sql.evaluate_execute_args(args, statement.param_types, params)?
+                }
+                if !executed {
+                    columns = statement.columns.clone()
+                    executed = true
+                }
+                bound = next_bound
+                sql = statement.query.clone()
+                depth += 1
+            },
+        }
+    }
+}
+
+fn with_declared_columns(move result: postgres.sql.StatementResult, move columns: Option<Vec<postgres.sql.ResultColumnInfo>>) -> postgres.sql.StatementResult {
+    match move result {
+        .Rows(set) => {
+            if columns is .Some(declared) && declared.len() == set.columns.len() {
+                set.columns = declared
+            }
+            .Rows(set)
+        },
+        .Command(tag) => .Command(tag),
+    }
+}
+
+fn run_persistent_query(mut statements: Vec<PreparedStatement>, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, mut sql: str, params: [Option<postgres.sql.Value>]) -> postgres.sql.StatementResult needs { std.sys.Fs } fails { postgres.sql.SqlError } {
+    if dbs.failed { return pdb.execute_session(mut dbs, sql, params)? }
+    let xid = match dbs.tx { .Some(tx) => tx.xid, .None => 0 }
+    let plan_mode = postgres.sql.guc_value(pdb.db, "plan_cache_mode", "auto")
+    let action = resolve_session_action(mut statements, pdb.db, xid, dbs.cursors, mut sql, params, plan_mode)?
+    match move action {
+        .Direct => pdb.execute_session(mut dbs, sql, params)?,
+        .Complete(tag) => .Command(tag),
+        .Execute { params: bound, columns } => with_declared_columns(pdb.execute_session(mut dbs, sql, bound)?, columns),
+    }
+}
+
+fn run_memory_query(mut statements: Vec<PreparedStatement>, mut db: postgres.sql.Database, mut sql: str, params: [Option<postgres.sql.Value>]) -> postgres.sql.StatementResult fails { postgres.sql.SqlError } {
+    if tx_status(db) == TX_FAILED { return postgres.sql.execute_statement(mut db, sql, params)? }
+    let plan_mode = postgres.sql.guc_value(db, "plan_cache_mode", "auto")
+    let action = resolve_session_action(mut statements, db, db.current_xid, [], mut sql, params, plan_mode)?
+    match move action {
+        .Direct => postgres.sql.execute_statement(mut db, sql, params)?,
+        .Complete(tag) => .Command(tag),
+        .Execute { params: bound, columns } => with_declared_columns(postgres.sql.execute_statement(mut db, sql, bound)?, columns),
+    }
+}

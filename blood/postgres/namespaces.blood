@@ -1,0 +1,2092 @@
+namespace postgres.sql
+
+pub struct SchemaDef {
+    pub name: str
+    pub owner: u64
+}
+
+pub struct SequenceDef {
+    pub name: str
+    pub data_type: u32
+    pub start_value: i64
+    pub increment: i64
+    pub min_value: i64
+    pub max_value: i64
+    pub cache: i64
+    pub cycle: bool
+}
+
+pub struct SequenceState {
+    pub name: str
+    pub last_value: i64
+    pub is_called: bool
+}
+
+pub struct SessionState {
+    pub owner: u64
+    pub search_path: str
+    pub currvals: Vec<(str, i64)>
+    pub lastval: i64
+    pub has_lastval: bool
+    pub temp_schema: str
+    pub tx_search_path: Option<str>
+    pub local_search_path: Option<str>
+    pub guc_values: Vec<(str, str)>
+    pub guc_local_values: Vec<(str, str)>
+    pub guc_tx_snapshot: Option<Vec<(str, str)>>
+}
+
+pub fn default_search_path() -> str {
+    "\"$$user\", public"
+}
+
+pub fn SessionState.new(owner: u64) -> SessionState {
+    SessionState {
+        owner
+        search_path: default_search_path()
+        currvals: Vec.new<(str, i64)>()
+        lastval: 0
+        has_lastval: false
+        temp_schema: ""
+        tx_search_path: .None
+        local_search_path: .None
+        guc_values: Vec.new<(str, str)>()
+        guc_local_values: Vec.new<(str, str)>()
+        guc_tx_snapshot: .None
+    }
+}
+
+pub fn object_schema(name: str) -> str {
+    let dot = name.find(".") catch {
+        _ => return "public"
+    }
+    name[0..dot].clone()
+}
+
+pub fn object_basename(name: str) -> str {
+    let dot = name.find(".") catch {
+        _ => return name.clone()
+    }
+    name[dot + 1..name.len()].clone()
+}
+
+pub fn is_temp_schema_name(schema: str) -> bool {
+    schema.starts_with("pg_temp_")
+}
+
+pub fn qualify_in_schema(schema: str, name: str) -> str {
+    if schema == "public" {
+        return name.clone()
+    }
+    let out = ""
+    out.push(schema)
+    out.push(".")
+    out.push(name)
+    out
+}
+
+pub fn ensure_session_state(mut db: Database, key: u64) -> u64 {
+    for i in 0..db.session_states.len() {
+        if db.session_states[i].owner == key {
+            return i
+        }
+    }
+    db.session_states.push(SessionState.new(key))
+    db.session_states.len() - 1
+}
+
+pub fn session_index(db: view Database) -> u64 {
+    for i in 0..db.session_states.len() {
+        if db.session_states[i].owner == db.session_key {
+            return i
+        }
+    }
+    0
+}
+
+pub fn current_search_path(db: view Database) -> str {
+    let index = session_index(db)
+    if index < db.session_states.len() {
+        return db.session_states[index].search_path.clone()
+    }
+    default_search_path()
+}
+
+pub fn set_current_search_path(mut db: Database, path: str) {
+    let index = ensure_session_state(mut db, db.session_key)
+    db.session_states[index].search_path = path.clone()
+}
+
+pub fn current_temp_schema(db: view Database) -> str {
+    let index = session_index(db)
+    if index < db.session_states.len() {
+        return db.session_states[index].temp_schema.clone()
+    }
+    ""
+}
+
+pub fn ensure_temp_schema(mut db: Database) -> str {
+    let index = ensure_session_state(mut db, db.session_key)
+    if db.session_states[index].temp_schema == "" {
+        let name = "pg_temp_${db.session_key}"
+        db.session_states[index].temp_schema = name.clone()
+    }
+    db.session_states[index].temp_schema.clone()
+}
+
+pub fn builtin_schema_exists(name: str) -> bool {
+    name == "pg_catalog" || name == "information_schema" || name == "pg_toast" || name == "public"
+}
+
+pub fn schema_exists(db: view Database, name: str) -> bool {
+    if builtin_schema_exists(name) {
+        return true
+    }
+    let temp_schema = current_temp_schema(db)
+    if name == "pg_temp" {
+        return temp_schema != ""
+    }
+    if temp_schema != "" && name == temp_schema {
+        return true
+    }
+    for schema in db.schemas {
+        if schema.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn schema_oid_for_name(db: view Database, name: str) -> u64 {
+    if name == "pg_catalog" {
+        11
+    } else if name == "pg_toast" {
+        99
+    } else if name == "public" {
+        2200
+    } else if name == "information_schema" {
+        12840
+    } else {
+        for i in 0..db.schemas.len() {
+            if db.schemas[i].name == name {
+                return 16384 + i
+            }
+        }
+        0
+    }
+}
+
+pub fn schema_name_for_oid(db: view Database, oid: u64) -> str {
+    if oid == 11 {
+        "pg_catalog".clone()
+    } else if oid == 99 {
+        "pg_toast".clone()
+    } else if oid == 2200 {
+        "public".clone()
+    } else if oid == 12840 {
+        "information_schema".clone()
+    } else {
+        for i in 0..db.schemas.len() {
+            if 16384 + i == oid {
+                return db.schemas[i].name.clone()
+            }
+        }
+        "public".clone()
+    }
+}
+
+fn parse_search_path_entries(db: view Database, text: str) -> Vec<str> {
+    let entries = Vec.new<str>()
+    let current = ""
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if quoted {
+            if byte == 34 {
+                if i + 1 < text.len() && text.byte(i + 1) == 34 {
+                    current.push("\"")
+                    i += 2
+                    continue
+                }
+                quoted = false
+                i += 1
+                continue
+            }
+            current.push(text[i..i + 1])
+            i += 1
+            continue
+        }
+        if byte == 34 {
+            quoted = true
+            i += 1
+            continue
+        }
+        if byte == 44 {
+            let trimmed = std.text.trim(current)
+            let cleaned = trimmed.clone()
+            if cleaned == "$$user" {
+                entries.push("postgres")
+            } else if !cleaned.is_empty() {
+                entries.push(cleaned)
+            }
+            current = ""
+            i += 1
+            continue
+        }
+        current.push(text[i..i + 1])
+        i += 1
+    }
+    let trimmed = std.text.trim(current)
+    let cleaned = trimmed.clone()
+    if cleaned == "$$user" {
+        entries.push("postgres")
+    } else if !cleaned.is_empty() {
+        entries.push(cleaned)
+    }
+    entries
+}
+
+pub fn search_path_schemas(db: view Database) -> Vec<str> {
+    let text = current_search_path(db)
+    let raw = parse_search_path_entries(db, text)
+    let out = Vec.new<str>()
+    for i in 0..raw.len() {
+        let name = raw[i].clone()
+        if name == "pg_temp" {
+            let temp_schema = current_temp_schema(db)
+            if temp_schema != "" && !out.contains(temp_schema) {
+                out.push(temp_schema)
+            }
+            continue
+        }
+        if schema_exists(db, name) && !out.contains(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+pub fn current_schema_name(db: view Database) -> Option<str> {
+    let schemas = search_path_schemas(db)
+    if schemas.len() > 0 {
+        return .Some(schemas[0].clone())
+    }
+    .None
+}
+
+pub fn relation_exists(db: view Database, name: str) -> bool {
+    for table in db.tables {
+        if table.name == name {
+            return true
+        }
+    }
+    for view in db.views {
+        if view.name == name {
+            return true
+        }
+    }
+    for sequence in db.sequences {
+        if sequence.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn relation_kind(db: view Database, name: str) -> u8 {
+    for table in db.tables {
+        if table.name == name {
+            return 1
+        }
+    }
+    for view in db.views {
+        if view.name == name {
+            return 2
+        }
+    }
+    for sequence in db.sequences {
+        if sequence.name == name {
+            return 3
+        }
+    }
+    0
+}
+
+pub fn resolve_schema_alias(db: view Database, schema: str) -> str {
+    if schema == "pg_temp" {
+        let temp_schema = current_temp_schema(db)
+        if temp_schema != "" {
+            return temp_schema
+        }
+        return "pg_temp_${db.session_key}"
+    }
+    schema.clone()
+}
+
+pub fn resolve_relation_lookup(db: view Database, schema: str, name: str) -> Option<str> {
+    if schema != "" {
+        let resolved_schema = resolve_schema_alias(db, schema)
+        if !schema_exists(db, resolved_schema) {
+            return .None
+        }
+        let key = qualify_in_schema(resolved_schema, name)
+        if relation_exists(db, key) {
+            return .Some(key)
+        }
+        return .None
+    }
+    let temp_schema = current_temp_schema(db)
+    if temp_schema != "" {
+        let key = qualify_in_schema(temp_schema, name)
+        if relation_exists(db, key) {
+            return .Some(key)
+        }
+    }
+    let schemas = search_path_schemas(db)
+    for entry in schemas {
+        if is_temp_schema_name(entry) {
+            continue
+        }
+        let key = qualify_in_schema(entry, name)
+        if relation_exists(db, key) {
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+pub fn resolve_relation_for_create(mut db: Database, schema: str, name: str, is_temp: bool) -> str fails { SqlError } {
+    if is_temp {
+        let temp_schema = ensure_temp_schema(mut db)
+        return qualify_in_schema(temp_schema, name)
+    }
+    if schema != "" {
+        let resolved_schema = resolve_schema_alias(db, schema)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        return qualify_in_schema(resolved_schema, name)
+    }
+    let schemas = search_path_schemas(db)
+    for entry in schemas {
+        if is_temp_schema_name(entry) {
+            continue
+        }
+        return qualify_in_schema(entry, name)
+    }
+    fail .Runtime { code: "3F000", message: "no schema has been selected to create in" }
+}
+
+fn read_qualified_name_parts(tokens: [Token], at: u64) -> (str, str, u64) fails { SqlError } {
+    let (first, after_first) = read_name(tokens, at)?
+    if tokens[after_first].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, after_first + 1)?
+        return (first, second, after_second)
+    }
+    ("", first, after_first)
+}
+
+fn resolve_lookup_or_fail(db: view Database, schema: str, name: str, display: str) -> str fails { SqlError } {
+    if schema != "" {
+        let resolved_schema = resolve_schema_alias(db, schema)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+    }
+    match resolve_relation_lookup(db, schema, name) {
+        .Some(key) => key,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+}
+
+fn read_relation_ref(db: view Database, tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (schema, name, after) = read_qualified_name_parts(tokens, at)?
+    let display = if schema == "" {
+        name.clone()
+    } else {
+        let out = ""
+        out.push(schema)
+        out.push(".")
+        out.push(name)
+        out
+    }
+    let key = resolve_lookup_or_fail(db, schema, name, display)?
+    (key, after)
+}
+
+fn read_relation_ref_or_none(db: view Database, tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (schema, name, after) = read_qualified_name_parts(tokens, at)?
+    if schema != "" {
+        let resolved_schema = resolve_schema_alias(db, schema)
+        if !schema_exists(db, resolved_schema) {
+            return ("", after)
+        }
+    }
+    match resolve_relation_lookup(db, schema, name) {
+        .Some(key) => (key, after),
+        .None => ("", after),
+    }
+}
+
+fn relation_qualifier_matches(table: str, prefix: str) -> bool {
+    if prefix == table {
+        return true
+    }
+    let base = object_basename(table)
+    if prefix == base {
+        return true
+    }
+    let schema = object_schema(table)
+    let qualified = "${schema}.${base}"
+    prefix == qualified
+}
+
+fn relation_is_temp(table: str) -> bool {
+    is_temp_schema_name(object_schema(table))
+}
+
+fn relation_is_matview(table: view Table) -> bool {
+    table.relkind == 1
+}
+
+fn relation_persistence_char(table: view Table) -> str {
+    if table.persistence == 1 {
+        "t"
+    } else if table.persistence == 2 {
+        "u"
+    } else {
+        "p"
+    }
+}
+
+fn new_table(name: str, columns: Vec<ColumnDef>, rows: Vec<RowVersion>) -> Table {
+    Table {
+        name: name.clone()
+        columns: columns.clone()
+        rows: rows.clone()
+        indexes: Vec.new<Index>()
+        composite_uniques: Vec.new<CompositeUnique>()
+        foreign_keys: Vec.new<TableForeignKey>()
+        checks: Vec.new<CheckConstraint>()
+        exclusion_constraints: Vec.new<ExclusionConstraint>()
+        persistence: 0
+        on_commit: 0
+        relkind: 0
+        matview_sql: ""
+        matview_tokens: Vec.new<Token>()
+        populated: true
+        replica_identity: 0
+        replica_identity_index: ""
+        owner: ROLE_BOOTSTRAP_OID
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<Policy>()
+        stats: .None
+        parents: Vec.new<str>()
+        partition_strategy: 0
+        partition_columns: Vec.new<u64>()
+        partition_bound: .None
+    }
+}
+
+pub fn find_default_expr_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) => {
+                if depth == 0 {
+                    break
+                }
+                depth -= 1
+            },
+            .Symbol(93) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            .Symbol(44) => {
+                if depth == 0 {
+                    break
+                }
+            },
+            .Ident(name) => {
+                if depth == 0 && (name == "not" || name == "null" || name == "unique" || name == "primary" || name == "default" || name == "check" || name == "references" || name == "constraint" || name == "generated" || name == "collate") {
+                    break
+                }
+            },
+            .End => break,
+            .Symbol(59) => break,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+pub fn range_has_sequence_function(tokens: [Token], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        if tokens[i].kind is .Ident(name) {
+            if (name == "nextval" || name == "currval" || name == "setval" || name == "lastval") && i + 1 < end && tokens[i + 1].kind == .Symbol(40) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn eval_column_default(mut db: Database, default_value: Option<Value>, default_tokens: Option<Vec<Token>>, params: [Option<Value>], type_oid: u32, typmod: i32) -> Value fails { SqlError } {
+    if default_tokens is .Some(tokens) {
+        let folded = fold_sequence_functions(mut db, tokens, params)?
+        let evaluated = eval_expression_db(db, folded, 0, params)?
+        if folded[evaluated.1].kind != .End {
+            fail .Syntax { message: "invalid default expression", position: folded[evaluated.1].start }
+        }
+        return coerce_cast_value_db(db, evaluated.0, type_oid, typmod, false)?
+    }
+    match default_value {
+        .Some(value) => coerce_cast_value_db(db, clone_value(value), type_oid, typmod, false)?,
+        .None => Value.Null,
+    }
+}
+
+pub fn query_has_sequence_functions(tokens: [Token]) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i].kind is .Ident(name) {
+            if (name == "nextval" || name == "currval" || name == "setval" || name == "lastval") && i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol(40) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_sequence(db: view Database, key: str) -> Option<u64> {
+    for i in 0..db.sequences.len() {
+        if db.sequences[i].name == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_sequence_state(db: view Database, key: str) -> Option<u64> {
+    for i in 0..db.sequence_states.len() {
+        if db.sequence_states[i].name == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn ensure_sequence_state(mut db: Database, key: str, start_value: i64) -> u64 {
+    match find_sequence_state(db, key) {
+        .Some(index) => index,
+        .None => {
+            db.sequence_states.push(SequenceState { name: key.clone(), last_value: start_value, is_called: false })
+            db.sequence_states.len() - 1
+        },
+    }
+}
+
+fn sequence_bounds(data_type: u32) -> (i64, i64) {
+    if data_type == 21 {
+        (1, 32767)
+    } else if data_type == 23 {
+        (1, 2147483647)
+    } else {
+        (1, 9223372036854775807)
+    }
+}
+
+fn sequence_type_name(data_type: u32) -> str {
+    if data_type == 21 {
+        "smallint"
+    } else if data_type == 23 {
+        "integer"
+    } else {
+        "bigint"
+    }
+}
+
+fn parse_regclass_text(text: str) -> (str, str) fails { SqlError } {
+    let trimmed = std.text.trim(text)
+    let parts = Vec.new<str>()
+    let current = ""
+    let quoted = false
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let byte = trimmed.byte(i)
+        if quoted {
+            if byte == 34 {
+                if i + 1 < trimmed.len() && trimmed.byte(i + 1) == 34 {
+                    current.push("\"")
+                    i += 2
+                    continue
+                }
+                quoted = false
+                i += 1
+                continue
+            }
+            current.push(trimmed[i..i + 1])
+            i += 1
+            continue
+        }
+        if byte == 34 {
+            quoted = true
+            i += 1
+            continue
+        }
+        if byte == 46 {
+            parts.push(current.clone())
+            current = ""
+            i += 1
+            continue
+        }
+        if byte >= 65 && byte <= 90 {
+            let lower = std.bytes.Bytes.with_capacity(1)
+            lower.push_byte(byte + 32)
+            let owned = lower.into_str() catch {
+                _ => fail .Syntax { message: "invalid identifier", position: 0 },
+            }
+            current.push(owned)
+            i += 1
+            continue
+        }
+        current.push(trimmed[i..i + 1])
+        i += 1
+    }
+    parts.push(current.clone())
+    if parts.len() >= 2 {
+        (parts[0].clone(), parts[1].clone())
+    } else {
+        ("", parts[0].clone())
+    }
+}
+
+fn resolve_sequence_arg(mut db: Database, value: view Value) -> str fails { SqlError } {
+    let text = match value {
+        .Text(content) => content.clone(),
+        .Int(number) => std.text.show(number),
+        .Null => return "",
+        _ => fail .Runtime { code: "42804", message: "argument of sequence function must be a regclass" },
+    }
+    let parsed = parse_regclass_text(text)?
+    let schema = parsed.0
+    let name = parsed.1
+    if schema != "" {
+        let resolved_schema = resolve_schema_alias(db, schema)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        let key = qualify_in_schema(resolved_schema, name)
+        let kind = relation_kind(db, key)
+        if kind == 0 {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        }
+        if kind != 3 {
+            let message = "\"${name}\" is not a sequence"
+            fail .Runtime { code: "42809", message }
+        }
+        return key
+    }
+    match resolve_relation_lookup(db, "", name) {
+        .Some(key) => {
+            if relation_kind(db, key) != 3 {
+                let message = "\"${name}\" is not a sequence"
+                fail .Runtime { code: "42809", message }
+            }
+            key
+        },
+        .None => {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+}
+
+fn nextval_sequence(mut db: Database, key: str) -> i64 fails { SqlError } {
+    let def_index = match find_sequence(db, key) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${object_basename(key)}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let def = db.sequences[def_index]
+    let state_index = ensure_sequence_state(mut db, key, def.start_value)
+    let is_called = db.sequence_states[state_index].is_called
+    let current_value = db.sequence_states[state_index].last_value
+    let next_value: i64 = current_value
+    if !is_called {
+        next_value = current_value
+        db.sequence_states[state_index].is_called = true
+    } else {
+        let overflowed = false
+        let sum = std.i64.checked_add(current_value, def.increment) catch {
+            _ => {
+                overflowed = true
+                0
+            },
+        }
+        if overflowed || sum > def.max_value || sum < def.min_value {
+            if def.cycle {
+                if def.increment > 0 {
+                    next_value = def.min_value
+                } else {
+                    next_value = def.max_value
+                }
+            } else if def.increment > 0 {
+                let message = "nextval: reached maximum value of sequence \"${object_basename(key)}\" (${def.max_value})"
+                fail .Runtime { code: "2200H", message }
+            } else {
+                let message = "nextval: reached minimum value of sequence \"${object_basename(key)}\" (${def.min_value})"
+                fail .Runtime { code: "2200H", message }
+            }
+        } else {
+            next_value = sum
+        }
+        db.sequence_states[state_index].last_value = next_value
+    }
+    let session = ensure_session_state(mut db, db.session_key)
+    let stored = false
+    for i in 0..db.session_states[session].currvals.len() {
+        if db.session_states[session].currvals[i].0 == key {
+            db.session_states[session].currvals[i].1 = next_value
+            stored = true
+            break
+        }
+    }
+    if !stored {
+        db.session_states[session].currvals.push((key.clone(), next_value))
+    }
+    db.session_states[session].lastval = next_value
+    db.session_states[session].has_lastval = true
+    db.last_statement_wrote = true
+    db.last_statement_temp = relation_is_temp(key)
+    next_value
+}
+
+fn currval_sequence(db: view Database, key: str) -> i64 fails { SqlError } {
+    let session = session_index(db)
+    if session < db.session_states.len() {
+        for i in 0..db.session_states[session].currvals.len() {
+            if db.session_states[session].currvals[i].0 == key {
+                return db.session_states[session].currvals[i].1
+            }
+        }
+    }
+    let message = "currval of sequence \"${object_basename(key)}\" is not yet defined in this session"
+    fail .Runtime { code: "55000", message }
+}
+
+fn lastval_session(db: view Database) -> i64 fails { SqlError } {
+    let session = session_index(db)
+    if session < db.session_states.len() && db.session_states[session].has_lastval {
+        return db.session_states[session].lastval
+    }
+    fail .Runtime { code: "55000", message: "lastval is not yet defined in this session" }
+}
+
+fn setval_sequence(mut db: Database, key: str, value: i64, is_called: bool) -> i64 fails { SqlError } {
+    let def_index = match find_sequence(db, key) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${object_basename(key)}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let def = db.sequences[def_index]
+    if value < def.min_value || value > def.max_value {
+        let message = "setval: value ${value} is out of bounds for sequence \"${object_basename(key)}\" (${def.min_value}..${def.max_value})"
+        fail .Runtime { code: "22003", message }
+    }
+    let state_index = ensure_sequence_state(mut db, key, def.start_value)
+    db.sequence_states[state_index].last_value = value
+    db.sequence_states[state_index].is_called = is_called
+    db.last_statement_wrote = true
+    db.last_statement_temp = relation_is_temp(key)
+    value
+}
+
+fn sequence_result_token(value: view Value, start: u64, end: u64) -> Token {
+    match value {
+        .Null => Token { kind: .Ident("null"), start, end },
+        .Int(number) => Token { kind: .Int(number), start, end },
+        _ => Token { kind: .Ident("null"), start, end },
+    }
+}
+
+pub fn fold_sequence_functions(mut db: Database, tokens: [Token], params: [Option<Value>]) -> Vec<Token> fails { SqlError } {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        let folded = false
+        if tokens[i].kind is .Ident(name) {
+            if (name == "nextval" || name == "currval" || name == "setval" || name == "lastval") && i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol(40) {
+                match cat_matching_paren(tokens, i + 1) {
+                    .Some(close) => {
+                        let args = Vec.new<Value>()
+                        let cursor = i + 2
+                        let arg_ok = true
+                        if cursor < close {
+                            let pos = cursor
+                            while pos < close {
+                                let evaluated = eval_expression(tokens, pos, params)?
+                                args.push(evaluated.0)
+                                if tokens[evaluated.1].kind == .Symbol(44) {
+                                    pos = evaluated.1 + 1
+                                    continue
+                                }
+                                if evaluated.1 != close {
+                                    arg_ok = false
+                                }
+                                break
+                            }
+                        }
+                        if arg_ok {
+                            let result: Value = .Null
+                            if name == "nextval" {
+                                if args.len() != 1 {
+                                    fail .Syntax { message: "nextval takes one argument", position: tokens[i].start }
+                                }
+                                if args[0] is .Null {
+                                    result = Value.Null
+                                } else {
+                                    let key = resolve_sequence_arg(mut db, args[0])?
+                                    let value = nextval_sequence(mut db, key)?
+                                    result = .Int(value)
+                                }
+                            } else if name == "currval" {
+                                if args.len() != 1 {
+                                    fail .Syntax { message: "currval takes one argument", position: tokens[i].start }
+                                }
+                                if args[0] is .Null {
+                                    result = Value.Null
+                                } else {
+                                    let key = resolve_sequence_arg(mut db, args[0])?
+                                    let value = currval_sequence(db, key)?
+                                    result = .Int(value)
+                                }
+                            } else if name == "lastval" {
+                                if args.len() != 0 {
+                                    fail .Syntax { message: "lastval takes no arguments", position: tokens[i].start }
+                                }
+                                let value = lastval_session(db)?
+                                result = .Int(value)
+                            } else {
+                                if args.len() != 2 && args.len() != 3 {
+                                    fail .Syntax { message: "setval takes two or three arguments", position: tokens[i].start }
+                                }
+                                if args[0] is .Null || args[1] is .Null {
+                                    result = Value.Null
+                                } else {
+                                    let key = resolve_sequence_arg(mut db, args[0])?
+                                    let number = match args[1] {
+                                        .Int(value) => value,
+                                        _ => fail .Runtime { code: "42804", message: "setval value must be bigint" },
+                                    }
+                                    let called = if args.len() == 3 {
+                                        match args[2] {
+                                            .Bool(flag) => flag,
+                                            .Null => true,
+                                            _ => fail .Runtime { code: "42804", message: "setval is_called must be boolean" },
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                    let value = setval_sequence(mut db, key, number, called)?
+                                    result = .Int(value)
+                                }
+                            }
+                            out.push(sequence_result_token(result, tokens[i].start, tokens[close].end))
+                            i = close + 1
+                            folded = true
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !folded {
+            out.push(clone_token(tokens[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+fn sequence_type_limits(data_type: u32) -> (i64, i64) {
+    if data_type == 21 {
+        (-32768, 32767 + 0)
+    } else if data_type == 23 {
+        (-2147483648, 2147483647)
+    } else {
+        (-9223372036854775808, 9223372036854775807)
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct SequenceOptions {
+    pub data_type: u32
+    pub increment: i64
+    pub min_value: i64
+    pub max_value: i64
+    pub start_value: i64
+    pub cache: i64
+    pub cycle: bool
+    pub has_data_type: bool
+    pub has_increment: bool
+    pub has_min: bool
+    pub has_max: bool
+    pub has_start: bool
+    pub has_cache: bool
+    pub has_cycle: bool
+    pub has_restart: bool
+    pub restart_value: i64
+    pub has_restart_value: bool
+}
+
+fn new_sequence_options() -> SequenceOptions {
+    SequenceOptions {
+        data_type: 20
+        increment: 1
+        min_value: 1
+        max_value: 9223372036854775807
+        start_value: 1
+        cache: 1
+        cycle: false
+        has_data_type: false
+        has_increment: false
+        has_min: false
+        has_max: false
+        has_start: false
+        has_cache: false
+        has_cycle: false
+        has_restart: false
+        restart_value: 0
+        has_restart_value: false
+    }
+}
+
+fn parse_signed_i64(tokens: [Token], at: u64) -> (i64, u64) fails { SqlError } {
+    let negative = false
+    let cursor = at
+    if tokens[cursor].kind == .Symbol(45) {
+        negative = true
+        cursor += 1
+    } else if tokens[cursor].kind == .Symbol(43) {
+        cursor += 1
+    }
+    let value = match tokens[cursor].kind {
+        .Int(number) => number,
+        _ => fail .Syntax { message: "expected integer", position: tokens[cursor].start },
+    }
+    if negative {
+        if value == -9223372036854775808 {
+            return (-9223372036854775808, cursor + 1)
+        }
+        return (0 - value, cursor + 1)
+    }
+    (value, cursor + 1)
+}
+
+fn parse_sequence_options(tokens: [Token], start: u64) -> (SequenceOptions, u64) fails { SqlError } {
+    let opts = new_sequence_options()
+    let at = start
+    loop {
+        if tokens[at].kind == .Ident("as") {
+            at += 1
+            let (type_name, after_type) = read_name(tokens, at)?
+            at = after_type
+            if type_name == "smallint" || type_name == "int2" {
+                opts.data_type = 21
+            } else if type_name == "integer" || type_name == "int" || type_name == "int4" {
+                opts.data_type = 23
+            } else if type_name == "bigint" || type_name == "int8" {
+                opts.data_type = 20
+            } else {
+                let message = "type \"${type_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            opts.has_data_type = true
+            continue
+        }
+        if tokens[at].kind == .Ident("increment") {
+            at += 1
+            if tokens[at].kind == .Ident("by") {
+                at += 1
+            }
+            let parsed = parse_signed_i64(tokens, at)?
+            opts.increment = parsed.0
+            opts.has_increment = true
+            at = parsed.1
+            continue
+        }
+        if tokens[at].kind == .Ident("minvalue") {
+            at += 1
+            let parsed = parse_signed_i64(tokens, at)?
+            opts.min_value = parsed.0
+            opts.has_min = true
+            at = parsed.1
+            continue
+        }
+        if tokens[at].kind == .Ident("maxvalue") {
+            at += 1
+            let parsed = parse_signed_i64(tokens, at)?
+            opts.max_value = parsed.0
+            opts.has_max = true
+            at = parsed.1
+            continue
+        }
+        if tokens[at].kind == .Ident("no") && tokens[at + 1].kind == .Ident("minvalue") {
+            opts.has_min = false
+            at += 2
+            continue
+        }
+        if tokens[at].kind == .Ident("no") && tokens[at + 1].kind == .Ident("maxvalue") {
+            opts.has_max = false
+            at += 2
+            continue
+        }
+        if tokens[at].kind == .Ident("start") {
+            at += 1
+            if tokens[at].kind == .Ident("with") {
+                at += 1
+            }
+            let parsed = parse_signed_i64(tokens, at)?
+            opts.start_value = parsed.0
+            opts.has_start = true
+            at = parsed.1
+            continue
+        }
+        if tokens[at].kind == .Ident("restart") {
+            at += 1
+            opts.has_restart = true
+            if tokens[at].kind == .Ident("with") {
+                at += 1
+                let parsed = parse_signed_i64(tokens, at)?
+                opts.restart_value = parsed.0
+                opts.has_restart_value = true
+                at = parsed.1
+            }
+            continue
+        }
+        if tokens[at].kind == .Ident("cache") {
+            at += 1
+            let parsed = parse_signed_i64(tokens, at)?
+            opts.cache = parsed.0
+            opts.has_cache = true
+            at = parsed.1
+            continue
+        }
+        if tokens[at].kind == .Ident("cycle") {
+            opts.cycle = true
+            opts.has_cycle = true
+            at += 1
+            continue
+        }
+        if tokens[at].kind == .Ident("no") && tokens[at + 1].kind == .Ident("cycle") {
+            opts.cycle = false
+            opts.has_cycle = true
+            at += 2
+            continue
+        }
+        if tokens[at].kind == .Ident("owned") && tokens[at + 1].kind == .Ident("by") {
+            at += 2
+            if tokens[at].kind == .Ident("none") {
+                at += 1
+                continue
+            }
+            let (_, after_first) = read_name(tokens, at)?
+            at = after_first
+            if tokens[at].kind == .Symbol(46) {
+                let (_, after_second) = read_name(tokens, at + 1)?
+                at = after_second
+            }
+            continue
+        }
+        break
+    }
+    (opts, at)
+}
+
+fn finalize_sequence_options(opts: SequenceOptions) -> SequenceOptions fails { SqlError } {
+    let result = opts
+    let limits = sequence_type_limits(result.data_type)
+    let type_min = limits.0
+    let type_max = limits.1
+    if result.increment == 0 {
+        fail .Runtime { code: "22023", message: "INCREMENT must not be zero" }
+    }
+    if result.cache <= 0 {
+        let message = "CACHE (${result.cache}) must be greater than zero"
+        fail .Runtime { code: "22023", message }
+    }
+    if !result.has_min {
+        if result.increment > 0 {
+            result.min_value = 1
+        } else {
+            result.min_value = type_min
+        }
+    }
+    if !result.has_max {
+        if result.increment > 0 {
+            result.max_value = type_max
+        } else {
+            result.max_value = -1
+        }
+    }
+    if result.min_value < type_min {
+        let message = "MINVALUE (${result.min_value}) is out of range for sequence data type ${sequence_type_name(result.data_type)}"
+        fail .Runtime { code: "22023", message }
+    }
+    if result.max_value > type_max {
+        let message = "MAXVALUE (${result.max_value}) is out of range for sequence data type ${sequence_type_name(result.data_type)}"
+        fail .Runtime { code: "22023", message }
+    }
+    if result.min_value >= result.max_value {
+        fail .Runtime { code: "22023", message: "MINVALUE (${result.min_value}) must be less than MAXVALUE (${result.max_value})" }
+    }
+    if !result.has_start {
+        if result.increment > 0 {
+            result.start_value = result.min_value
+        } else {
+            result.start_value = result.max_value
+        }
+    }
+    if result.start_value < result.min_value {
+        let message = "START value (${result.start_value}) cannot be less than MINVALUE (${result.min_value})"
+        fail .Runtime { code: "22023", message }
+    }
+    if result.start_value > result.max_value {
+        let message = "START value (${result.start_value}) cannot be greater than MAXVALUE (${result.max_value})"
+        fail .Runtime { code: "22023", message }
+    }
+    result
+}
+
+fn reset_sequence_state(mut db: Database, key: str, start_value: i64) -> () {
+    match find_sequence_state(db, key) {
+        .Some(index) => {
+            db.sequence_states[index].last_value = start_value
+            db.sequence_states[index].is_called = false
+        },
+        .None => {
+            db.sequence_states.push(SequenceState { name: key.clone(), last_value: start_value, is_called: false })
+        },
+    }
+}
+
+fn execute_create_sequence(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("global") || tokens[at].kind == .Ident("local") {
+        at += 1
+    }
+    let persistence: u8 = 0
+    if tokens[at].kind == .Ident("temp") || tokens[at].kind == .Ident("temporary") {
+        persistence = 1
+        at += 1
+    } else if tokens[at].kind == .Ident("unlogged") {
+        persistence = 2
+        at += 1
+    }
+    if tokens[at].kind != .Ident("sequence") {
+        fail .Syntax { message: "expected SEQUENCE", position: tokens[at].start }
+    }
+    at += 1
+    let if_not_exists = match_if_not_exists(tokens, at)
+    if if_not_exists {
+        at += 3
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let is_temp = persistence == 1
+    if is_temp && schema_raw != "" {
+        let resolved_schema = resolve_schema_alias(db, schema_raw)
+        if !is_temp_schema_name(resolved_schema) {
+            fail .Runtime { code: "42P16", message: "cannot create temporary relation in non-temporary schema" }
+        }
+    }
+    let name = resolve_relation_for_create(mut db, schema_raw, raw_name, is_temp)?
+    let parsed = parse_sequence_options(tokens, at)?
+    let opts = finalize_sequence_options(parsed.0)?
+    at = parsed.1
+    finish_statement(tokens, at)?
+    if relation_exists(db, name) {
+        if if_not_exists {
+            return .Command("CREATE SEQUENCE")
+        }
+        let message = "relation \"${raw_name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    db.sequences.push(SequenceDef {
+        name: name.clone()
+        data_type: opts.data_type
+        start_value: opts.start_value
+        increment: opts.increment
+        min_value: opts.min_value
+        max_value: opts.max_value
+        cache: opts.cache
+        cycle: opts.cycle
+    })
+    reset_sequence_state(mut db, name, opts.start_value)
+    db.last_statement_wrote = true
+    db.last_statement_temp = is_temp
+    .Command("CREATE SEQUENCE")
+}
+
+fn execute_alter_sequence(mut db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+    let lookup_schema = resolve_schema_alias(db, schema_raw)
+    if schema_raw != "" && !schema_exists(db, lookup_schema) {
+        let message = "schema \"${schema_raw}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    let found_key = resolve_relation_lookup(db, schema_raw, raw_name)
+    let key = match found_key {
+        .Some(value) => value,
+        .None => {
+            if if_exists {
+                return .Command("ALTER SEQUENCE")
+            }
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    if relation_kind(db, key) != 3 {
+        let message = "\"${display}\" is not a sequence"
+        fail .Runtime { code: "42809", message }
+    }
+    let seq_index = match find_sequence(db, key) {
+        .Some(index) => index,
+        .None => fail .Runtime { code: "42P01", message: "relation \"${display}\" does not exist" },
+    }
+    if tokens[at].kind == .Ident("rename") {
+        at += 1
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[at].start }
+        }
+        at += 1
+        let (new_raw, after_new) = read_name(tokens, at)?
+        finish_statement(tokens, after_new)?
+        let schema_name = object_schema(key)
+        let new_key = qualify_in_schema(schema_name, new_raw)
+        if relation_exists(db, new_key) {
+            let message = "relation \"${new_raw}\" already exists"
+            fail .Runtime { code: "42P07", message }
+        }
+        db.sequences[seq_index].name = new_key.clone()
+        match find_sequence_state(db, key) {
+            .Some(state_index) => db.sequence_states[state_index].name = new_key.clone(),
+            .None => (),
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = relation_is_temp(new_key)
+        return .Command("ALTER SEQUENCE")
+    }
+    if tokens[at].kind == .Ident("set") && tokens[at + 1].kind == .Ident("schema") {
+        at += 2
+        let (raw_schema, after_schema) = read_name(tokens, at)?
+        finish_statement(tokens, after_schema)?
+        let new_schema = resolve_schema_alias(db, raw_schema)
+        if !schema_exists(db, new_schema) {
+            let message = "schema \"${raw_schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        let new_key = qualify_in_schema(new_schema, object_basename(key))
+        if relation_exists(db, new_key) {
+            let message = "relation \"${object_basename(key)}\" already exists"
+            fail .Runtime { code: "42P07", message }
+        }
+        db.sequences[seq_index].name = new_key.clone()
+        match find_sequence_state(db, key) {
+            .Some(state_index) => db.sequence_states[state_index].name = new_key.clone(),
+            .None => (),
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = relation_is_temp(new_key)
+        return .Command("ALTER SEQUENCE")
+    }
+    let parsed = parse_sequence_options(tokens, at)?
+    let raw_opts = parsed.0
+    at = parsed.1
+    finish_statement(tokens, at)?
+    let current = db.sequences[seq_index]
+    let merged = new_sequence_options()
+    merged.data_type = if raw_opts.has_data_type { raw_opts.data_type } else { current.data_type }
+    merged.increment = if raw_opts.has_increment { raw_opts.increment } else { current.increment }
+    merged.min_value = if raw_opts.has_min { raw_opts.min_value } else if raw_opts.has_data_type { 0 } else { current.min_value }
+    merged.has_min = raw_opts.has_min || !raw_opts.has_data_type
+    if raw_opts.has_data_type && !raw_opts.has_min {
+        merged.has_min = false
+    }
+    merged.max_value = if raw_opts.has_max { raw_opts.max_value } else if raw_opts.has_data_type { 0 } else { current.max_value }
+    merged.has_max = raw_opts.has_max || !raw_opts.has_data_type
+    if raw_opts.has_data_type && !raw_opts.has_max {
+        merged.has_max = false
+    }
+    merged.has_increment = raw_opts.has_increment || raw_opts.has_data_type
+    if !raw_opts.has_data_type && !raw_opts.has_increment {
+        merged.increment = current.increment
+    }
+    merged.start_value = if raw_opts.has_start { raw_opts.start_value } else { current.start_value }
+    merged.has_start = true
+    merged.cache = if raw_opts.has_cache { raw_opts.cache } else { current.cache }
+    merged.cycle = if raw_opts.has_cycle { raw_opts.cycle } else { current.cycle }
+    let finalized = finalize_sequence_options(merged)?
+    let state_index = ensure_sequence_state(mut db, key, finalized.start_value)
+    let current_value = db.sequence_states[state_index].last_value
+    let check_value = if raw_opts.has_restart {
+        if raw_opts.has_restart_value { raw_opts.restart_value } else { finalized.start_value }
+    } else {
+        current_value
+    }
+    if check_value < finalized.min_value {
+        let message = "RESTART value (${check_value}) cannot be less than MINVALUE (${finalized.min_value})"
+        fail .Runtime { code: "22023", message }
+    }
+    if check_value > finalized.max_value {
+        let message = "RESTART value (${check_value}) cannot be greater than MAXVALUE (${finalized.max_value})"
+        fail .Runtime { code: "22023", message }
+    }
+    db.sequences[seq_index].data_type = finalized.data_type
+    db.sequences[seq_index].increment = finalized.increment
+    db.sequences[seq_index].min_value = finalized.min_value
+    db.sequences[seq_index].max_value = finalized.max_value
+    db.sequences[seq_index].start_value = finalized.start_value
+    db.sequences[seq_index].cache = finalized.cache
+    db.sequences[seq_index].cycle = finalized.cycle
+    if raw_opts.has_restart {
+        let restart_value = if raw_opts.has_restart_value { raw_opts.restart_value } else { finalized.start_value }
+        if restart_value < finalized.min_value || restart_value > finalized.max_value {
+            let message = "RESTART value (${restart_value}) is out of bounds for sequence \"${object_basename(key)}\""
+            fail .Runtime { code: "22023", message }
+        }
+        db.sequence_states[state_index].last_value = restart_value
+        db.sequence_states[state_index].is_called = false
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = relation_is_temp(key)
+    .Command("ALTER SEQUENCE")
+}
+
+fn execute_drop_sequence(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+        at = after_name
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        let found_key = resolve_relation_lookup(db, schema_raw, raw_name)
+        match found_key {
+            .Some(key) => {
+                if relation_kind(db, key) != 3 {
+                    let message = "\"${display}\" is not a sequence"
+                    fail .Runtime { code: "42809", message }
+                }
+                match find_sequence(db, key) {
+                    .Some(index) => {
+                        comment_remove_object(mut db, COMMENT_SEQUENCE, key.clone())
+                        let _ = std.Vec.try_remove(mut db.sequences, index)
+                    },
+                    .None => (),
+                }
+                db.last_statement_wrote = true
+                db.last_statement_temp = relation_is_temp(key)
+            },
+            .None => {
+                if !if_exists {
+                    let message = "sequence \"${display}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                }
+            },
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    .Command("DROP SEQUENCE")
+}
+
+fn execute_create_schema(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_not_exists = match_if_not_exists(tokens, at)
+    if if_not_exists {
+        at += 3
+    }
+    let name = ""
+    let at_authorization = false
+    if tokens[at].kind == .Ident("authorization") {
+        at_authorization = true
+        at += 1
+        let (role, after_role) = read_name(tokens, at)?
+        name = role
+        at = after_role
+    } else {
+        let (raw_name, after_name) = read_name(tokens, at)?
+        name = raw_name
+        at = after_name
+        if tokens[at].kind == .Ident("authorization") {
+            at += 1
+            let (_, after_role) = read_name(tokens, at)?
+            at = after_role
+        }
+    }
+    finish_statement(tokens, at)?
+    if name.starts_with("pg_") {
+        let message = "unacceptable schema name \"${name}\""
+        fail .Runtime { code: "42939", message }
+    }
+    if schema_exists(db, name) && !is_temp_schema_name(name) {
+        if if_not_exists {
+            return .Command("CREATE SCHEMA")
+        }
+        let message = "schema \"${name}\" already exists"
+        fail .Runtime { code: "42P06", message }
+    }
+    db.schemas.push(SchemaDef { name: name.clone(), owner: 10 })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE SCHEMA")
+}
+
+fn schema_has_objects(db: view Database, schema_name: str) -> bool {
+    for table in db.tables {
+        if object_schema(table.name) == schema_name {
+            return true
+        }
+    }
+    for view in db.views {
+        if object_schema(view.name) == schema_name {
+            return true
+        }
+    }
+    for sequence in db.sequences {
+        if object_schema(sequence.name) == schema_name {
+            return true
+        }
+    }
+    for collation in db.collations {
+        if object_schema(collation.name) == schema_name {
+            return true
+        }
+    }
+    for conversion in db.conversions {
+        if object_schema(conversion.name) == schema_name {
+            return true
+        }
+    }
+    for aggregate in db.aggregates {
+        if object_schema(aggregate.name) == schema_name {
+            return true
+        }
+    }
+    false
+}
+
+fn execute_drop_schema(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let names = Vec.new<str>()
+    loop {
+        let (raw_name, after_name) = read_name(tokens, at)?
+        names.push(raw_name)
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    let cascade = false
+    if tokens[at].kind == .Ident("cascade") {
+        cascade = true
+        at += 1
+    } else if tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for name in names {
+        if name == "pg_catalog" || name == "information_schema" || name == "pg_toast" {
+            let message = "cannot drop schema ${name} because it is required by the database system"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if name == "public" {
+            if schema_has_objects(db, name) && !cascade {
+                let message = "cannot drop schema public because other objects depend on it"
+                fail .Runtime { code: "2BP01", message }
+            }
+            if cascade {
+                let kept_tables = Vec.new<Table>()
+                for i in 0..db.tables.len() {
+                    if object_schema(db.tables[i].name) != "public" {
+                        kept_tables.push(db.tables[i].clone())
+                    }
+                }
+                db.tables = kept_tables
+                let kept_foreign = Vec.new<ForeignTableDef>()
+                for i in 0..db.foreign_tables.len() {
+                    if object_schema(db.foreign_tables[i].table_name) != "public" {
+                        kept_foreign.push(clone_foreign_table_def(db.foreign_tables[i]))
+                    }
+                }
+                db.foreign_tables = kept_foreign
+                let kept_views = Vec.new<ViewDef>()
+                for i in 0..db.views.len() {
+                    if object_schema(db.views[i].name) != "public" {
+                        kept_views.push(db.views[i].clone())
+                    }
+                }
+                db.views = kept_views
+                let kept_sequences = Vec.new<SequenceDef>()
+                for i in 0..db.sequences.len() {
+                    if object_schema(db.sequences[i].name) != "public" {
+                        kept_sequences.push(db.sequences[i].clone())
+                    }
+                }
+                db.sequences = kept_sequences
+                let kept_collations = Vec.new<CollationDef>()
+                for i in 0..db.collations.len() {
+                    if object_schema(db.collations[i].name) != "public" {
+                        kept_collations.push(db.collations[i].clone())
+                    }
+                }
+                db.collations = kept_collations
+                let kept_conversions = Vec.new<ConversionDef>()
+                for i in 0..db.conversions.len() {
+                    if object_schema(db.conversions[i].name) != "public" {
+                        kept_conversions.push(db.conversions[i].clone())
+                    }
+                }
+                db.conversions = kept_conversions
+                let kept_aggregates = Vec.new<AggregateDef>()
+                for i in 0..db.aggregates.len() {
+                    if object_schema(db.aggregates[i].name) != "public" {
+                        kept_aggregates.push(db.aggregates[i].clone())
+                    }
+                }
+                db.aggregates = kept_aggregates
+                cleanup_orphan_catalog_entries(mut db)
+            }
+            db.last_statement_wrote = true
+            db.last_statement_temp = false
+            continue
+        }
+        let index = for i in 0..db.schemas.len() {
+            if db.schemas[i].name == name { break Option.Some(i) }
+        } else { Option.None }
+        let schema_index = match index {
+            .Some(value) => value,
+            .None => {
+                if if_exists {
+                    continue
+                }
+                let message = "schema \"${name}\" does not exist"
+                fail .Runtime { code: "3F000", message }
+            },
+        }
+        if schema_has_objects(db, name) && !cascade {
+            let message = "cannot drop schema ${name} because other objects depend on it"
+            fail .Runtime { code: "2BP01", message }
+        }
+        if cascade {
+            let kept_tables = Vec.new<Table>()
+            for i in 0..db.tables.len() {
+                if object_schema(db.tables[i].name) != name {
+                    kept_tables.push(db.tables[i].clone())
+                }
+            }
+            db.tables = kept_tables
+            let kept_foreign = Vec.new<ForeignTableDef>()
+            for i in 0..db.foreign_tables.len() {
+                if object_schema(db.foreign_tables[i].table_name) != name {
+                    kept_foreign.push(clone_foreign_table_def(db.foreign_tables[i]))
+                }
+            }
+            db.foreign_tables = kept_foreign
+            let kept_views = Vec.new<ViewDef>()
+            for i in 0..db.views.len() {
+                if object_schema(db.views[i].name) != name {
+                    kept_views.push(db.views[i].clone())
+                }
+            }
+            db.views = kept_views
+            let kept_sequences = Vec.new<SequenceDef>()
+            for i in 0..db.sequences.len() {
+                if object_schema(db.sequences[i].name) != name {
+                    kept_sequences.push(db.sequences[i].clone())
+                }
+            }
+            db.sequences = kept_sequences
+            let kept_collations = Vec.new<CollationDef>()
+            for i in 0..db.collations.len() {
+                if object_schema(db.collations[i].name) != name {
+                    kept_collations.push(db.collations[i].clone())
+                }
+            }
+            db.collations = kept_collations
+            let kept_conversions = Vec.new<ConversionDef>()
+            for i in 0..db.conversions.len() {
+                if object_schema(db.conversions[i].name) != name {
+                    kept_conversions.push(db.conversions[i].clone())
+                }
+            }
+            db.conversions = kept_conversions
+            let kept_aggregates = Vec.new<AggregateDef>()
+            for i in 0..db.aggregates.len() {
+                if object_schema(db.aggregates[i].name) != name {
+                    kept_aggregates.push(db.aggregates[i].clone())
+                }
+            }
+            db.aggregates = kept_aggregates
+        }
+        let _ = std.Vec.try_remove(mut db.schemas, schema_index)
+        cleanup_orphan_catalog_entries(mut db)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+    }
+    .Command("DROP SCHEMA")
+}
+
+fn find_index_in_schema(db: view Database, schema_name: str, index_name: str) -> Option<(u64, u64)> {
+    for t in 0..db.tables.len() {
+        if object_schema(db.tables[t].name) != schema_name {
+            continue
+        }
+        for i in 0..db.tables[t].indexes.len() {
+            if db.tables[t].indexes[i].name == index_name {
+                return .Some((t, i))
+            }
+        }
+    }
+    .None
+}
+
+fn find_index_resolved(db: view Database, schema_raw: str, index_name: str) -> Option<(u64, u64)> {
+    if schema_raw != "" {
+        let resolved = resolve_schema_alias(db, schema_raw)
+        return find_index_in_schema(db, resolved, index_name)
+    }
+    let temp_schema = current_temp_schema(db)
+    if temp_schema != "" {
+        let found = find_index_in_schema(db, temp_schema, index_name)
+        if found is .Some(_) {
+            return found
+        }
+    }
+    let schemas = search_path_schemas(db)
+    for i in 0..schemas.len() {
+        let found = find_index_in_schema(db, schemas[i], index_name)
+        if found is .Some(_) {
+            return found
+        }
+    }
+    .None
+}
+
+fn parse_path_entry(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .Ident(name) => {
+            if name == "default" {
+                return (default_search_path(), at + 1)
+            }
+            (name.clone(), at + 1)
+        },
+        .QuotedIdent(name) => {
+            if name == "$$user" {
+                return ("\"$$user\"".clone(), at + 1)
+            }
+            let out = ""
+            out.push(name.clone())
+            (out, at + 1)
+        },
+        .String(text) => {
+            let trimmed = std.text.trim(text)
+            if trimmed == "$$user" {
+                return ("\"$$user\"".clone(), at + 1)
+            }
+            let out = ""
+            out.push(trimmed)
+            (out, at + 1)
+        },
+        _ => fail .Syntax { message: "expected schema name", position: tokens[at].start },
+    }
+}
+
+fn parse_set_search_path(tokens: [Token]) -> Option<(str, bool, u64)> fails { SqlError } {
+    if tokens[0].kind != .Ident("set") {
+        return .None
+    }
+    let local = false
+    let cursor: u64 = 1
+    if tokens[cursor].kind == .Ident("local") {
+        local = true
+        cursor += 1
+    } else if tokens[cursor].kind == .Ident("session") {
+        cursor += 1
+    }
+    if tokens[cursor].kind == .Ident("schema") {
+        cursor += 1
+        let parsed = parse_path_entry(tokens, cursor)?
+        let path = parsed.0
+        let end = parsed.1
+        return .Some((path, local, end))
+    }
+    if tokens[cursor].kind != .Ident("search_path") && !(tokens[cursor].kind is .QuotedIdent(name) && name == "search_path") {
+        return .None
+    }
+    cursor += 1
+    if tokens[cursor].kind == .Ident("to") || tokens[cursor].kind == .Symbol(61) {
+        cursor += 1
+    } else {
+        return .None
+    }
+    let path = ""
+    let first = parse_path_entry(tokens, cursor)?
+    if first.0 == default_search_path() {
+        path.push(first.0)
+        return .Some((path, local, first.1))
+    }
+    path.push(first.0)
+    cursor = first.1
+    while tokens[cursor].kind == .Symbol(44) {
+        cursor += 1
+        let entry = parse_path_entry(tokens, cursor)?
+        path.push(", ")
+        path.push(entry.0)
+        cursor = entry.1
+    }
+    .Some((path, local, cursor))
+}
+
+fn is_reset_search_path(tokens: [Token]) -> bool {
+    tokens.len() >= 2 && tokens[0].kind == .Ident("reset") && (tokens[1].kind == .Ident("search_path") || (tokens[1].kind is .QuotedIdent(name) && name == "search_path"))
+}
+
+fn is_show_search_path(tokens: [Token]) -> bool {
+    tokens.len() >= 2 && tokens[0].kind == .Ident("show") && (tokens[1].kind == .Ident("search_path") || (tokens[1].kind is .QuotedIdent(name) && name == "search_path"))
+}
+
+pub fn search_path_show_result(db: view Database) -> StatementResult {
+    let columns = Vec.new<ResultColumnInfo>()
+    columns.push(ResultColumnInfo { name: "search_path".clone(), type_oid: 25, type_size: -1, type_modifier: -1 })
+    let rows = Vec.new<Vec<Value>>()
+    let row = Vec.new<Value>()
+    row.push(.Text(current_search_path(db)))
+    rows.push(row)
+    .Rows(ResultSet { columns, rows })
+}
+
+pub fn begin_search_path_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    db.session_states[index].tx_search_path = .Some(db.session_states[index].search_path.clone())
+    db.session_states[index].local_search_path = .None
+}
+
+pub fn commit_search_path_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    let saved_local: Option<str> = db.session_states[index].local_search_path.clone()
+    match saved_local {
+        .Some(saved) => db.session_states[index].search_path = saved,
+        .None => (),
+    }
+    db.session_states[index].local_search_path = .None
+    db.session_states[index].tx_search_path = .None
+}
+
+pub fn rollback_search_path_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    let saved_tx: Option<str> = db.session_states[index].tx_search_path.clone()
+    let saved_local: Option<str> = db.session_states[index].local_search_path.clone()
+    match saved_tx {
+        .Some(saved) => db.session_states[index].search_path = saved,
+        .None => match saved_local {
+            .Some(saved) => db.session_states[index].search_path = saved,
+            .None => (),
+        },
+    }
+    db.session_states[index].local_search_path = .None
+    db.session_states[index].tx_search_path = .None
+}
+
+pub fn try_execute_session_command(mut db: Database, tokens: [Token], in_tx: bool) -> Option<StatementResult> fails { SqlError } {
+    if tokens.len() > 0 && tokens[0].kind == .Ident("reset") {
+        match try_reset_guc(mut db, tokens, in_tx)? {
+            .Some(result) => return .Some(result),
+            .None => (),
+        }
+    }
+    if is_show_search_path(tokens) {
+        finish_statement(tokens, 2)?
+        return .Some(search_path_show_result(db))
+    }
+    if is_reset_search_path(tokens) {
+        finish_statement(tokens, 2)?
+        if in_tx {
+            let index = ensure_session_state(mut db, db.session_key)
+            if db.session_states[index].local_search_path is .None {
+                db.session_states[index].local_search_path = .Some(db.session_states[index].search_path.clone())
+            }
+        }
+        set_current_search_path(mut db, default_search_path())
+        return .Some(.Command("RESET"))
+    }
+    let parsed = parse_set_search_path(tokens)?
+    match parsed {
+        .Some(value) => {
+            let path = value.0
+            let local = value.1
+            let end = value.2
+            finish_statement(tokens, end)?
+            if local && !in_tx {
+                return .Some(.Command("SET"))
+            }
+            let index = ensure_session_state(mut db, db.session_key)
+            if local && db.session_states[index].local_search_path is .None {
+                db.session_states[index].local_search_path = .Some(db.session_states[index].search_path.clone())
+            }
+            set_current_search_path(mut db, path)
+            .Some(.Command("SET"))
+        },
+        .None => .None,
+    }
+}
+
+pub fn current_schemas_value(db: view Database, include_implicit: bool) -> str {
+    let out = ""
+    out.push("{")
+    let first = true
+    if include_implicit {
+        out.push("pg_catalog")
+        first = false
+    }
+    let schemas = search_path_schemas(db)
+    for i in 0..schemas.len() {
+        if !first {
+            out.push(",")
+        }
+        out.push(schemas[i])
+        first = false
+    }
+    out.push("}")
+    out
+}
+
+fn temp_schema_oid(db: view Database) -> u64 {
+    100000 + db.session_key
+}
+
+fn table_catalog_visible(db: view Database, table: view Table) -> bool {
+    let schema = object_schema(table.name)
+    if is_temp_schema_name(schema) {
+        return schema == current_temp_schema(db)
+    }
+    true
+}
+
+fn relation_namespace_oid(db: view Database, name: str) -> u64 {
+    let schema = object_schema(name)
+    if is_temp_schema_name(schema) {
+        return temp_schema_oid(db)
+    }
+    schema_oid_for_name(db, schema)
+}
+
+pub fn run_on_commit_actions(mut db: Database, xid: u64) {
+    let _ = xid
+    let session_schema = current_temp_schema(db)
+    if session_schema == "" {
+        return
+    }
+    let kept = Vec.with_capacity<Table>(db.tables.len())
+    for i in 0..db.tables.len() {
+        let schema = object_schema(db.tables[i].name)
+        if schema == session_schema {
+            let action = db.tables[i].on_commit
+            if action == 1 {
+                db.tables[i].rows = Vec.new<RowVersion>()
+                for idx in 0..db.tables[i].indexes.len() {
+                    db.tables[i].indexes[idx].entries = Vec.new<IndexEntry>()
+                }
+                kept.push(db.tables[i].clone())
+                continue
+            }
+            if action == 2 {
+                continue
+            }
+        }
+        kept.push(db.tables[i].clone())
+    }
+    db.tables = kept
+}
+
+pub fn drop_session_temp_objects(mut db: Database, owner: u64) {
+    let schema_name = "pg_temp_${owner}"
+    let kept_tables = Vec.new<Table>()
+    for i in 0..db.tables.len() {
+        if object_schema(db.tables[i].name) != schema_name {
+            kept_tables.push(db.tables[i].clone())
+        }
+    }
+    db.tables = kept_tables
+    let kept_foreign = Vec.new<ForeignTableDef>()
+    for i in 0..db.foreign_tables.len() {
+        if object_schema(db.foreign_tables[i].table_name) != schema_name {
+            kept_foreign.push(clone_foreign_table_def(db.foreign_tables[i]))
+        }
+    }
+    db.foreign_tables = kept_foreign
+    let kept_sequences = Vec.new<SequenceDef>()
+    for i in 0..db.sequences.len() {
+        if object_schema(db.sequences[i].name) != schema_name {
+            kept_sequences.push(db.sequences[i].clone())
+        }
+    }
+    db.sequences = kept_sequences
+    let kept_states = Vec.new<SequenceState>()
+    for i in 0..db.sequence_states.len() {
+        if object_schema(db.sequence_states[i].name) != schema_name {
+            kept_states.push(SequenceState {
+                name: db.sequence_states[i].name.clone()
+                last_value: db.sequence_states[i].last_value
+                is_called: db.sequence_states[i].is_called
+            })
+        }
+    }
+    db.sequence_states = kept_states
+    let kept_sessions = Vec.new<SessionState>()
+    for i in 0..db.session_states.len() {
+        if db.session_states[i].owner != owner {
+            kept_sessions.push(db.session_states[i].clone())
+        }
+    }
+    db.session_states = kept_sessions
+    if db.session_key == owner {
+        db.session_states.push(SessionState.new(owner))
+    }
+}
+
+fn qualifier_matches_alias(alias: str, prefix: str) -> bool {
+    if prefix == alias {
+        return true
+    }
+    prefix.contains(".") && object_basename(prefix) == alias
+}
+
+fn sequence_relation_column(name: str, type_oid: u32, type_size: i16) -> ColumnDef {
+    ColumnDef {
+        name: name.clone()
+        type_oid
+        type_size
+        typmod: -1
+        collation_oid: 0
+        nullable: true
+        unique: false
+        primary_key: false
+        default_value: .None
+        default_tokens: .None
+        references: .None
+        identity: 0
+        identity_next: 1
+        generated_tokens: .None
+        system: false
+    }
+}
+
+fn sequence_relation_columns() -> Vec<ColumnDef> {
+    let columns = Vec.new<ColumnDef>()
+    columns.push(sequence_relation_column("last_value", 20, 8))
+    columns.push(sequence_relation_column("log_cnt", 20, 8))
+    columns.push(sequence_relation_column("is_called", 16, 1))
+    columns
+}
+
+fn sequence_relation_rows(db: view Database, key: str) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    let last_value = match find_sequence(db, key) {
+        .Some(index) => {
+            let def = db.sequences[index]
+            match find_sequence_state(db, key) {
+                .Some(state_index) => db.sequence_states[state_index].last_value,
+                .None => def.start_value,
+            }
+        },
+        .None => 0,
+    }
+    let is_called = match find_sequence_state(db, key) {
+        .Some(state_index) => db.sequence_states[state_index].is_called,
+        .None => false,
+    }
+    let row = Vec.new<Value>()
+    row.push(.Int(last_value))
+    row.push(.Int(if is_called { 31 } else { 0 }))
+    row.push(.Bool(is_called))
+    rows.push(row)
+    rows
+}
+
+fn simple_from_is_sequence(db: view Database, tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && name == "from" {
+                    if i + 1 >= tokens.len() {
+                        return false
+                    }
+                    match tokens[i + 1].kind {
+                        .Ident(_) | .QuotedIdent(_) => {
+                            let parsed = read_qualified_name_parts(tokens, i + 1) catch {
+                                _ => return false,
+                            }
+                            let resolved = resolve_relation_lookup(db, parsed.0, parsed.1)
+                            match resolved {
+                                .Some(key) => return relation_kind(db, key) == 3,
+                                .None => return false,
+                            }
+                        },
+                        _ => return false,
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}

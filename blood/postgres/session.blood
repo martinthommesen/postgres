@@ -1,0 +1,426 @@
+namespace postgres.protocol
+
+pub const SERVER_VERSION: str = "20devel (Blood)"
+pub const TX_IDLE: u8 = 73
+pub const TX_IN_TRANSACTION: u8 = 84
+pub const TX_FAILED: u8 = 69
+
+fn push_startup_parameters(mut frames: Vec<Vec<u8>>, username: str, application_name: str, is_superuser: bool) -> () fails { ProtocolError } {
+    frames.push(parameter_frame("server_version", SERVER_VERSION)?)
+    frames.push(parameter_frame("server_encoding", "UTF8")?)
+    frames.push(parameter_frame("client_encoding", "UTF8")?)
+    frames.push(parameter_frame("application_name", application_name)?)
+    frames.push(parameter_frame("is_superuser", if is_superuser { "on" } else { "off" })?)
+    frames.push(parameter_frame("session_authorization", username)?)
+    frames.push(parameter_frame("DateStyle", "ISO, MDY")?)
+    frames.push(parameter_frame("IntervalStyle", "postgres")?)
+    frames.push(parameter_frame("TimeZone", "UTC")?)
+    frames.push(parameter_frame("integer_datetimes", "on")?)
+    frames.push(parameter_frame("standard_conforming_strings", "on")?)
+    frames.push(parameter_frame("default_transaction_read_only", "off")?)
+    frames.push(parameter_frame("in_hot_standby", "off")?)
+    frames.push(parameter_frame("scram_iterations", "4096")?)
+    frames.push(parameter_frame("search_path", "\"$$user\", public")?)
+}
+
+pub fn startup_responses(
+    requested_version: u32,
+    unrecognized_options: [str],
+    backend_pid: u32,
+    secret: u32,
+    username: str,
+    application_name: str,
+) -> Vec<Vec<u8>> fails { ProtocolError } {
+    startup_responses_as(requested_version, unrecognized_options, backend_pid, secret, username, application_name, true)?
+}
+
+pub fn startup_responses_as(
+    requested_version: u32,
+    unrecognized_options: [str],
+    backend_pid: u32,
+    secret: u32,
+    username: str,
+    application_name: str,
+    is_superuser: bool,
+) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_ok()))
+    push_startup_parameters(mut frames, username, application_name, is_superuser)?
+    frames.push(encode_frame(MSG_BACKEND_KEY_DATA, encode_backend_key_data(backend_pid, secret)))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn startup_password_challenge(requested_version: u32, unrecognized_options: [str]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_cleartext_password()))
+    frames
+}
+
+pub fn startup_scram_challenge(requested_version: u32, unrecognized_options: [str]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    let mechanisms = ["SCRAM-SHA-256"]
+    let auth_payload = encode_authentication_sasl(mechanisms)?
+    frames.push(encode_frame(MSG_AUTHENTICATION, auth_payload))
+    frames
+}
+
+pub fn startup_md5_challenge(requested_version: u32, unrecognized_options: [str], salt: [u8]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let major = requested_version >> 16
+    let minor = requested_version & 0xffff
+    if major != 3 {
+        fail .UnsupportedProtocol
+    }
+    let frames = Vec.new<Vec<u8>>()
+    if minor > 2 || unrecognized_options.len() > 0 {
+        let payload = encode_negotiate_protocol_version(PROTOCOL_V32, unrecognized_options)?
+        frames.push(encode_frame(MSG_NEGOTIATE_PROTOCOL_VERSION, payload))
+    }
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_md5_password(salt)?))
+    frames
+}
+
+pub fn md5_password_matches(payload: [u8], username: str, password: str, salt: [u8]) -> bool {
+    if payload.len() == 0 || payload[payload.len() - 1] != 0 || salt.len() != 4 {
+        return false
+    }
+    let supplied = match own_utf8(payload[0..payload.len() - 1]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let inner_input = std.bytes.Bytes.with_capacity(password.len() + username.len())
+    inner_input.push_str(password)
+    inner_input.push_str(username)
+    let inner_digest = std.crypto.md5(inner_input.view_of())
+    let inner_hex = std.enc.hex_str(inner_digest)
+    let outer_input = std.bytes.Bytes.with_capacity(32 + 4)
+    outer_input.push_str(inner_hex)
+    outer_input.push_bytes(salt)
+    let outer_digest = std.crypto.md5(outer_input.view_of())
+    let outer_hex = std.enc.hex_str(outer_digest)
+    let expected = "md5"
+    expected.push(outer_hex)
+    let supplied_bytes = std.bytes.of_str(supplied)
+    let expected_bytes = std.bytes.of_str(expected)
+    std.crypto.ct_eq(supplied_bytes.view_of(), expected_bytes.view_of())
+}
+
+pub fn startup_success_responses(backend_pid: u32, secret: u32, username: str, application_name: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    startup_success_responses_as(backend_pid, secret, username, application_name, true)?
+}
+
+pub fn startup_success_responses_as(backend_pid: u32, secret: u32, username: str, application_name: str, is_superuser: bool) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_AUTHENTICATION, encode_authentication_ok()))
+    push_startup_parameters(mut frames, username, application_name, is_superuser)?
+    frames.push(encode_frame(MSG_BACKEND_KEY_DATA, encode_backend_key_data(backend_pid, secret)))
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(TX_IDLE)?))
+    frames
+}
+
+pub fn password_matches(payload: [u8], expected: str) -> bool {
+    if payload.len() == 0 || payload[payload.len() - 1] != 0 {
+        return false
+    }
+    let supplied = match own_utf8(payload[0..payload.len() - 1]) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let supplied_bytes = std.bytes.of_str(supplied)
+    let expected_bytes = std.bytes.of_str(expected)
+    std.crypto.ct_eq(supplied_bytes.view_of(), expected_bytes.view_of())
+}
+
+pub fn simple_query_responses(sql: str) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let db = postgres.sql.Database.new()
+    statement_responses(mut db, sql, Vec.new<Option<postgres.sql.Value>>())?
+}
+
+pub fn statement_responses(mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let session = ExtendedSession.new()
+    session.statement_responses(mut db, sql, params)?
+}
+
+pub fn ExtendedSession.statement_responses(mut session: ExtendedSession, mut db: postgres.sql.Database, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let previous_xid = db.current_xid
+    let batch = session.simple_query(sql) catch {
+        error => {
+            session.abort_memory_pipeline(mut db)
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(encode_sql_error(error)?)
+            push_ready(mut frames, tx_status(db))?
+            return frames
+        }
+    }
+    while batch.next(!db.in_transaction) is .Some(step) {
+        let result = run_memory_query(mut session.statements, mut db, mut step.sql, params) catch {
+            error => {
+                if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
+                if batch.implicit {
+                    db.in_transaction = false
+                    db.current_xid = 0
+                }
+                batch.frames.push(encode_sql_error(error)?)
+                break
+            },
+        }
+        if !step.internal {
+            let fmt = postgres.sql.value_format_for_db(db)
+            batch.accept(step.sql, move result, fmt)?
+        }
+    }
+    let status = tx_status(db)
+    if status != TX_IN_TRANSACTION || db.current_xid != previous_xid { session.portals.clear() }
+    batch.finish(status)?
+    move batch.frames
+}
+
+pub fn persistent_statement_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, sql: str, params: [Option<postgres.sql.Value>]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let batch = SimpleBatch.new(sql) catch {
+        error => return copy_failure(mut pdb, mut dbs, error)?,
+    }
+    if batch.run(mut pdb, mut dbs, params)? is .Some(_) {
+        let last = batch.frames.len() - 1
+        let _ = std.Vec.try_remove(mut batch.frames, last)
+        batch.reject(mut pdb, mut dbs, .Runtime { code: "0A000", message: "COPY FROM STDIN requires a client connection" })?
+        batch.finish(session_tx_status(dbs))?
+    }
+    move batch.frames
+}
+
+pub fn session_tx_status(dbs: view postgres.sql.DbSession) -> u8 {
+    if dbs.failed {
+        TX_FAILED
+    } else if dbs.tx is .Some(_) {
+        TX_IN_TRANSACTION
+    } else {
+        TX_IDLE
+    }
+}
+
+pub fn encode_result_frames(move result: postgres.sql.StatementResult, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    append_result_frames(mut frames, "SELECT", move result, postgres.sql.default_value_format())?
+    push_ready(mut frames, status)?
+    frames
+}
+
+fn row_command_tag(sql: str, count: u64) -> str {
+    let command = postgres.sql.keyword_from_sql(sql) ?? "select"
+    if command == "insert" { return "INSERT 0 ${count}" }
+    if command == "update" { return "UPDATE ${count}" }
+    if command == "delete" { return "DELETE ${count}" }
+    if command == "merge" { return "MERGE ${count}" }
+    if command == "explain" { return "EXPLAIN" }
+    if command == "show" { return "SHOW" }
+    if command == "fetch" { return "FETCH ${count}" }
+    "SELECT ${count}"
+}
+
+fn build_binary_result_row(row: Vec<postgres.sql.Value>, columns: [postgres.sql.ResultColumnInfo]) -> Vec<u8> fails { ProtocolError } {
+    if row.len() != columns.len() || row.len() > 65535 {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u16_be(row.len().to_u16())
+    for i in 0..row.len() {
+        match row[i] {
+            .Null => out.push_u32_be(0xffffffff),
+            value => {
+                let encoded = binary_result_value(value, columns[i].type_oid) catch {
+                    _ => fail .InvalidMessage,
+                }
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+            },
+        }
+    }
+    out.into_vec()
+}
+
+pub fn append_result_frames(mut frames: Vec<Vec<u8>>, sql: str, move result: postgres.sql.StatementResult, fmt: postgres.sql.ValueFormat) -> () fails { ProtocolError } {
+    match move result {
+        .Rows(set) => {
+            let binary = set.binary
+            let columns = set.columns
+            let description = if binary {
+                describe_result_formats(columns, [1u16])?
+            } else {
+                build_result_description(columns)?
+            }
+            frames.push(encode_frame(MSG_ROW_DESCRIPTION, description))
+            let count = set.rows.len()
+            for row in move set.rows {
+                let payload = if binary {
+                    build_binary_result_row(row, columns)?
+                } else {
+                    build_result_row(row, fmt)?
+                }
+                frames.push(encode_frame(MSG_DATA_ROW, payload))
+            }
+            let tag = encode_command_complete(row_command_tag(sql, count))?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, tag))
+        },
+        .Command(tag) => {
+            let payload = encode_command_complete(tag)?
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, payload))
+        },
+    }
+}
+
+pub fn build_result_description(columns: [postgres.sql.ResultColumnInfo]) -> Vec<u8> fails { ProtocolError } {
+    describe_result_formats(columns, [])?
+}
+
+fn is_binary_format(formats: [u16], index: u64) -> bool {
+    formats.len() > 0 && formats[if formats.len() == 1 { 0 } else { index }] == 1
+}
+
+fn describe_result_formats(columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<u8> fails { ProtocolError } {
+    let output = Vec.with_capacity<Column>(columns.len())
+    for column in columns {
+        let format: i16 = std.u16.to_i16(result_format_at(formats, output.len()))
+        output.push(Column {
+            name: column.name.clone()
+            table_oid: 0
+            column_id: 0
+            type_oid: column.type_oid
+            type_size: column.type_size
+            type_modifier: column.type_modifier
+            format
+        })
+    }
+    encode_row_description(output)?
+}
+
+pub fn build_result_row(row: Vec<postgres.sql.Value>, fmt: postgres.sql.ValueFormat) -> Vec<u8> fails { ProtocolError } {
+    let values = Vec.with_capacity<Option<str>>(row.len())
+    for value in row {
+        values.push(postgres.sql.value_text_with_format(value, fmt))
+    }
+    encode_data_row(values)?
+}
+
+fn tx_status(db: view postgres.sql.Database) -> u8 {
+    if db.in_transaction && postgres.sql.status_of(db, db.current_xid) == postgres.sql.TX_ABORTED {
+        TX_FAILED
+    } else if db.in_transaction {
+        TX_IN_TRANSACTION
+    } else {
+        TX_IDLE
+    }
+}
+
+pub fn error_response(move code: str, move message: str, position: u64) -> Vec<u8> fails { ProtocolError } {
+    error_response_with_severity("ERROR", code, message, position)?
+}
+
+pub fn fatal_error_response(move code: str, move message: str, position: u64) -> Vec<u8> fails { ProtocolError } {
+    error_response_with_severity("FATAL", code, message, position)?
+}
+
+fn error_response_with_severity(move severity: str, move code: str, move message: str, position: u64) -> Vec<u8> fails { ProtocolError } {
+    let fields = Vec.new<ErrorField>()
+    fields.push(ErrorField { code: FIELD_SEVERITY, value: severity.clone() })
+    fields.push(ErrorField { code: FIELD_VERBOSITY, value: severity })
+    fields.push(ErrorField { code: FIELD_SQLSTATE, value: code })
+    fields.push(ErrorField { code: FIELD_MESSAGE, value: message })
+    if position > 0 {
+        let text = std.text.show(position)
+        fields.push(ErrorField { code: FIELD_POSITION, value: text })
+    }
+    let payload = encode_error_fields(fields)?
+    encode_frame(MSG_ERROR_RESPONSE, payload)
+}
+
+fn parameter_frame(name: str, value: str) -> Vec<u8> fails { ProtocolError } {
+    encode_frame(MSG_PARAMETER_STATUS, encode_parameter_status(name, value)?)
+}
+
+fn push_ready(mut frames: Vec<Vec<u8>>, status: u8) -> () fails { ProtocolError } {
+    let payload = encode_ready_for_query(status)?
+    frames.push(encode_frame(MSG_READY_FOR_QUERY, payload))
+}
+
+fn build_row_description(results: [postgres.sql.ResultColumn]) -> Vec<u8> fails { ProtocolError } {
+    let columns = Vec.with_capacity<Column>(results.len())
+    for result in results {
+        columns.push(Column {
+            name: result.name.clone()
+            table_oid: 0
+            column_id: 0
+            type_oid: postgres.sql.value_type_oid(result.value)
+            type_size: postgres.sql.value_type_size(result.value)
+            type_modifier: -1
+            format: 0
+        })
+    }
+    encode_row_description(columns)?
+}
+
+fn build_data_row(results: [postgres.sql.ResultColumn]) -> Vec<u8> fails { ProtocolError } {
+    let values = Vec.with_capacity<Option<str>>(results.len())
+    for result in results {
+        values.push(postgres.sql.value_text(result.value))
+    }
+    encode_data_row(values)?
+}
+
+fn is_empty_query(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
+    }
+    for token in tokens {
+        match token.kind {
+            .End => return true,
+            .Symbol(59) => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn encode_sql_error(error: view postgres.sql.SqlError) -> Vec<u8> fails { ProtocolError } {
+    match error {
+        .Syntax { message, position } => error_response("42601", message.clone(), position + 1)?,
+        .InvalidNumber { position } => error_response("22003", "invalid integer literal", position + 1)?,
+        .Unsupported { feature, position } => {
+            let message = "unsupported feature: ${feature}"
+            error_response("0A000", message, position + 1)?
+        },
+        .DivisionByZero => error_response("22012", "division by zero", 0)?,
+        .NumericOverflow => error_response("22003", "bigint out of range", 0)?,
+        .MissingParameter { index } => {
+            let message = "there is no parameter $${index}"
+            error_response("42P02", message, 0)?
+        },
+        .Runtime { code, message } => error_response(code.clone(), message.clone(), 0)?,
+    }
+}

@@ -1,0 +1,143 @@
+namespace postgres.sql
+
+// Exact decimal rounding/truncation for numeric values. `digits` follows
+// PostgreSQL's numeric scale argument: positive keeps fractional digits,
+// zero rounds to an integer, and negative rounds left of the decimal point.
+fn numeric_scale_round_text(text: str, requested: i64, round_half: bool) -> str {
+    // PostgreSQL leaves NaN and infinities unchanged for round and trunc.
+    if numeric_is_special(text) {
+        return text.clone()
+    }
+    // PostgreSQL limits the result scale to NUMERIC_DSCALE_MAX.
+    if requested < -131073 { return "0" }
+    let digits = if requested > 16383 { 16383 } else { requested }
+    let (negative, mag, input_scale) = numeric_parts(text)
+    let shift = input_scale.to_i64() - digits
+    if shift <= 0 {
+        let out_scale = digits.to_u64()
+        if mag == "0" {
+            return format_numeric_result(false, "0", out_scale)
+        }
+        let padded = append_numeric_zeros(mag, (-shift).to_u64())
+        return format_numeric_result(negative, padded, out_scale)
+    }
+    let drop = shift.to_u64()
+    let kept = "0"
+    let round_up = false
+    if mag != "0" {
+        if mag.len() > drop {
+            let split = mag.len() - drop
+            let piece = ""
+            piece.push(mag[0..split])
+            kept = piece
+            if round_half && mag.byte(split) >= 53 {
+                round_up = true
+            }
+        } else if mag.len() == drop {
+            // The entire magnitude is the dropped remainder (for example 0.5
+            // rounded to zero fractional digits).
+            if round_half && mag.byte(0) >= 53 {
+                round_up = true
+            }
+        }
+        // When mag.len() < drop the first dropped digit is an implicit zero.
+    }
+    let result_digits = if round_up { add_unsigned_digits(kept, "1") } else { kept }
+    if digits >= 0 {
+        if result_digits == "0" {
+            return format_numeric_result(false, "0", digits.to_u64())
+        }
+        return format_numeric_result(negative, result_digits, digits.to_u64())
+    }
+    if result_digits == "0" {
+        return "0"
+    }
+    format_numeric_result(negative, append_numeric_zeros(result_digits, (-digits).to_u64()), 0)
+}
+
+fn numeric_round_text(text: str, digits: i64) -> str {
+    numeric_scale_round_text(text, digits, true)
+}
+
+fn numeric_trunc_text(text: str, digits: i64) -> str {
+    numeric_scale_round_text(text, digits, false)
+}
+
+fn numeric_integer_digits(mag: str, scale: u64) -> str {
+    if mag == "0" || mag.len() <= scale {
+        return "0"
+    }
+    let split = mag.len() - scale
+    let out = ""
+    out.push(mag[0..split])
+    out
+}
+
+fn numeric_has_fraction(mag: str, scale: u64) -> bool {
+    if scale == 0 || mag == "0" {
+        return false
+    }
+    let start = if mag.len() > scale { mag.len() - scale } else { 0 }
+    for i in start..mag.len() {
+        if mag.byte(i) != 48 {
+            return true
+        }
+    }
+    false
+}
+
+fn numeric_ceil_text(text: str) -> str {
+    if numeric_is_special(text) {
+        return text.clone()
+    }
+    let (negative, mag, scale) = numeric_parts(text)
+    let int_digits = numeric_integer_digits(mag, scale)
+    let fractional = numeric_has_fraction(mag, scale)
+    if negative {
+        if int_digits == "0" {
+            return "0"
+        }
+        return format_numeric_result(true, int_digits, 0)
+    }
+    if fractional {
+        return format_numeric_result(false, add_unsigned_digits(int_digits, "1"), 0)
+    }
+    format_numeric_result(false, int_digits, 0)
+}
+
+fn numeric_floor_text(text: str) -> str {
+    if numeric_is_special(text) {
+        return text.clone()
+    }
+    let (negative, mag, scale) = numeric_parts(text)
+    let int_digits = numeric_integer_digits(mag, scale)
+    let fractional = numeric_has_fraction(mag, scale)
+    if !negative {
+        return format_numeric_result(false, int_digits, 0)
+    }
+    if fractional {
+        return format_numeric_result(true, add_unsigned_digits(int_digits, "1"), 0)
+    }
+    if int_digits == "0" {
+        return "0"
+    }
+    format_numeric_result(true, int_digits, 0)
+}
+
+fn numeric_sign_text(text: str) -> str {
+    let special_kind = numeric_special_kind(text)
+    if special_kind == 1 {
+        return "NaN"
+    }
+    if special_kind == 2 {
+        return "1"
+    }
+    if special_kind == 3 {
+        return "-1"
+    }
+    let (negative, mag, _) = numeric_parts(text)
+    if mag == "0" {
+        return "0"
+    }
+    if negative { "-1" } else { "1" }
+}

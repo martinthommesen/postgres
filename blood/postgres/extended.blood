@@ -1,0 +1,1570 @@
+namespace postgres.protocol
+
+pub struct PreparedStatement {
+    pub name: str
+    pub query: str
+    pub param_types: Vec<u32>
+    columns: Option<Vec<postgres.sql.ResultColumnInfo>>
+}
+
+pub struct Portal {
+    pub name: str
+    pub query: str
+    param_types: Vec<u32>
+    columns: Option<Vec<postgres.sql.ResultColumnInfo>>
+    pub params: Vec<Option<postgres.sql.Value>>
+    pub result_formats: Vec<u16>
+    pub result: Option<postgres.sql.StatementResult>
+    pub sent: u64
+}
+
+pub struct ExtendedSession {
+    pub statements: Vec<PreparedStatement>
+    pub portals: Vec<Portal>
+    pub skip_until_sync: bool
+    implicit: bool
+}
+
+pub fn ExtendedSession.new() -> ExtendedSession {
+    ExtendedSession {
+        statements: Vec.new<PreparedStatement>()
+        portals: Vec.new<Portal>()
+        skip_until_sync: false
+        implicit: false
+    }
+}
+
+// Execute starts a transaction that may span multiple Execute and Flush
+// messages. Explicit transaction control and standalone utilities manage their
+// own boundaries. Parse, Bind and Describe alone need no write transaction.
+fn starts_pipeline(session: view ExtendedSession, message: view FrontendMessage) -> bool {
+    if message is .Execute(command) && find_portal(session.portals, command.portal) is .Some(index) {
+        let sql = session.portals[index].query
+        if sql.is_empty() { return false }
+        let keyword = postgres.sql.keyword_from_sql(sql) ?? ""
+        return keyword != "begin" && keyword != "commit" && keyword != "rollback" && keyword != "vacuum" && keyword != "checkpoint"
+    }
+    false
+}
+
+fn ExtendedSession.sync_failure(mut session: ExtendedSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = false
+    session.portals = Vec.new<Portal>()
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_sql_error(error)?)
+    push_ready(mut frames, TX_IDLE)?
+    frames
+}
+
+pub fn handle_extended(mut session: ExtendedSession, mut db: postgres.sql.Database, move message: FrontendMessage) -> Vec<Vec<u8>> fails { ProtocolError } {
+    if session.skip_until_sync && !(message is .Sync) {
+        return Vec.new<Vec<u8>>()
+    }
+    if !db.in_transaction && starts_pipeline(session, message) {
+        let _ = postgres.sql.execute_statement(mut db, "BEGIN", []) catch {
+            error => return extended_sql_error_frame(mut session, error)?,
+        }
+        session.implicit = true
+    }
+    let memory_cursors = Vec.new<postgres.sql.CursorState>()
+    let responses = match message {
+        .Parse(command) => {
+            let result = try session.prepare(db, db.current_xid, memory_cursors.view_of(), command)
+            match result {
+                .Ok(frames) => frames,
+                .Err(error) => extended_sql_error_frame(mut session, error)?,
+            }
+        },
+        .Bind(command) => {
+            let result = try session.bind_in_catalog(db, db.current_xid, memory_cursors.view_of(), command)
+            match result {
+                .Ok(frames) => frames,
+                .Err(error) => extended_sql_error_frame(mut session, error)?,
+            }
+        },
+        .Describe(command) => session.describe(mut db, command)?,
+        .Execute(command) => session.execute(mut db, command)?,
+        .Close(command) => session.close(command),
+        .Sync => {
+            if session.implicit {
+                session.implicit = false
+                let _ = postgres.sql.execute_statement(mut db, "COMMIT", []) catch {
+                    error => return session.sync_failure(error)?,
+                }
+            }
+            session.synchronize(tx_status(db))?
+        },
+        .Flush => Vec.new<Vec<u8>>(),
+        .CopyData(_) | .CopyDone | .CopyFail(_) => Vec.new<Vec<u8>>(),
+        _ => {
+            session.skip_until_sync = true
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(error_response("0A000", "unsupported extended message", 0)?)
+            frames
+        },
+    }
+    if session.skip_until_sync {
+        session.abort_memory_pipeline(mut db)
+    }
+    responses
+}
+
+pub struct ExtendedReply {
+    pub frames: Vec<Vec<u8>>
+    pub copy: Option<postgres.sql.CopySpec>
+    pub copy_portal: str
+}
+
+fn reply_frames(move frames: Vec<Vec<u8>>) -> ExtendedReply {
+    ExtendedReply { frames, copy: .None, copy_portal: "" }
+}
+
+pub fn handle_extended_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move message: FrontendMessage) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let reply = handle_extended_persistent_reply(mut session, mut pdb, mut dbs, move message)?
+    move reply.frames
+}
+
+pub fn handle_extended_persistent_reply(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move message: FrontendMessage) -> ExtendedReply needs { std.sys.Fs } fails { ProtocolError } {
+    if session.skip_until_sync && !(message is .Sync) {
+        return reply_frames(move Vec.new<Vec<u8>>())
+    }
+    if dbs.tx is .None && starts_pipeline(session, message) {
+        dbs.tx = .Some(postgres.sql.begin_transaction(mut pdb.db))
+        session.implicit = true
+    }
+    let reply = dispatch_extended_reply(mut session, mut pdb, mut dbs, move message)?
+    if session.skip_until_sync {
+        session.abort_pipeline(mut pdb, mut dbs)
+    }
+    reply
+}
+
+fn ExtendedSession.abort_memory_pipeline(mut session: ExtendedSession, mut db: postgres.sql.Database) {
+    session.portals.clear()
+    if db.in_transaction { postgres.sql.abort_xid(mut db, db.current_xid) }
+    if session.implicit {
+        db.in_transaction = false
+        db.current_xid = 0
+        session.implicit = false
+    }
+}
+
+pub fn ExtendedSession.abort_pipeline(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
+    if session.implicit || dbs.tx is .None {
+        session.portals.clear()
+    }
+    pdb.fail_session(mut dbs)
+    if session.implicit {
+        postgres.sql.session_abort_transaction(mut dbs)
+        session.implicit = false
+    }
+}
+
+fn dispatch_extended_reply(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move message: FrontendMessage) -> ExtendedReply needs { std.sys.Fs } fails { ProtocolError } {
+    match message {
+        .Parse(command) => {
+            if dbs.failed && !is_transaction_end(command.query) {
+                return reply_frames(move persistent_failed_transaction(mut session)?)
+            }
+            let xid = match dbs.tx { .Some(tx) => tx.xid, .None => 0 }
+            let result = try session.prepare(pdb.db, xid, dbs.cursors, command)
+            match result {
+                .Ok(frames) => reply_frames(move frames),
+                .Err(error) => reply_frames(move extended_sql_error_frame(mut session, error)?),
+            }
+        },
+        .Bind(command) => {
+            if dbs.failed {
+                let allowed = match find_statement(session.statements, command.statement) {
+                    .Some(index) => is_transaction_end(session.statements[index].query) && command.params.len() == 0,
+                    .None => false,
+                }
+                if !allowed {
+                    return reply_frames(move persistent_failed_transaction(mut session)?)
+                }
+            }
+            let result = try session.bind_in_catalog_session(pdb.db, mut dbs, command)
+            match result {
+                .Ok(frames) => reply_frames(move frames),
+                .Err(error) => reply_frames(move extended_sql_error_frame(mut session, error)?),
+            }
+        },
+        .Describe(command) => {
+            if dbs.failed && describe_target_has_data(session, command) {
+                return reply_frames(move persistent_failed_transaction(mut session)?)
+            }
+            reply_frames(move session.describe_with_tx(mut pdb.db, dbs.tx, command)?)
+        },
+        .Execute(command) => {
+            if dbs.failed {
+                let allowed = match find_portal(session.portals, command.portal) {
+                    .Some(index) => is_transaction_end(session.portals[index].query),
+                    .None => false,
+                }
+                if !allowed {
+                    return reply_frames(move persistent_failed_transaction(mut session)?)
+                }
+            }
+            session.execute_persistent_reply(mut pdb, mut dbs, command)?
+        },
+        .Close(command) => {
+            let closing_portal = command.kind == 80
+            let closing_name = command.name.clone()
+            let frames = session.close(command)
+            if closing_portal {
+                let _ = postgres.sql.cursor_remove_by_name(mut dbs, closing_name)
+            }
+            reply_frames(move frames)
+        },
+        .Sync => {
+            if session.implicit {
+                session.implicit = false
+                let _ = pdb.execute_session(mut dbs, "COMMIT", []) catch {
+                    error => return reply_frames(move session.sync_failure(error)?),
+                }
+            }
+            reply_frames(move session.synchronize(session_tx_status(dbs))?)
+        },
+        .Flush => reply_frames(move Vec.new<Vec<u8>>()),
+        .CopyData(_) | .CopyDone | .CopyFail(_) => reply_frames(move Vec.new<Vec<u8>>()),
+        _ => {
+            session.skip_until_sync = true
+            let frames = Vec.new<Vec<u8>>()
+            frames.push(error_response("0A000", "unsupported extended message", 0)?)
+            reply_frames(move frames)
+        },
+    }
+}
+
+pub fn abort_extended_copy(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
+    session.skip_until_sync = true
+    session.abort_pipeline(mut pdb, mut dbs)
+}
+
+pub fn complete_copy_portal(mut session: ExtendedSession, portal_name: str, count: u64) {
+    if find_portal(session.portals, portal_name) is .Some(index) {
+        session.portals[index].result = .Some(.Command("COPY ${count}"))
+        session.portals[index].sent = 0
+    }
+}
+
+fn ExtendedSession.synchronize(mut session: ExtendedSession, status: u8) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = false
+    if status == TX_IDLE {
+        session.portals = Vec.new<Portal>()
+    }
+    let frames = Vec.new<Vec<u8>>()
+    push_ready(mut frames, status)?
+    frames
+}
+
+fn persistent_failed_transaction(mut session: ExtendedSession) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = true
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(error_response("25P02", "current transaction is aborted, commands ignored until end of transaction block", 0)?)
+    frames
+}
+
+fn extended_sql_error_frame(mut session: ExtendedSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
+    session.skip_until_sync = true
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_sql_error(error)?)
+    frames
+}
+
+fn is_transaction_end(sql: str) -> bool {
+    let tokens = postgres.sql.lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
+    }
+    if tokens.len() == 0 {
+        return false
+    }
+    match tokens[0].kind {
+        .Ident(name) => name == "commit" || name == "rollback" || name == "abort" || name == "end",
+        _ => false,
+    }
+}
+
+fn describe_target_has_data(session: view ExtendedSession, command: DescribeCommand) -> bool {
+    if command.kind == 83 {
+        return match find_statement(session.statements, command.name) {
+            .Some(index) => match session.statements[index].columns {
+                .Some(columns) => !columns.is_empty(),
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+    match find_portal_columns(session, command.name) {
+        .Some(columns) => !columns.is_empty(),
+        .None => false,
+    }
+}
+
+fn find_portal_columns(session: view ExtendedSession, name: str) -> Option<Vec<postgres.sql.ResultColumnInfo>> {
+    match find_portal(session.portals, name) {
+        .Some(index) => session.portals[index].columns,
+        .None => .None,
+    }
+}
+
+pub fn ExtendedSession.execute_persistent(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move command: ExecuteCommand) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let reply = session.execute_persistent_reply(mut pdb, mut dbs, command)?
+    move reply.frames
+}
+
+pub fn ExtendedSession.execute_persistent_reply(mut session: ExtendedSession, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, move command: ExecuteCommand) -> ExtendedReply needs { std.sys.Fs } fails { ProtocolError } {
+    let index = match find_portal(session.portals, command.portal) {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.portal}\" does not exist"
+            return reply_frames(move extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?)
+        },
+    }
+    if session.portals[index].result is .Some(.Command(_)) {
+        return reply_frames(move extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?)
+    }
+    if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
+        if postgres.sql.cursor_index(dbs.cursors, command.portal) is .Some(cursor_index) {
+            if dbs.cursors[cursor_index].is_protocol_portal && dbs.cursors[cursor_index].loaded {
+                let rows = dbs.cursors[cursor_index].rows.clone()
+                let columns = dbs.cursors[cursor_index].columns.clone()
+                let sent = if dbs.cursors[cursor_index].at_end { rows.len() } else { dbs.cursors[cursor_index].portal_pos }
+                session.portals[index].result = .Some(.Rows(postgres.sql.ResultSet { columns, rows, binary: dbs.cursors[cursor_index].binary }))
+                session.portals[index].sent = sent
+            }
+        }
+    }
+    if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
+        let query = session.portals[index].query.clone()
+        let copy_spec = postgres.sql.parse_copy(query) catch {
+            error => return reply_frames(move extended_sql_error_frame(mut session, error)?),
+        }
+        if copy_spec is .Some(spec) {
+            if spec.direction == 0 {
+                let (ok, count, frames) = copy_out_stream_responses(mut pdb, mut dbs, spec)?
+                if !ok {
+                    session.skip_until_sync = true
+                    return reply_frames(move frames)
+                }
+                let tag = "COPY ${count}"
+                session.portals[index].result = .Some(.Command(tag))
+                return reply_frames(move frames)
+            }
+            let (ready, frames) = copy_in_start_frames_extended(mut pdb, mut dbs, spec)?
+            if !ready {
+                session.skip_until_sync = true
+                return reply_frames(move frames)
+            }
+            return ExtendedReply { frames, copy: .Some(spec), copy_portal: command.portal.clone() }
+        }
+        let params = Vec.with_capacity<Option<postgres.sql.Value>>(session.portals[index].params.len())
+        for pi in 0..session.portals[index].params.len() {
+            let bound = session.portals[index].params[pi]
+            match bound {
+                .None => params.push(.None),
+                .Some(value) => params.push(.Some(postgres.sql.clone_value(value))),
+            }
+        }
+        let result = match try run_persistent_query(mut session.statements, mut pdb, mut dbs, mut session.portals[index].query, params) {
+            .Ok(value) => value,
+            .Err(error) => {
+                if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } && pdb.retry_lock_wait {
+                    return reply_frames(move Vec.new<Vec<u8>>())
+                }
+                return reply_frames(move extended_sql_error_frame(mut session, error)?)
+            },
+        }
+        session.portals[index].result = .Some(result)
+    }
+    let fmt = postgres.sql.value_format_for_db(pdb.db)
+    let frames = session.emit_portal_result(index, command.max_rows, fmt)?
+    if postgres.sql.cursor_index(dbs.cursors, command.portal) is .Some(cursor_index) {
+        if dbs.cursors[cursor_index].is_protocol_portal {
+            if session.portals[index].result is .Some(.Rows(set)) {
+                let rows = set.rows.clone()
+                let columns = match session.portals[index].columns {
+                    .Some(known) => known.clone(),
+                    .None => set.columns.clone(),
+                }
+                let sent = session.portals[index].sent
+                dbs.cursors[cursor_index].rows = rows
+                dbs.cursors[cursor_index].columns = columns
+                dbs.cursors[cursor_index].loaded = true
+                dbs.cursors[cursor_index].binary = set.binary
+                dbs.cursors[cursor_index].portal_pos = sent
+                dbs.cursors[cursor_index].at_start = sent == 0
+                let completed = frames.len() > 0 && frames[frames.len() - 1].len() > 0 && frames[frames.len() - 1][0] == MSG_COMMAND_COMPLETE
+                dbs.cursors[cursor_index].at_end = completed
+            }
+        }
+    }
+    reply_frames(move frames)
+}
+
+fn result_format_at(formats: [u16], index: u64) -> u16 {
+    if formats.len() == 0 {
+        return 0
+    }
+    if formats.len() == 1 {
+        return formats[0]
+    }
+    formats[index]
+}
+
+fn portal_row(row: [postgres.sql.Value], columns: [postgres.sql.ResultColumnInfo], formats: [u16], fmt: postgres.sql.ValueFormat) -> Vec<u8> fails { postgres.sql.SqlError } {
+    if row.len() != columns.len() || row.len() > 65535 {
+        fail .Runtime { code: "08P01", message: "invalid result column count" }
+    }
+    for i in 0..columns.len() {
+        let code = result_format_at(formats, i)
+        if code > 1 {
+            fail .Runtime { code: "22023", message: "unsupported format code: ${code}" }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u16_be(row.len().to_u16())
+    for i in 0..row.len() {
+        if row[i] is .Null {
+            out.push_u32_be(0xffffffff)
+        } else if is_binary_format(formats, i) {
+            let bytes = binary_result_value(row[i], columns[i].type_oid)?
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        } else if postgres.sql.value_text_with_format(row[i], fmt) is .Some(text) {
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        } else {
+            out.push_u32_be(0xffffffff)
+        }
+    }
+    out.into_vec()
+}
+
+fn ExtendedSession.emit_portal_result(mut session: ExtendedSession, index: u64, max_rows: u32, fmt: postgres.sql.ValueFormat) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    let portal = session.portals[index]
+    match portal.result {
+        .None => frames.push(encode_frame(MSG_EMPTY_QUERY_RESPONSE, encode_empty_query_response())),
+        .Some(.Command(tag)) => {
+            frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(tag)?))
+            if tag == "BEGIN" || tag == "COMMIT" || tag == "ROLLBACK" {
+                session.implicit = false
+            }
+            if tag == "COMMIT" || tag == "ROLLBACK" {
+                session.portals = Vec.new<Portal>()
+            }
+        },
+        .Some(.Rows(set)) => {
+            if portal.result_formats.len() > 1 && portal.result_formats.len() != set.columns.len() {
+                return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?
+            }
+            let available = set.rows.len() - portal.sent
+            let count = if max_rows > 0 && max_rows.to_u64() < available { max_rows.to_u64() } else { available }
+            let columns = match portal.columns {
+                .Some(declared) => declared,
+                .None => set.columns,
+            }
+            for i in portal.sent..portal.sent + count {
+                let payload = portal_row(set.rows[i], columns, portal.result_formats, fmt) catch {
+                    error => return extended_sql_error_frame(mut session, error)?,
+                }
+                frames.push(encode_frame(MSG_DATA_ROW, payload))
+            }
+            // At the fetch limit PostgreSQL doesn't probe for another row.
+            if max_rows > 0 && count == max_rows.to_u64() {
+                frames.push(encode_frame(MSG_PORTAL_SUSPENDED, Vec.new<u8>()))
+            } else {
+                frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete(row_command_tag(portal.query, count))?))
+            }
+            session.portals[index].sent += count
+        },
+    }
+    frames
+}
+
+fn new_statement(mut prepared: Vec<PreparedStatement>, move command: ParseCommand) -> PreparedStatement fails { postgres.sql.SqlError } {
+    if find_statement(prepared, command.statement) is .Some(found) {
+        if command.statement != "" {
+            fail .Runtime { code: "42P05", message: "prepared statement \"${command.statement}\" already exists" }
+        }
+        let _ = Vec.try_remove(mut prepared, found)
+    }
+    let statements = postgres.sql.split_statements(command.query)?
+    if statements.len() > 1 {
+        fail .Runtime { code: "42601", message: "cannot insert multiple commands into a prepared statement" }
+    }
+    let query = if statements.len() == 0 { "" } else { statements[0].clone() }
+    PreparedStatement {
+        name: command.statement
+        query
+        param_types: command.param_types
+        columns: .None
+    }
+}
+
+fn ExtendedSession.prepare(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let statement = analyze_statement(mut session.statements, db, xid, cursors, command)?
+    session.save_statement(move statement)
+}
+
+// The low-level embedded API accepts an already typed Parse without a database.
+// Both wire dispatchers analyze the statement against the session catalog.
+pub fn ExtendedSession.parse(mut session: ExtendedSession, move command: ParseCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let statement = new_statement(mut session.statements, command)?
+    session.save_statement(move statement)
+}
+
+fn ExtendedSession.save_statement(mut session: ExtendedSession, move statement: PreparedStatement) -> Vec<Vec<u8>> {
+    session.statements.push(statement)
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_PARSE_COMPLETE, encode_parse_complete()))
+    frames
+}
+
+// A prepared statement can outlive both the transaction and the schema it
+// was parsed against. Clients rely on the original result types at Bind.
+fn ExtendedSession.bind_in_catalog(mut session: ExtendedSession, db: view postgres.sql.Database, xid: u64, cursors: [postgres.sql.CursorState], move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    if find_statement(session.statements, command.statement) is .Some(index) {
+        validate_statement(session.statements, db, xid, cursors, session.statements[index])?
+    }
+    session.bind_with_db(db, move command)?
+}
+
+fn ExtendedSession.bind_in_catalog_session(mut session: ExtendedSession, db: view postgres.sql.Database, mut dbs: postgres.sql.DbSession, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let portal_name = command.portal.clone()
+    if !portal_name.is_empty() && postgres.sql.cursor_index(dbs.cursors, portal_name) is .Some(_) {
+        let message = "cursor \"${portal_name}\" already exists"
+        fail .Runtime { code: "42P03", message }
+    }
+    let xid = match dbs.tx { .Some(tx) => tx.xid, .None => 0 }
+    if find_statement(session.statements, command.statement) is .Some(index) {
+        validate_statement(session.statements, db, xid, dbs.cursors, session.statements[index])?
+    }
+    let frames = session.bind(command)?
+    if !portal_name.is_empty() && dbs.tx is .Some(tx) {
+        if find_portal(session.portals, portal_name) is .Some(index) {
+            let query = session.portals[index].query.clone()
+            let params = session.portals[index].params.clone()
+            let columns = match session.portals[index].columns {
+                .Some(known) => known.clone(),
+                .None => Vec.new<postgres.sql.ResultColumnInfo>(),
+            }
+            postgres.sql.cursor_add_protocol_portal(mut dbs, portal_name, query, params, columns, .Some(tx), db)?
+        }
+    }
+    frames
+}
+
+pub fn ExtendedSession.bind(mut session: ExtendedSession, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let empty_db = postgres.sql.Database.new()
+    session.bind_with_db(empty_db, move command)?
+}
+
+fn ExtendedSession.bind_with_db(mut session: ExtendedSession, db: view postgres.sql.Database, move command: BindCommand) -> Vec<Vec<u8>> fails { postgres.sql.SqlError } {
+    let found = require_statement(session.statements, command.statement)?
+    let query = session.statements[found].query.clone()
+    let types = session.statements[found].param_types.clone()
+    if command.param_formats.len() > 1 && command.param_formats.len() != command.params.len() {
+        fail .Runtime { code: "08P01", message: "bind message has ${command.param_formats.len()} parameter formats but ${command.params.len()} parameters" }
+    }
+    if command.params.len() != types.len() {
+        fail .Runtime { code: "08P01", message: "bind message supplies ${command.params.len()} parameters, but prepared statement \"${command.statement}\" requires ${types.len()}" }
+    }
+    if find_portal(session.portals, command.portal) is .Some(index) {
+        if command.portal != "" {
+            fail .Runtime { code: "42P03", message: "portal \"${command.portal}\" already exists" }
+        }
+        let _ = Vec.try_remove(mut session.portals, index)
+    }
+    if session.statements[found].columns is .Some(columns) && !columns.is_empty() {
+        if command.result_formats.len() > 1 && command.result_formats.len() != columns.len() {
+            fail .Runtime { code: "08P01", message: "bind message has ${command.result_formats.len()} result formats but query has ${columns.len()} columns" }
+        }
+    }
+    let bound = Vec.with_capacity<Option<postgres.sql.Value>>(command.params.len())
+    for i in 0..command.params.len() {
+        let format = if command.param_formats.len() == 0 {
+            0
+        } else if command.param_formats.len() == 1 {
+            command.param_formats[0]
+        } else {
+            command.param_formats[i]
+        }
+        let value = decode_param_db(db, types[i], format, command.params[i])?
+        bound.push(value)
+    }
+    session.portals.push(Portal {
+        name: command.portal
+        query
+        param_types: types
+        columns: session.statements[found].columns.clone()
+        params: bound
+        result_formats: command.result_formats
+        result: .None
+        sent: 0
+    })
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_BIND_COMPLETE, encode_bind_complete()))
+    frames
+}
+
+pub fn ExtendedSession.describe(mut session: ExtendedSession, mut db: postgres.sql.Database, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let tx: Option<postgres.sql.Transaction> = if db.in_transaction { .Some(postgres.sql.Transaction { xid: db.current_xid }) } else { .None }
+    session.describe_with_tx(mut db, tx, command)?
+}
+
+fn ExtendedSession.describe_with_tx(mut session: ExtendedSession, mut db: postgres.sql.Database, tx: Option<postgres.sql.Transaction>, move command: DescribeCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    let xid = match tx { .Some(transaction) => transaction.xid, .None => 0 }
+    if command.kind == 83 {
+        let found = find_statement(session.statements, command.name)
+        let index = match found {
+            .Some(value) => value,
+            .None => {
+                let message = "prepared statement \"${command.name}\" does not exist"
+                return extended_sql_error_frame(mut session, .Runtime { code: "26000", message })?
+            },
+        }
+        let statement = session.statements[index]
+        let parameters = encode_parameter_description(statement.param_types)?
+        frames.push(encode_frame(MSG_PARAMETER_DESCRIPTION, parameters))
+        let columns = match statement.columns {
+            .Some(known) => known,
+            .None => postgres.sql.describe_query(db, xid, statement.query, statement.param_types) catch {
+                error => return extended_sql_error_frame(mut session, error)?,
+            },
+        }
+        frames.push(description_frame(columns, [])?)
+        return frames
+    }
+    let found = find_portal(session.portals, command.name)
+    let index = match found {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.name}\" does not exist"
+            return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
+        },
+    }
+    let portal = session.portals[index]
+    if portal.columns is .None && portal.result is .Some(.Rows(set)) {
+        frames.push(description_frame(set.columns, portal.result_formats)?)
+        return frames
+    }
+    let columns = match portal.columns {
+        .Some(known) => known,
+        .None => postgres.sql.describe_query(db, xid, portal.query, portal.param_types) catch {
+            error => return extended_sql_error_frame(mut session, error)?,
+        },
+    }
+    if portal.result_formats.len() > 1 && portal.result_formats.len() != columns.len() {
+        return extended_sql_error_frame(mut session, .Runtime { code: "08P01", message: "bind message has wrong number of result formats" })?
+    }
+    frames.push(description_frame(columns, portal.result_formats)?)
+    frames
+}
+
+fn description_frame(columns: [postgres.sql.ResultColumnInfo], formats: [u16]) -> Vec<u8> fails { ProtocolError } {
+    if columns.is_empty() {
+        return encode_frame(MSG_NO_DATA, encode_no_data())
+    }
+    encode_frame(MSG_ROW_DESCRIPTION, describe_result_formats(columns, formats)?)
+}
+
+pub fn ExtendedSession.execute(mut session: ExtendedSession, mut db: postgres.sql.Database, move command: ExecuteCommand) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let index = match find_portal(session.portals, command.portal) {
+        .Some(value) => value,
+        .None => {
+            let message = "portal \"${command.portal}\" does not exist"
+            return extended_sql_error_frame(mut session, .Runtime { code: "34000", message })?
+        },
+    }
+    if session.portals[index].result is .Some(.Command(_)) {
+        return extended_sql_error_frame(mut session, .Runtime { code: "55000", message: "portal \"${command.portal}\" cannot be run" })?
+    }
+    if session.portals[index].result is .None && !is_empty_query(session.portals[index].query) {
+        let params = std.mem.replace(mut session.portals[index].params, Vec.new<Option<postgres.sql.Value>>())
+        let result = match try run_memory_query(mut session.statements, mut db, mut session.portals[index].query, params) {
+            .Ok(value) => value,
+            .Err(error) => return extended_sql_error_frame(mut session, error)?,
+        }
+        session.portals[index].result = .Some(result)
+    }
+    let fmt = postgres.sql.value_format_for_db(db)
+    session.emit_portal_result(index, command.max_rows, fmt)?
+}
+
+pub fn ExtendedSession.drop_unnamed(mut session: ExtendedSession) {
+    if find_statement(session.statements, "") is .Some(index) {
+        let _ = Vec.try_remove(mut session.statements, index)
+    }
+    if find_portal(session.portals, "") is .Some(index) {
+        let _ = Vec.try_remove(mut session.portals, index)
+    }
+}
+
+pub fn ExtendedSession.close(mut session: ExtendedSession, move command: CloseCommand) -> Vec<Vec<u8>> {
+    if command.kind == 83 {
+        let found = find_statement(session.statements, command.name)
+        if found is .Some(index) {
+            let _ = Vec.try_remove(mut session.statements, index)
+        }
+    } else {
+        let found = find_portal(session.portals, command.name)
+        if found is .Some(index) {
+            let _ = Vec.try_remove(mut session.portals, index)
+        }
+    }
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_frame(MSG_CLOSE_COMPLETE, encode_close_complete()))
+    frames
+}
+
+fn find_statement(statements: [PreparedStatement], name: str) -> Option<u64> {
+    for i in 0..statements.len() {
+        if statements[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_portal(portals: [Portal], name: str) -> Option<u64> {
+    for i in 0..portals.len() {
+        if portals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn push_four_decimal_digits(mut out: str, value: u16) {
+    let digits = "0123456789"
+    let d0 = ((value / 1000) % 10).to_u64()
+    let d1 = ((value / 100) % 10).to_u64()
+    let d2 = ((value / 10) % 10).to_u64()
+    let d3 = (value % 10).to_u64()
+    out.push(digits[d0..d0 + 1])
+    out.push(digits[d1..d1 + 1])
+    out.push(digits[d2..d2 + 1])
+    out.push(digits[d3..d3 + 1])
+}
+
+fn decode_binary_numeric(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 8 {
+        return .None
+    }
+    let ndigits = std.bytes.load_u16_be(bytes, 0).to_u64()
+    let weight = std.bytes.load_i16_be(bytes, 2).to_i64()
+    let sign = std.bytes.load_u16_be(bytes, 4)
+    let dscale = std.bytes.load_u16_be(bytes, 6).to_u64()
+    if dscale > 16383 || bytes.len() != 8 + ndigits * 2 {
+        return .None
+    }
+    for i in 0..ndigits {
+        if std.bytes.load_u16_be(bytes, 8 + 2 * i) >= 10000 { return .None }
+    }
+    if sign == 0xc000 {
+        return .Some("NaN")
+    }
+    if sign == 0xd000 {
+        return .Some("Infinity")
+    }
+    if sign == 0xf000 {
+        return .Some("-Infinity")
+    }
+    if sign != 0 && sign != 0x4000 {
+        return .None
+    }
+    let raw = ""
+    if sign == 0x4000 {
+        raw.push("-")
+    }
+    if weight < 0 {
+        raw.push("0")
+    } else {
+        let k = weight
+        while k >= 0 {
+            let index = weight - k
+            let digit: u16 = if index.to_u64() < ndigits {
+                std.bytes.load_u16_be(bytes, 8 + index.to_u64() * 2)
+            } else {
+                0
+            }
+            push_four_decimal_digits(mut raw, digit)
+            k -= 1
+        }
+    }
+    if dscale > 0 {
+        raw.push(".")
+        let groups = (dscale + 3) / 4
+        let fraction = ""
+        for g in 0..groups {
+            let index = weight + (g + 1).to_i64()
+            let digit: u16 = if index >= 0 && index.to_u64() < ndigits {
+                std.bytes.load_u16_be(bytes, 8 + index.to_u64() * 2)
+            } else {
+                0
+            }
+            push_four_decimal_digits(mut fraction, digit)
+        }
+        raw.push(fraction[0..dscale])
+    }
+    postgres.sql.canonicalize_numeric_text(raw)
+}
+
+fn decode_binary_array_level(bytes: [u8], position: u64, dims: [i64], depth: u64, element_oid: u32) -> Option<(postgres.sql.Value, u64)> fails { postgres.sql.SqlError } {
+    let count = dims[depth].to_u64()
+    if depth + 1 == dims.len() {
+        let elements = Vec.with_capacity<postgres.sql.Value>(count)
+        let cursor = position
+        for _ in 0..count {
+            if cursor + 4 > bytes.len() {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let element_length = std.bytes.load_i32_be(bytes, cursor).to_i64()
+            cursor += 4
+            if element_length == -1 {
+                elements.push(postgres.sql.Value.Null)
+                continue
+            }
+            if element_length < 0 || cursor + element_length.to_u64() > bytes.len() {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let size = element_length.to_u64()
+            let data = bytes[cursor..cursor + size].to_vec()
+            cursor += size
+            let element_option: Option<Vec<u8>> = .Some(data)
+            let decoded = decode_param(element_oid, 1, element_option)?
+            match decoded {
+                .Some(element) => elements.push(element),
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for array" },
+            }
+        }
+        return .Some((postgres.sql.Value.Array(elements, element_oid), cursor))
+    }
+    let children = Vec.with_capacity<postgres.sql.Value>(count)
+    let cursor = position
+    for _ in 0..count {
+        let decoded = decode_binary_array_level(bytes, cursor, dims, depth + 1, element_oid)?
+        let (child, after) = match decoded {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        children.push(child)
+        cursor = after
+    }
+    .Some((postgres.sql.Value.Array(children, element_oid), cursor))
+}
+
+fn decode_param(oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    let bytes = match value {
+        .Some(data) => data,
+        .None => return .None,
+    }
+    if format == 1 {
+        if oid == 23 {
+            if bytes.len() != 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for int4" }
+            }
+            let number = std.bytes.load_i32_be(bytes, 0).to_i64()
+            return .Some(.Int(number))
+        }
+        if oid == 20 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for int8" }
+            }
+            let number = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Int(number))
+        }
+        if oid == 701 {
+            if bytes.len() < 8 {
+                fail .Runtime { code: "08P01", message: "insufficient data left in message" }
+            }
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for float8" }
+            }
+            let bits = std.bytes.load_u64_be(bytes, 0)
+            return .Some(.Float(std.f64.from_bits(bits)))
+        }
+        if oid == 16 {
+            if bytes.len() != 1 || (bytes[0] != 0 && bytes[0] != 1) {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for bool" }
+            }
+            return .Some(.Bool(bytes[0] == 1))
+        }
+        if oid == 1082 {
+            if bytes.len() != 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for date" }
+            }
+            let pg_days = std.bytes.load_i32_be(bytes, 0).to_i64()
+            return .Some(.Date(pg_days + 10957))
+        }
+        if oid == 1114 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for timestamp" }
+            }
+            let pg_micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Timestamp(pg_micros + 946_684_800_000_000))
+        }
+        if oid == 17 {
+            let data = Vec.with_capacity<u8>(bytes.len())
+            for i in 0..bytes.len() {
+                data.push(bytes[i])
+            }
+            return .Some(.Bytea(data))
+        }
+        if oid == 1083 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for time" }
+            }
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Time(micros))
+        }
+        if oid == 114 {
+            let text = decode_param_text(bytes)?
+            if !postgres.sql.validate_json_text(text) {
+                fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+            }
+            return .Some(.Json(text))
+        }
+        if oid == 1700 {
+            let canonical = match decode_binary_numeric(bytes) {
+                .Some(parsed_numeric) => parsed_numeric,
+                .None => fail .Runtime { code: "22P03", message: "invalid binary numeric" },
+            }
+            return .Some(.Numeric(canonical))
+        }
+        if oid == 3802 {
+            if bytes.len() < 1 || bytes[0] != 1 {
+                fail .Runtime { code: "22P03", message: "unsupported jsonb binary version" }
+            }
+            let text = decode_param_text(bytes[1..bytes.len()])?
+            let canonical = match postgres.sql.parse_jsonb_text(text) {
+                .Some(parsed_jsonb) => parsed_jsonb,
+                .None => {
+                    let message = "invalid input syntax for type jsonb"
+                    fail .Runtime { code: "22P02", message }
+                },
+            }
+            return .Some(.Jsonb(canonical))
+        }
+        if oid == 1186 {
+            if bytes.len() != 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for interval" }
+            }
+            let micros = std.bytes.load_i64_be(bytes, 0)
+            let days = std.bytes.load_i32_be(bytes, 8).to_i64()
+            let months = std.bytes.load_i32_be(bytes, 12).to_i64()
+            return .Some(.Interval(months, days, micros))
+        }
+        if oid == 2950 {
+            if bytes.len() != 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for uuid" }
+            }
+            let hi = std.bytes.load_u64_be(bytes, 0)
+            let lo = std.bytes.load_u64_be(bytes, 8)
+            return .Some(.Uuid(hi, lo))
+        }
+        if oid == 869 || oid == 650 {
+            if bytes.len() < 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for inet" }
+            }
+            let family_byte = bytes[0]
+            let family: u8 = if family_byte == 3 { 6 } else if family_byte == 2 { 4 } else { fail .Runtime { code: "22P03", message: "invalid address family in external inet value" } }
+            let bits = bytes[1]
+            let addr_len = bytes[3].to_u64()
+            let expected: u64 = if family == 6 { 16 } else { 4 }
+            if addr_len != expected || bytes.len() != 4 + addr_len {
+                fail .Runtime { code: "22P03", message: "invalid length in external inet value" }
+            }
+            let maxbits: u64 = if family == 6 { 128 } else { 32 }
+            if bits.to_u64() > maxbits {
+                fail .Runtime { code: "22P03", message: "invalid bits in external inet value" }
+            }
+            let addr = Vec.with_capacity<u8>(addr_len)
+            for i in 0..addr_len {
+                addr.push(bytes[4 + i])
+            }
+            let is_cidr = oid == 650
+            if is_cidr && !postgres.sql.inet_address_ok_public(addr, bits, family) {
+                fail .Runtime { code: "22P03", message: "invalid external cidr value" }
+            }
+            return .Some(.Inet(family, bits, is_cidr, addr))
+        }
+        if oid == 829 {
+            if bytes.len() != 6 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for macaddr" }
+            }
+            let number: u64 = 0
+            for i in 0..6 {
+                number = (number << 8) | bytes[i].to_u64()
+            }
+            return .Some(.Macaddr(number))
+        }
+        if oid == 774 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for macaddr8" }
+            }
+            let number = std.bytes.load_u64_be(bytes, 0)
+            return .Some(.Macaddr8(number))
+        }
+        if oid == 1560 || oid == 1562 {
+            if bytes.len() < 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for bit" }
+            }
+            let bit_len = std.bytes.load_u32_be(bytes, 0).to_u64()
+            let data_len = (bit_len + 7) / 8
+            if bytes.len() != 4 + data_len {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for bit" }
+            }
+            let data = Vec.with_capacity<u8>(data_len)
+            for i in 0..data_len {
+                data.push(bytes[4 + i])
+            }
+            if oid == 1560 {
+                return .Some(.Bit(bit_len, data))
+            }
+            return .Some(.Varbit(bit_len, data))
+        }
+        if oid == 790 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for money" }
+            }
+            let cents = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.Money(cents))
+        }
+        if oid == 142 {
+            let text = decode_param_text(bytes)?
+            if !postgres.sql.validate_xml_text(text) {
+                fail .Runtime { code: "22P02", message: "invalid XML content" }
+            }
+            return .Some(.Xml(text))
+        }
+        if oid == 1184 {
+            if bytes.len() != 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for timestamptz" }
+            }
+            let pg_micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            return .Some(.TimestampTz(pg_micros + 946_684_800_000_000))
+        }
+        if oid == 1266 {
+            if bytes.len() != 12 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for timetz" }
+            }
+            let micros = std.u64.cast_signed(std.bytes.load_u64_be(bytes, 0))
+            let zone = std.bytes.load_i32_be(bytes, 8)
+            return .Some(.Timetz(micros, zone))
+        }
+        if oid == 4072 {
+            if bytes.len() < 1 || bytes[0] != 1 {
+                fail .Runtime { code: "22P03", message: "unsupported jsonpath version number" }
+            }
+            let text = decode_param_text(bytes[1..bytes.len()])?
+            let canonical = match postgres.sql.canonicalize_jsonpath(text) {
+                .Some(value) => value,
+                .None => fail .Runtime { code: "22P02", message: "invalid input syntax for type jsonpath" },
+            }
+            return .Some(.Jsonpath(canonical))
+        }
+        if oid == 600 {
+            if bytes.len() != 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for point" }
+            }
+            let x = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            let y = std.f64.from_bits(std.bytes.load_u64_be(bytes, 8))
+            return .Some(.Point(x, y))
+        }
+        if oid == 601 {
+            if bytes.len() != 32 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for lseg" }
+            }
+            let x1 = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            let y1 = std.f64.from_bits(std.bytes.load_u64_be(bytes, 8))
+            let x2 = std.f64.from_bits(std.bytes.load_u64_be(bytes, 16))
+            let y2 = std.f64.from_bits(std.bytes.load_u64_be(bytes, 24))
+            return .Some(.Lseg(x1, y1, x2, y2))
+        }
+        if oid == 628 {
+            if bytes.len() != 24 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for line" }
+            }
+            let a = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            let b = std.f64.from_bits(std.bytes.load_u64_be(bytes, 8))
+            let c = std.f64.from_bits(std.bytes.load_u64_be(bytes, 16))
+            return .Some(.Line(a, b, c))
+        }
+        if oid == 603 {
+            if bytes.len() != 32 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for box" }
+            }
+            let hx = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            let hy = std.f64.from_bits(std.bytes.load_u64_be(bytes, 8))
+            let lx = std.f64.from_bits(std.bytes.load_u64_be(bytes, 16))
+            let ly = std.f64.from_bits(std.bytes.load_u64_be(bytes, 24))
+            return .Some(.Box(hx, hy, lx, ly))
+        }
+        if oid == 602 {
+            if bytes.len() < 5 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for path" }
+            }
+            if bytes[0] != 0 && bytes[0] != 1 {
+                fail .Runtime { code: "22P03", message: "invalid path closed flag" }
+            }
+            let count = std.bytes.load_i32_be(bytes, 1)
+            if count < 0 {
+                fail .Runtime { code: "22P03", message: "invalid path point count" }
+            }
+            let npts = count.to_u64()
+            if bytes.len() != 5 + npts * 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for path" }
+            }
+            let points = Vec.with_capacity<postgres.sql.GeoPoint>(npts)
+            for i in 0..npts {
+                let offset = 5 + i * 16
+                let x = std.f64.from_bits(std.bytes.load_u64_be(bytes, offset))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(bytes, offset + 8))
+                points.push(postgres.sql.GeoPoint { x, y })
+            }
+            return .Some(.Path(bytes[0] == 1, points))
+        }
+        if oid == 604 {
+            if bytes.len() < 4 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for polygon" }
+            }
+            let count = std.bytes.load_i32_be(bytes, 0)
+            if count < 0 {
+                fail .Runtime { code: "22P03", message: "invalid polygon point count" }
+            }
+            let npts = count.to_u64()
+            if bytes.len() != 4 + npts * 16 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for polygon" }
+            }
+            let points = Vec.with_capacity<postgres.sql.GeoPoint>(npts)
+            for i in 0..npts {
+                let offset = 4 + i * 16
+                let x = std.f64.from_bits(std.bytes.load_u64_be(bytes, offset))
+                let y = std.f64.from_bits(std.bytes.load_u64_be(bytes, offset + 8))
+                points.push(postgres.sql.GeoPoint { x, y })
+            }
+            return .Some(.Polygon(points))
+        }
+        if oid == 718 {
+            if bytes.len() != 24 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for circle" }
+            }
+            let cx = std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))
+            let cy = std.f64.from_bits(std.bytes.load_u64_be(bytes, 8))
+            let radius = std.f64.from_bits(std.bytes.load_u64_be(bytes, 16))
+            return .Some(.Circle(cx, cy, radius))
+        }
+        if postgres.sql.range_subtype_oid_pure(oid) != 0 {
+            let subtype_oid = postgres.sql.range_subtype_oid_pure(oid)
+            let decoded = decode_range_binary_db(postgres.sql.Database.new(), oid, subtype_oid, bytes)?
+            return match decoded {
+                .Some(value) => .Some(value),
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for range" },
+            }
+        }
+        if postgres.sql.multirange_subtype_pure(oid) != 0 {
+            let range_oid = postgres.sql.range_oid_for_multirange_pure(oid)
+            let subtype_oid = postgres.sql.multirange_subtype_pure(oid)
+            let decoded = decode_multirange_binary_db_plain(range_oid, subtype_oid, bytes)?
+            return match decoded {
+                .Some(value) => .Some(value),
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for multirange" },
+            }
+        }
+        if postgres.sql.element_oid_for_array(oid) is .Some(element_oid) {
+            if bytes.len() < 12 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let ndim = std.bytes.load_i32_be(bytes, 0)
+            let has_null = std.bytes.load_i32_be(bytes, 4)
+            if has_null != 0 && has_null != 1 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            if ndim == 0 {
+                if bytes.len() != 12 {
+                    fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+                }
+                return .Some(.Array(Vec.new<postgres.sql.Value>(), element_oid))
+            }
+            if ndim < 0 || ndim > 6 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let dim_count = ndim.to_u64()
+            if bytes.len() < 12 + dim_count * 8 {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let dims = Vec.with_capacity<i64>(dim_count)
+            let lowers = Vec.with_capacity<i64>(dim_count)
+            let offset: u64 = 12
+            for _ in 0..dim_count {
+                let length = std.bytes.load_i32_be(bytes, offset).to_i64()
+                let lower = std.bytes.load_i32_be(bytes, offset + 4).to_i64()
+                if length < 0 {
+                    fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+                }
+                dims.push(length)
+                lowers.push(lower)
+                offset += 8
+            }
+            let decoded = decode_binary_array_level(bytes, offset, dims, 0, element_oid)?
+            let (array_value, position) = match decoded {
+                .Some(item) => item,
+                .None => fail .Runtime { code: "22P03", message: "incorrect binary data format for array" },
+            }
+            if position != bytes.len() {
+                fail .Runtime { code: "22P03", message: "incorrect binary data format for array" }
+            }
+            let nondefault = for i in 0..lowers.len() {
+                if lowers[i] != 1 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if nondefault {
+                return match array_value {
+                    .Array(elements, elem_oid) => .Some(.BoundedArray(elements, elem_oid, lowers)),
+                    other => .Some(other),
+                }
+            }
+            return .Some(array_value)
+        }
+        if oid == 25 || oid == 0 || oid == 705 {
+            let text = decode_param_text(bytes)?
+            return .Some(.Text(text))
+        }
+        fail .Runtime { code: "22P03", message: "unsupported binary parameter type" }
+    }
+    if format != 0 {
+        fail .Runtime { code: "22023", message: "unsupported format code: ${format}" }
+    }
+    let text = decode_param_text(bytes)?
+    if oid == 23 || oid == 20 || oid == 21 {
+        let number = std.num.parse_i64(text) catch {
+            _ => fail .Runtime { code: "22P02", message: "invalid input syntax for type integer" }
+        }
+        return .Some(.Int(number))
+    }
+    if oid == 701 {
+        return .Some(.Float(postgres.sql.parse_float8_value(text)?))
+    }
+    if oid == 16 {
+        let flag = match postgres.sql.parse_boolean_text(text) {
+            .Some(parsed) => parsed,
+            .None => {
+                let message = "invalid input syntax for type boolean: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Bool(flag))
+    }
+    if oid == 1082 {
+        let days = match postgres.sql.parse_date_text(text) {
+            .Some(parsed_days) => parsed_days,
+            .None => {
+                let message = "invalid input syntax for type date: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Date(days))
+    }
+    if oid == 1114 {
+        let micros = match postgres.sql.parse_timestamp_text(text) {
+            .Some(parsed_micros) => parsed_micros,
+            .None => {
+                let message = "invalid input syntax for type timestamp: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Timestamp(micros))
+    }
+    if oid == 17 {
+        let data = match postgres.sql.parse_bytea_text(text) {
+            .Some(parsed_data) => parsed_data,
+            .None => {
+                let message = "invalid input syntax for type bytea: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Bytea(data))
+    }
+    if oid == 1083 {
+        let micros = match postgres.sql.parse_time_text(text) {
+            .Some(parsed_micros) => parsed_micros,
+            .None => {
+                let message = "invalid input syntax for type time: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        return .Some(.Time(micros))
+    }
+    if oid == 114 {
+        if !postgres.sql.validate_json_text(text) {
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type json" }
+        }
+        return .Some(.Json(text))
+    }
+    if oid == 1700 {
+        let canonical = match postgres.sql.canonicalize_numeric_text(text) {
+            .Some(parsed_numeric) => parsed_numeric,
+            .None => {
+                let message = "invalid input syntax for type numeric: \"${text}\""
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Numeric(canonical))
+    }
+    if oid == 3802 {
+        let canonical = match postgres.sql.parse_jsonb_text(text) {
+            .Some(parsed_jsonb) => parsed_jsonb,
+            .None => {
+                let message = "invalid input syntax for type jsonb"
+                fail .Runtime { code: "22P02", message }
+            },
+        }
+        return .Some(.Jsonb(canonical))
+    }
+    if oid == 1186 {
+        let parsed = match postgres.sql.parse_interval_text(text) {
+            .Some(parsed_interval) => parsed_interval,
+            .None => {
+                let message = "invalid input syntax for type interval: \"${text}\""
+                fail .Runtime { code: "22007", message }
+            },
+        }
+        let (months, days, micros) = parsed
+        return .Some(.Interval(months, days, micros))
+    }
+    if oid == 2950 || oid == 869 || oid == 650 || oid == 829 || oid == 774 || oid == 1560 || oid == 1562 || oid == 790 || oid == 142 || oid == 1184 || oid == 1266 || oid == 4072 || oid == 3904 || oid == 3906 || oid == 3908 || oid == 3910 || oid == 3912 || oid == 3926 || oid == 4451 || oid == 4532 || oid == 4533 || oid == 4534 || oid == 4535 || oid == 4536 || oid == 600 || oid == 601 || oid == 602 || oid == 603 || oid == 604 || oid == 628 || oid == 718 {
+        return .Some(postgres.sql.coerce_cast_value(.Text(text), oid, -1, true)?)
+    }
+    if postgres.sql.element_oid_for_array(oid) is .Some(element_oid) {
+        let parsed_array = match postgres.sql.parse_array_value_text(text, element_oid) {
+            .Some(parsed_value) => parsed_value,
+            .None => fail .Runtime { code: "22P02", message: "malformed array literal" },
+        }
+        return .Some(parsed_array)
+    }
+    .Some(.Text(text))
+}
+
+fn decode_composite_binary_db(db: view postgres.sql.Database, type_oid: u32, bytes: [u8]) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let count = std.bytes.load_i32_be(bytes, 0).to_i64()
+    if count < 0 {
+        return .None
+    }
+    let fields = Vec.with_capacity<postgres.sql.Value>(count.to_u64())
+    let position: u64 = 4
+    for _ in 0..count.to_u64() {
+        if position + 8 > bytes.len() {
+            return .None
+        }
+        let field_oid = std.bytes.load_u32_be(bytes, position)
+        let length = std.bytes.load_i32_be(bytes, position + 4).to_i64()
+        position += 8
+        if length == -1 {
+            fields.push(postgres.sql.Value.Null)
+            continue
+        }
+        if length < 0 || position + length.to_u64() > bytes.len() {
+            return .None
+        }
+        let size = length.to_u64()
+        let data = bytes[position..position + size].to_vec()
+        position += size
+        let option: Option<Vec<u8>> = .Some(data)
+        let decoded = decode_param_db(db, field_oid, 1, option)?
+        match decoded {
+            .Some(value) => fields.push(value),
+            .None => fields.push(postgres.sql.Value.Null),
+        }
+    }
+    if position != bytes.len() {
+        return .None
+    }
+    .Some(.Composite(type_oid, fields))
+}
+
+fn decode_range_binary_db(db: view postgres.sql.Database, type_oid: u32, subtype_oid: u32, bytes: [u8]) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    if bytes.len() < 1 {
+        return .None
+    }
+    let flags = bytes[0]
+    let lower = Vec.new<postgres.sql.Value>()
+    let upper = Vec.new<postgres.sql.Value>()
+    let position: u64 = 1
+    if (flags & 1) == 0 {
+        if (flags & 8) == 0 {
+            if position + 4 > bytes.len() {
+                return .None
+            }
+            let length = std.bytes.load_u32_be(bytes, position).to_u64()
+            position += 4
+            if position + length > bytes.len() {
+                return .None
+            }
+            let data = bytes[position..position + length].to_vec()
+            position += length
+            let option: Option<Vec<u8>> = .Some(data)
+            match decode_param_db(db, subtype_oid, 1, option)? {
+                .Some(value) => lower.push(value),
+                .None => return .None,
+            }
+        }
+        if (flags & 16) == 0 {
+            if position + 4 > bytes.len() {
+                return .None
+            }
+            let length = std.bytes.load_u32_be(bytes, position).to_u64()
+            position += 4
+            if position + length > bytes.len() {
+                return .None
+            }
+            let data = bytes[position..position + length].to_vec()
+            position += length
+            let option: Option<Vec<u8>> = .Some(data)
+            match decode_param_db(db, subtype_oid, 1, option)? {
+                .Some(value) => upper.push(value),
+                .None => return .None,
+            }
+        }
+    }
+    if position != bytes.len() {
+        return .None
+    }
+    .Some(.Range(type_oid, flags, lower, upper))
+}
+
+fn decode_multirange_binary_db_plain(range_oid: u32, subtype_oid: u32, bytes: [u8]) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    let empty_db = postgres.sql.Database.new()
+    decode_multirange_binary_db(empty_db, range_oid, subtype_oid, bytes)?
+}
+
+fn decode_multirange_binary_db(db: view postgres.sql.Database, range_oid: u32, subtype_oid: u32, bytes: [u8]) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    if bytes.len() < 4 {
+        return .None
+    }
+    let count = std.bytes.load_i32_be(bytes, 0)
+    if count < 0 {
+        return .None
+    }
+    let ranges = Vec.with_capacity<postgres.sql.Value>(count.to_u64())
+    let position: u64 = 4
+    let mut_position = position
+    for _ in 0..count.to_u64() {
+        if mut_position + 4 > bytes.len() {
+            return .None
+        }
+        let length = std.bytes.load_i32_be(bytes, mut_position)
+        mut_position += 4
+        if length < 0 {
+            return .None
+        }
+        let size = length.to_u64()
+        if mut_position + size > bytes.len() {
+            return .None
+        }
+        let data = bytes[mut_position..mut_position + size].to_vec()
+        mut_position += size
+        let parsed = decode_range_binary_db(db, range_oid, subtype_oid, data)?
+        match parsed {
+            .Some(range_value) => ranges.push(range_value),
+            .None => return .None,
+        }
+    }
+    if mut_position != bytes.len() {
+        return .None
+    }
+    let _ = position
+    let multirange_oid = postgres.sql.multirange_oid_for_range_pure(range_oid)
+    if multirange_oid != 0 {
+        return .Some(postgres.sql.canonicalize_multirange_value(multirange_oid, range_oid, subtype_oid, ranges))
+    }
+    // User-defined range types resolve their multirange oid from the catalog.
+    if postgres.sql.user_type_index_by_oid(db.types, range_oid) is .Some(index) {
+        let ut = db.types[index]
+        return .Some(postgres.sql.canonicalize_multirange_value(ut.multirange_oid, range_oid, subtype_oid, ranges))
+    }
+    .None
+}
+
+fn decode_param_db(db: view postgres.sql.Database, oid: u32, format: u16, value: view Option<Vec<u8>>) -> Option<postgres.sql.Value> fails { postgres.sql.SqlError } {
+    if postgres.sql.user_type_index_by_oid(db.types, oid) is .Some(index) {
+        let ut = db.types[index]
+        if ut.kind == 1 {
+            let bytes = match value {
+                .Some(data) => data,
+                .None => return .None,
+            }
+            if format == 0 {
+                let text = decode_param_text(bytes)?
+                return .Some(postgres.sql.coerce_cast_value_db(db, .Text(text), oid, -1, true)?)
+            }
+            if format == 1 {
+                let label = decode_param_text(bytes)?
+                return .Some(postgres.sql.coerce_cast_value_db(db, .Text(label), oid, -1, true)?)
+            }
+            fail .Runtime { code: "22023", message: "unsupported format code: ${format}" }
+        }
+        if ut.kind == 4 {
+            return decode_param_db(db, ut.subtype_oid, format, value)?
+        }
+        if ut.kind == 2 {
+            let bytes = match value {
+                .Some(data) => data,
+                .None => return .None,
+            }
+            if format == 0 {
+                let text = decode_param_text(bytes)?
+                return .Some(postgres.sql.coerce_cast_value_db(db, .Text(text), oid, -1, true)?)
+            }
+            if format == 1 {
+                return decode_composite_binary_db(db, oid, bytes)?
+            }
+            fail .Runtime { code: "22023", message: "unsupported format code: ${format}" }
+        }
+        if ut.kind == 3 {
+            let bytes = match value {
+                .Some(data) => data,
+                .None => return .None,
+            }
+            if format == 0 {
+                let text = decode_param_text(bytes)?
+                return .Some(postgres.sql.coerce_cast_value_db(db, .Text(text), oid, -1, true)?)
+            }
+            if format == 1 {
+                return decode_range_binary_db(db, oid, ut.subtype_oid, bytes)?
+            }
+            fail .Runtime { code: "22023", message: "unsupported format code: ${format}" }
+        }
+        if ut.kind == 5 {
+            let bytes = match value {
+                .Some(data) => data,
+                .None => return .None,
+            }
+            if format == 0 {
+                let text = decode_param_text(bytes)?
+                return .Some(postgres.sql.coerce_cast_value_db(db, .Text(text), oid, -1, true)?)
+            }
+            if format == 1 {
+                return decode_multirange_binary_db(db, ut.range_oid, ut.subtype_oid, bytes)?
+            }
+            fail .Runtime { code: "22023", message: "unsupported format code: ${format}" }
+        }
+    }
+    decode_param(oid, format, value)?
+}
+
+fn decode_param_text(bytes: [u8]) -> str fails { postgres.sql.SqlError } {
+    match own_utf8(bytes) {
+        .Some(text) => text,
+        .None => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding UTF8" },
+    }
+}

@@ -1,0 +1,516 @@
+namespace postgres.sql
+
+pub struct ListenOp {
+    pub kind: u8
+    pub channel: str
+}
+
+pub struct SessionListeners {
+    pub session_id: u64
+    pub channels: Vec<str>
+}
+
+pub struct QueuedNotification {
+    pub sender_pid: u32
+    pub channel: str
+    pub payload: str
+}
+
+pub struct SessionNotificationQueue {
+    pub session_id: u64
+    pub messages: Vec<QueuedNotification>
+}
+
+const LISTEN_OP_LISTEN: u8 = 1
+const LISTEN_OP_UNLISTEN: u8 = 2
+const LISTEN_OP_UNLISTEN_ALL: u8 = 3
+
+fn notify_validate_channel(channel: str) -> () fails { SqlError } {
+    if channel.is_empty() {
+        fail .Runtime { code: "22023", message: "channel name cannot be empty" }
+    }
+    if channel.len() >= 64 {
+        fail .Runtime { code: "22023", message: "channel name too long" }
+    }
+}
+
+fn notify_validate_payload(payload: str) -> () fails { SqlError } {
+    if payload.len() >= 8000 {
+        fail .Runtime { code: "22023", message: "payload string too long" }
+    }
+}
+
+pub fn notify_queue_tx(mut db: Database, xid: u64, channel: str, payload: str) -> () fails { SqlError } {
+    notify_validate_channel(channel)?
+    notify_validate_payload(payload)?
+    for event in db.pending_notifications {
+        if event.xid == xid && event.channel == channel && event.payload == payload {
+            return
+        }
+    }
+    let level = current_savepoint_level(db, xid)
+    let owned_channel = ""
+    owned_channel.push(channel)
+    let owned_payload = ""
+    owned_payload.push(payload)
+    db.pending_notifications.push(TxNotification { xid, level, channel: owned_channel, payload: owned_payload })
+}
+
+pub fn notify_take_tx(mut db: Database, xid: u64) -> Vec<TxNotification> {
+    let taken = Vec.new<TxNotification>()
+    let kept = Vec.new<TxNotification>()
+    let all = std.mem.take(mut db.pending_notifications)
+    for event in move all {
+        if event.xid == xid {
+            taken.push(move event)
+        } else {
+            kept.push(move event)
+        }
+    }
+    db.pending_notifications = kept
+    taken
+}
+
+fn notify_read_identifier(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    if at >= tokens.len() {
+        fail .Syntax { message: "expected identifier", position: 0 }
+    }
+    match tokens[at].kind {
+        .Ident(name) => (name.clone(), at + 1),
+        .QuotedIdent(name) => (name.clone(), at + 1),
+        _ => fail .Syntax { message: "expected identifier", position: tokens[at].start },
+    }
+}
+
+fn notify_parse_listen(sql: str) -> ListenOp fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("listen") {
+        fail .Syntax { message: "syntax error in LISTEN", position: 0 }
+    }
+    let parsed = notify_read_identifier(tokens, 1)?
+    let channel = parsed.0
+    finish_statement(tokens, parsed.1)?
+    notify_validate_channel(channel)?
+    ListenOp { kind: LISTEN_OP_LISTEN, channel }
+}
+
+fn notify_parse_unlisten(sql: str) -> ListenOp fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("unlisten") {
+        fail .Syntax { message: "syntax error in UNLISTEN", position: 0 }
+    }
+    if tokens[1].kind == .Symbol(42) {
+        finish_statement(tokens, 2)?
+        return ListenOp { kind: LISTEN_OP_UNLISTEN_ALL, channel: "" }
+    }
+    let parsed = notify_read_identifier(tokens, 1)?
+    let channel = parsed.0
+    finish_statement(tokens, parsed.1)?
+    notify_validate_channel(channel)?
+    ListenOp { kind: LISTEN_OP_UNLISTEN, channel }
+}
+
+fn notify_parse_notify(sql: str) -> (str, str) fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 2 || tokens[0].kind != .Ident("notify") {
+        fail .Syntax { message: "syntax error in NOTIFY", position: 0 }
+    }
+    let parsed = notify_read_identifier(tokens, 1)?
+    let channel = parsed.0
+    let cursor = parsed.1
+    let payload = ""
+    if tokens[cursor].kind == .Symbol(44) {
+        if cursor + 1 >= tokens.len() || tokens[cursor + 1].kind == .End {
+            fail .Syntax { message: "NOTIFY requires a payload string", position: tokens[cursor].start }
+        }
+        match tokens[cursor + 1].kind {
+            .String(text) => {
+                payload = text.clone()
+            },
+            _ => fail .Syntax { message: "syntax error in NOTIFY payload", position: tokens[cursor + 1].start },
+        }
+        finish_statement(tokens, cursor + 2)?
+    } else {
+        finish_statement(tokens, cursor)?
+    }
+    notify_validate_channel(channel)?
+    notify_validate_payload(payload)?
+    (channel, payload)
+}
+
+fn notify_find_listener(db: view PersistentDb, session_id: u64) -> Option<u64> {
+    for i in 0..db.listeners.len() {
+        if db.listeners[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn notify_apply_one(mut db: PersistentDb, session_id: u64, op: ListenOp) {
+    let found = notify_find_listener(db, session_id)
+    if op.kind == LISTEN_OP_UNLISTEN_ALL {
+        match found {
+            .Some(index) => {
+                db.listeners[index].channels.clear()
+            },
+            .None => (),
+        }
+        return
+    }
+    if op.kind == LISTEN_OP_LISTEN {
+        let index = match found {
+            .Some(value) => value,
+            .None => {
+                db.listeners.push(SessionListeners { session_id, channels: Vec.new<str>() })
+                db.listeners.len() - 1
+            },
+        }
+        let exists = db.listeners[index].channels.contains(op.channel)
+        if !exists {
+            db.listeners[index].channels.push(op.channel.clone())
+        }
+        return
+    }
+    if op.kind == LISTEN_OP_UNLISTEN {
+        if found is .Some(index) {
+            let kept = Vec.new<str>()
+            for channel in db.listeners[index].channels {
+                if channel != op.channel {
+                    kept.push(channel.clone())
+                }
+            }
+            db.listeners[index].channels = kept
+        }
+    }
+}
+
+fn notify_queue_index(db: view PersistentDb, session_id: u64) -> Option<u64> {
+    for i in 0..db.notification_queues.len() {
+        if db.notification_queues[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn notify_enqueue_for_session(mut db: PersistentDb, session_id: u64, sender_pid: u32, channel: str, payload: str) {
+    let index = match notify_queue_index(db, session_id) {
+        .Some(value) => value,
+        .None => {
+            db.notification_queues.push(SessionNotificationQueue { session_id, messages: Vec.new<QueuedNotification>() })
+            db.notification_queues.len() - 1
+        },
+    }
+    let owned_channel = ""
+    owned_channel.push(channel)
+    let owned_payload = ""
+    owned_payload.push(payload)
+    db.notification_queues[index].messages.push(QueuedNotification { sender_pid, channel: owned_channel, payload: owned_payload })
+}
+
+fn notify_deliver_events(mut db: PersistentDb, sender_pid: u32, events: [TxNotification]) {
+    for event in events {
+        for i in 0..db.listeners.len() {
+            if db.listeners[i].channels.contains(event.channel) {
+                let target = db.listeners[i].session_id
+                notify_enqueue_for_session(mut db, target, sender_pid, event.channel, event.payload)
+            }
+        }
+    }
+}
+
+pub fn notify_handle_listen(mut db: PersistentDb, mut session: DbSession, sql: str) -> StatementResult fails { SqlError } {
+    let op = notify_parse_listen(sql)?
+    if session.tx is .Some(_) {
+        session.pending_listen_ops.push(op)
+        return .Command("LISTEN")
+    }
+    let session_id = session.session_id
+    notify_apply_one(mut db, session_id, op)
+    .Command("LISTEN")
+}
+
+pub fn notify_handle_unlisten(mut db: PersistentDb, mut session: DbSession, sql: str) -> StatementResult fails { SqlError } {
+    let op = notify_parse_unlisten(sql)?
+    if session.tx is .Some(_) {
+        session.pending_listen_ops.push(op)
+        return .Command("UNLISTEN")
+    }
+    let session_id = session.session_id
+    notify_apply_one(mut db, session_id, op)
+    .Command("UNLISTEN")
+}
+
+pub fn notify_handle_notify(mut db: PersistentDb, mut session: DbSession, sql: str) -> StatementResult fails { SqlError } {
+    let parsed = notify_parse_notify(sql)?
+    let channel = parsed.0
+    let payload = parsed.1
+    if session.tx is .Some(tx) {
+        notify_queue_tx(mut db.db, tx.xid, channel, payload)?
+        return .Command("NOTIFY")
+    }
+    let temporary = begin_transaction(mut db.db)
+    notify_queue_tx(mut db.db, temporary.xid, channel, payload) catch {
+        error => {
+            abort_xid(mut db.db, temporary.xid)
+            fail error
+        },
+    }
+    let events = notify_take_tx(mut db.db, temporary.xid)
+    commit_xid(mut db.db, temporary.xid)
+    let sender_pid = session.session_id.to_u32()
+    notify_deliver_events(mut db, sender_pid, events)
+    .Command("NOTIFY")
+}
+
+fn notify_filter_session_queue(mut db: PersistentDb, session_id: u64) {
+    let allowed = Vec.new<str>()
+    match notify_find_listener(db, session_id) {
+        .Some(index) => {
+            for channel in db.listeners[index].channels {
+                allowed.push(channel.clone())
+            }
+        },
+        .None => (),
+    }
+    match notify_queue_index(db, session_id) {
+        .Some(index) => {
+            if allowed.len() == 0 {
+                db.notification_queues[index].messages = Vec.new<QueuedNotification>()
+                return
+            }
+            let kept = Vec.new<QueuedNotification>()
+            for message in db.notification_queues[index].messages {
+                if allowed.contains(message.channel) {
+                    kept.push(QueuedNotification { sender_pid: message.sender_pid, channel: message.channel.clone(), payload: message.payload.clone() })
+                }
+            }
+            db.notification_queues[index].messages = kept
+        },
+        .None => (),
+    }
+}
+
+pub fn notify_finish_commit(mut db: PersistentDb, mut session: DbSession, xid: u64) {
+    let events = notify_take_tx(mut db.db, xid)
+    for op in move std.mem.take(mut session.pending_listen_ops) {
+        notify_apply_one(mut db, session.session_id, op)
+    }
+    session.pending_listen_savepoints = Vec.new<(str, u64)>()
+    notify_filter_session_queue(mut db, session.session_id)
+    let sender_pid = session.session_id.to_u32()
+    notify_deliver_events(mut db, sender_pid, events)
+}
+
+pub fn notify_finish_rollback(mut session: DbSession) {
+    session.pending_listen_ops = Vec.new<ListenOp>()
+    session.pending_listen_savepoints = Vec.new<(str, u64)>()
+}
+
+pub fn notify_before_prepare(db: view PersistentDb, session: view DbSession, xid: u64) -> () fails { SqlError } {
+    if session.pending_listen_ops.len() > 0 || database_has_pending_notifications(db.db, xid) {
+        fail .Runtime { code: "0A000", message: "cannot PREPARE a transaction that has executed LISTEN, UNLISTEN, or NOTIFY" }
+    }
+}
+
+pub fn notify_take_queued(mut db: PersistentDb, session_id: u64) -> Vec<QueuedNotification> {
+    let messages = Vec.new<QueuedNotification>()
+    match notify_queue_index(db, session_id) {
+        .Some(index) => {
+            messages = std.mem.replace(mut db.notification_queues[index].messages, Vec.new<QueuedNotification>())
+        },
+        .None => (),
+    }
+    messages
+}
+
+pub fn notify_session_has_listeners(db: view PersistentDb, session_id: u64) -> bool {
+    match notify_find_listener(db, session_id) {
+        .Some(index) => db.listeners[index].channels.len() > 0,
+        .None => false,
+    }
+}
+
+pub fn notify_session_cleanup(mut db: PersistentDb, session_id: u64) {
+    let kept_listeners = Vec.new<SessionListeners>()
+    for i in 0..db.listeners.len() {
+        if db.listeners[i].session_id != session_id {
+            kept_listeners.push(SessionListeners { session_id: db.listeners[i].session_id, channels: db.listeners[i].channels.clone() })
+        }
+    }
+    db.listeners = kept_listeners
+    let kept_queues = Vec.new<SessionNotificationQueue>()
+    for i in 0..db.notification_queues.len() {
+        if db.notification_queues[i].session_id != session_id {
+            kept_queues.push(SessionNotificationQueue { session_id: db.notification_queues[i].session_id, messages: db.notification_queues[i].messages.clone() })
+        }
+    }
+    db.notification_queues = kept_queues
+}
+
+fn notify_listening_channels_rows(db: view PersistentDb, session_id: u64) -> Vec<Vec<Value>> {
+    let rows = Vec.new<Vec<Value>>()
+    match notify_find_listener(db, session_id) {
+        .Some(index) => {
+            for channel in db.listeners[index].channels {
+                let row = Vec.with_capacity<Value>(1)
+                row.push(Value.Text(channel.clone()))
+                rows.push(row)
+            }
+        },
+        .None => (),
+    }
+    rows
+}
+
+fn notify_sort_rows(mut rows: Vec<Vec<Value>>, descending: bool) {
+    for i in 1..rows.len() {
+        let position = i
+        while position > 0 {
+            let left = value_text(rows[position - 1][0]) ?? ""
+            let right = value_text(rows[position][0]) ?? ""
+            let ordered = if descending { left >= right } else { left <= right }
+            if ordered {
+                break
+            }
+            std.Vec.swap(mut rows, position - 1, position)
+            position -= 1
+        }
+    }
+}
+
+fn notify_listening_columns() -> Vec<ResultColumnInfo> {
+    let columns = Vec.with_capacity<ResultColumnInfo>(1)
+    columns.push(ResultColumnInfo { name: "pg_listening_channels", type_oid: 25, type_size: -1, type_modifier: -1 })
+    columns
+}
+
+pub fn maybe_listening_channels_query(db: view PersistentDb, session: view DbSession, sql: str) -> Option<StatementResult> fails { SqlError } {
+    let tokens = lex(sql)?
+    if tokens.len() < 5 || tokens[0].kind != .Ident("select") {
+        return .None
+    }
+    let cursor: u64 = 0
+    let direct = tokens[1].kind == .Ident("pg_listening_channels") && tokens[2].kind == .Symbol(40) && tokens[3].kind == .Symbol(41)
+    let from_function = tokens[1].kind == .Symbol(42) && tokens[2].kind == .Ident("from") && tokens[3].kind == .Ident("pg_listening_channels") && tokens[4].kind == .Symbol(40) && tokens[5].kind == .Symbol(41)
+    if direct {
+        cursor = 4
+    } else if from_function {
+        cursor = 6
+    } else {
+        return .None
+    }
+    if cursor < tokens.len() && tokens[cursor].kind == .Ident("as") && cursor + 1 < tokens.len() {
+        cursor += 2
+    } else if cursor < tokens.len() && tokens[cursor].kind is .Ident(alias) {
+        if alias != "order" && alias != "where" && alias != "limit" {
+            cursor += 1
+        }
+    }
+    let descending = false
+    let has_order = false
+    if cursor < tokens.len() && tokens[cursor].kind == .Ident("order") {
+        if tokens[cursor + 1].kind != .Ident("by") {
+            return .None
+        }
+        cursor += 2
+        if cursor >= tokens.len() || tokens[cursor].kind != .Int(1) {
+            return .None
+        }
+        cursor += 1
+        has_order = true
+        if tokens[cursor].kind == .Ident("desc") {
+            descending = true
+            cursor += 1
+        } else if tokens[cursor].kind == .Ident("asc") {
+            cursor += 1
+        }
+    }
+    if tokens[cursor].kind == .Symbol(59) {
+        cursor += 1
+    }
+    if tokens[cursor].kind != .End {
+        return .None
+    }
+    let mut_rows = notify_listening_channels_rows(db, session.session_id)
+    if descending {
+        notify_sort_rows(mut mut_rows, true)
+    } else if has_order {
+        notify_sort_rows(mut mut_rows, false)
+    }
+    .Some(.Rows(ResultSet { columns: notify_listening_columns(), rows: mut_rows }))
+}
+
+pub fn sql_calls_pg_notify(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    for i in 0..tokens.len() {
+        if tokens[i].kind == .Ident("pg_notify") && i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol(40) {
+            return true
+        }
+    }
+    false
+}
+
+fn notify_patch_columns_for_select(sql: str, move columns: Vec<ResultColumnInfo>) -> Vec<ResultColumnInfo> {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return columns,
+    }
+    if tokens.len() < 2 || tokens[0].kind != .Ident("select") {
+        return columns
+    }
+    let depth: u64 = 0
+    let item_start: u64 = 1
+    let item_index: u64 = 0
+    let cursor: u64 = 1
+    loop {
+        let at_end = cursor >= tokens.len() || tokens[cursor].kind == .End
+        let at_comma = !at_end && depth == 0 && tokens[cursor].kind == .Symbol(44)
+        let at_from = !at_end && depth == 0 && tokens[cursor].kind == .Ident("from")
+        if at_end || at_comma || at_from {
+            if item_index < columns.len() {
+                let has_notify = false
+                for i in item_start..cursor {
+                    if tokens[i].kind == .Ident("pg_notify") && i + 1 < cursor && tokens[i + 1].kind == .Symbol(40) {
+                        has_notify = true
+                        break
+                    }
+                }
+                if has_notify {
+                    columns[item_index].type_oid = 2278
+                    columns[item_index].type_size = 4
+                    if columns[item_index].name == "?column?" {
+                        columns[item_index].name = "pg_notify"
+                    }
+                }
+            }
+            if at_end || at_from {
+                break
+            }
+            item_start = cursor + 1
+            item_index += 1
+            cursor += 1
+            continue
+        }
+        match tokens[cursor].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            _ => (),
+        }
+        cursor += 1
+    }
+    columns
+}
+
+pub fn notify_patch_pg_notify_result(sql: str, move result: StatementResult) -> StatementResult {
+    match move result {
+        .Rows(set) => {
+            let original_columns = set.columns.clone()
+            let columns = notify_patch_columns_for_select(sql, move original_columns)
+            .Rows(ResultSet { columns, rows: set.rows, binary: set.binary })
+        },
+        .Command(tag) => .Command(tag),
+    }
+}

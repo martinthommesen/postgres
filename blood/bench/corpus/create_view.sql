@@ -1,0 +1,16 @@
+CREATE TABLE diff_view_base (id integer PRIMARY KEY, grp text, v integer);
+INSERT INTO diff_view_base VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'b',40);
+CREATE VIEW diff_vhigh AS SELECT id, grp, v FROM diff_view_base WHERE v >= 20;
+SELECT id, v FROM diff_vhigh ORDER BY id;
+SELECT grp, count(*), sum(v) FROM diff_vhigh WHERE grp = 'b' GROUP BY grp;
+CREATE VIEW diff_vrenamed(x, y) AS SELECT id, v FROM diff_view_base WHERE id <= 2;
+SELECT x, y FROM diff_vrenamed ORDER BY x;
+CREATE VIEW diff_vchained AS SELECT x, y * 2 AS doubled FROM diff_vrenamed;
+SELECT x, doubled FROM diff_vchained ORDER BY x;
+SELECT x, doubled + 1 AS total FROM diff_vchained ORDER BY x;
+SELECT id, v * 3 AS tripled FROM (SELECT id, v FROM diff_view_base WHERE id <= 2) AS d ORDER BY id;
+CREATE OR REPLACE VIEW diff_vhigh AS SELECT id, grp, v FROM diff_view_base WHERE v > 20;
+SELECT count(*) FROM diff_vhigh;
+SELECT diff_view_base.id, diff_vhigh.v FROM diff_view_base JOIN diff_vhigh ON diff_view_base.id = diff_vhigh.id ORDER BY diff_view_base.id;
+DROP VIEW diff_vchained, diff_vrenamed;
+SELECT count(*) FROM diff_vhigh;

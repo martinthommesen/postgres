@@ -1,0 +1,11 @@
+Package {
+    name: "postgresd"
+    version: "0.1.0"
+    entry: "postgresd.main"
+    caps: [.Net, .Env, .Fs, .Scheduler, .Random, .Clock]
+    deps: [
+        Dep { name: "postgres" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

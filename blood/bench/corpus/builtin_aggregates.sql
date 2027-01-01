@@ -1,0 +1,18 @@
+CREATE TABLE diff_bagg_t (id int, i int, b bigint, f float8, n numeric, t text, flag boolean);
+INSERT INTO diff_bagg_t VALUES (1, 1, 10, 1.5, 1.5, 'x', true), (2, 2, 20, 2.5, 2.5, 'y', false), (3, NULL, NULL, NULL, NULL, NULL, NULL), (4, 4, -4, -1.25, -1.25, 'x', true), (5, 5, NULL, 0.0, 0.0, 'z', false), (6, NULL, NULL, NULL, NULL, NULL, NULL);
+SELECT string_agg(t, ',' ORDER BY id), string_agg(t, ',' ORDER BY id DESC), string_agg(DISTINCT t, '|' ORDER BY t), string_agg(t, NULL ORDER BY id) FROM diff_bagg_t;
+SELECT string_agg(t, ',') FROM diff_bagg_t WHERE false;
+SELECT encode(string_agg(convert_to(t, 'UTF8'), ','::bytea ORDER BY id), 'hex') FROM diff_bagg_t;
+SELECT json_object_agg(t, i ORDER BY id), jsonb_object_agg(t, i ORDER BY id) FROM diff_bagg_t WHERE t IS NOT NULL;
+SELECT json_object_agg(t, i), jsonb_object_agg(t, i) FROM diff_bagg_t WHERE false;
+SELECT variance(i), var_pop(i), var_samp(i), stddev(i), stddev_pop(i), stddev_samp(i), variance(f), var_pop(f), variance(b), stddev(b), variance(n), stddev(n) FROM diff_bagg_t;
+SELECT var_samp(i), stddev_samp(i) FROM diff_bagg_t WHERE id = 1;
+SELECT corr(i, b), covar_pop(i, b), covar_samp(i, b), regr_count(i, b), regr_avgx(i, b), regr_avgy(i, b), regr_intercept(i, b), regr_r2(i, b), regr_slope(i, b), regr_sxx(i, b), regr_sxy(i, b), regr_syy(i, b) FROM diff_bagg_t;
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), percentile_disc(0.5) WITHIN GROUP (ORDER BY i), mode() WITHIN GROUP (ORDER BY t) FROM diff_bagg_t;
+SELECT percentile_cont(ARRAY[0.25, 0.75]) WITHIN GROUP (ORDER BY i), percentile_disc(ARRAY[0.25, 0.75]) WITHIN GROUP (ORDER BY i) FROM diff_bagg_t;
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), percentile_disc(0.5) WITHIN GROUP (ORDER BY i), mode() WITHIN GROUP (ORDER BY t) FROM diff_bagg_t WHERE false;
+SELECT bool_and(flag), bool_or(flag), every(flag) FROM diff_bagg_t;
+SELECT bool_and(flag), bool_or(flag), every(flag) FROM diff_bagg_t WHERE false;
+SELECT bool_and(flag), bool_or(flag), every(flag) FROM diff_bagg_t WHERE id <= 2;
+SELECT bit_and(i), bit_or(i), bit_xor(i) FROM diff_bagg_t;
+SELECT bit_and(i), bit_or(i), bit_xor(i) FROM diff_bagg_t WHERE false;

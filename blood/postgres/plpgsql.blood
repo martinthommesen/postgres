@@ -1,0 +1,1592 @@
+namespace postgres.sql
+
+struct PlVar {
+    name: str
+    value: Value
+    type_oid: u32
+}
+
+enum PlFlow {
+    Normal
+    Exit
+    Continue
+    Return
+    ReturnValue(Value)
+    ReturnNew
+    ReturnOld
+}
+
+struct PlContext {
+    vars: Vec<PlVar>
+    rows: Vec<Vec<Value>>
+    result_oid: u32
+    result_set: bool
+    returns_table: bool
+    table_columns: Vec<FunctionArg>
+    has_scalar: bool
+    scalar: Value
+    is_trigger: bool
+    new_values: Vec<Value>
+    old_values: Vec<Value>
+    row_columns: Vec<ColumnDef>
+    tg_op: str
+    tg_table_name: str
+    tg_when: str
+    params: Vec<Option<Value>>
+    xid: u64
+    snapshot: Snapshot
+}
+
+fn pl_empty_context() -> PlContext {
+    PlContext {
+        vars: Vec.new<PlVar>()
+        rows: Vec.new<Vec<Value>>()
+        result_oid: 25
+        result_set: false
+        returns_table: false
+        table_columns: Vec.new<FunctionArg>()
+        has_scalar: false
+        scalar: Value.Null
+        is_trigger: false
+        new_values: Vec.new<Value>()
+        old_values: Vec.new<Value>()
+        row_columns: Vec.new<ColumnDef>()
+        tg_op: ""
+        tg_table_name: ""
+        tg_when: ""
+        params: Vec.new<Option<Value>>()
+        xid: 0
+        snapshot: Snapshot { xmax: 0, active: Vec.new<u64>() }
+    }
+}
+
+fn pl_find_var(ctx: view PlContext, name: str) -> Option<u64> {
+    for i in 0..ctx.vars.len() {
+        if ctx.vars[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn pl_get_var(ctx: view PlContext, name: str) -> Option<Value> {
+    match pl_find_var(ctx, name) {
+        .Some(index) => .Some(clone_value(ctx.vars[index].value)),
+        .None => .None,
+    }
+}
+
+fn pl_set_var(mut ctx: PlContext, name: str, value: Value) -> bool fails { SqlError } {
+    match pl_find_var(ctx, name) {
+        .Some(index) => {
+            let target_oid = ctx.vars[index].type_oid
+            let stored = clone_value(value)
+            if !(stored is .Null) && target_oid != 0 && target_oid != 2278 && target_oid != 2249 && target_oid != 2279 {
+                stored = coerce_value(stored, target_oid)?
+            }
+            let _ = std.mem.replace(mut ctx.vars[index].value, stored)
+            true
+        },
+        .None => false,
+    }
+}
+
+fn pl_reserved_word(name: str) -> bool {
+    name == "select" || name == "from" || name == "where" || name == "and" || name == "or" || name == "not"
+        || name == "null" || name == "true" || name == "false" || name == "case" || name == "when"
+        || name == "then" || name == "else" || name == "end" || name == "is" || name == "in"
+        || name == "like" || name == "ilike" || name == "between" || name == "as" || name == "on"
+        || name == "join" || name == "left" || name == "right" || name == "inner" || name == "outer"
+        || name == "full" || name == "cross" || name == "order" || name == "by" || name == "group"
+        || name == "having" || name == "limit" || name == "offset" || name == "into" || name == "distinct"
+        || name == "all" || name == "any" || name == "values" || name == "insert" || name == "update"
+        || name == "delete" || name == "set" || name == "returning" || name == "create" || name == "table"
+        || name == "begin" || name == "if" || name == "loop" || name == "while" || name == "for"
+        || name == "return" || name == "next" || name == "query" || name == "raise" || name == "perform"
+        || name == "exception" || name == "declare" || name == "default" || name == "using"
+        || name == "strict" || name == "elsif" || name == "elsif" || name == "exit" || name == "continue"
+        || name == "exists" || name == "asc" || name == "desc" || name == "nulls" || name == "first"
+        || name == "last" || name == "unknown" || name == "isnull" || name == "notnull" || name == "any"
+        || name == "some" || name == "current_date" || name == "current_timestamp" || name == "current_user"
+        || name == "session_user" || name == "new" || name == "old" || name == "tg_op"
+        || name == "tg_table_name" || name == "tg_when" || name == "language" || name == "immutable"
+        || name == "stable" || name == "volatile" || name == "trigger" || name == "procedure" || name == "call"
+        || name == "do" || name == "window" || name == "partition" || name == "over" || name == "filter"
+        || name == "within" || name == "lateral" || name == "using" || name == "natural" || name == "union"
+        || name == "intersect" || name == "except"
+}
+
+fn pl_substitute_tokens(tokens: [Token], start: u64, end: u64, ctx: view PlContext) -> Vec<Token> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let i: u64 = start
+    while i < end {
+        let token = tokens[i]
+        let word = match token.kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        if (word == "new" || word == "old") && i + 2 < end && tokens[i + 1].kind == .Symbol(46) {
+            let parsed_col = read_name(tokens, i + 2)?
+            let col_name = std.text.ascii_lower_str(parsed_col.0)
+            let after_col = parsed_col.1
+            match find_column(ctx.row_columns, col_name) {
+                .Some(index) => {
+                    let value = if word == "new" { ctx.new_values[index] } else { ctx.old_values[index] }
+                    append_value_tokens(mut out, value, token.start, tokens[after_col - 1].end)
+                    i = after_col
+                    continue
+                },
+                .None => {
+                    let message = "record \"${word}\" has no field \"${col_name}\""
+                    fail .Runtime { code: "42703", message }
+                },
+            }
+        }
+        if word == "tg_op" {
+            append_value_tokens(mut out, .Text(ctx.tg_op.clone()), token.start, token.end)
+            i += 1
+            continue
+        }
+        if word == "tg_table_name" {
+            append_value_tokens(mut out, .Text(ctx.tg_table_name.clone()), token.start, token.end)
+            i += 1
+            continue
+        }
+        if word == "tg_when" {
+            append_value_tokens(mut out, .Text(ctx.tg_when.clone()), token.start, token.end)
+            i += 1
+            continue
+        }
+        if word != "" && !pl_reserved_word(word) {
+            let preceded_by_dot = i > start && tokens[i - 1].kind == .Symbol(46)
+            let followed_by_dot = i + 1 < end && tokens[i + 1].kind == .Symbol(46)
+            let followed_by_open = i + 1 < end && tokens[i + 1].kind == .Symbol(40)
+            if !preceded_by_dot && !followed_by_dot && !followed_by_open {
+                if pl_get_var(ctx, word) is .Some(value) {
+                    append_value_tokens(mut out, value, token.start, token.end)
+                    i += 1
+                    continue
+                }
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    let end_position = if end > start { tokens[end - 1].end } else if start < tokens.len() { tokens[start].start } else { 0 }
+    out.push(Token { kind: .End, start: end_position, end: end_position })
+    out
+}
+
+fn pl_eval_expr(mut db: Database, tokens: [Token], start: u64, end: u64, ctx: view PlContext) -> Value fails { SqlError } {
+    if start >= end {
+        return Value.Null
+    }
+    let sub = pl_substitute_tokens(tokens, start, end, ctx)?
+    let source = empty_group_source()
+    source.db = source_db(db)
+    let empty_row = Vec.new<Value>()
+    eval_expr_range(db, sub, 0, sub.len() - 1, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot), source, empty_row)?
+}
+
+fn pl_eval_condition(mut db: Database, tokens: [Token], start: u64, end: u64, ctx: view PlContext) -> bool fails { SqlError } {
+    if start >= end {
+        return false
+    }
+    let sub = pl_substitute_tokens(tokens, start, end, ctx)?
+    let source = empty_group_source()
+    source.db = source_db(db)
+    let empty_row = Vec.new<Value>()
+    let result = eval_predicate_range(db, sub, 0, sub.len() - 1, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot), source, empty_row)?
+    result is .Some(true)
+}
+
+fn pl_find_semicolon(tokens: [Token], start: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { return i },
+            _ => (),
+        }
+        i += 1
+    }
+    end
+}
+
+fn pl_after_semicolon(tokens: [Token], index: u64, end: u64) -> u64 {
+    if index < end && tokens[index].kind == .Symbol(59) {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn pl_find_word(tokens: [Token], start: u64, end: u64, word: str) -> Option<u64> {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && name == word { return .Some(i) },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pl_find_matching_end(tokens: [Token], start: u64, end: u64, end_word: str) -> (u64, u64) fails { SqlError } {
+    let nested: u64 = 0
+    let i = start
+    while i < end {
+        let word = fn_token_word(tokens[i]) ?? ""
+        if word == "if" || word == "loop" || word == "begin" {
+            nested += 1
+            i += 1
+            continue
+        }
+        if word == "end" {
+            if nested > 0 {
+                nested -= 1
+                let next_word = fn_token_word(tokens[i + 1]) ?? ""
+                if next_word == "if" || next_word == "loop" || next_word == "case" {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            let next_word = fn_token_word(tokens[i + 1]) ?? ""
+            if next_word == end_word {
+                let after = pl_after_semicolon(tokens, i + 2, end)
+                return (i, after)
+            }
+        }
+        i += 1
+    }
+    fail .Syntax { message: "expected END ${end_word}", position: tokens[start].start }
+}
+
+fn pl_sql_error_code(error: view SqlError) -> str {
+    match error {
+        .Runtime { code, message } => code.clone(),
+        .DivisionByZero => "22012",
+        .NumericOverflow => "22003",
+        .Syntax { .. } => "42601",
+        .Unsupported { .. } => "0A000",
+        .MissingParameter { .. } => "42P02",
+        .InvalidNumber { .. } => "22P02",
+    }
+}
+
+fn pl_condition_matches(tokens: [Token], start: u64, end: u64, code: str) -> bool {
+    let i = start
+    while i < end {
+        let word = fn_token_word(tokens[i]) ?? ""
+        if word == "others" {
+            return true
+        }
+        if word == "sqlstate" && i + 1 < end && tokens[i + 1].kind is .String(expected) {
+            if expected == code {
+                return true
+            }
+        }
+        let mapped = if word == "division_by_zero" {
+            "22012"
+        } else if word == "numeric_value_out_of_range" {
+            "22003"
+        } else if word == "unique_violation" {
+            "23505"
+        } else if word == "foreign_key_violation" {
+            "23503"
+        } else if word == "check_violation" {
+            "23514"
+        } else if word == "not_null_violation" {
+            "23502"
+        } else if word == "no_data_found" {
+            "P0002"
+        } else if word == "too_many_rows" {
+            "P0003"
+        } else if word == "raise_exception" {
+            "P0001"
+        } else {
+            ""
+        }
+        if mapped != "" && mapped == code {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+struct PlIfBranch {
+    pub cond_start: u64
+    pub cond_end: u64
+    pub body_start: u64
+    pub body_end: u64
+}
+
+fn pl_exec_assignment(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let first_word = fn_token_word(tokens[start]) ?? ""
+    if (first_word == "new" || first_word == "old") && tokens[start + 1].kind == .Symbol(46) {
+        if first_word == "old" {
+            fail .Runtime { code: "42703", message: "cannot assign to field of OLD" }
+        }
+        let parsed_col = read_name(tokens, start + 2)?
+        let col_name = std.text.ascii_lower_str(parsed_col.0)
+        let op_at = parsed_col.1
+        let rhs_start = if tokens[op_at].kind == .Symbol(58) && tokens[op_at + 1].kind == .Symbol(61) {
+            op_at + 2
+        } else if tokens[op_at].kind == .Symbol(61) {
+            op_at + 1
+        } else {
+            fail .Syntax { message: "expected assignment operator", position: tokens[op_at].start }
+        }
+        let value = pl_eval_expr(mut db, tokens, rhs_start, sc, ctx)?
+        let col_index = match find_column(ctx.row_columns, col_name) {
+            .Some(index) => index,
+            .None => {
+                let message = "record \"new\" has no field \"${col_name}\""
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        let column = ctx.row_columns[col_index]
+        let converted = if value is .Null { Value.Null } else { coerce_value(value, column.type_oid)? }
+        let _ = std.mem.replace(mut ctx.new_values[col_index], converted)
+        return (PlFlow.Normal, after)
+    }
+    let parsed_name = read_name(tokens, start)?
+    let var_name = std.text.ascii_lower_str(parsed_name.0)
+    let op_at = parsed_name.1
+    let rhs_start = if tokens[op_at].kind == .Symbol(58) && tokens[op_at + 1].kind == .Symbol(61) {
+        op_at + 2
+    } else if tokens[op_at].kind == .Symbol(61) {
+        op_at + 1
+    } else {
+        fail .Syntax { message: "expected assignment operator", position: tokens[op_at].start }
+    }
+    let value = pl_eval_expr(mut db, tokens, rhs_start, sc, ctx)?
+    let stored = pl_set_var(mut ctx, var_name, value)?
+    if !stored {
+        let message = "variable \"${var_name}\" does not exist"
+        fail .Runtime { code: "42703", message }
+    }
+    (PlFlow.Normal, after)
+}
+
+fn pl_exec_return(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let next = start + 1
+    if next >= sc {
+        return (.Return, after)
+    }
+    let word = fn_token_word(tokens[next]) ?? ""
+    if word == "next" {
+        let value = pl_eval_expr(mut db, tokens, next + 1, sc, ctx)?
+        let row = Vec.new<Value>()
+        let converted = if !ctx.returns_table && ctx.result_oid != 0 && ctx.result_oid != 2278 && ctx.result_oid != 2249 && !(value is .Null) {
+            coerce_value(value, ctx.result_oid)?
+        } else {
+            value
+        }
+        row.push(converted)
+        ctx.rows.push(row)
+        return (PlFlow.Normal, after)
+    }
+    if word == "query" {
+        let query_tokens = pl_substitute_tokens(tokens, next + 1, sc, ctx)?
+        let result = execute_subquery_tokens(mut db, query_tokens, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot))?
+        match move result {
+            .Rows(set) => {
+                for i in 0..set.rows.len() {
+                    ctx.rows.push(clone_row_values(set.rows[i]))
+                }
+            },
+            .Command(_) => (),
+        }
+        return (PlFlow.Normal, after)
+    }
+    if ctx.is_trigger && next + 1 == sc && tokens[next].kind is .Ident("new") {
+        return (.ReturnNew, after)
+    }
+    if ctx.is_trigger && next + 1 == sc && tokens[next].kind is .Ident("old") {
+        return (.ReturnOld, after)
+    }
+    let value = pl_eval_expr(mut db, tokens, next, sc, ctx)?
+    if ctx.is_trigger {
+        return (.ReturnValue(value), after)
+    }
+    ctx.scalar = clone_value(value)
+    ctx.has_scalar = true
+    (.ReturnValue(value), after)
+}
+
+fn pl_format_raise_message(template: str, args: [Value]) -> str {
+    let out = ""
+    let len = template.len()
+    let i: u64 = 0
+    let chunk: u64 = 0
+    let arg_index: u64 = 0
+    while i < len {
+        if template.byte(i) == 37 {
+            out.push(template[chunk..i])
+            if i + 1 < len && template.byte(i + 1) == 37 {
+                out.push("%")
+                i += 2
+                chunk = i
+                continue
+            }
+            if arg_index < args.len() {
+                out.push(value_text(args[arg_index]) ?? "")
+                arg_index += 1
+            }
+            i += 1
+            chunk = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(template[chunk..len])
+    out
+}
+
+fn pl_raise_condition_code(word: str) -> str {
+    if word == "division_by_zero" {
+        "22012"
+    } else if word == "numeric_value_out_of_range" {
+        "22003"
+    } else if word == "unique_violation" {
+        "23505"
+    } else if word == "foreign_key_violation" {
+        "23503"
+    } else if word == "check_violation" {
+        "23514"
+    } else if word == "not_null_violation" {
+        "23502"
+    } else if word == "no_data_found" {
+        "P0002"
+    } else if word == "too_many_rows" {
+        "P0003"
+    } else {
+        "P0001"
+    }
+}
+
+fn pl_raise_using(mut db: Database, tokens: [Token], start: u64, sc: u64, mut ctx: PlContext, message: str, code: str) -> (str, str) fails { SqlError } {
+    let mut_message = message.clone()
+    let mut_code = code.clone()
+    let i = start
+    while i < sc {
+        if tokens[i].kind == .Symbol(44) || tokens[i].kind == .Symbol(59) {
+            i += 1
+            continue
+        }
+        let parsed_key = read_name(tokens, i)?
+        let key = std.text.ascii_lower_str(parsed_key.0)
+        let cursor = parsed_key.1
+        if tokens[cursor].kind == .Symbol(58) && tokens[cursor + 1].kind == .Symbol(61) {
+            cursor += 2
+        } else if tokens[cursor].kind == .Symbol(61) {
+            cursor += 1
+        }
+        let expr_start = cursor
+        let depth: u64 = 0
+        while cursor < sc {
+            match tokens[cursor].kind {
+                .Symbol(40) | .Symbol(91) => depth += 1,
+                .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                .Symbol(44) => if depth == 0 { break },
+                _ => (),
+            }
+            cursor += 1
+        }
+        let value = pl_eval_expr(mut db, tokens, expr_start, cursor, ctx)?
+        let text = value_text(value) ?? ""
+        if key == "message" || key == "errmsg" {
+            mut_message = text
+        } else if key == "errcode" {
+            mut_code = text
+        }
+        i = cursor
+    }
+    (mut_message, mut_code)
+}
+
+fn pl_exec_raise(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let next = start + 1
+    if next >= sc || tokens[next].kind == .Symbol(59) {
+        fail .Runtime { code: "P0001", message: "raise exception" }
+    }
+    let first_word = fn_token_word(tokens[next]) ?? ""
+    if first_word == "notice" || first_word == "warning" || first_word == "info" || first_word == "log" || first_word == "debug" {
+        return (PlFlow.Normal, after)
+    }
+    let cursor = if first_word == "exception" { next + 1 } else { next }
+    let message = "raise exception"
+    let code = "P0001"
+    let using_start: Option<u64> = .None
+    let cursor_after: u64 = cursor
+    if cursor < sc && tokens[cursor].kind is .String(template) {
+        let args = Vec.new<Value>()
+        let arg_cursor = cursor + 1
+        let scan = arg_cursor
+        while scan < sc {
+            if fn_word_is(tokens[scan], "using") && scan > arg_cursor {
+                using_start = .Some(scan)
+                break
+            }
+            let depth: u64 = 0
+            let expr_start = scan
+            while scan < sc {
+                match tokens[scan].kind {
+                    .Symbol(40) | .Symbol(91) => depth += 1,
+                    .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                    .Symbol(44) => if depth == 0 { break },
+                    .Ident(name) => if depth == 0 && name == "using" && scan > expr_start { break },
+                    _ => (),
+                }
+                scan += 1
+            }
+            if scan > expr_start {
+                args.push(pl_eval_expr(mut db, tokens, expr_start, scan, ctx)?)
+            }
+            if scan < sc && tokens[scan].kind == .Symbol(44) {
+                scan += 1
+                continue
+            }
+            if scan < sc && fn_word_is(tokens[scan], "using") {
+                using_start = .Some(scan)
+            }
+            break
+        }
+        message = pl_format_raise_message(template, args)
+        cursor_after = if using_start is .Some(u) { u + 1 } else { sc }
+    } else if cursor < sc && fn_word_is(tokens[cursor], "using") {
+        using_start = .Some(cursor)
+        cursor_after = cursor + 1
+    } else if cursor < sc && (tokens[cursor].kind is .Ident(_)) {
+        let condition_word = std.text.ascii_lower_str(fn_token_word(tokens[cursor]) ?? "")
+        code = pl_raise_condition_code(condition_word)
+        message = condition_word.clone()
+        cursor_after = cursor + 1
+        if cursor_after < sc && fn_word_is(tokens[cursor_after], "using") {
+            using_start = .Some(cursor_after)
+            cursor_after = cursor_after + 1
+        }
+    }
+    if using_start is .Some(u) {
+        let parsed_using = pl_raise_using(mut db, tokens, u + 1, sc, mut ctx, message, code)?
+        message = parsed_using.0
+        code = parsed_using.1
+    }
+    fail .Runtime { code, message }
+}
+
+fn pl_exec_perform(mut db: Database, tokens: [Token], start: u64, end: u64, ctx: view PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let expr_tokens = pl_substitute_tokens(tokens, start + 1, sc, ctx)?
+    let query = Vec.with_capacity<Token>(expr_tokens.len() + 1)
+    query.push(Token { kind: .Ident("select"), start: tokens[start].start, end: tokens[start].end })
+    for i in 0..expr_tokens.len() {
+        query.push(clone_token(expr_tokens[i]))
+    }
+    let _ = execute_subquery_tokens(mut db, query, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot))?
+    (PlFlow.Normal, after)
+}
+
+fn pl_select_boundary(word: str) -> bool {
+    word == "from" || word == "where" || word == "group" || word == "having" || word == "order" || word == "limit"
+        || word == "offset" || word == "union" || word == "intersect" || word == "except" || word == "returning"
+        || word == "window" || word == "for" || word == "fetch"
+}
+
+fn pl_exec_select(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let into_idx = pl_find_word(tokens, start + 1, sc, "into")
+    if into_idx is .None {
+        let query = pl_substitute_tokens(tokens, start, sc, ctx)?
+        let _ = execute_subquery_tokens(mut db, query, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot))?
+        return (PlFlow.Normal, after)
+    }
+    let into_at = match into_idx {
+        .Some(index) => index,
+        .None => start,
+    }
+    let strict = fn_word_is(tokens[into_at + 1], "strict")
+    let targets_start = if strict { into_at + 2 } else { into_at + 1 }
+    let target_end = targets_start
+    let depth: u64 = 0
+    while target_end < sc {
+        match tokens[target_end].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => if depth == 0 && pl_select_boundary(name) { break },
+            _ => (),
+        }
+        target_end += 1
+    }
+    let targets = Vec.new<str>()
+    let target_cursor = targets_start
+    while target_cursor < target_end {
+        if tokens[target_cursor].kind == .Symbol(44) {
+            target_cursor += 1
+            continue
+        }
+        let parsed_target = read_name(tokens, target_cursor)?
+        targets.push(std.text.ascii_lower_str(parsed_target.0))
+        target_cursor = parsed_target.1
+        if tokens[target_cursor].kind == .Symbol(46) {
+            fail .Unsupported { feature: "record field INTO target", position: tokens[target_cursor].start }
+        }
+    }
+    let raw_query = Vec.new<Token>()
+    for i in start..into_at {
+        raw_query.push(clone_token(tokens[i]))
+    }
+    for i in target_end..sc {
+        raw_query.push(clone_token(tokens[i]))
+    }
+    let query = pl_substitute_tokens(raw_query, 0, raw_query.len(), ctx)?
+    let result = execute_subquery_tokens(mut db, query, ctx.params, ctx.xid, clone_snapshot(ctx.snapshot))?
+    let rows = match move result {
+        .Rows(set) => set.rows,
+        .Command(_) => Vec.new<Vec<Value>>(),
+    }
+    if rows.len() == 0 {
+        if strict {
+            fail .Runtime { code: "P0002", message: "query returned no rows" }
+        }
+        for i in 0..targets.len() {
+            let stored = pl_set_var(mut ctx, targets[i], Value.Null)?
+            if !stored {
+                let message = "variable \"${targets[i]}\" does not exist"
+                fail .Runtime { code: "42703", message }
+            }
+        }
+        return (PlFlow.Normal, after)
+    }
+    if strict && rows.len() > 1 {
+        fail .Runtime { code: "P0003", message: "query returned more than one row" }
+    }
+    let row = rows[0]
+    for i in 0..targets.len() {
+        let value = if i < row.len() { clone_value(row[i]) } else { Value.Null }
+        let stored = pl_set_var(mut ctx, targets[i], value)?
+        if !stored {
+            let message = "variable \"${targets[i]}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+    }
+    (PlFlow.Normal, after)
+}
+
+fn pl_exec_sql_statement(mut db: Database, tokens: [Token], start: u64, end: u64, ctx: view PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let statement = pl_substitute_tokens(tokens, start, sc, ctx)?
+    let _ = execute_with_xid(mut db, statement, "", ctx.params, ctx.xid, clone_snapshot(ctx.snapshot))?
+    (PlFlow.Normal, after)
+}
+
+fn pl_exec_if(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let then_idx = match pl_find_word(tokens, start + 1, end, "then") {
+        .Some(index) => index,
+        .None => fail .Syntax { message: "expected THEN in IF", position: tokens[start].start },
+    }
+    let branches = Vec.new<PlIfBranch>()
+    branches.push(PlIfBranch { cond_start: start + 1, cond_end: then_idx, body_start: then_idx + 1, body_end: 0 })
+    let has_else = false
+    let else_start: u64 = 0
+    let else_end: u64 = 0
+    let after = end
+    let nested: u64 = 0
+    let i = then_idx + 1
+    while i < end {
+        let word = fn_token_word(tokens[i]) ?? ""
+        if word == "if" || word == "loop" || word == "begin" {
+            nested += 1
+            i += 1
+            continue
+        }
+        if word == "end" {
+            if nested > 0 {
+                nested -= 1
+                let next_word = fn_token_word(tokens[i + 1]) ?? ""
+                if next_word == "if" || next_word == "loop" || next_word == "case" {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            let next_word = fn_token_word(tokens[i + 1]) ?? ""
+            if next_word == "if" {
+                branches[branches.len() - 1].body_end = i
+                after = pl_after_semicolon(tokens, i + 2, end)
+                break
+            }
+        }
+        if nested == 0 && word == "elsif" {
+            branches[branches.len() - 1].body_end = i
+            let next_then = match pl_find_word(tokens, i + 1, end, "then") {
+                .Some(index) => index,
+                .None => fail .Syntax { message: "expected THEN in ELSIF", position: tokens[i].start },
+            }
+            branches.push(PlIfBranch { cond_start: i + 1, cond_end: next_then, body_start: next_then + 1, body_end: 0 })
+            i = next_then + 1
+            continue
+        }
+        if nested == 0 && word == "else" {
+            branches[branches.len() - 1].body_end = i
+            has_else = true
+            else_start = i + 1
+            let found = pl_find_matching_end(tokens, i + 1, end, "if")?
+            else_end = found.0
+            after = found.1
+            break
+        }
+        i += 1
+    }
+    for b in branches {
+        if pl_eval_condition(mut db, tokens, b.cond_start, b.cond_end, ctx)? {
+            let flow = pl_exec_range(mut db, tokens, b.body_start, b.body_end, mut ctx)?
+            return (flow, after)
+        }
+    }
+    if has_else {
+        let flow = pl_exec_range(mut db, tokens, else_start, else_end, mut ctx)?
+        return (flow, after)
+    }
+    (PlFlow.Normal, after)
+}
+
+fn pl_exec_loop(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let found = pl_find_matching_end(tokens, start + 1, end, "loop")?
+    let body_end = found.0
+    let after = found.1
+    let guard: u64 = 0
+    while guard < 1000000 {
+        let flow = pl_exec_range(mut db, tokens, start + 1, body_end, mut ctx)?
+        match flow {
+            .Exit => return (PlFlow.Normal, after),
+            .Continue => (),
+            .Normal => (),
+            _ => return (flow, after),
+        }
+        guard += 1
+    }
+    fail .Runtime { code: "54001", message: "loop iteration limit exceeded" }
+}
+
+fn pl_exec_while(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let loop_idx = match pl_find_word(tokens, start + 1, end, "loop") {
+        .Some(index) => index,
+        .None => fail .Syntax { message: "expected LOOP in WHILE", position: tokens[start].start },
+    }
+    let found = pl_find_matching_end(tokens, loop_idx + 1, end, "loop")?
+    let body_end = found.0
+    let after = found.1
+    let guard: u64 = 0
+    while guard < 1000000 {
+        if !pl_eval_condition(mut db, tokens, start + 1, loop_idx, ctx)? {
+            return (PlFlow.Normal, after)
+        }
+        let flow = pl_exec_range(mut db, tokens, loop_idx + 1, body_end, mut ctx)?
+        match flow {
+            .Exit => return (PlFlow.Normal, after),
+            .Continue => (),
+            .Normal => (),
+            _ => return (flow, after),
+        }
+        guard += 1
+    }
+    fail .Runtime { code: "54001", message: "loop iteration limit exceeded" }
+}
+
+fn pl_exec_for(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let parsed_var = read_name(tokens, start + 1)?
+    let var_name = std.text.ascii_lower_str(parsed_var.0)
+    let cursor = parsed_var.1
+    if !fn_word_is(tokens[cursor], "in") {
+        fail .Syntax { message: "expected IN in FOR", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let reverse = fn_word_is(tokens[cursor], "reverse")
+    if reverse {
+        cursor += 1
+    }
+    let lower_start = cursor
+    let range_dots = pl_find_word(tokens, lower_start, end, "loop")
+    let dots_idx: u64 = 0
+    let depth: u64 = 0
+    let scan = lower_start
+    while scan < end {
+        match tokens[scan].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(46) => if depth == 0 && tokens[scan + 1].kind == .Symbol(46) {
+                dots_idx = scan
+                break
+            },
+            _ => (),
+        }
+        scan += 1
+    }
+    if dots_idx == 0 {
+        fail .Unsupported { feature: "FOR query loop", position: tokens[start].start }
+    }
+    let lower_end = dots_idx
+    let upper_start = dots_idx + 2
+    let loop_idx = match pl_find_word(tokens, upper_start, end, "loop") {
+        .Some(index) => index,
+        .None => fail .Syntax { message: "expected LOOP in FOR", position: tokens[start].start },
+    }
+    let by_idx = pl_find_word(tokens, upper_start, loop_idx, "by")
+    let upper_end = match by_idx {
+        .Some(index) => index,
+        .None => loop_idx,
+    }
+    let lower_value = pl_eval_expr(mut db, tokens, lower_start, lower_end, ctx)?
+    let upper_value = pl_eval_expr(mut db, tokens, upper_start, upper_end, ctx)?
+    let step: i64 = if reverse { -1 } else { 1 }
+    if by_idx is .Some(by_at) {
+        let step_value = pl_eval_expr(mut db, tokens, by_at + 1, loop_idx, ctx)?
+        step = match step_value {
+            .Int(number) => number,
+            .Null => fail .Runtime { code: "22023", message: "FOR step cannot be null" },
+            _ => fail .Runtime { code: "42804", message: "FOR step must be integer" },
+        }
+        if reverse {
+            step = 0 - step
+        }
+    }
+    if step == 0 {
+        fail .Runtime { code: "22023", message: "FOR step cannot be zero" }
+    }
+    let lower_int = match lower_value {
+        .Int(number) => number,
+        .Null => fail .Runtime { code: "22023", message: "FOR lower bound cannot be null" },
+        _ => fail .Runtime { code: "42804", message: "FOR lower bound must be integer" },
+    }
+    let upper_int = match upper_value {
+        .Int(number) => number,
+        .Null => fail .Runtime { code: "22023", message: "FOR upper bound cannot be null" },
+        _ => fail .Runtime { code: "42804", message: "FOR upper bound must be integer" },
+    }
+    let found = pl_find_matching_end(tokens, loop_idx + 1, end, "loop")?
+    let body_end = found.0
+    let after = found.1
+    if pl_find_var(ctx, var_name) is .None {
+        ctx.vars.push(PlVar { name: var_name.clone(), value: Value.Null, type_oid: 23 })
+    }
+    let current = lower_int
+    let guard: u64 = 0
+    while guard < 1000000 {
+        if step > 0 && current > upper_int {
+            break
+        }
+        if step < 0 && current < upper_int {
+            break
+        }
+        let stored = pl_set_var(mut ctx, var_name, .Int(current))?
+        if !stored {
+            fail .Runtime { code: "42703", message: "variable \"${var_name}\" does not exist" }
+        }
+        let flow = pl_exec_range(mut db, tokens, loop_idx + 1, body_end, mut ctx)?
+        match flow {
+            .Exit => return (PlFlow.Normal, after),
+            .Continue => (),
+            .Normal => (),
+            _ => return (flow, after),
+        }
+        current = std.i64.checked_add(current, step) catch { _ => break }
+        guard += 1
+    }
+    (PlFlow.Normal, after)
+}
+
+fn pl_exec_exit_continue(mut db: Database, tokens: [Token], start: u64, end: u64, ctx: view PlContext, is_exit: bool) -> (PlFlow, u64) fails { SqlError } {
+    let sc = pl_find_semicolon(tokens, start, end)
+    let after = pl_after_semicolon(tokens, sc, end)
+    let take = true
+    if fn_word_is(tokens[start + 1], "when") {
+        take = pl_eval_condition(mut db, tokens, start + 2, sc, ctx)?
+    }
+    if take {
+        if is_exit {
+            return (.Exit, after)
+        }
+        return (.Continue, after)
+    }
+    (PlFlow.Normal, after)
+}
+
+fn pl_find_block_structure(tokens: [Token], begin_idx: u64, end: u64) -> (u64, Option<u64>, u64) fails { SqlError } {
+    let nested: u64 = 1
+    let exception_idx: Option<u64> = .None
+    let i = begin_idx + 1
+    while i < end {
+        let word = fn_token_word(tokens[i]) ?? ""
+        if word == "if" || word == "loop" || word == "begin" {
+            nested += 1
+            i += 1
+            continue
+        }
+        if word == "exception" && nested == 1 && exception_idx is .None {
+            exception_idx = .Some(i)
+            i += 1
+            continue
+        }
+        if word == "end" {
+            if nested > 1 {
+                nested -= 1
+                let next_word = fn_token_word(tokens[i + 1]) ?? ""
+                if next_word == "if" || next_word == "loop" || next_word == "case" {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            let after = pl_after_semicolon(tokens, i + 1, end)
+            return (i, exception_idx, after)
+        }
+        i += 1
+    }
+    fail .Syntax { message: "expected END for BEGIN block", position: tokens[begin_idx].start }
+}
+
+fn pl_find_exception_handler(tokens: [Token], start: u64, end: u64, error: view SqlError) -> Option<(u64, u64)> {
+    let code = pl_sql_error_code(error)
+    let i = start
+    while i < end {
+        if tokens[i].kind == .Symbol(59) {
+            i += 1
+            continue
+        }
+        if !fn_word_is(tokens[i], "when") {
+            i += 1
+            continue
+        }
+        let then_idx = match pl_find_word(tokens, i + 1, end, "then") {
+            .Some(index) => index,
+            .None => return .None,
+        }
+        let cond_start = i + 1
+        let cond_end = then_idx
+        let body_start = then_idx + 1
+        let nested: u64 = 0
+        let j = body_start
+        let body_end = end
+        while j < end {
+            let word = fn_token_word(tokens[j]) ?? ""
+            if word == "if" || word == "loop" || word == "begin" {
+                nested += 1
+                j += 1
+                continue
+            }
+            if word == "end" {
+                if nested > 0 {
+                    nested -= 1
+                    let next_word = fn_token_word(tokens[j + 1]) ?? ""
+                    if next_word == "if" || next_word == "loop" || next_word == "case" {
+                        j += 2
+                    } else {
+                        j += 1
+                    }
+                    continue
+                }
+            }
+            if nested == 0 && word == "when" {
+                body_end = j
+                break
+            }
+            j += 1
+        }
+        if pl_condition_matches(tokens, cond_start, cond_end, code) {
+            return .Some((body_start, body_end))
+        }
+        i = body_end
+    }
+    .None
+}
+
+fn pl_exec_nested_block(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> (PlFlow, u64) fails { SqlError } {
+    let found = pl_find_block_structure(tokens, start, end)?
+    let block_end = found.0
+    let exception_idx = found.1
+    let after = found.2
+    match exception_idx {
+        .None => {
+            let flow = pl_exec_range(mut db, tokens, start + 1, block_end, mut ctx)?
+            (flow, after)
+        },
+        .Some(ex_idx) => {
+            let saved = clone_database(db)
+            let flow = pl_exec_range(mut db, tokens, start + 1, ex_idx, mut ctx) catch {
+                error => {
+                    let _ = std.mem.replace(mut db, clone_database(saved))
+                    match pl_find_exception_handler(tokens, ex_idx + 1, block_end, error) {
+                        .Some(range) => pl_exec_range(mut db, tokens, range.0, range.1, mut ctx)?,
+                        .None => fail error,
+                    }
+                },
+            }
+            (flow, after)
+        },
+    }
+}
+
+fn pl_skip_labels(tokens: [Token], start: u64, end: u64) -> u64 {
+    let cursor = start
+    while cursor + 3 < end && tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(60) {
+        let scan = cursor + 2
+        while scan + 1 < end {
+            if tokens[scan].kind == .Symbol(62) && tokens[scan + 1].kind == .Symbol(62) {
+                cursor = scan + 2
+                break
+            }
+            scan += 1
+        }
+        if scan + 1 >= end {
+            break
+        }
+    }
+    cursor
+}
+
+fn pl_exec_range(mut db: Database, tokens: [Token], start: u64, end: u64, mut ctx: PlContext) -> PlFlow fails { SqlError } {
+    let mut_cursor = start
+    while mut_cursor < end {
+        let cursor = pl_skip_labels(tokens, mut_cursor, end)
+        if cursor != mut_cursor {
+            mut_cursor = cursor
+            continue
+        }
+        if mut_cursor >= end {
+            break
+        }
+        if tokens[mut_cursor].kind == .Symbol(59) {
+            mut_cursor += 1
+            continue
+        }
+        let word = fn_token_word(tokens[mut_cursor]) ?? ""
+        let result = if word == "if" {
+            pl_exec_if(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "loop" {
+            pl_exec_loop(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "while" {
+            pl_exec_while(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "for" {
+            pl_exec_for(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "exit" {
+            pl_exec_exit_continue(mut db, tokens, mut_cursor, end, ctx, true)?
+        } else if word == "continue" {
+            pl_exec_exit_continue(mut db, tokens, mut_cursor, end, ctx, false)?
+        } else if word == "return" {
+            pl_exec_return(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "raise" {
+            pl_exec_raise(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "perform" {
+            pl_exec_perform(mut db, tokens, mut_cursor, end, ctx)?
+        } else if word == "select" {
+            pl_exec_select(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "insert" || word == "update" || word == "delete" || word == "truncate" || word == "call" {
+            pl_exec_sql_statement(mut db, tokens, mut_cursor, end, ctx)?
+        } else if word == "begin" {
+            pl_exec_nested_block(mut db, tokens, mut_cursor, end, mut ctx)?
+        } else if word == "null" {
+            let sc = pl_find_semicolon(tokens, mut_cursor, end)
+            (PlFlow.Normal, pl_after_semicolon(tokens, sc, end))
+        } else if word == "declare" {
+            fail .Unsupported { feature: "nested DECLARE", position: tokens[mut_cursor].start }
+        } else {
+            pl_exec_assignment(mut db, tokens, mut_cursor, end, mut ctx)?
+        }
+        let flow = result.0
+        mut_cursor = result.1
+        match flow {
+            .Normal => (),
+            _ => return flow,
+        }
+    }
+    PlFlow.Normal
+}
+
+fn pl_run_function_body(mut db: Database, func: view UserFunction, args: [Value], mut ctx: PlContext) -> PlFlow fails { SqlError } {
+    for i in 0..func.args.len() {
+        let arg_name = std.text.ascii_lower_str(func.args[i].name.clone())
+        if arg_name != "" && i < args.len() {
+            ctx.vars.push(PlVar { name: arg_name, value: clone_value(args[i]), type_oid: func.args[i].type_oid })
+        }
+    }
+    let tokens = lex(func.body)?
+    let body_end = tokens.len() - 1
+    let mut_cursor = pl_skip_labels(tokens, 0, body_end)
+    if fn_word_is(tokens[mut_cursor], "declare") {
+        mut_cursor += 1
+        while mut_cursor < body_end && !fn_word_is(tokens[mut_cursor], "begin") {
+            if tokens[mut_cursor].kind == .Symbol(59) {
+                mut_cursor += 1
+                continue
+            }
+            let parsed_name = read_name(tokens, mut_cursor)?
+            let var_name = std.text.ascii_lower_str(parsed_name.0)
+            mut_cursor = parsed_name.1
+            if fn_word_is(tokens[mut_cursor], "constant") {
+                mut_cursor += 1
+            }
+            let parsed_type = parse_function_type(tokens, mut_cursor)?
+            let type_oid = parsed_type.0
+            mut_cursor = parsed_type.1
+            let sc = pl_find_semicolon(tokens, mut_cursor, body_end)
+            let default_value: Value = .Null
+            if mut_cursor < sc {
+                if tokens[mut_cursor].kind == .Symbol(58) && tokens[mut_cursor + 1].kind == .Symbol(61) {
+                    let evaluated = pl_eval_expr(mut db, tokens, mut_cursor + 2, sc, ctx)?
+                    if evaluated is .Null || type_oid == 0 || type_oid == 2249 || type_oid == 2279 {
+                        default_value = evaluated
+                    } else {
+                        default_value = coerce_value(evaluated, type_oid)?
+                    }
+                } else if tokens[mut_cursor].kind == .Symbol(61) || fn_word_is(tokens[mut_cursor], "default") {
+                    let evaluated = pl_eval_expr(mut db, tokens, mut_cursor + 1, sc, ctx)?
+                    if evaluated is .Null || type_oid == 0 || type_oid == 2249 || type_oid == 2279 {
+                        default_value = evaluated
+                    } else {
+                        default_value = coerce_value(evaluated, type_oid)?
+                    }
+                } else {
+                    fail .Syntax { message: "expected default expression in declaration", position: tokens[mut_cursor].start }
+                }
+            }
+            ctx.vars.push(PlVar { name: var_name, value: default_value, type_oid })
+            mut_cursor = pl_after_semicolon(tokens, sc, body_end)
+        }
+    }
+    if mut_cursor >= body_end || !fn_word_is(tokens[mut_cursor], "begin") {
+        fail .Syntax { message: "expected BEGIN in PL/pgSQL function", position: tokens[0].start }
+    }
+    let result = pl_exec_nested_block(mut db, tokens, mut_cursor, body_end, mut ctx)?
+    result.0
+}
+
+fn execute_plpgsql_function(mut db: Database, func: view UserFunction, args: [Value]) -> FunctionOutcome fails { SqlError } {
+    let ctx = pl_empty_context()
+    ctx.result_oid = func.result_oid
+    ctx.result_set = func.result_set
+    ctx.returns_table = func.returns_table
+    for i in 0..func.table_columns.len() {
+        let col = func.table_columns[i]
+        ctx.table_columns.push(FunctionArg { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size })
+    }
+    ctx.xid = function_eval_xid(db)
+    ctx.snapshot = make_snapshot(db, ctx.xid)
+    let flow = pl_run_function_body(mut db, func, args, mut ctx)?
+    let scalar: Value = .Null
+    let has_scalar = false
+    match flow {
+        .ReturnValue(value) => {
+            scalar = clone_value(value)
+            has_scalar = true
+            if func.result_set && !func.returns_table {
+                let row = Vec.new<Value>()
+                row.push(value)
+                ctx.rows.push(row)
+            }
+        },
+        .Return => {
+            has_scalar = true
+        },
+        .ReturnNew | .ReturnOld => {
+            has_scalar = true
+        },
+        .Normal | .Exit | .Continue => {
+            if ctx.has_scalar {
+                scalar = clone_value(ctx.scalar)
+                has_scalar = true
+            }
+        },
+    }
+    let columns = Vec.new<FunctionArg>()
+    if func.returns_table {
+        for i in 0..ctx.table_columns.len() {
+            let col = ctx.table_columns[i]
+            columns.push(FunctionArg { name: col.name.clone(), type_oid: col.type_oid, type_size: col.type_size })
+        }
+    }
+    FunctionOutcome { scalar, has_scalar, rows: ctx.rows, columns }
+}
+
+fn clone_params_vec(params: [Option<Value>]) -> Vec<Option<Value>> {
+    let out = Vec.with_capacity<Option<Value>>(params.len())
+    for i in 0..params.len() {
+        match params[i] {
+            .Some(value) => out.push(.Some(clone_value(value))),
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+fn execute_call_statement(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let parsed_name = fn_skip_optional_schema(tokens, 1)?
+    let name = parsed_name.0
+    let at = parsed_name.1
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after procedure name", position: tokens[at].start }
+    }
+    at += 1
+    let args = Vec.new<Value>()
+    if tokens[at].kind == .Symbol(41) {
+        at += 1
+    } else {
+        loop {
+            let (value, next) = eval_expression(tokens, at, params)?
+            args.push(value)
+            at = next
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+                continue
+            }
+            if tokens[at].kind == .Symbol(41) {
+                at += 1
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in CALL", position: tokens[at].start }
+        }
+    }
+    finish_statement(tokens, at)?
+    let index = match find_user_function(db, name, args.len()) {
+        .Some(found) => found,
+        .None => {
+            let message = "procedure ${name} does not exist"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+    let func = db.functions[index].clone()
+    if func.kind != 1 {
+        let message = "${name} is not a procedure"
+        fail .Runtime { code: "42809", message }
+    }
+    let prepared = prepare_function_args(func, args)?
+    if db.function_depth > 500 {
+        fail .Runtime { code: "54001", message: "stack depth limit exceeded" }
+    }
+    db.function_depth += 1
+    let ctx = pl_empty_context()
+    ctx.result_oid = func.result_oid
+    ctx.result_set = func.result_set
+    ctx.returns_table = func.returns_table
+    ctx.params = clone_params_vec(params)
+    ctx.xid = xid
+    ctx.snapshot = clone_snapshot(snapshot)
+    let _ = pl_run_function_body(mut db, func, prepared, mut ctx) catch {
+        error => {
+            db.function_depth -= 1
+            fail error
+        },
+    }
+    db.function_depth -= 1
+    .Command("CALL")
+}
+
+fn execute_do_statement(mut db: Database, tokens: [Token], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let language = "plpgsql".clone()
+    if fn_word_is(tokens[at], "language") {
+        let parsed_lang = read_name(tokens, at + 1)?
+        language = std.text.ascii_lower_str(parsed_lang.0)
+        at = parsed_lang.1
+    }
+    let body = match tokens[at].kind {
+        .String(text) => text.clone(),
+        _ => fail .Syntax { message: "expected string body after DO", position: tokens[at].start },
+    }
+    finish_statement(tokens, at + 1)?
+    let _ = language_function_usable(db, language)?
+    if !language_inline_supported(db, language) {
+        let message = "language \"${language}\" does not support inline code execution"
+        fail .Runtime { code: "0A000", message }
+    }
+    let func = UserFunction {
+        oid: 0
+        name: "do".clone()
+        kind: 1
+        language: language.clone()
+        args: Vec.new<FunctionArg>()
+        result_oid: 2278
+        result_set: false
+        returns_table: false
+        table_columns: Vec.new<FunctionArg>()
+        strict: false
+        volatility: 0
+        body
+        create_sql: "".clone()
+    }
+    let ctx = pl_empty_context()
+    ctx.result_oid = 2278
+    ctx.xid = xid
+    ctx.snapshot = clone_snapshot(snapshot)
+    let _ = pl_run_function_body(mut db, func, Vec.new<Value>(), mut ctx)?
+    .Command("DO")
+}
+
+pub struct TriggerOutcome {
+    pub skip: bool
+    pub returned_new: bool
+    pub new_values: Vec<Value>
+    pub old_values: Vec<Value>
+}
+
+pub struct RowTriggerOutcome {
+    pub skip: bool
+    pub new_values: Vec<Value>
+}
+
+fn trigger_event_matches(trig: view TriggerDef, event_op: str) -> bool {
+    if event_op == "INSERT" {
+        trig.insert_event
+    } else if event_op == "UPDATE" {
+        trig.update_event
+    } else if event_op == "DELETE" {
+        trig.delete_event
+    } else if event_op == "TRUNCATE" {
+        trig.truncate_event
+    } else {
+        false
+    }
+}
+
+fn trigger_timing_name(timing: u8) -> str {
+    if timing == 0 {
+        "BEFORE"
+    } else if timing == 1 {
+        "AFTER"
+    } else {
+        "INSTEAD OF"
+    }
+}
+
+fn pl_make_trigger_context(db: view Database, trigger: view TriggerDef, table_columns: [ColumnDef], old_values: [Value], new_values: [Value], tg_op: str, tg_when: str) -> PlContext {
+    let ctx = pl_empty_context()
+    ctx.is_trigger = true
+    ctx.result_oid = 2279
+    for i in 0..table_columns.len() {
+        ctx.row_columns.push(clone_column_def(table_columns[i]))
+    }
+    for i in 0..old_values.len() {
+        ctx.old_values.push(clone_value(old_values[i]))
+    }
+    for i in 0..new_values.len() {
+        ctx.new_values.push(clone_value(new_values[i]))
+    }
+    ctx.tg_op = tg_op.clone()
+    ctx.tg_table_name = trigger.table.clone()
+    ctx.tg_when = tg_when.clone()
+    ctx.xid = function_eval_xid(db)
+    ctx.snapshot = make_snapshot(db, ctx.xid)
+    ctx
+}
+
+fn execute_trigger_function(mut db: Database, trigger_index: u64, table_columns: [ColumnDef], old_values: [Value], new_values: [Value], tg_op: str, tg_when: str) -> TriggerOutcome fails { SqlError } {
+    let trigger = db.triggers[trigger_index].clone()
+    let func_index = match find_user_function(db, trigger.function_name, 0) {
+        .Some(index) => index,
+        .None => {
+            let message = "function ${trigger.function_name}() does not exist"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+    let func = db.functions[func_index].clone()
+    if func.language != "plpgsql" {
+        fail .Unsupported { feature: "trigger function language ${func.language}", position: 0 }
+    }
+    if db.function_depth > 500 {
+        fail .Runtime { code: "54001", message: "stack depth limit exceeded" }
+    }
+    let ctx = pl_make_trigger_context(db, trigger, table_columns, old_values, new_values, tg_op, tg_when)
+    db.function_depth += 1
+    let flow = pl_run_function_body(mut db, func, Vec.new<Value>(), mut ctx) catch {
+        error => {
+            db.function_depth -= 1
+            fail error
+        },
+    }
+    db.function_depth -= 1
+    let skip = false
+    let returned_new = false
+    let out_new = Vec.new<Value>()
+    for i in 0..ctx.new_values.len() {
+        out_new.push(clone_value(ctx.new_values[i]))
+    }
+    let out_old = Vec.new<Value>()
+    for i in 0..ctx.old_values.len() {
+        out_old.push(clone_value(ctx.old_values[i]))
+    }
+    match flow {
+        .ReturnNew => {
+            returned_new = true
+        },
+        .ReturnOld => {
+            returned_new = true
+            for i in 0..out_old.len() {
+                if i < out_new.len() {
+                    out_new[i] = clone_value(out_old[i])
+                }
+            }
+        },
+        .ReturnValue(value) => {
+            if value is .Null {
+                skip = true
+            }
+        },
+        .Return | .Normal | .Exit | .Continue => (),
+    }
+    TriggerOutcome { skip, returned_new, new_values: out_new, old_values: out_old }
+}
+
+fn trigger_when_matches(mut db: Database, trigger: view TriggerDef, table_columns: [ColumnDef], old_values: [Value], new_values: [Value], tg_op: str, tg_when: str) -> bool fails { SqlError } {
+    if trigger.when_sql == "" {
+        return true
+    }
+    let tokens = lex(trigger.when_sql)?
+    let ctx = pl_make_trigger_context(db, trigger, table_columns, old_values, new_values, tg_op, tg_when)
+    pl_eval_condition(mut db, tokens, 0, tokens.len() - 1, ctx)?
+}
+
+pub fn fire_row_triggers(mut db: Database, table_name: str, timing: u8, event_op: str, table_columns: [ColumnDef], old_values: [Value], new_values: [Value]) -> RowTriggerOutcome fails { SqlError } {
+    let indices = Vec.new<u64>()
+    for i in 0..db.triggers.len() {
+        let trig = db.triggers[i]
+        if trig.table == table_name && trig.timing == timing && trig.row_level && trig.enabled != 1 && trig.enabled != 2 && trigger_event_matches(trig, event_op) {
+            indices.push(i)
+        }
+    }
+    let skip = false
+    let current_new = Vec.new<Value>()
+    for i in 0..new_values.len() {
+        current_new.push(clone_value(new_values[i]))
+    }
+    let current_old = Vec.new<Value>()
+    for i in 0..old_values.len() {
+        current_old.push(clone_value(old_values[i]))
+    }
+    for k in 0..indices.len() {
+        let trig = db.triggers[indices[k]].clone()
+        if event_op == "UPDATE" && trig.update_columns.len() > 0 {
+            let changed = false
+            for c in 0..table_columns.len() {
+                if c < current_old.len() && c < current_new.len() {
+                    let same = if current_old[c] is .Null && current_new[c] is .Null {
+                        true
+                    } else if current_old[c] is .Null || current_new[c] is .Null {
+                        false
+                    } else {
+                        compare_values(current_old[c], 0, current_new[c])
+                    }
+                    if !same {
+                        for u in 0..trig.update_columns.len() {
+                            if trig.update_columns[u] == table_columns[c].name {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                continue
+            }
+        }
+        let when_name = trigger_timing_name(timing)
+        if !trigger_when_matches(mut db, trig, table_columns, current_old, current_new, event_op, when_name)? {
+            continue
+        }
+        let outcome = execute_trigger_function(mut db, indices[k], table_columns, current_old, current_new, event_op, when_name)?
+        if timing == 0 || timing == 2 {
+            if outcome.skip {
+                skip = true
+                break
+            }
+            if outcome.returned_new {
+                for i in 0..current_new.len() {
+                    if i < outcome.new_values.len() {
+                        current_new[i] = clone_value(outcome.new_values[i])
+                    }
+                }
+            }
+        }
+    }
+    RowTriggerOutcome { skip, new_values: current_new }
+}
+
+pub fn fire_statement_triggers(mut db: Database, table_name: str, timing: u8, event_op: str) -> bool fails { SqlError } {
+    let indices = Vec.new<u64>()
+    for i in 0..db.triggers.len() {
+        let trig = db.triggers[i]
+        if trig.table == table_name && trig.timing == timing && !trig.row_level && trig.enabled != 1 && trig.enabled != 2 && trigger_event_matches(trig, event_op) {
+            indices.push(i)
+        }
+    }
+    if indices.len() == 0 {
+        return false
+    }
+    let columns = Vec.new<ColumnDef>()
+    let table_found = false
+    for t in 0..db.tables.len() {
+        if db.tables[t].name == table_name {
+            for c in 0..db.tables[t].columns.len() {
+                columns.push(clone_column_def(db.tables[t].columns[c]))
+            }
+            table_found = true
+            break
+        }
+    }
+    let old_values = Vec.new<Value>()
+    let new_values = Vec.new<Value>()
+    for k in 0..indices.len() {
+        let trig = db.triggers[indices[k]].clone()
+        let when_name = trigger_timing_name(timing)
+        if !trigger_when_matches(mut db, trig, columns, old_values, new_values, event_op, when_name)? {
+            continue
+        }
+        let _ = execute_trigger_function(mut db, indices[k], columns, old_values, new_values, event_op, when_name)?
+    }
+    false
+}
+
+pub fn trigger_enabled_char(enabled: u8) -> str {
+    if enabled == 1 {
+        "D"
+    } else if enabled == 2 {
+        "R"
+    } else if enabled == 3 {
+        "A"
+    } else {
+        "O"
+    }
+}
+
+pub fn trigger_null_row(columns: [ColumnDef]) -> Vec<Value> {
+    let row = Vec.with_capacity<Value>(columns.len())
+    for _ in 0..columns.len() {
+        row.push(Value.Null)
+    }
+    row
+}
+
+pub fn fire_after_row_triggers(mut db: Database, table_name: str, event_op: str, table_columns: [ColumnDef], old_values: [Value], new_values: [Value]) -> () fails { SqlError } {
+    let _ = fire_row_triggers(mut db, table_name, 1, event_op, table_columns, old_values, new_values)?
+    ()
+}

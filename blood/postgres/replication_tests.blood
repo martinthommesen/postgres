@@ -1,0 +1,1741 @@
+namespace postgres.protocol
+
+fn repl_frame(frames: [Vec<u8>], index: u64) -> Frame {
+    decode_frame(frames[index]) catch {
+        _ => {
+            assert(false)
+            Frame { tag: 0, payload: Vec.new() }
+        }
+    }
+}
+
+test "replication slot protocol frames and slot management" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+
+        let logical = parse_create_replication_slot("CREATE_REPLICATION_SLOT s1 LOGICAL pgoutput")?
+        match logical {
+            .Some(spec) => {
+                assert(spec.name == "s1")
+                assert(spec.logical)
+                assert(!spec.temporary)
+                assert(spec.plugin == "pgoutput")
+            },
+            .None => assert(false),
+        }
+        let physical = parse_create_replication_slot("CREATE_REPLICATION_SLOT s2 TEMPORARY PHYSICAL")?
+        match physical {
+            .Some(spec) => {
+                assert(spec.name == "s2")
+                assert(!spec.logical)
+                assert(spec.temporary)
+                assert(spec.plugin == "")
+            },
+            .None => assert(false),
+        }
+        let dropped = parse_drop_replication_slot("DROP_REPLICATION_SLOT s1 WAIT")?
+        assert(dropped is .Some("s1"))
+
+        let logical_frames = replication_create_slot_frames("s1", "0/00000001", .Some("00000001-00000001-1"), .Some("pgoutput"))?
+        assert(logical_frames.len() == 4)
+        assert(repl_frame(logical_frames, 0).tag == MSG_ROW_DESCRIPTION)
+        assert(repl_frame(logical_frames, 1).tag == MSG_DATA_ROW)
+        assert(repl_frame(logical_frames, 2).tag == MSG_COMMAND_COMPLETE)
+        assert(repl_frame(logical_frames, 3).tag == MSG_READY_FOR_QUERY)
+        let physical_frames = replication_create_slot_frames("s2", "0/00000000", .None, .None)?
+        assert(physical_frames.len() == 4)
+        let drop_frames = replication_drop_slot_frames()?
+        assert(drop_frames.len() == 2)
+        assert(repl_frame(drop_frames, 0).tag == MSG_COMMAND_COMPLETE)
+        let error_frames = replication_error_frames("42710", "slot exists")?
+        assert(error_frames.len() == 2)
+        assert(repl_frame(error_frames, 0).tag == MSG_ERROR_RESPONSE)
+
+        assert(format_lsn(0) == "0/00000000")
+        assert(format_lsn(0x100000005) == "1/00000005")
+
+        let slot = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 7, temporary: false }
+        assert(postgres.sql.replication_slot_add(mut pdb, move slot)?)
+        assert(postgres.sql.replication_slot_index(pdb, "s1") is .Some(0))
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        match postgres.sql.replication_slot_index(reopened, "s1") {
+            .Some(index) => {
+                assert(reopened.slots[index].logical)
+                assert(reopened.slots[index].plugin == "pgoutput")
+                assert(reopened.slots[index].lsn == 7)
+                assert(!reopened.slots[index].temporary)
+            },
+            .None => assert(false),
+        }
+        let duplicate = postgres.sql.ReplicationSlot { name: "s1", logical: true, plugin: "pgoutput", lsn: 8, temporary: false }
+        assert(!postgres.sql.replication_slot_add(mut pdb, move duplicate)?)
+        assert(postgres.sql.replication_slot_remove(mut pdb, "s1")?)
+        assert(!postgres.sql.replication_slot_remove(mut pdb, "s1")?)
+        let reopened_after = postgres.sql.PersistentDb.open(temp.path())?
+        assert(postgres.sql.replication_slot_index(reopened_after, "s1") is .None)
+    }
+}
+
+test "pgoutput logical decoding emits begin relation insert commit" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE pg_t (id int PRIMARY KEY, name text)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("INSERT INTO pg_t VALUES (1, 'a'), (2, 'b')", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("UPDATE pg_t SET name = 'bb' WHERE id = 2", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("DELETE FROM pg_t WHERE id = 1", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute("TRUNCATE TABLE pg_t", Vec.new<Option<postgres.sql.Value>>())?
+
+        let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0")?
+        match start {
+            .Some(command) => {
+                assert(command.slot == "s1")
+                assert(command.logical)
+            },
+            .None => assert(false),
+        }
+        let physical = parse_start_replication("START_REPLICATION 0/0")?
+        match physical {
+            .Some(command) => {
+                assert(!command.logical)
+                assert(command.slot == "")
+            },
+            .None => assert(false),
+        }
+
+        let batch = replication_logical_batch(pdb, 1)?
+        assert(batch.frames.len() == 17)
+        assert(batch.next_lsn == 6)
+        let begin_frame = repl_frame(batch.frames, 0)
+        assert(begin_frame.tag == MSG_COPY_DATA)
+        assert(begin_frame.payload[0] == 119)
+        assert(begin_frame.payload[25] == 66)
+        let relation_frame = repl_frame(batch.frames, 1)
+        assert(relation_frame.payload[25] == 82)
+        let insert_one = repl_frame(batch.frames, 2)
+        assert(insert_one.payload[25] == 73)
+        assert(insert_one.payload[30] == 78)
+        assert(insert_one.payload.len() > 40)
+        let insert_two = repl_frame(batch.frames, 3)
+        assert(insert_two.payload[25] == 73)
+        let commit_frame = repl_frame(batch.frames, 4)
+        assert(commit_frame.payload[25] == 67)
+        let update_begin = repl_frame(batch.frames, 5)
+        assert(update_begin.payload[25] == 66)
+        let update_relation = repl_frame(batch.frames, 6)
+        assert(update_relation.payload[25] == 82)
+        let update_frame = repl_frame(batch.frames, 7)
+        assert(update_frame.payload[25] == 85)
+        assert(update_frame.payload[30] == 78)
+        let update_commit = repl_frame(batch.frames, 8)
+        assert(update_commit.payload[25] == 67)
+        let delete_begin = repl_frame(batch.frames, 9)
+        assert(delete_begin.payload[25] == 66)
+        let delete_relation = repl_frame(batch.frames, 10)
+        assert(delete_relation.payload[25] == 82)
+        let delete_frame = repl_frame(batch.frames, 11)
+        assert(delete_frame.payload[25] == 68)
+        assert(delete_frame.payload[30] == 75)
+        let delete_commit = repl_frame(batch.frames, 12)
+        assert(delete_commit.payload[25] == 67)
+        let truncate_begin = repl_frame(batch.frames, 13)
+        assert(truncate_begin.payload[25] == 66)
+        let truncate_relation = repl_frame(batch.frames, 14)
+        assert(truncate_relation.payload[25] == 82)
+        let truncate_frame = repl_frame(batch.frames, 15)
+        assert(truncate_frame.payload[25] == 84)
+        assert(truncate_frame.payload[30] == 0)
+        let truncate_commit = repl_frame(batch.frames, 16)
+        assert(truncate_commit.payload[25] == 67)
+        let empty = replication_logical_batch(pdb, 6)?
+        assert(empty.frames.len() == 0)
+        assert(empty.next_lsn == 6)
+    }
+}
+
+test "pgoutput groups explicit WAL transactions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE tx_t (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("BEGIN", params)?
+        let _ = pdb.execute("INSERT INTO tx_t VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO tx_t VALUES (2, 'b')", params)?
+        let _ = pdb.execute("COMMIT", params)?
+
+        let batch = replication_logical_batch(pdb, 1)?
+        assert(batch.frames.len() == 6)
+        assert(batch.next_lsn == 6)
+        let begin_frame = repl_frame(batch.frames, 0)
+        assert(begin_frame.payload[25] == 66)
+        let first_relation = repl_frame(batch.frames, 1)
+        assert(first_relation.payload[25] == 82)
+        let first_insert = repl_frame(batch.frames, 2)
+        assert(first_insert.payload[25] == 73)
+        let second_relation = repl_frame(batch.frames, 3)
+        assert(second_relation.payload[25] == 82)
+        let second_insert = repl_frame(batch.frames, 4)
+        assert(second_insert.payload[25] == 73)
+        let commit_frame = repl_frame(batch.frames, 5)
+        assert(commit_frame.payload[25] == 67)
+    }
+}
+
+test "publications filter pgoutput and persist" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pa (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE pb (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_a FOR TABLE pa", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_all FOR ALL TABLES", params)?
+        let _ = pdb.execute("INSERT INTO pa VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO pb VALUES (2, 'b')", params)?
+
+        let only_a = replication_logical_batch_filtered(pdb, 1, ["pub_a"])?
+        assert(only_a.frames.len() == 4)
+        assert(repl_frame(only_a.frames, 0).payload[25] == 66)
+        assert(repl_frame(only_a.frames, 2).payload[25] == 73)
+        let no_pub = replication_logical_batch_filtered(pdb, 1, ["missing"])?
+        assert(no_pub.frames.len() == 0)
+        let all_pub = replication_logical_batch_filtered(pdb, 1, ["pub_all"])?
+        assert(all_pub.frames.len() == 8)
+        let unfiltered = replication_logical_batch(pdb, 1)?
+        assert(unfiltered.frames.len() == 8)
+
+        let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0 (proto_version '1', publication_names 'pub_a,pub_b')")?
+        match start {
+            .Some(command) => {
+                assert(command.publications.len() == 2)
+                assert(command.publications[0] == "pub_a")
+                assert(command.publications[1] == "pub_b")
+            },
+            .None => assert(false),
+        }
+
+        let duplicate = try pdb.execute("CREATE PUBLICATION pub_a FOR TABLE pa", params)
+        assert(duplicate is .Err(.Runtime { code: "42710", .. }))
+        let _ = pdb.execute("DROP PUBLICATION pub_a", params)?
+        let missing = try pdb.execute("DROP PUBLICATION pub_a", params)
+        assert(missing is .Err(.Runtime { code: "42704", .. }))
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        assert(reopened.db.publications.len() == 1)
+        assert(reopened.db.publications[0].name == "pub_all")
+        assert(reopened.db.publications[0].all_tables)
+    }
+}
+
+test "publication column lists and row filters affect pgoutput" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pf (id int PRIMARY KEY, name text, n int)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_f FOR TABLE pf (id, name) WHERE (n > 10)", params)?
+        let _ = pdb.execute("INSERT INTO pf VALUES (1, 'a', 5)", params)?
+        let _ = pdb.execute("INSERT INTO pf VALUES (2, 'b', 20)", params)?
+        let _ = pdb.execute("UPDATE pf SET name = 'bb' WHERE id = 2", params)?
+        let _ = pdb.execute("DELETE FROM pf WHERE id = 1", params)?
+
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_f"])?
+        assert(batch.frames.len() == 8)
+        assert(batch.next_lsn == 7)
+        let insert_relation = repl_frame(batch.frames, 1)
+        assert(insert_relation.payload[25] == 82)
+        assert(insert_relation.payload[41] == 0)
+        assert(insert_relation.payload[42] == 2)
+        let insert_frame = repl_frame(batch.frames, 2)
+        assert(insert_frame.payload[25] == 73)
+        assert(insert_frame.payload[31] == 0)
+        assert(insert_frame.payload[32] == 2)
+        let update_begin = repl_frame(batch.frames, 4)
+        assert(update_begin.payload[25] == 66)
+        let update_frame = repl_frame(batch.frames, 6)
+        assert(update_frame.payload[25] == 85)
+        assert(update_frame.payload[31] == 0)
+        assert(update_frame.payload[32] == 2)
+
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        assert(reopened.db.publications.len() == 1)
+        let publication = reopened.db.publications[0]
+        assert(publication.tables.len() == 1)
+        assert(publication.tables[0].name == "pf")
+        assert(publication.tables[0].columns.len() == 2)
+        assert(publication.tables[0].columns[0] == "id")
+        assert(publication.tables[0].columns[1] == "name")
+        assert(publication.tables[0].filter == "n > 10")
+    }
+}
+
+test "publication row filters handle update transitions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pft (id int PRIMARY KEY, name text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_ft FOR TABLE pft WHERE (id > 1)", params)?
+        let _ = pdb.execute("INSERT INTO pft VALUES (1, 'a')", params)?
+        let _ = pdb.execute("INSERT INTO pft VALUES (2, 'b')", params)?
+        let _ = pdb.execute("UPDATE pft SET name = 'bb' WHERE id = 2", params)?
+        let _ = pdb.execute("UPDATE pft SET id = 3 WHERE id = 1", params)?
+        let _ = pdb.execute("UPDATE pft SET id = 1 WHERE id = 3", params)?
+        let _ = pdb.execute("DELETE FROM pft WHERE id = 2", params)?
+
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_ft"])?
+        assert(batch.frames.len() == 20)
+        assert(batch.next_lsn == 9)
+        assert(repl_frame(batch.frames, 2).payload[25] == 73)
+        assert(repl_frame(batch.frames, 6).payload[25] == 85)
+        assert(repl_frame(batch.frames, 10).payload[25] == 73)
+        assert(repl_frame(batch.frames, 14).payload[25] == 68)
+        assert(repl_frame(batch.frames, 18).payload[25] == 68)
+    }
+}
+
+test "publication complex row filters" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pfc (id int PRIMARY KEY, name text, n int)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_c FOR TABLE pfc WHERE ((n > 10 AND name = 'b') OR id = 3)", params)?
+        let _ = pdb.execute("INSERT INTO pfc VALUES (1, 'a', 5)", params)?
+        let _ = pdb.execute("INSERT INTO pfc VALUES (2, 'b', 20)", params)?
+        let _ = pdb.execute("INSERT INTO pfc VALUES (3, 'c', 1)", params)?
+        let _ = pdb.execute("INSERT INTO pfc VALUES (4, 'b', 5)", params)?
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_c"])?
+        assert(batch.frames.len() == 8)
+        assert(repl_frame(batch.frames, 2).payload[25] == 73)
+        assert(repl_frame(batch.frames, 6).payload[25] == 73)
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        assert(reopened.db.publications.len() == 1)
+        assert(reopened.db.publications[0].tables[0].filter == "(n > 10 AND name = 'b') OR id = 3")
+    }
+}
+
+test "publication row filters support IS NULL LIKE IN BETWEEN" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pfr (id int PRIMARY KEY, name text, n int)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (1, 'a', 1)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (2, NULL, 2)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (3, 'b', 3)", params)?
+        let _ = pdb.execute("INSERT INTO pfr VALUES (4, 'abc', 4)", params)?
+        let table = pdb.db.tables[0]
+        assert(row_matches_filter(table, table.rows[0].values, "name IS NULL") == false)
+        assert(row_matches_filter(table, table.rows[1].values, "name IS NULL") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "name IS NOT NULL") == false)
+        assert(row_matches_filter(table, table.rows[0].values, "name IS NOT NULL AND name LIKE 'a%'") == true)
+        assert(row_matches_filter(table, table.rows[3].values, "name IS NOT NULL AND name LIKE 'a%'") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "name IS NOT NULL AND name LIKE 'a%'") == false)
+        assert(row_matches_filter(table, table.rows[0].values, "n IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "n IN (1,3)") == false)
+        assert(row_matches_filter(table, table.rows[2].values, "n IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "n NOT IN (1,3)") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "n NOT IN (1,3)") == false)
+        assert(row_matches_filter(table, table.rows[1].values, "n BETWEEN 2 AND 3") == true)
+        assert(row_matches_filter(table, table.rows[3].values, "n BETWEEN 2 AND 3") == false)
+        assert(row_matches_filter(table, table.rows[3].values, "n NOT BETWEEN 2 AND 3") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "name ILIKE 'A%' OR n = 3") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "name ILIKE 'A%' OR n = 3") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "name ILIKE 'A%' OR n = 3") == false)
+    }
+}
+
+test "pgoutput START_REPLICATION option parsing" {
+    let parsed = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/00000010 (proto_version '2', publication_names 'pub_a,pub_b', binary 'true', streaming 'on', messages 'true')")?
+    match parsed {
+        .Some(command) => {
+            assert(command.slot == "s1")
+            assert(command.logical)
+            assert(command.from_lsn == 16)
+            assert(command.proto_version == 2)
+            assert(command.publications.len() == 2)
+            assert(command.publications[0] == "pub_a")
+            assert(command.publications[1] == "pub_b")
+            assert(command.binary)
+            assert(command.streaming == "on")
+            assert(command.messages)
+        },
+        .None => assert(false),
+    }
+    let defaults = parse_start_replication("START_REPLICATION SLOT s2 LOGICAL 0/0")?
+    match defaults {
+        .Some(command) => {
+            assert(command.proto_version == 1)
+            assert(!command.binary)
+            assert(command.streaming == "off")
+            assert(!command.messages)
+        },
+        .None => assert(false),
+    }
+}
+
+test "replication LSN parsing and identify position" {
+    match parse_lsn_text("0/017258E8") {
+        .Some(value) => assert(format_lsn(value) == "0/017258E8"),
+        .None => assert(false),
+    }
+    match parse_lsn_text("1/00000005") {
+        .Some(value) => assert(value == 4_294_967_301),
+        .None => assert(false),
+    }
+    let start = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/00000003")?
+    match start {
+        .Some(command) => {
+            assert(command.slot == "s1")
+            assert(command.logical)
+            assert(command.from_lsn == 3)
+        },
+        .None => assert(false),
+    }
+    let frames = replication_identify_frames_at("postgres", "0/00000005")?
+    assert(frames.len() == 4)
+    assert(repl_frame(frames, 1).tag == MSG_DATA_ROW)
+}
+
+test "replication IDENTIFY_SYSTEM and START_REPLICATION produce protocol frames" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE t (id int PRIMARY KEY)", Vec.new<Option<postgres.sql.Value>>())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO t VALUES (1)", Vec.new<Option<postgres.sql.Value>>())?
+
+        let identify = replication_identify_frames("postgres")?
+        assert(identify.len() == 4)
+        assert(repl_frame(identify, 0).tag == MSG_ROW_DESCRIPTION)
+        assert(repl_frame(identify, 1).tag == MSG_DATA_ROW)
+        assert(repl_frame(identify, 2).tag == MSG_COMMAND_COMPLETE)
+        assert(repl_frame(identify, 3).tag == MSG_READY_FOR_QUERY)
+
+        let start = replication_start_frames(pdb, 1)?
+        assert(start.len() >= 3)
+        assert(repl_frame(start, 0).tag == MSG_COPY_BOTH_RESPONSE)
+        let first = repl_frame(start, 1)
+        assert(first.tag == MSG_COPY_DATA)
+        assert(first.payload.len() > 32)
+        assert(first.payload[0] == 119)
+        assert(std.bytes.load_u64_be(first.payload, 1) == 1)
+    }
+}
+
+fn pg_test_xlog_data(frames: [Vec<u8>], index: u64) -> Vec<u8> {
+    let frame = repl_frame(frames, index)
+    let out = Vec.with_capacity<u8>(frame.payload.len() - 25)
+    for i in 25..frame.payload.len() {
+        out.push(frame.payload[i])
+    }
+    out
+}
+
+fn pg_test_read_cstring(data: [u8], start: u64) -> (str, u64) {
+    let bytes = std.bytes.Bytes.with_capacity(32)
+    let i = start
+    while i < data.len() && data[i] != 0 {
+        bytes.push_byte(data[i])
+        i += 1
+    }
+    let text = bytes.into_str() ?? ""
+    (text, i + 1)
+}
+
+fn pg_test_parse_tuple(data: [u8], start: u64) -> (Vec<Option<str>>, u64) {
+    let count = std.bytes.load_u16_be(data, start).to_u64()
+    let cursor = start + 2
+    let values = Vec.with_capacity<Option<str>>(count)
+    for _ in 0..count {
+        let marker = data[cursor]
+        cursor += 1
+        if marker == 110 {
+            values.push(Option.None)
+        } else if marker == 116 || marker == 98 {
+            let length = std.bytes.load_u32_be(data, cursor).to_u64()
+            cursor += 4
+            let text: Option<str> = match postgres.protocol.own_utf8(data[cursor..cursor + length]) {
+                .Some(value) => .Some(value),
+                .None => .None,
+            }
+            values.push(text)
+            cursor += length
+        } else {
+            values.push(Option.None)
+        }
+    }
+    (values, cursor)
+}
+
+fn pg_test_expect_binary_cell(data: [u8], cursor: u64, expected: [u8]) -> u64 {
+    assert(data[cursor] == 98)
+    let length = std.bytes.load_u32_be(data, cursor + 1).to_u64()
+    assert(length == expected.len())
+    for i in 0..length {
+        assert(data[cursor + 5 + i] == expected[i])
+    }
+    cursor + 5 + length
+}
+
+test "publication row filters use SQL NULL and expression semantics" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE rf (id int PRIMARY KEY, n int, name text)", params)?
+        let _ = pdb.execute("INSERT INTO rf VALUES (1, NULL, 'Alpha'), (2, 5, 'beta'), (3, 10, 'alpha')", params)?
+        let table = pdb.db.tables[0]
+        assert(row_matches_filter(table, table.rows[0].values, "n IS NULL AND name ILIKE 'a%'") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "NOT (n = 5)") == false)
+        assert(row_matches_filter(table, table.rows[1].values, "n BETWEEN 4 AND 6 AND name LIKE '%et%'") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "n IN (1, 10) AND (name = 'alpha' OR name = 'x')") == true)
+        assert(row_matches_filter(table, table.rows[2].values, "n IS DISTINCT FROM 5 AND coalesce(name, '') <> ''") == true)
+        assert(row_matches_filter(table, table.rows[1].values, "NOT (n IS NULL OR name = 'alpha')") == true)
+        assert(row_matches_filter(table, table.rows[0].values, "NOT (n IS NULL OR name = 'alpha')") == false)
+
+        let _ = pdb.execute("CREATE PUBLICATION pub_rf FOR TABLE rf WHERE ((NOT (n = 5) AND n IS DISTINCT FROM NULL) OR lower(name) = 'alpha' AND n * 2 >= 20)", params)?
+        let batch = replication_logical_batch_filtered(pdb, 1, ["pub_rf"])?
+        assert(batch.frames.len() == 4)
+        assert(repl_frame(batch.frames, 0).payload[25] == 66)
+        assert(repl_frame(batch.frames, 2).payload[25] == 73)
+    }
+}
+
+test "pgoutput option validation and quoted publication names" {
+    let parsed = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/00000010 (proto_version '4', publication_names 'pub_a, \"Pub B\", pub_c', binary 'yes', streaming 'parallel', messages 'off', two_phase 'on', origin 'none')")?
+    match parsed {
+        .Some(command) => {
+            assert(command.slot == "s1")
+            assert(command.from_lsn == 16)
+            assert(command.proto_version == 4)
+            assert(command.publications.len() == 3)
+            assert(command.publications[0] == "pub_a")
+            assert(command.publications[1] == "Pub B")
+            assert(command.publications[2] == "pub_c")
+            assert(command.binary)
+            assert(!command.messages)
+            assert(command.streaming == "parallel")
+            assert(command.two_phase)
+            assert(command.origin == "none")
+            assert(pgoutput_option_error(command) is .None)
+        },
+        .None => assert(false),
+    }
+    let defaulted = parse_start_replication("START_REPLICATION SLOT s1 LOGICAL 0/0")?
+    match defaulted {
+        .Some(command) => assert(pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let bad_version = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '5', publication_names 'p')")?
+    match bad_version {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let bad_streaming = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', streaming 'on')")?
+    match bad_streaming {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let missing_names = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2')")?
+    match missing_names {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let duplicate = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', proto_version '2', publication_names 'p')")?
+    match duplicate {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let unknown = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', bogus 'x')")?
+    match unknown {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let duplicate_binary = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', binary 'true', binary 'false')")?
+    match duplicate_binary {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+}
+
+test "pgoutput streaming option emits stream start stop commit with xids" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE st (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("INSERT INTO st VALUES (1, 'a')", params)?
+        let base = pdb.wal.next_lsn
+        let _ = pdb.execute("BEGIN", params)?
+        let _ = pdb.execute("INSERT INTO st VALUES (2, 'b')", params)?
+        let _ = pdb.execute("INSERT INTO st VALUES (3, 'c')", params)?
+        let _ = pdb.execute("COMMIT", params)?
+
+        let config = PgOutputConfig.new()
+        config.proto_version = 2
+        config.streaming = "on"
+        let batch = replication_logical_batch_with_config(pdb, base, config)?
+        assert(batch.frames.len() == 7)
+        let expected_xid = (base % 4_294_967_295) + 1
+        let start_data = pg_test_xlog_data(batch.frames, 0)
+        assert(start_data[0] == 83)
+        assert(std.bytes.load_u32_be(start_data, 1).to_u64() == expected_xid)
+        assert(start_data[5] == 1)
+        let relation_data = pg_test_xlog_data(batch.frames, 1)
+        assert(relation_data[0] == 82)
+        assert(std.bytes.load_u32_be(relation_data, 1).to_u64() == expected_xid)
+        assert(std.bytes.load_u32_be(relation_data, 5) == 1)
+        let insert_data = pg_test_xlog_data(batch.frames, 2)
+        assert(insert_data[0] == 73)
+        assert(std.bytes.load_u32_be(insert_data, 1).to_u64() == expected_xid)
+        assert(std.bytes.load_u32_be(insert_data, 5) == 1)
+        assert(insert_data[9] == 78)
+        let stop_data = pg_test_xlog_data(batch.frames, 5)
+        assert(stop_data.len() == 1 && stop_data[0] == 69)
+        let commit_data = pg_test_xlog_data(batch.frames, 6)
+        assert(commit_data[0] == 99)
+        assert(std.bytes.load_u32_be(commit_data, 1).to_u64() == expected_xid)
+        assert(commit_data[5] == 0)
+
+        let plain = PgOutputConfig.new()
+        plain.proto_version = 2
+        let regular = replication_logical_batch_with_config(pdb, base, plain)?
+        assert(regular.frames.len() == 6)
+        assert(repl_frame(regular.frames, 0).payload[25] == 66)
+        assert(repl_frame(regular.frames, 5).payload[25] == 67)
+
+        let _ = pdb.execute("INSERT INTO st VALUES (4, 'd')", params)?
+        let autocommit = replication_logical_batch_with_config(pdb, pdb.wal.next_lsn - 1, config)?
+        assert(autocommit.frames.len() == 4)
+        assert(repl_frame(autocommit.frames, 0).payload[25] == 66)
+        assert(repl_frame(autocommit.frames, 3).payload[25] == 67)
+    }
+}
+
+test "pgoutput binary option encodes tuple values with type send formats" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE bin_t (id int PRIMARY KEY, flag bool, score double precision, amount numeric, data bytea, missing text)", params)?
+        let data_value = Vec.new<u8>()
+        data_value.push(1)
+        data_value.push(2)
+        let insert_params = Vec.with_capacity<Option<postgres.sql.Value>>(6)
+        insert_params.push(.Some(.Int(1)))
+        insert_params.push(.Some(.Bool(true)))
+        insert_params.push(.Some(.Float(1.5)))
+        insert_params.push(.Some(.Numeric("12.50")))
+        insert_params.push(.Some(.Bytea(data_value)))
+        insert_params.push(.None)
+        let _ = pdb.execute("INSERT INTO bin_t VALUES ($1, $2, $3, $4, $5, $6)", insert_params)?
+        let config = PgOutputConfig.new()
+        config.binary = true
+        let batch = replication_logical_batch_with_config(pdb, 1, config)?
+        assert(batch.frames.len() == 4)
+        let insert_data = pg_test_xlog_data(batch.frames, 2)
+        assert(insert_data[0] == 73)
+        assert(insert_data[5] == 78)
+        let count = std.bytes.load_u16_be(insert_data, 6).to_u64()
+        assert(count == 6)
+        let cursor = pg_test_expect_binary_cell(insert_data, 8, [0, 0, 0, 1])
+        let cursor = pg_test_expect_binary_cell(insert_data, cursor, [1])
+        let float_bytes = std.bytes.Bytes.with_capacity(8)
+        float_bytes.push_u64_be(std.f64.to_bits(1.5))
+        let cursor = pg_test_expect_binary_cell(insert_data, cursor, float_bytes.view_of())
+        assert(insert_data[cursor] == 98)
+        let numeric_len = std.bytes.load_u32_be(insert_data, cursor + 1).to_u64()
+        assert(numeric_len > 0)
+        let cursor = cursor + 5 + numeric_len
+        let cursor = pg_test_expect_binary_cell(insert_data, cursor, [1, 2])
+        assert(insert_data[cursor] == 110)
+        assert(cursor + 1 == insert_data.len())
+    }
+}
+
+test "pgoutput messages option emits logical decoding messages" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE msg_t (id int PRIMARY KEY)", params)?
+        let _ = pdb.emit_logical_message(false, "nontx", [97, 98])?
+        let _ = pdb.emit_logical_message(true, "tx", [99])?
+
+        let disabled = PgOutputConfig.new()
+        let quiet = replication_logical_batch_with_config(pdb, 1, disabled)?
+        assert(quiet.frames.len() == 0)
+        assert(quiet.next_lsn == 4)
+
+        let enabled = PgOutputConfig.new()
+        enabled.messages = true
+        let batch = replication_logical_batch_with_config(pdb, 1, enabled)?
+        assert(batch.frames.len() == 4)
+        assert(repl_frame(batch.frames, 0).payload[25] == 77)
+        assert(repl_frame(batch.frames, 1).payload[25] == 66)
+        assert(repl_frame(batch.frames, 2).payload[25] == 77)
+        assert(repl_frame(batch.frames, 3).payload[25] == 67)
+        let nontx = pg_test_xlog_data(batch.frames, 0)
+        assert(nontx[0] == 77 && nontx[1] == 0)
+        let (nontx_prefix, nontx_after_prefix) = pg_test_read_cstring(nontx, 10)
+        assert(nontx_prefix == "nontx")
+        let nontx_len = std.bytes.load_u32_be(nontx, nontx_after_prefix).to_u64()
+        assert(nontx_len == 2)
+        assert(nontx[nontx_after_prefix + 4] == 97 && nontx[nontx_after_prefix + 5] == 98)
+        let tx_msg = pg_test_xlog_data(batch.frames, 2)
+        assert(tx_msg[0] == 77 && tx_msg[1] == 1)
+        let (tx_prefix, tx_after_prefix) = pg_test_read_cstring(tx_msg, 10)
+        assert(tx_prefix == "tx")
+        let tx_len = std.bytes.load_u32_be(tx_msg, tx_after_prefix).to_u64()
+        assert(tx_len == 1 && tx_msg[tx_after_prefix + 4] == 99)
+
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let rows = reopened.execute("SELECT count(*) FROM msg_t", params)?
+        match rows {
+            .Rows(set) => assert(set.rows[0][0] is .Int(0)),
+            .Command(_) => assert(false),
+        }
+    }
+}
+
+test "pgoutput relation metadata and type payload" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE meta_t (a int, b text, c int, PRIMARY KEY (a, c))", params)?
+        let _ = pdb.execute("INSERT INTO meta_t VALUES (1, 'x', 2)", params)?
+        let batch = replication_logical_batch(pdb, 1)?
+        let relation = repl_frame(batch.frames, 1)
+        assert(relation.payload[25] == 82)
+        assert(std.bytes.load_u32_be(relation.payload, 26) == 1)
+        assert(relation.payload[30] == 112 && relation.payload[36] == 0)
+        assert(relation.payload[37] == 109 && relation.payload[42] == 116 && relation.payload[43] == 0)
+        assert(relation.payload[44] == 100)
+        assert(std.bytes.load_u16_be(relation.payload, 45) == 3)
+        assert(relation.payload[47] == 1 && relation.payload[48] == 97 && relation.payload[49] == 0)
+        assert(std.bytes.load_u32_be(relation.payload, 50) == 23)
+        assert(std.bytes.load_u32_be(relation.payload, 54) == 0xffff_ffff)
+        assert(relation.payload[58] == 0 && relation.payload[59] == 98 && relation.payload[60] == 0)
+        assert(std.bytes.load_u32_be(relation.payload, 61) == 25)
+        assert(std.bytes.load_u32_be(relation.payload, 65) == 0xffff_ffff)
+        assert(relation.payload[69] == 1 && relation.payload[70] == 99 && relation.payload[71] == 0)
+        assert(std.bytes.load_u32_be(relation.payload, 72) == 23)
+        assert(std.bytes.load_u32_be(relation.payload, 76) == 0xffff_ffff)
+
+        let typ = pgoutput_type_payload(16385, "public", "mood", 0)
+        assert(typ.len() == 17)
+        assert(typ[0] == 89)
+        assert(std.bytes.load_u32_be(typ, 1) == 16385)
+        assert(typ[5] == 112 && typ[11] == 0 && typ[12] == 109 && typ[16] == 0)
+    }
+}
+
+test "pgoutput decodes DML edge cases with defaults keys returning and truncate flags" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+let _ = pdb.execute("CREATE TABLE edge_t (id int PRIMARY KEY, n int DEFAULT 5, label text)", params)?
+let _ = pdb.execute("CREATE TABLE edge_src (id int PRIMARY KEY, delta int)", params)?
+let _ = pdb.execute("CREATE TABLE defaults_t (id int DEFAULT 9, label text DEFAULT 'd')", params)?
+let _ = pdb.execute("CREATE TABLE nokey (v int)", params)?
+let _ = pdb.execute("CREATE PUBLICATION pub_edge FOR TABLE edge_t, defaults_t, nokey", params)?
+let _ = pdb.execute("INSERT INTO edge_src VALUES (1, 10)", params)?
+        let base = pdb.wal.next_lsn
+
+let _ = pdb.execute("INSERT INTO edge_t (id) VALUES (1)", params)?
+        let inserted = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(inserted.frames.len() == 4)
+        let insert_data = pg_test_xlog_data(inserted.frames, 2)
+        assert(insert_data[0] == 73 && insert_data[5] == 78)
+        let (insert_values, _) = pg_test_parse_tuple(insert_data, 6)
+        assert(insert_values.len() == 3)
+        assert(insert_values[0] is .Some("1"))
+        assert(insert_values[1] is .Some("5"))
+        assert(insert_values[2] is .None)
+        base = inserted.next_lsn
+
+let _ = pdb.execute("INSERT INTO edge_t SELECT id + 10, 7, 'sel' FROM edge_src", params)?
+        let selected = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(selected.frames.len() == 4)
+        let select_data = pg_test_xlog_data(selected.frames, 2)
+        assert(select_data[0] == 73 && select_data[5] == 78)
+        let (select_values, _) = pg_test_parse_tuple(select_data, 6)
+        assert(select_values[0] is .Some("11") && select_values[1] is .Some("7") && select_values[2] is .Some("sel"))
+        base = selected.next_lsn
+
+let _ = pdb.execute("INSERT INTO defaults_t DEFAULT VALUES", params)?
+        let default_values_batch = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(default_values_batch.frames.len() == 4)
+        let default_data = pg_test_xlog_data(default_values_batch.frames, 2)
+        let (default_values, _) = pg_test_parse_tuple(default_data, 6)
+        assert(default_values[0] is .Some("9") && default_values[1] is .Some("d"))
+        base = default_values_batch.next_lsn
+
+let _ = pdb.execute("INSERT INTO defaults_t (label) VALUES ('x')", params)?
+        let mixed_defaults = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(mixed_defaults.frames.len() == 4)
+        let mixed_data = pg_test_xlog_data(mixed_defaults.frames, 2)
+        let (mixed_values, _) = pg_test_parse_tuple(mixed_data, 6)
+        assert(mixed_values[0] is .Some("9") && mixed_values[1] is .Some("x"))
+        base = mixed_defaults.next_lsn
+
+let _ = pdb.execute("UPDATE edge_t SET n = n + 10, label = 'upd' WHERE id = 11 RETURNING *", params)?
+        let updated = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(updated.frames.len() == 4)
+        let update_data = pg_test_xlog_data(updated.frames, 2)
+        assert(update_data[0] == 85 && update_data[5] == 78)
+        let (update_values, _) = pg_test_parse_tuple(update_data, 6)
+        assert(update_values[0] is .Some("11") && update_values[1] is .Some("17") && update_values[2] is .Some("upd"))
+        base = updated.next_lsn
+
+let _ = pdb.execute("UPDATE edge_t SET id = 2 WHERE id = 1", params)?
+        let key_change = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(key_change.frames.len() == 4)
+        let key_data = pg_test_xlog_data(key_change.frames, 2)
+        assert(key_data[0] == 85 && key_data[5] == 75)
+        let (old_key, after_key) = pg_test_parse_tuple(key_data, 6)
+        assert(old_key[0] is .Some("1") && old_key[1] is .None && old_key[2] is .None)
+        assert(key_data[after_key] == 78)
+        let (new_row, _) = pg_test_parse_tuple(key_data, after_key + 1)
+        assert(new_row[0] is .Some("2") && new_row[1] is .Some("5") && new_row[2] is .None)
+        base = key_change.next_lsn
+
+let _ = pdb.execute("UPDATE edge_t SET n = n + edge_src.delta FROM edge_src WHERE edge_t.id = 11 AND edge_src.id = 1", params)?
+        let update_from = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(update_from.frames.len() == 4)
+        let update_from_data = pg_test_xlog_data(update_from.frames, 2)
+        assert(update_from_data[0] == 85 && update_from_data[5] == 78)
+        let (update_from_values, _) = pg_test_parse_tuple(update_from_data, 6)
+        assert(update_from_values[0] is .Some("11") && update_from_values[1] is .Some("27") && update_from_values[2] is .Some("upd"))
+        base = update_from.next_lsn
+
+let _ = pdb.execute("DELETE FROM edge_t USING edge_src WHERE edge_t.id = 11 AND edge_src.id = 1", params)?
+        let deleted = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(deleted.frames.len() == 4)
+        let delete_data = pg_test_xlog_data(deleted.frames, 2)
+        assert(delete_data[0] == 68 && delete_data[5] == 75)
+        let (deleted_key, _) = pg_test_parse_tuple(delete_data, 6)
+        assert(deleted_key[0] is .Some("11") && deleted_key[1] is .None && deleted_key[2] is .None)
+        base = deleted.next_lsn
+
+let _ = pdb.execute("TRUNCATE TABLE edge_t, nokey RESTART IDENTITY CASCADE", params)?
+        let truncated = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(truncated.frames.len() == 5)
+        assert(repl_frame(truncated.frames, 0).payload[25] == 66)
+        assert(repl_frame(truncated.frames, 1).payload[25] == 82)
+        assert(repl_frame(truncated.frames, 2).payload[25] == 82)
+        let truncate_data = pg_test_xlog_data(truncated.frames, 3)
+        assert(truncate_data[0] == 84)
+        assert(std.bytes.load_u32_be(truncate_data, 1) == 2)
+        assert(truncate_data[5] == 3)
+        assert(std.bytes.load_u32_be(truncate_data, 6) == 1)
+        assert(std.bytes.load_u32_be(truncate_data, 10) == 4)
+        base = truncated.next_lsn
+
+let _ = pdb.execute("INSERT INTO nokey VALUES (1)", params)?
+        let nokey_insert = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(nokey_insert.frames.len() == 4)
+        base = nokey_insert.next_lsn
+
+let _ = pdb.execute("UPDATE nokey SET v = 2", params)?
+        let nokey_update = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(nokey_update.frames.len() == 0)
+        base = nokey_update.next_lsn
+
+let _ = pdb.execute("DELETE FROM nokey", params)?
+        let nokey_delete = replication_logical_batch_filtered(pdb, base, ["pub_edge"])?
+        assert(nokey_delete.frames.len() == 0)
+    }
+}
+
+test "pgoutput decodes ON CONFLICT DO NOTHING and DO UPDATE operations" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE oc_t (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_oc FOR TABLE oc_t", params)?
+        let _ = pdb.execute("INSERT INTO oc_t VALUES (1, 'a')", params)?
+        let base = pdb.wal.next_lsn
+
+        let _ = pdb.execute("INSERT INTO oc_t VALUES (1, 'skip') ON CONFLICT DO NOTHING", params)?
+        let skipped = replication_logical_batch_filtered(pdb, base, ["pub_oc"])?
+        assert(skipped.frames.len() == 0)
+        base = skipped.next_lsn
+
+        let _ = pdb.execute("INSERT INTO oc_t VALUES (2, 'c') ON CONFLICT DO NOTHING", params)?
+        let inserted = replication_logical_batch_filtered(pdb, base, ["pub_oc"])?
+        assert(inserted.frames.len() == 4)
+        let insert_data = pg_test_xlog_data(inserted.frames, 2)
+        assert(insert_data[0] == 73)
+        let (insert_values, _) = pg_test_parse_tuple(insert_data, 6)
+        assert(insert_values[0] is .Some("2") && insert_values[1] is .Some("c"))
+        base = inserted.next_lsn
+
+        let _ = pdb.execute("INSERT INTO oc_t VALUES (1, 'z') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", params)?
+        let updated = replication_logical_batch_filtered(pdb, base, ["pub_oc"])?
+        assert(updated.frames.len() == 4)
+        let update_data = pg_test_xlog_data(updated.frames, 2)
+        assert(update_data[0] == 85 && update_data[5] == 78)
+        let (update_values, _) = pg_test_parse_tuple(update_data, 6)
+        assert(update_values[0] is .Some("1") && update_values[1] is .Some("z"))
+        base = updated.next_lsn
+
+        let _ = pdb.execute("INSERT INTO oc_t VALUES (1, 'u'), (3, 'w') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", params)?
+        let mixed = replication_logical_batch_filtered(pdb, base, ["pub_oc"])?
+        assert(mixed.frames.len() == 5)
+        assert(repl_frame(mixed.frames, 0).payload[25] == 66)
+        assert(repl_frame(mixed.frames, 1).payload[25] == 82)
+        let mixed_update = pg_test_xlog_data(mixed.frames, 2)
+        assert(mixed_update[0] == 85)
+        let (mixed_update_values, _) = pg_test_parse_tuple(mixed_update, 6)
+        assert(mixed_update_values[0] is .Some("1") && mixed_update_values[1] is .Some("u"))
+        let mixed_insert = pg_test_xlog_data(mixed.frames, 3)
+        assert(mixed_insert[0] == 73)
+        let (mixed_insert_values, _) = pg_test_parse_tuple(mixed_insert, 6)
+        assert(mixed_insert_values[0] is .Some("3") && mixed_insert_values[1] is .Some("w"))
+        assert(repl_frame(mixed.frames, 4).payload[25] == 67)
+    }
+}
+
+test "logical decoding events and text output plugin" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE ev (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("INSERT INTO ev VALUES (1, 'a')", params)?
+        let _ = pdb.execute("UPDATE ev SET v = 'b' WHERE id = 1", params)?
+        let _ = pdb.execute("DELETE FROM ev WHERE id = 1", params)?
+        let _ = pdb.emit_logical_message(false, "evt", [7, 8])?
+        let events = replication_logical_events(pdb, 1)?
+        assert(events.len() == 10)
+        match events[0] {
+            .Begin(_, _) => assert(true),
+            _ => assert(false),
+        }
+        match events[1] {
+            .Insert(_, _, table, row) => {
+                assert(table == "ev")
+                assert(row.len() == 2)
+                assert(postgres.sql.value_text(row[1]) == .Some("a"))
+            },
+            _ => assert(false),
+        }
+        match events[4] {
+            .Update(_, _, table, old_row, new_row) => {
+                assert(table == "ev")
+                assert(postgres.sql.value_text(old_row[1]) == .Some("a"))
+                assert(postgres.sql.value_text(new_row[1]) == .Some("b"))
+            },
+            _ => assert(false),
+        }
+        match events[7] {
+            .Delete(_, _, table, old_row) => {
+                assert(table == "ev")
+                assert(postgres.sql.value_text(old_row[1]) == .Some("b"))
+            },
+            _ => assert(false),
+        }
+        match events[9] {
+            .Message(_, _, transactional, prefix, content) => {
+                assert(!transactional && prefix == "evt" && content.len() == 2 && content[0] == 7 && content[1] == 8)
+            },
+            _ => assert(false),
+        }
+        let text_batch = replication_text_batch(pdb, 1)?
+        assert(text_batch.frames.len() == 10)
+        let first_line = pg_test_xlog_data(text_batch.frames, 0)
+        let first_text = match postgres.protocol.own_utf8(first_line) {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert(first_text.starts_with("BEGIN "))
+        let insert_line = pg_test_xlog_data(text_batch.frames, 1)
+        let insert_text = match postgres.protocol.own_utf8(insert_line) {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert(insert_text.starts_with("table public.ev: INSERT: (1, a)"))
+    }
+}
+
+test "pgoutput truncate cascade expands referencing tables" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE tc_parent (id int PRIMARY KEY)", params)?
+        let _ = pdb.execute("CREATE TABLE tc_child (id int PRIMARY KEY, pid int REFERENCES tc_parent(id))", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_tc FOR TABLE tc_parent, tc_child", params)?
+        let _ = pdb.execute("INSERT INTO tc_parent VALUES (1)", params)?
+        let _ = pdb.execute("INSERT INTO tc_child VALUES (10, 1)", params)?
+        let base = pdb.wal.next_lsn
+        let _ = pdb.execute("TRUNCATE tc_parent CASCADE", params)?
+        let batch = replication_logical_batch_filtered(pdb, base, ["pub_tc"])?
+        assert(batch.frames.len() == 5)
+        assert(repl_frame(batch.frames, 0).payload[25] == 66)
+        assert(repl_frame(batch.frames, 1).payload[25] == 82)
+        assert(repl_frame(batch.frames, 2).payload[25] == 82)
+        let data = pg_test_xlog_data(batch.frames, 3)
+        assert(data[0] == 84)
+        assert(std.bytes.load_u32_be(data, 1) == 2)
+        assert(data[5] == 1)
+        assert(std.bytes.load_u32_be(data, 6) == 1)
+        assert(std.bytes.load_u32_be(data, 10) == 2)
+        assert(repl_frame(batch.frames, 4).payload[25] == 67)
+    }
+}
+
+test "multiple publications union column lists and row filters" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE mp (id int PRIMARY KEY, a text, b int, c text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION mp1 FOR TABLE mp (id, a) WHERE (b > 10)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION mp2 FOR TABLE mp (id, b) WHERE (c = 'x')", params)?
+        let _ = pdb.execute("INSERT INTO mp VALUES (1, 'a', 20, 'no'), (2, 'b', 1, 'x'), (3, 'c', 5, 'no')", params)?
+        let both = replication_logical_batch_filtered(pdb, 1, ["mp1", "mp2"])?
+        assert(both.frames.len() == 5)
+        let relation = repl_frame(both.frames, 1)
+        assert(std.bytes.load_u16_be(relation.payload, 41) == 3)
+        let first_insert = pg_test_xlog_data(both.frames, 2)
+        let (first_values, _) = pg_test_parse_tuple(first_insert, 6)
+        assert(first_values.len() == 3)
+        assert(first_values[0] is .Some("1") && first_values[1] is .Some("a") && first_values[2] is .Some("20"))
+        let second_insert = pg_test_xlog_data(both.frames, 3)
+        let (second_values, _) = pg_test_parse_tuple(second_insert, 6)
+        assert(second_values.len() == 3)
+        assert(second_values[0] is .Some("2") && second_values[1] is .Some("b") && second_values[2] is .Some("1"))
+    }
+}
+
+test "transactional logical messages group inside explicit pgoutput transactions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let session = postgres.sql.DbSession.new()
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute_session(mut session, "CREATE TABLE lmt2 (id int PRIMARY KEY)", params)?
+        let _ = pdb.execute_session(mut session, "BEGIN", params)?
+        assert(pdb.emit_session_logical_message(mut session, true, "tx", [9])?)
+        let _ = pdb.execute_session(mut session, "INSERT INTO lmt2 VALUES (1)", params)?
+        let _ = pdb.execute_session(mut session, "COMMIT", params)?
+        let base = 2
+        let config = PgOutputConfig.new()
+        config.messages = true
+        let batch = replication_logical_batch_with_config(pdb, base, config)?
+        assert(batch.frames.len() == 5)
+        assert(repl_frame(batch.frames, 0).payload[25] == 66)
+        assert(repl_frame(batch.frames, 1).payload[25] == 77)
+        assert(repl_frame(batch.frames, 2).payload[25] == 82)
+        assert(repl_frame(batch.frames, 3).payload[25] == 73)
+        assert(repl_frame(batch.frames, 4).payload[25] == 67)
+        let message = pg_test_xlog_data(batch.frames, 1)
+        assert(message[0] == 77 && message[1] == 1)
+    }
+}
+
+test "pgoutput replica identity full index nothing and generated columns" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE rf_full (id int PRIMARY KEY, v text, n int)", params)?
+        let _ = pdb.execute("ALTER TABLE rf_full REPLICA IDENTITY FULL", params)?
+        let _ = pdb.execute("CREATE TABLE ri_idx (id int PRIMARY KEY, code text NOT NULL, v text)", params)?
+        let _ = pdb.execute("CREATE UNIQUE INDEX ri_idx_code ON ri_idx (code)", params)?
+        let _ = pdb.execute("ALTER TABLE ri_idx REPLICA IDENTITY USING INDEX ri_idx_code", params)?
+        let _ = pdb.execute("CREATE TABLE r_gen (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)", params)?
+        let _ = pdb.execute("CREATE TABLE rgs (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)", params)?
+        let _ = pdb.execute("CREATE TABLE r_none (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("ALTER TABLE r_none REPLICA IDENTITY NOTHING", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_rid FOR TABLE rf_full, ri_idx, r_gen, r_none", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_rgs FOR TABLE rgs WITH (publish_generated_columns = stored)", params)?
+
+        let base = pdb.wal.next_lsn
+        let _ = pdb.execute("INSERT INTO rf_full VALUES (1, 'a', 10)", params)?
+        let full_insert = replication_logical_batch_filtered(pdb, base, ["pub_rid"])?
+        assert(full_insert.frames.len() == 4)
+        let full_relation = pg_test_xlog_data(full_insert.frames, 1)
+        assert(full_relation[0] == 82)
+        assert(full_relation[20] == 102)
+        assert(std.bytes.load_u16_be(full_relation, 21) == 3)
+        assert(full_relation[23] == 1 && full_relation[35] == 1 && full_relation[46] == 1)
+
+        let _ = pdb.execute("UPDATE rf_full SET v = 'b' WHERE id = 1", params)?
+        let full_update = replication_logical_batch_filtered(pdb, full_insert.next_lsn, ["pub_rid"])?
+        assert(full_update.frames.len() == 4)
+        let full_update_data = pg_test_xlog_data(full_update.frames, 2)
+        assert(full_update_data[0] == 85 && full_update_data[5] == 79)
+        let (old_full, after_old_full) = pg_test_parse_tuple(full_update_data, 6)
+        assert(old_full[0] is .Some("1") && old_full[1] is .Some("a") && old_full[2] is .Some("10"))
+        assert(full_update_data[after_old_full] == 78)
+        let (new_full, _) = pg_test_parse_tuple(full_update_data, after_old_full + 1)
+        assert(new_full[0] is .Some("1") && new_full[1] is .Some("b") && new_full[2] is .Some("10"))
+
+        let _ = pdb.execute("DELETE FROM rf_full WHERE id = 1", params)?
+        let full_delete = replication_logical_batch_filtered(pdb, full_update.next_lsn, ["pub_rid"])?
+        assert(full_delete.frames.len() == 4)
+        let full_delete_data = pg_test_xlog_data(full_delete.frames, 2)
+        assert(full_delete_data[0] == 68 && full_delete_data[5] == 79)
+        let (old_delete, _) = pg_test_parse_tuple(full_delete_data, 6)
+        assert(old_delete[0] is .Some("1") && old_delete[1] is .Some("b") && old_delete[2] is .Some("10"))
+
+        let _ = pdb.execute("INSERT INTO ri_idx VALUES (1, 'c1', 'x')", params)?
+        let idx_insert = replication_logical_batch_filtered(pdb, full_delete.next_lsn, ["pub_rid"])?
+        assert(idx_insert.frames.len() == 4)
+        let idx_relation = pg_test_xlog_data(idx_insert.frames, 1)
+        assert(idx_relation[0] == 82 && idx_relation[19] == 105)
+        assert(std.bytes.load_u16_be(idx_relation, 20) == 3)
+        assert(idx_relation[22] == 0 && idx_relation[34] == 1 && idx_relation[48] == 0)
+
+        let _ = pdb.execute("UPDATE ri_idx SET v = 'y' WHERE id = 1", params)?
+        let idx_nonkey_update = replication_logical_batch_filtered(pdb, idx_insert.next_lsn, ["pub_rid"])?
+        assert(idx_nonkey_update.frames.len() == 4)
+        assert(pg_test_xlog_data(idx_nonkey_update.frames, 2)[5] == 78)
+
+        let _ = pdb.execute("UPDATE ri_idx SET code = 'c2' WHERE id = 1", params)?
+        let idx_key_update = replication_logical_batch_filtered(pdb, idx_nonkey_update.next_lsn, ["pub_rid"])?
+        assert(idx_key_update.frames.len() == 4)
+        let idx_update_data = pg_test_xlog_data(idx_key_update.frames, 2)
+        assert(idx_update_data[0] == 85 && idx_update_data[5] == 75)
+        let (idx_old_key, idx_after_key) = pg_test_parse_tuple(idx_update_data, 6)
+        assert(idx_old_key[0] is .None && idx_old_key[1] is .Some("c1") && idx_old_key[2] is .None)
+        assert(idx_update_data[idx_after_key] == 78)
+        let (idx_new_row, _) = pg_test_parse_tuple(idx_update_data, idx_after_key + 1)
+        assert(idx_new_row[0] is .Some("1") && idx_new_row[1] is .Some("c2") && idx_new_row[2] is .Some("y"))
+
+        let _ = pdb.execute("DELETE FROM ri_idx WHERE id = 1", params)?
+        let idx_delete = replication_logical_batch_filtered(pdb, idx_key_update.next_lsn, ["pub_rid"])?
+        assert(idx_delete.frames.len() == 4)
+        let idx_delete_data = pg_test_xlog_data(idx_delete.frames, 2)
+        assert(idx_delete_data[0] == 68 && idx_delete_data[5] == 75)
+        let (idx_delete_key, _) = pg_test_parse_tuple(idx_delete_data, 6)
+        assert(idx_delete_key[0] is .None && idx_delete_key[1] is .Some("c2") && idx_delete_key[2] is .None)
+
+        let _ = pdb.execute("INSERT INTO r_gen (id, a) VALUES (1, 5)", params)?
+        let gen_insert = replication_logical_batch_filtered(pdb, idx_delete.next_lsn, ["pub_rid"])?
+        assert(gen_insert.frames.len() == 4)
+        let gen_relation = pg_test_xlog_data(gen_insert.frames, 1)
+        assert(gen_relation[0] == 82 && gen_relation[18] == 100)
+        assert(std.bytes.load_u16_be(gen_relation, 19) == 2)
+        let gen_data = pg_test_xlog_data(gen_insert.frames, 2)
+        let (gen_values, _) = pg_test_parse_tuple(gen_data, 6)
+        assert(gen_values.len() == 2 && gen_values[0] is .Some("1") && gen_values[1] is .Some("5"))
+
+        let _ = pdb.execute("INSERT INTO rgs (id, a) VALUES (1, 4)", params)?
+        let rgs_insert = replication_logical_batch_filtered(pdb, gen_insert.next_lsn, ["pub_rgs"])?
+        assert(rgs_insert.frames.len() == 4)
+        let rgs_relation = pg_test_xlog_data(rgs_insert.frames, 1)
+        assert(rgs_relation[0] == 82 && rgs_relation[16] == 100)
+        assert(std.bytes.load_u16_be(rgs_relation, 17) == 3)
+        let rgs_data = pg_test_xlog_data(rgs_insert.frames, 2)
+        let (rgs_values, _) = pg_test_parse_tuple(rgs_data, 6)
+        assert(rgs_values.len() == 3 && rgs_values[0] is .Some("1") && rgs_values[1] is .Some("4") && rgs_values[2] is .Some("8"))
+
+        let _ = pdb.execute("INSERT INTO r_none VALUES (1, 'z')", params)?
+        let none_insert = replication_logical_batch_filtered(pdb, rgs_insert.next_lsn, ["pub_rid"])?
+        assert(none_insert.frames.len() == 4)
+        let _ = pdb.execute("UPDATE r_none SET v = 'q' WHERE id = 1", params)?
+        let none_update = replication_logical_batch_filtered(pdb, none_insert.next_lsn, ["pub_rid"])?
+        assert(none_update.frames.len() == 0)
+        let _ = pdb.execute("DELETE FROM r_none WHERE id = 1", params)?
+        let none_delete = replication_logical_batch_filtered(pdb, none_update.next_lsn, ["pub_rid"])?
+        assert(none_delete.frames.len() == 0)
+
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let full_table = reopened.db.tables[0]
+        assert(full_table.replica_identity == 2)
+        let idx_table = reopened.db.tables[1]
+        assert(idx_table.replica_identity == 3 && idx_table.replica_identity_index == "ri_idx_code")
+        let none_table = reopened.db.tables[4]
+        assert(none_table.replica_identity == 1)
+        let rgs_pub = reopened.db.publications[1]
+        assert(rgs_pub.publish_generated_columns == 1)
+    }
+}
+
+test "pgoutput decodes DDL schema changes and publication metadata updates" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE pd (id int PRIMARY KEY, a text, b int)", params)?
+        let _ = pdb.execute("CREATE TABLE pd2 (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE sd (id int PRIMARY KEY)", params)?
+        let _ = pdb.execute("CREATE TABLE ropt (id int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2) STORED)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_dyn FOR TABLE pd (id, a)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_sd FOR TABLE sd", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_opt FOR TABLE ropt", params)?
+
+        let base = pdb.wal.next_lsn
+        let _ = pdb.execute("INSERT INTO pd VALUES (1, 'one', 10)", params)?
+        let first = replication_logical_batch_filtered(pdb, base, ["pub_dyn"])?
+        assert(first.frames.len() == 4)
+        let first_relation = pg_test_xlog_data(first.frames, 1)
+        assert(first_relation[0] == 82)
+        assert(std.bytes.load_u16_be(first_relation, 16) == 2)
+        let first_data = pg_test_xlog_data(first.frames, 2)
+        let (first_values, _) = pg_test_parse_tuple(first_data, 6)
+        assert(first_values.len() == 2 && first_values[0] is .Some("1") && first_values[1] is .Some("one"))
+
+        let _ = pdb.execute("ALTER PUBLICATION pub_dyn SET TABLE pd (id, b)", params)?
+        let _ = pdb.execute("INSERT INTO pd VALUES (2, 'two', 20)", params)?
+        let second = replication_logical_batch_filtered(pdb, first.next_lsn, ["pub_dyn"])?
+        assert(second.frames.len() == 4)
+        let second_relation = pg_test_xlog_data(second.frames, 1)
+        assert(std.bytes.load_u16_be(second_relation, 16) == 2)
+        let second_data = pg_test_xlog_data(second.frames, 2)
+        let (second_values, _) = pg_test_parse_tuple(second_data, 6)
+        assert(second_values.len() == 2 && second_values[0] is .Some("2") && second_values[1] is .Some("20"))
+
+        let _ = pdb.execute("ALTER PUBLICATION pub_dyn ADD TABLE pd2", params)?
+        let _ = pdb.execute("INSERT INTO pd2 VALUES (1, 'p2')", params)?
+        let third = replication_logical_batch_filtered(pdb, second.next_lsn, ["pub_dyn"])?
+        assert(third.frames.len() == 4)
+        let third_data = pg_test_xlog_data(third.frames, 2)
+        let (third_values, _) = pg_test_parse_tuple(third_data, 6)
+        assert(third_values.len() == 2 && third_values[0] is .Some("1") && third_values[1] is .Some("p2"))
+
+        let _ = pdb.execute("ALTER PUBLICATION pub_dyn DROP TABLE pd2", params)?
+        let _ = pdb.execute("INSERT INTO pd2 VALUES (2, 'gone')", params)?
+        let fourth = replication_logical_batch_filtered(pdb, third.next_lsn, ["pub_dyn"])?
+        assert(fourth.frames.len() == 0)
+
+        let _ = pdb.execute("ALTER TABLE sd ADD COLUMN note text DEFAULT 'x'", params)?
+        let _ = pdb.execute("INSERT INTO sd (id) VALUES (1)", params)?
+        let fifth = replication_logical_batch_filtered(pdb, fourth.next_lsn, ["pub_sd"])?
+        assert(fifth.frames.len() == 4)
+        let fifth_relation = pg_test_xlog_data(fifth.frames, 1)
+        assert(fifth_relation[0] == 82)
+        assert(std.bytes.load_u16_be(fifth_relation, 16) == 2)
+        let fifth_data = pg_test_xlog_data(fifth.frames, 2)
+        let (fifth_values, _) = pg_test_parse_tuple(fifth_data, 6)
+        assert(fifth_values.len() == 2 && fifth_values[0] is .Some("1") && fifth_values[1] is .Some("x"))
+
+        let _ = pdb.execute("INSERT INTO ropt (id, a) VALUES (1, 3)", params)?
+        let sixth = replication_logical_batch_filtered(pdb, fifth.next_lsn, ["pub_opt"])?
+        assert(sixth.frames.len() == 4)
+        let sixth_relation = pg_test_xlog_data(sixth.frames, 1)
+        assert(std.bytes.load_u16_be(sixth_relation, 18) == 2)
+        let _ = pdb.execute("ALTER PUBLICATION pub_opt SET (publish_generated_columns = stored)", params)?
+        let _ = pdb.execute("INSERT INTO ropt (id, a) VALUES (2, 4)", params)?
+        let seventh = replication_logical_batch_filtered(pdb, sixth.next_lsn, ["pub_opt"])?
+        assert(seventh.frames.len() == 4)
+        let seventh_relation = pg_test_xlog_data(seventh.frames, 1)
+        assert(std.bytes.load_u16_be(seventh_relation, 18) == 3)
+        let seventh_data = pg_test_xlog_data(seventh.frames, 2)
+        let (seventh_values, _) = pg_test_parse_tuple(seventh_data, 6)
+        assert(seventh_values.len() == 3 && seventh_values[0] is .Some("2") && seventh_values[1] is .Some("4") && seventh_values[2] is .Some("8"))
+
+        let _ = pdb.execute("ALTER PUBLICATION pub_dyn RENAME TO pub_dyn_renamed", params)?
+        let _ = pdb.execute("INSERT INTO pd VALUES (3, 'three', 30)", params)?
+        let eighth = replication_logical_batch_filtered(pdb, seventh.next_lsn, ["pub_dyn_renamed"])?
+        assert(eighth.frames.len() == 4)
+
+        let _ = pdb.execute("CREATE TABLE rn (id int PRIMARY KEY, oldcol text)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_rn FOR TABLE rn (id, oldcol)", params)?
+        let rename_base = pdb.wal.next_lsn
+        let _ = pdb.execute("ALTER TABLE rn RENAME COLUMN oldcol TO newcol", params)?
+        let _ = pdb.execute("ALTER TABLE rn RENAME TO rn2", params)?
+        let _ = pdb.execute("INSERT INTO rn2 VALUES (1, 'z')", params)?
+        let ninth = replication_logical_batch_filtered(pdb, rename_base, ["pub_rn"])?
+        assert(ninth.frames.len() == 4)
+        let ninth_relation = pg_test_xlog_data(ninth.frames, 1)
+        let (relation_name, _) = pg_test_read_cstring(ninth_relation, 12)
+        assert(relation_name == "rn2")
+        let ninth_data = pg_test_xlog_data(ninth.frames, 2)
+        let (ninth_values, _) = pg_test_parse_tuple(ninth_data, 6)
+        assert(ninth_values.len() == 2 && ninth_values[0] is .Some("1") && ninth_values[1] is .Some("z"))
+
+        let _ = pdb.execute("CHECKPOINT", params)?
+        let reopened = postgres.sql.PersistentDb.open(temp.path())?
+        let found = for i in 0..reopened.db.publications.len() {
+            if reopened.db.publications[i].name == "pub_opt" {
+                break Option.Some(i)
+            }
+        } else {
+            Option.None
+        }
+        match found {
+            .Some(index) => assert(reopened.db.publications[index].publish_generated_columns == 1),
+            .None => assert(false),
+        }
+    }
+}
+
+test "pgoutput decodes CTE-wrapped DML and cascaded side effects" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE c_a (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE c_b (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE cp (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE cc (id int PRIMARY KEY, pid int REFERENCES cp(id) ON DELETE CASCADE ON UPDATE CASCADE)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_ca FOR TABLE c_a, c_b, cp, cc", params)?
+
+        let base = pdb.wal.next_lsn
+        let _ = pdb.execute("WITH src AS (SELECT 1 AS id, 'x' AS v) INSERT INTO c_a SELECT id, v FROM src", params)?
+        let cte_insert = replication_logical_batch_filtered(pdb, base, ["pub_ca"])?
+        assert(cte_insert.frames.len() == 4)
+        let cte_data = pg_test_xlog_data(cte_insert.frames, 2)
+        assert(cte_data[0] == 73)
+        let (cte_values, _) = pg_test_parse_tuple(cte_data, 6)
+        assert(cte_values[0] is .Some("1") && cte_values[1] is .Some("x"))
+
+        let _ = pdb.execute("WITH src AS (SELECT 2 AS id, 'y' AS v) INSERT INTO c_b SELECT id, v FROM src", params)?
+        let cte_b = replication_logical_batch_filtered(pdb, cte_insert.next_lsn, ["pub_ca"])?
+        assert(cte_b.frames.len() == 4)
+        let cte_b_data = pg_test_xlog_data(cte_b.frames, 2)
+        let (cte_b_values, _) = pg_test_parse_tuple(cte_b_data, 6)
+        assert(cte_b_values[0] is .Some("2") && cte_b_values[1] is .Some("y"))
+
+        let _ = pdb.execute("INSERT INTO cp VALUES (1, 'parent')", params)?
+        let _ = pdb.execute("INSERT INTO cc VALUES (10, 1)", params)?
+        let cascade_base = pdb.wal.next_lsn
+        let _ = pdb.execute("DELETE FROM cp WHERE id = 1", params)?
+        let cascade_delete = replication_logical_batch_filtered(pdb, cascade_base, ["pub_ca"])?
+        assert(cascade_delete.frames.len() == 6)
+        assert(pg_test_xlog_data(cascade_delete.frames, 1)[0] == 82)
+        assert(pg_test_xlog_data(cascade_delete.frames, 2)[0] == 68)
+        assert(pg_test_xlog_data(cascade_delete.frames, 3)[0] == 82)
+        assert(pg_test_xlog_data(cascade_delete.frames, 4)[0] == 68)
+        let parent_delete = pg_test_xlog_data(cascade_delete.frames, 2)
+        let (parent_key, _) = pg_test_parse_tuple(parent_delete, 6)
+        assert(parent_key[0] is .Some("1"))
+        let child_delete = pg_test_xlog_data(cascade_delete.frames, 4)
+        let (child_key, _) = pg_test_parse_tuple(child_delete, 6)
+        assert(child_key[0] is .Some("10"))
+
+        let _ = pdb.execute("INSERT INTO cp VALUES (2, 'p2')", params)?
+        let _ = pdb.execute("INSERT INTO cc VALUES (20, 2)", params)?
+        let update_base = pdb.wal.next_lsn
+        let _ = pdb.execute("UPDATE cp SET id = 3 WHERE id = 2", params)?
+        let cascade_update = replication_logical_batch_filtered(pdb, update_base, ["pub_ca"])?
+        assert(cascade_update.frames.len() == 6)
+        let parent_update = pg_test_xlog_data(cascade_update.frames, 2)
+        assert(parent_update[0] == 85 && parent_update[5] == 75)
+        let (parent_old, parent_after) = pg_test_parse_tuple(parent_update, 6)
+        assert(parent_old[0] is .Some("2") && parent_old[1] is .None)
+        assert(parent_update[parent_after] == 78)
+        let (parent_new, _) = pg_test_parse_tuple(parent_update, parent_after + 1)
+        assert(parent_new[0] is .Some("3") && parent_new[1] is .Some("p2"))
+        let child_update = pg_test_xlog_data(cascade_update.frames, 4)
+        assert(child_update[0] == 85 && child_update[5] == 78)
+        let (child_new, _) = pg_test_parse_tuple(child_update, 6)
+        assert(child_new[0] is .Some("20") && child_new[1] is .Some("3"))
+    }
+}
+
+test "SQL pg_logical_emit_message writes logical WAL records transactionally" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE lm2 (id int PRIMARY KEY)", params)?
+        let base = pdb.wal.next_lsn
+        let first = pdb.execute("SELECT pg_logical_emit_message(false, 'nontx', 'hello')", params)?
+        match first {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(postgres.sql.value_text(set.rows[0][0]) is .Some(_))
+            },
+            .Command(_) => assert(false),
+        }
+        let second = pdb.execute("SELECT pg_logical_emit_message(true, 'txmsg', 'abc')", params)?
+        match second {
+            .Rows(set) => assert(set.rows.len() == 1),
+            .Command(_) => assert(false),
+        }
+        let session = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut session, "BEGIN", params)?
+        let inside = pdb.execute_session(mut session, "SELECT pg_logical_emit_message(true, 'intx', 'xy')", params)?
+        match inside {
+            .Rows(set) => assert(set.rows.len() == 1),
+            .Command(_) => assert(false),
+        }
+        let _ = pdb.execute_session(mut session, "INSERT INTO lm2 VALUES (1)", params)?
+        let _ = pdb.execute_session(mut session, "COMMIT", params)?
+
+        let config = PgOutputConfig.new()
+        config.messages = true
+        let batch = replication_logical_batch_with_config(pdb, base, config)?
+        assert(batch.frames.len() == 9)
+        assert(repl_frame(batch.frames, 0).payload[25] == 77)
+        assert(repl_frame(batch.frames, 1).payload[25] == 66)
+        assert(repl_frame(batch.frames, 2).payload[25] == 77)
+        assert(repl_frame(batch.frames, 3).payload[25] == 67)
+        assert(repl_frame(batch.frames, 4).payload[25] == 66)
+        assert(repl_frame(batch.frames, 5).payload[25] == 77)
+        assert(repl_frame(batch.frames, 6).payload[25] == 82)
+        assert(repl_frame(batch.frames, 7).payload[25] == 73)
+        assert(repl_frame(batch.frames, 8).payload[25] == 67)
+        let nontx = pg_test_xlog_data(batch.frames, 0)
+        assert(nontx[0] == 77 && nontx[1] == 0)
+        let (nontx_prefix, nontx_after) = pg_test_read_cstring(nontx, 10)
+        assert(nontx_prefix == "nontx")
+        let nontx_len = std.bytes.load_u32_be(nontx, nontx_after).to_u64()
+        assert(nontx_len == 5 && nontx[nontx_after + 4] == 104)
+        let txmsg = pg_test_xlog_data(batch.frames, 2)
+        assert(txmsg[0] == 77 && txmsg[1] == 1)
+        let (txmsg_prefix, _) = pg_test_read_cstring(txmsg, 10)
+        assert(txmsg_prefix == "txmsg")
+        let intx = pg_test_xlog_data(batch.frames, 5)
+        assert(intx[0] == 77 && intx[1] == 1)
+        let (intx_prefix, _) = pg_test_read_cstring(intx, 10)
+        assert(intx_prefix == "intx")
+
+        let streaming = PgOutputConfig.new()
+        streaming.messages = true
+        streaming.proto_version = 2
+        streaming.streaming = "on"
+        let streamed = replication_logical_batch_with_config(pdb, base, streaming)?
+        assert(streamed.frames.len() == 10)
+        assert(repl_frame(streamed.frames, 4).payload[25] == 83)
+        assert(repl_frame(streamed.frames, 5).payload[25] == 77)
+        let streamed_message = pg_test_xlog_data(streamed.frames, 5)
+        assert(streamed_message[0] == 77)
+        let stream_xid = std.bytes.load_u32_be(streamed_message, 1)
+        assert(stream_xid != 0)
+        assert(streamed_message[5] == 1)
+        let (stream_prefix, _) = pg_test_read_cstring(streamed_message, 14)
+        assert(stream_prefix == "intx")
+        assert(repl_frame(streamed.frames, 8).payload[25] == 69)
+        assert(repl_frame(streamed.frames, 9).payload[25] == 99)
+
+        let before_rollback = pdb.wal.next_lsn
+        let rollback_session = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut rollback_session, "BEGIN", params)?
+        let _ = pdb.execute_session(mut rollback_session, "SELECT pg_logical_emit_message(true, 'drop', 'x')", params)?
+        let _ = pdb.execute_session(mut rollback_session, "ROLLBACK", params)?
+        assert(pdb.wal.next_lsn == before_rollback)
+        let after_rollback = replication_logical_batch_with_config(pdb, before_rollback, config)?
+        assert(after_rollback.frames.len() == 0)
+
+        let bytea_base = pdb.wal.next_lsn
+        let bytea_result = pdb.execute("SELECT pg_logical_emit_message(false, 'bin', '\\x6162'::bytea)", params)?
+        match bytea_result {
+            .Rows(set) => assert(set.rows.len() == 1),
+            .Command(_) => assert(false),
+        }
+        let bytea_batch = replication_logical_batch_with_config(pdb, bytea_base, config)?
+        assert(bytea_batch.frames.len() == 1)
+        let bytea_data = pg_test_xlog_data(bytea_batch.frames, 0)
+        let (bytea_prefix, bytea_after) = pg_test_read_cstring(bytea_data, 10)
+        assert(bytea_prefix == "bin")
+        let bytea_len = std.bytes.load_u32_be(bytea_data, bytea_after).to_u64()
+        assert(bytea_len == 2 && bytea_data[bytea_after + 4] == 97 && bytea_data[bytea_after + 5] == 98)
+
+        let qual_base = pdb.wal.next_lsn
+        let qual_result = pdb.execute("SELECT pg_catalog.pg_logical_emit_message(false, 'qual', 'q')", params)?
+        match qual_result {
+            .Rows(set) => assert(set.rows.len() == 1),
+            .Command(_) => assert(false),
+        }
+        let qual_batch = replication_logical_batch_with_config(pdb, qual_base, config)?
+        assert(qual_batch.frames.len() == 1)
+        let qual_data = pg_test_xlog_data(qual_batch.frames, 0)
+        let (qual_prefix, _) = pg_test_read_cstring(qual_data, 10)
+        assert(qual_prefix == "qual")
+    }
+}
+
+test "pgoutput expanded option validation" {
+    let streamed_true = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', streaming 'true')")?
+    match streamed_true {
+        .Some(command) => {
+            assert(command.streaming == "on")
+            assert(pgoutput_option_error(command) is .None)
+        },
+        .None => assert(false),
+    }
+    let streamed_false = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', streaming 'false')")?
+    match streamed_false {
+        .Some(command) => {
+            assert(command.streaming == "off")
+            assert(pgoutput_option_error(command) is .None)
+        },
+        .None => assert(false),
+    }
+    let streamed_one = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', streaming '1')")?
+    match streamed_one {
+        .Some(command) => assert(command.streaming == "on" && pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let streamed_zero = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', streaming '0')")?
+    match streamed_zero {
+        .Some(command) => assert(command.streaming == "off" && pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let parallel_old = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '3', publication_names 'p', streaming 'parallel')")?
+    match parallel_old {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let parallel_new = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '4', publication_names 'p', streaming 'parallel')")?
+    match parallel_new {
+        .Some(command) => assert(pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let two_phase_old = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', two_phase 'on')")?
+    match two_phase_old {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let two_phase_new = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '3', publication_names 'p', two_phase 'on')")?
+    match two_phase_new {
+        .Some(command) => assert(pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let origin_upper = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', origin 'NONE')")?
+    match origin_upper {
+        .Some(command) => assert(command.origin == "none" && pgoutput_option_error(command) is .None),
+        .None => assert(false),
+    }
+    let origin_bad = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', origin 'local')")?
+    match origin_bad {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let messages_bad = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', messages 'perhaps')")?
+    match messages_bad {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let binary_bad = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', binary 'perhaps')")?
+    match binary_bad {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let version_text = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version 'v2', publication_names 'p')")?
+    match version_text {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let version_zero = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '0', publication_names 'p')")?
+    match version_zero {
+        .Some(command) => assert(pgoutput_option_error(command) is .Some(_)),
+        .None => assert(false),
+    }
+    let missing_value = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version, publication_names 'p')")?
+    match missing_value {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let empty_names = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names '')")?
+    match empty_names {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let trailing_comma = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p,')")?
+    match trailing_comma {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let unmatched_quote = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names '\"p')")?
+    match unmatched_quote {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let duplicate_origin = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', origin 'any', origin 'none')")?
+    match duplicate_origin {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let duplicate_messages = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '1', publication_names 'p', messages 'true', messages 'false')")?
+    match duplicate_messages {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let duplicate_streaming = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '2', publication_names 'p', streaming 'on', streaming 'off')")?
+    match duplicate_streaming {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+    let duplicate_two_phase = parse_start_replication("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '3', publication_names 'p', two_phase 'on', two_phase 'off')")?
+    match duplicate_two_phase {
+        .Some(command) => assert(command.option_error != ""),
+        .None => assert(false),
+    }
+}
+
+test "pgoutput streams aborted transactions and discards them from replay" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE ab (id int PRIMARY KEY)", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_ab FOR TABLE ab", params)?
+        let slot = postgres.sql.ReplicationSlot { name: "ab_slot", logical: true, plugin: "pgoutput", lsn: 1, temporary: false }
+        assert(postgres.sql.replication_slot_add(mut pdb, move slot)?)
+        let base = pdb.wal.next_lsn
+        let session = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut session, "BEGIN", params)?
+        let _ = pdb.execute_session(mut session, "INSERT INTO ab VALUES (1)", params)?
+        let _ = pdb.execute_session(mut session, "INSERT INTO ab VALUES (2)", params)?
+        let _ = pdb.execute_session(mut session, "ROLLBACK", params)?
+        let records = pdb.replication_records(base)?
+        assert(records.len() == 4)
+        assert(records[3].sql == "ABORT")
+        let expected_xid = (base % 4_294_967_295) + 1
+
+        let streaming = PgOutputConfig.new()
+        streaming.proto_version = 2
+        streaming.streaming = "on"
+        let aborted = replication_logical_batch_with_config(pdb, base, streaming)?
+        assert(aborted.frames.len() == 7)
+        let tags = Vec.new<u8>()
+        for i in 0..aborted.frames.len() {
+            tags.push(pg_test_xlog_data(aborted.frames, i)[0])
+        }
+        assert(tags[0] == 83 && tags[1] == 82 && tags[2] == 73 && tags[3] == 82 && tags[4] == 73 && tags[5] == 69 && tags[6] == 65)
+        let abort_data = pg_test_xlog_data(aborted.frames, 6)
+        assert(abort_data[0] == 65)
+        assert(std.bytes.load_u32_be(abort_data, 1).to_u64() == expected_xid)
+        assert(std.bytes.load_u32_be(abort_data, 5).to_u64() == expected_xid)
+        assert(abort_data.len() == 9)
+
+        let parallel = PgOutputConfig.new()
+        parallel.proto_version = 4
+        parallel.streaming = "parallel"
+        let aborted_parallel = replication_logical_batch_with_config(pdb, base, parallel)?
+        assert(aborted_parallel.frames.len() == 7)
+        let abort_parallel_data = pg_test_xlog_data(aborted_parallel.frames, 6)
+        assert(abort_parallel_data.len() == 25)
+        assert(std.bytes.load_u64_be(abort_parallel_data, 9) == base + 3)
+
+        let plain = PgOutputConfig.new()
+        plain.proto_version = 2
+        let buffered = replication_logical_batch_with_config(pdb, base, plain)?
+        assert(buffered.frames.len() == 0)
+        assert(buffered.next_lsn == base + 4)
+
+        let _ = pdb.execute("INSERT INTO ab VALUES (3)", params)?
+        let after_abort = replication_logical_batch_with_config(pdb, base, plain)?
+        assert(after_abort.frames.len() == 4)
+        let committed_insert = pg_test_xlog_data(after_abort.frames, 2)
+        let (committed_values, _) = pg_test_parse_tuple(committed_insert, 6)
+        assert(committed_values[0] is .Some("3"))
+        assert(after_abort.next_lsn == base + 5)
+        let events = replication_logical_events(pdb, base)?
+        assert(events.len() == 3)
+
+        let error_session = postgres.sql.DbSession.new()
+        let error_base = pdb.wal.next_lsn
+        let _ = pdb.execute_session(mut error_session, "BEGIN", params)?
+        let _ = pdb.execute_session(mut error_session, "INSERT INTO ab VALUES (4)", params)?
+        let duplicate = try pdb.execute_session(mut error_session, "INSERT INTO ab VALUES (4)", params)
+        assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+        let ended = pdb.execute_session(mut error_session, "COMMIT", params)?
+        assert(ended is .Command("ROLLBACK"))
+        let error_records = pdb.replication_records(error_base)?
+        assert(error_records.len() == 3 && error_records[2].sql == "ABORT")
+        let error_aborted = replication_logical_batch_with_config(pdb, error_base, streaming)?
+        assert(error_aborted.frames.len() == 5)
+        assert(pg_test_xlog_data(error_aborted.frames, 4)[0] == 65)
+    }
+}
+
+test "checkpoint snapshot provides logical decoding base and slot catalog rows" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = postgres.sql.PersistentDb.open(dir)?
+        let params = Vec.new<Option<postgres.sql.Value>>()
+        let _ = pdb.execute("CREATE TABLE ck (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("CREATE TABLE rk (id int PRIMARY KEY, v text)", params)?
+        let _ = pdb.execute("ALTER TABLE rk REPLICA IDENTITY FULL", params)?
+        let _ = pdb.execute("CREATE PUBLICATION pub_ck FOR TABLE ck, rk", params)?
+        let _ = pdb.execute("INSERT INTO ck VALUES (1, 'one')", params)?
+        let _ = pdb.execute("INSERT INTO rk VALUES (1, 'a')", params)?
+        let old_slot = postgres.sql.ReplicationSlot { name: "s_old", logical: true, plugin: "pgoutput", lsn: 1, temporary: false }
+        assert(postgres.sql.replication_slot_add(mut pdb, move old_slot)?)
+        let slots_result = pdb.execute("SELECT slot_name, plugin, slot_type, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots", params)?
+        match slots_result {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(postgres.sql.value_text(set.rows[0][0]) == .Some("s_old"))
+                assert(postgres.sql.value_text(set.rows[0][1]) == .Some("pgoutput"))
+                assert(postgres.sql.value_text(set.rows[0][2]) == .Some("logical"))
+                assert(postgres.sql.value_text(set.rows[0][3]) == .Some("0/00000001"))
+                assert(postgres.sql.value_text(set.rows[0][4]) == .Some("0/00000001"))
+            },
+            .Command(_) => assert(false),
+        }
+        let _ = pdb.execute("CHECKPOINT", params)?
+        assert(std.sys.Fs.read("${dir}/wal.log")?.len() > 8)
+        let compact_point = pdb.wal.next_lsn
+        assert(postgres.sql.replication_slot_advance(mut pdb, "s_old", compact_point)?)
+        let _ = pdb.execute("CHECKPOINT", params)?
+        assert(std.sys.Fs.read("${dir}/wal.log")?.len() == 8)
+        let new_slot = postgres.sql.ReplicationSlot { name: "s_new", logical: true, plugin: "pgoutput", lsn: compact_point, temporary: false }
+        assert(postgres.sql.replication_slot_add(mut pdb, move new_slot)?)
+        let _ = pdb.execute("INSERT INTO ck VALUES (2, 'two')", params)?
+        let _ = pdb.execute("UPDATE rk SET v = 'b' WHERE id = 1", params)?
+        let batch = replication_logical_batch_filtered(pdb, compact_point, ["pub_ck"])?
+        assert(batch.frames.len() == 8)
+        let insert_data = pg_test_xlog_data(batch.frames, 2)
+        assert(insert_data[0] == 73)
+        let (insert_values, _) = pg_test_parse_tuple(insert_data, 6)
+        assert(insert_values[0] is .Some("2") && insert_values[1] is .Some("two"))
+        let rk_relation = pg_test_xlog_data(batch.frames, 5)
+        assert(rk_relation[0] == 82 && rk_relation[15] == 102)
+        let update_data = pg_test_xlog_data(batch.frames, 6)
+        assert(update_data[0] == 85 && update_data[5] == 79)
+        let (old_full, after_old) = pg_test_parse_tuple(update_data, 6)
+        assert(old_full[0] is .Some("1") && old_full[1] is .Some("a"))
+        assert(update_data[after_old] == 78)
+        let (new_full, _) = pg_test_parse_tuple(update_data, after_old + 1)
+        assert(new_full[0] is .Some("1") && new_full[1] is .Some("b"))
+
+        let reopened = postgres.sql.PersistentDb.open(dir)?
+        assert(reopened.wal.next_lsn == pdb.wal.next_lsn)
+        let rows = reopened.execute("SELECT id FROM ck", params)?
+        match rows {
+            .Rows(set) => assert(set.rows.len() == 2),
+            .Command(_) => assert(false),
+        }
+        assert(postgres.sql.replication_slot_index(reopened, "s_old") is .Some(_))
+        assert(postgres.sql.replication_slot_index(reopened, "s_new") is .Some(_))
+        assert(reopened.db.tables[1].replica_identity == 2)
+    }
+}
+

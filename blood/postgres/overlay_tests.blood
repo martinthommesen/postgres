@@ -1,0 +1,95 @@
+namespace postgres.sql
+
+fn overlay_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn require_overlay_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "overlay constants match PostgreSQL examples" {
+    let values = eval_select("SELECT OVERLAY('abcdef' PLACING '45' FROM 4) AS a, OVERLAY('yabadoo' PLACING 'daba' FROM 5) AS b, OVERLAY('yabadoo' PLACING 'daba' FROM 5 FOR 0) AS c, OVERLAY('babosa' PLACING 'ubb' FROM 2 FOR 4) AS d, overlay('abcdef' placing 'XY' from 3) AS e")?
+    assert(values.len() == 5)
+    assert(value_text(values[0].value) == .Some("abc45f"))
+    assert(value_text(values[1].value) == .Some("yabadaba"))
+    assert(value_text(values[2].value) == .Some("yabadabadoo"))
+    assert(value_text(values[3].value) == .Some("bubba"))
+    assert(value_text(values[4].value) == .Some("abXYef"))
+    assert(values[0].name == "a")
+    assert(value_type_oid(values[0].value) == 25)
+}
+
+test "overlay uses Unicode character offsets" {
+    let values = eval_select("SELECT overlay('héllo' placing 'Ω' from 2 for 2), overlay('a😀bc' placing 'X' from 3 for 1), overlay('日本語' placing 'X' from 2), overlay('abcdef' placing 'é😀' from 3), overlay('αβγδε' placing 'ZZ' from 4 for 2), overlay('héllo' placing 'X' from 2 for 0)")?
+    assert(value_text(values[0].value) == .Some("hΩlo"))
+    assert(value_text(values[1].value) == .Some("a😀Xc"))
+    assert(value_text(values[2].value) == .Some("日X語"))
+    assert(value_text(values[3].value) == .Some("abé😀ef"))
+    assert(value_text(values[4].value) == .Some("αβγZZ"))
+    assert(value_text(values[5].value) == .Some("hXéllo"))
+}
+
+test "overlay handles omitted FOR, zero and out-of-range bounds" {
+    let values = eval_select("SELECT overlay('abc' placing 'X' from 1 for 0), overlay('abc' placing 'X' from 2 for 0), overlay('abc' placing 'X' from 4), overlay('abc' placing 'X' from 10 for 2), overlay('abcdef' placing 'XY' from 6 for 10), overlay('abc' placing '' from 2 for 1), overlay('' placing 'X' from 1), overlay('abc' placing 'X' from 2 for -1), overlay('abc' placing 'X' from 2147483647 for 0)")?
+    assert(value_text(values[0].value) == .Some("Xabc"))
+    assert(value_text(values[1].value) == .Some("aXbc"))
+    assert(value_text(values[2].value) == .Some("abcX"))
+    assert(value_text(values[3].value) == .Some("abcX"))
+    assert(value_text(values[4].value) == .Some("abcdeXY"))
+    assert(value_text(values[5].value) == .Some("ac"))
+    assert(value_text(values[6].value) == .Some("X"))
+    assert(value_text(values[7].value) == .Some("aXabc"))
+    assert(value_text(values[8].value) == .Some("abcX"))
+}
+
+test "overlay returns NULL when any argument is NULL" {
+    let values = eval_select("SELECT overlay(NULL placing 'x' from 1), overlay('abc' placing NULL from 1), overlay('abc' placing 'x' from NULL), overlay('abc' placing 'x' from 1 for NULL), overlay(NULL placing NULL from 0), overlay('abc' placing 'x' from 0 for NULL)")?
+    for i in 0..values.len() {
+        assert(values[i].value is .Null)
+    }
+}
+
+test "overlay rejects invalid bounds" {
+    assert((try eval_select("SELECT overlay('abc' placing 'x' from 0)")) is .Err(.Runtime { code: "22011", .. }))
+    assert((try eval_select("SELECT overlay('abc' placing 'x' from -1)")) is .Err(.Runtime { code: "22011", .. }))
+    assert((try eval_select("SELECT overlay('abc' placing 'x' from 2147483647 for 1)")) is .Err(.Runtime { code: "22003", .. }))
+    assert((try eval_select("SELECT overlay('abc' placing 'x' from 1 for 2147483647)")) is .Err(.Runtime { code: "22003", .. }))
+    assert((try eval_select("SELECT overlay('abc', 'x')")) is .Err(.Runtime { code: "42883", .. }))
+    assert((try eval_select("SELECT overlay('abc' from 1)")) is .Err(.Syntax { .. }))
+}
+
+test "overlay composes with expressions, parameters, and ordinary call syntax" {
+    let values = eval_select("SELECT overlay('a' || 'bc' placing upper('x') from 1 + 1 for 2 - 1), overlay('abcdef', 'XY', 3, 2)")?
+    assert(value_text(values[0].value) == .Some("aXc"))
+    assert(value_text(values[1].value) == .Some("abXYef"))
+    let params: [Option<Value>] = [Option.Some(Value.Text("héllo")), Option.Some(Value.Text("Ω")), Option.Some(Value.Int(2)), Option.Some(Value.Int(2))]
+    let parameterized = eval_select_with_params("SELECT overlay($1 placing $2 from $3 for $4), overlay($1 placing $2 from $3)", params)?
+    assert(value_text(parameterized[0].value) == .Some("hΩlo"))
+    assert(value_text(parameterized[1].value) == .Some("hΩllo"))
+}
+
+test "overlay row expressions work through ordinary call syntax" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE overlay_rows (id int PRIMARY KEY, label text)", overlay_params())?
+    let _ = execute_statement(mut db, "INSERT INTO overlay_rows VALUES (1, 'abcdef'), (2, 'héllo'), (3, NULL)", overlay_params())?
+    let rows = require_overlay_rows(move execute_statement(mut db, "SELECT id, overlay(label, 'X', 2, 2) FROM overlay_rows ORDER BY id", overlay_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("aXdef"))
+    assert(value_text(rows.rows[1][1]) == .Some("hXlo"))
+    assert(rows.rows[2][1] is .Null)
+    let filtered = require_overlay_rows(move execute_statement(mut db, "SELECT id FROM overlay_rows WHERE overlay(label, 'X', 2, 2) = 'aXdef' ORDER BY id", overlay_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("1"))
+    let updated = require_overlay_rows(move execute_statement(mut db, "UPDATE overlay_rows SET label = overlay(label, 'Y', 1, 1) WHERE id = 1 RETURNING id, overlay(label, 'Z', 2, 1)", overlay_params())?)
+    assert(value_text(updated.rows[0][1]) == .Some("YZcdef"))
+    let standard = require_overlay_rows(move execute_statement(mut db, "SELECT overlay(label PLACING 'Z' FROM id FOR 1) FROM overlay_rows WHERE id = 2", overlay_params())?)
+    assert(standard.rows[0][0] is .Text("hZllo"))
+    assert((try execute_statement(mut db, "SELECT overlay(label PLACING 'X' FROM 0) FROM overlay_rows", overlay_params())) is .Err(.Runtime { code: "22011", .. }))
+}

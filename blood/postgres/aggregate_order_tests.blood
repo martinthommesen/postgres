@@ -1,0 +1,148 @@
+namespace postgres.sql
+
+fn aggregate_order_seed(mut db: Database) -> () fails { SqlError } {
+    let _ = execute_statement(mut db, "CREATE TABLE agg_order (id int PRIMARY KEY, grp text, i int, t text, b bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO agg_order VALUES (1,'a',3,'c',true),(2,'a',NULL,NULL,NULL),(3,'a',1,'a',false),(4,'b',2,'b',true),(5,'b',NULL,NULL,NULL),(6,'b',1,'a',false)", empty_params())?
+}
+
+test "collection aggregate ORDER BY sorts scalar columns with direction and NULL placement" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    let asc = require_rows(execute_statement(mut db, "SELECT array_agg(i ORDER BY i), array_agg(i ORDER BY i ASC NULLS FIRST), array_agg(i ORDER BY i DESC), array_agg(i ORDER BY i DESC NULLS LAST) FROM agg_order", empty_params())?)
+    assert(asc.rows.len() == 1)
+    match asc.rows[0][0] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{1,1,2,3,NULL,NULL}"),
+        _ => assert(false),
+    }
+    match asc.rows[0][1] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{NULL,NULL,1,1,2,3}"),
+        _ => assert(false),
+    }
+    match asc.rows[0][2] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{NULL,NULL,3,2,1,1}"),
+        _ => assert(false),
+    }
+    match asc.rows[0][3] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{3,2,1,1,NULL,NULL}"),
+        _ => assert(false),
+    }
+}
+
+test "collection aggregate ORDER BY accepts multiple qualified and unqualified keys" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    let result = require_rows(execute_statement(mut db, "SELECT array_agg(a.i ORDER BY a.grp DESC, i ASC NULLS FIRST), json_agg(t ORDER BY grp, id DESC), jsonb_agg(a.i ORDER BY a.grp, a.id) FROM agg_order a", empty_params())?)
+    assert(result.rows.len() == 1)
+    match result.rows[0][0] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{NULL,1,2,NULL,1,3}"),
+        _ => assert(false),
+    }
+    assert(result.rows[0][1] is .Json("[\"a\", null, \"c\", \"a\", null, \"b\"]"))
+    assert(result.rows[0][2] is .Jsonb("[3, null, 1, 2, null, 1]"))
+}
+
+test "collection aggregate ORDER BY works with grouping FILTER and empty input" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    let grouped = require_rows(execute_statement(mut db, "SELECT grp, array_agg(i ORDER BY i DESC NULLS LAST), json_agg(i ORDER BY i DESC NULLS LAST), jsonb_agg(i ORDER BY i DESC NULLS LAST) FROM agg_order GROUP BY grp ORDER BY grp", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    match grouped.rows[0][1] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{3,1,NULL}"),
+        _ => assert(false),
+    }
+    assert(grouped.rows[0][2] is .Json("[3, 1, null]"))
+    assert(grouped.rows[0][3] is .Jsonb("[3, 1, null]"))
+    match grouped.rows[1][1] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{2,1,NULL}"),
+        _ => assert(false),
+    }
+    assert(grouped.rows[1][2] is .Json("[2, 1, null]"))
+    assert(grouped.rows[1][3] is .Jsonb("[2, 1, null]"))
+    let filtered = require_rows(execute_statement(mut db, "SELECT array_agg(i ORDER BY i DESC) FILTER (WHERE b), json_agg(t ORDER BY t NULLS FIRST) FILTER (WHERE i IS NOT NULL), jsonb_agg(i ORDER BY id DESC) FILTER (WHERE id > 99) FROM agg_order", empty_params())?)
+    match filtered.rows[0][0] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{3,2}"),
+        _ => assert(false),
+    }
+    assert(filtered.rows[0][1] is .Json("[\"a\", \"a\", \"b\", \"c\"]"))
+    assert(filtered.rows[0][2] is .Null)
+    let empty = require_rows(execute_statement(mut db, "SELECT array_agg(i ORDER BY id), json_agg(i ORDER BY id), jsonb_agg(i ORDER BY id) FROM agg_order WHERE false", empty_params())?)
+    assert(empty.columns[0].type_oid == 1007)
+    assert(empty.columns[1].type_oid == 114)
+    assert(empty.columns[2].type_oid == 3802)
+    assert(empty.rows[0][0] is .Null && empty.rows[0][1] is .Null && empty.rows[0][2] is .Null)
+}
+
+test "collection aggregate DISTINCT keeps one NULL and follows ORDER BY" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    let result = require_rows(execute_statement(mut db, "SELECT array_agg(DISTINCT i ORDER BY i), json_agg(DISTINCT i ORDER BY i), jsonb_agg(DISTINCT i ORDER BY i), array_agg(DISTINCT i ORDER BY i DESC), array_agg(DISTINCT i ORDER BY i DESC NULLS LAST), array_agg(DISTINCT i), array_agg(DISTINCT t ORDER BY t NULLS FIRST) FROM agg_order", empty_params())?)
+    assert(result.rows.len() == 1)
+    match result.rows[0][0] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{1,2,3,NULL}"),
+        _ => assert(false),
+    }
+    assert(result.rows[0][1] is .Json("[1, 2, 3, null]"))
+    assert(result.rows[0][2] is .Jsonb("[1, 2, 3, null]"))
+    match result.rows[0][3] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{NULL,3,2,1}"),
+        _ => assert(false),
+    }
+    match result.rows[0][4] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{3,2,1,NULL}"),
+        _ => assert(false),
+    }
+    match result.rows[0][5] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{3,NULL,1,2}"),
+        _ => assert(false),
+    }
+    match result.rows[0][6] {
+        .Array(elements, oid) => assert(oid == 25 && format_array(elements) == "{NULL,a,b,c}"),
+        _ => assert(false),
+    }
+    let filtered = require_rows(execute_statement(mut db, "SELECT json_agg(DISTINCT t ORDER BY t) FILTER (WHERE i IS NOT NULL), array_agg(DISTINCT i ORDER BY i) FILTER (WHERE b) FROM agg_order", empty_params())?)
+    assert(filtered.rows[0][0] is .Json("[\"a\", \"b\", \"c\"]"))
+    match filtered.rows[0][1] {
+        .Array(elements, _) => assert(format_array(elements) == "{2,3}"),
+        _ => assert(false),
+    }
+}
+
+test "existing aggregates accept ORDER BY and DISTINCT still ignores NULLs" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    let result = require_rows(execute_statement(mut db, "SELECT sum(i ORDER BY id), count(i ORDER BY id DESC), min(i ORDER BY i NULLS FIRST), max(i ORDER BY i DESC NULLS LAST), bool_and(b ORDER BY id), bit_or(i ORDER BY id), sum(DISTINCT i ORDER BY i), count(DISTINCT i ORDER BY i) FROM agg_order", empty_params())?)
+    assert(result.rows.len() == 1)
+    assert(result.rows[0][0] is .Int(7))
+    assert(result.rows[0][1] is .Int(4))
+    assert(result.rows[0][2] is .Int(1))
+    assert(result.rows[0][3] is .Int(3))
+    assert(result.rows[0][4] is .Bool(false))
+    assert(result.rows[0][5] is .Int(3))
+    assert(result.rows[0][6] is .Int(6))
+    assert(result.rows[0][7] is .Int(3))
+    let grouped = require_rows(execute_statement(mut db, "SELECT grp, sum(i ORDER BY id DESC), count(i ORDER BY id NULLS FIRST), avg(i ORDER BY i) FROM agg_order GROUP BY grp ORDER BY grp", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(grouped.rows[0][1] is .Int(4))
+    assert(grouped.rows[0][2] is .Int(2))
+    assert(grouped.rows[0][3] is .Numeric("2.0000000000000000"))
+    assert(grouped.rows[1][1] is .Int(3))
+    assert(grouped.rows[1][2] is .Int(2))
+    assert(grouped.rows[1][3] is .Numeric("1.5000000000000000"))
+}
+
+test "aggregate ORDER BY rejects mismatched DISTINCT columns and unknown columns" {
+    let db = Database.new()
+    aggregate_order_seed(mut db)?
+    assert((try execute_statement(mut db, "SELECT array_agg(DISTINCT i ORDER BY id) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT array_agg(DISTINCT a.i ORDER BY a.id) FROM agg_order a", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT json_agg(DISTINCT i ORDER BY i, id) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT jsonb_agg(DISTINCT t ORDER BY i) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(DISTINCT i ORDER BY id) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT count(DISTINCT i ORDER BY id) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT array_agg(i ORDER BY missing) FROM agg_order", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    let allowed = require_rows(execute_statement(mut db, "SELECT array_agg(DISTINCT a.i ORDER BY i DESC) FROM agg_order a", empty_params())?)
+    match allowed.rows[0][0] {
+        .Array(elements, oid) => assert(oid == 23 && format_array(elements) == "{NULL,3,2,1}"),
+        _ => assert(false),
+    }
+}

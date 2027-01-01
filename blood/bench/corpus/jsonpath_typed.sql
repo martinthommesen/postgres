@@ -1,0 +1,13 @@
+SELECT JSONPATH '$.a'::text, '$.a'::jsonpath, '$.a[*] ? (@ > 2)'::jsonpath;
+SELECT jsonb_path_exists('{"a": 1}', JSONPATH '$.a');
+SELECT jsonb_path_exists('{"a": [1,2,3]}', '$.a[*] ? (@ > 2)'::jsonpath);
+SELECT jsonb_path_match('{"a": true}', '$.a'::jsonpath);
+SELECT jsonb_path_query('{"a": [1,2,3]}', '$.a[*]'::jsonpath);
+SELECT jsonb_path_query_array('{"a": [1,2,3]}', '$.a[*] ? (@ >= 2)'::jsonpath);
+CREATE TABLE diff_typed_jsonpath (id integer PRIMARY KEY, p jsonpath);
+INSERT INTO diff_typed_jsonpath VALUES (1, '$.a'), (2, JSONPATH '$.b[*]'), (3, NULL);
+SELECT id, p FROM diff_typed_jsonpath ORDER BY id;
+SELECT id FROM diff_typed_jsonpath WHERE jsonb_path_exists('{"b": [1]}', p) ORDER BY id;
+CREATE TABLE diff_typed_copy_jsonpath (p jsonpath);
+INSERT INTO diff_typed_copy_jsonpath VALUES ('$.a'), (NULL);
+COPY diff_typed_copy_jsonpath TO STDOUT;
