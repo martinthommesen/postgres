@@ -1,0 +1,272 @@
+namespace postgres.sql
+
+fn fts_t_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn fts_t_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        _ => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn fts_t_cmd(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            "".clone()
+        },
+    }
+}
+
+fn fts_t_scalar(mut db: Database, sql: str) -> str fails { SqlError } {
+    let result = fts_t_rows(execute_statement(mut db, sql, fts_t_params())?)
+    assert(result.rows.len() == 1)
+    match value_text(result.rows[0][0]) {
+        .Some(text) => text.clone(),
+        .None => {
+            assert(false)
+            "".clone()
+        },
+    }
+}
+
+fn fts_t_const(sql: str) -> str fails { SqlError } {
+    let columns = eval_select(sql)?
+    assert(columns.len() == 1)
+    match value_text(columns[0].value) {
+        .Some(text) => text.clone(),
+        .None => {
+            assert(false)
+            "".clone()
+        },
+    }
+}
+
+test "tsvector literals, operators, arrays, and JSON functions" {
+    assert(fts_t_const("SELECT 'b:2 a:1'::tsvector")? == "'a':1 'b':2")
+    assert(fts_t_const("SELECT 'a:1A,2B,3C,4D'::tsvector")? == "'a':1A,2B,3C,4")
+    assert(fts_t_const("SELECT 'a:1'::tsvector || 'b:2'::tsvector")? == "'a':1 'b':3")
+    assert(fts_t_const("SELECT 'a:1'::tsvector || 'a:2'::tsvector")? == "'a':1,3")
+    assert(fts_t_const("SELECT setweight('a:1 b:2'::tsvector, 'A')")? == "'a':1A 'b':2A")
+    assert(fts_t_const("SELECT setweight('a:1 b:2'::tsvector, 'C', ARRAY['a'])")? == "'a':1C 'b':2")
+    assert(fts_t_const("SELECT strip('a:1 b:2'::tsvector)")? == "'a' 'b'")
+    assert(fts_t_const("SELECT length('a:1,2,3 b:1'::tsvector)")? == "2")
+    assert(fts_t_const("SELECT tsvector_to_array('b a b c'::tsvector)")? == "{a,b,c}")
+    assert(fts_t_const("SELECT array_to_tsvector(ARRAY['b','a','b'])")? == "'a' 'b'")
+
+    let db = Database.new()
+    assert(fts_t_scalar(mut db, "SELECT 'a:2'::tsvector < 'a:1'::tsvector")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'a:1'::tsvector < 'a:2'::tsvector")? == "f")
+
+    let bad_vector = try eval_select("SELECT 'a:x'::tsvector")
+    assert(bad_vector is .Err(.Runtime { code: "22P02", .. }))
+    let bad_weight = try eval_select("SELECT setweight('a'::tsvector, 'X')")
+    assert(bad_weight is .Err(.Runtime { code: "22023", .. }))
+    let bad_array = try eval_select("SELECT array_to_tsvector(ARRAY[''])")
+    assert(bad_array is .Err(_))
+
+    assert(fts_t_scalar(mut db, "SELECT json_to_tsvector('simple', '{\"a\": \"quick brown\", \"b\": [\"lazy dog\", 1, true, null]}', '[\"string\"]')")? == "'brown':2 'dog':5 'lazy':4 'quick':1")
+    assert(fts_t_scalar(mut db, "SELECT jsonb_to_tsvector('english', '{\"a\": \"The quick brown foxes\"}', '[\"string\"]')")? == "'brown':3 'fox':4 'quick':2")
+}
+
+test "tsquery literals, operators, containment, and querytree" {
+    assert(fts_t_const("SELECT 'a & (b | c)'::tsquery")? == "'a' & ( 'b' | 'c' )")
+    assert(fts_t_const("SELECT 'a <-> b <-> c'::tsquery")? == "'a' <-> 'b' <-> 'c'")
+    assert(fts_t_const("SELECT 'a:* & b:A'::tsquery")? == "'a':* & 'b':A")
+    assert(fts_t_const("SELECT 'a'::tsquery || 'b'::tsquery")? == "'a' | 'b'")
+    assert(fts_t_const("SELECT 'a & b'::tsquery && 'c'::tsquery")? == "'a' & 'b' & 'c'")
+    assert(fts_t_const("SELECT 'a'::tsquery <-> 'b'::tsquery")? == "'a' <-> 'b'")
+    assert(fts_t_const("SELECT !!'a'::tsquery")? == "!'a'")
+    assert(fts_t_const("SELECT numnode('a & !b'::tsquery)")? == "4")
+    assert(fts_t_const("SELECT querytree('a & b | c'::tsquery)")? == "'a' & 'b' | 'c'")
+    assert(fts_t_const("SELECT querytree('!(a & b)'::tsquery)")? == "T")
+    assert(fts_t_const("SELECT querytree('a & !b'::tsquery)")? == "'a'")
+    assert(fts_t_const("SELECT 'a & b'::tsquery @> 'a'::tsquery")? == "t")
+    assert(fts_t_const("SELECT 'a & b'::tsquery @> 'a | b'::tsquery")? == "t")
+    assert(fts_t_const("SELECT 'a'::tsquery <@ 'a & b'::tsquery")? == "t")
+
+    let bad_query = try eval_select("SELECT 'a &'::tsquery")
+    assert(bad_query is .Err(.Runtime { code: "42601", .. }))
+}
+
+test "to_tsvector stemming, stopwords, tokenizer, and configs" {
+    let db = Database.new()
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('The quick brown fox jumps over the lazy dog.')")? == "'brown':3 'dog':9 'fox':4 'jump':5 'lazi':8 'quick':2")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('english', 'The quick brown foxes are running')")? == "'brown':3 'fox':4 'quick':2 'run':6")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('english', 'jumps jumped jumping generously generation')")? == "'generat':5 'generous':4 'jump':1,2,3")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('simple', 'foo@bar.com 1-2-3 <b>hello</b>')")? == "'-2':3 '-3':4 '1':2 'foo@bar.com':1 'hello':5")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('simple', 'foo@bar.com http://example.com/path?x=1')")? == "'/path?x=1':4 'example.com':3 'example.com/path?x=1':2 'foo@bar.com':1")
+}
+
+test "tsquery constructors and matching semantics" {
+    let db = Database.new()
+    assert(fts_t_scalar(mut db, "SELECT to_tsquery('english', 'fat & (rat | cat)')")? == "'fat' & ( 'rat' | 'cat' )")
+    assert(fts_t_scalar(mut db, "SELECT to_tsquery('english', 'running & the')")? == "'run'")
+    assert(fts_t_scalar(mut db, "SELECT plainto_tsquery('english', 'The fat rats')")? == "'fat' & 'rat'")
+    assert(fts_t_scalar(mut db, "SELECT phraseto_tsquery('english', 'fat the rat')")? == "'fat' <2> 'rat'")
+    assert(fts_t_scalar(mut db, "SELECT websearch_to_tsquery('english', 'fat rat -cat')")? == "'fat' & 'rat' & !'cat'")
+    assert(fts_t_scalar(mut db, "SELECT websearch_to_tsquery('english', '\"fat rats\" or cat')")? == "'fat' <-> 'rat' | 'cat'")
+
+    assert(fts_t_scalar(mut db, "SELECT 'a:1A b:2B'::tsvector @@ 'a:A & b:B'::tsquery")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'a:1A b:2B'::tsvector @@ 'a:B'::tsquery")? == "f")
+    assert(fts_t_scalar(mut db, "SELECT 'abc'::tsvector @@ 'ab:*'::tsquery")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'abc'::tsvector @@ 'ab'::tsquery")? == "f")
+    assert(fts_t_scalar(mut db, "SELECT 'a b'::tsvector @@ 'a & !b'::tsquery")? == "f")
+    assert(fts_t_scalar(mut db, "SELECT 'a b'::tsvector @@ 'a & !c'::tsquery")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'a:1 b:2 c:3'::tsvector @@ 'a <2> c'::tsquery")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'a:1 b:2 c:3'::tsvector @@ 'a <-> c'::tsquery")? == "f")
+    assert(fts_t_scalar(mut db, "SELECT 'a'::tsvector @@@ 'a'::tsquery")? == "t")
+    assert(fts_t_scalar(mut db, "SELECT 'a'::tsquery @@@ 'a'::tsvector")? == "t")
+}
+
+test "ts_rank, ts_rank_cd, and ts_headline" {
+    let db = Database.new()
+    assert(fts_t_scalar(mut db, "SELECT ts_rank('a:1'::tsvector, 'a'::tsquery)")? == "0.06079271")
+    assert(fts_t_scalar(mut db, "SELECT ts_rank('a:1 b:2 c:3'::tsvector, 'a & b'::tsquery)")? == "0.09910322")
+    assert(fts_t_scalar(mut db, "SELECT ts_rank('a:1'::tsvector, 'b'::tsquery)")? == "0")
+    assert(fts_t_scalar(mut db, "SELECT ts_rank_cd('a:1 b:2 c:3'::tsvector, 'a & c'::tsquery)")? == "0.05")
+    assert(fts_t_scalar(mut db, "SELECT ts_rank_cd('a:1'::tsvector, 'b'::tsquery)")? == "0")
+    assert(fts_t_scalar(mut db, "SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'))")? == "The quick brown <b>fox</b> jumps over the lazy dog")
+    assert(fts_t_scalar(mut db, "SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'quick & dog'), 'StartSel=<b>, StopSel=</b>')")? == "The <b>quick</b> brown fox jumps over the lazy <b>dog</b>")
+    assert(fts_t_scalar(mut db, "SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox'), 'MaxWords=5, MinWords=2')")? == "<b>fox</b> jumps")
+    assert(fts_t_scalar(mut db, "SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox'), 'MaxWords=3, MinWords=1, MaxFragments=2')")? == "brown <b>fox</b> jumps ... quick <b>fox</b> runs")
+    let bad_option = try execute_statement(mut db, "SELECT ts_headline('english', 'a b', to_tsquery('simple', 'a'), 'FragmentDelim=x')", fts_t_params())
+    assert(bad_option is .Err(.Runtime { code: "22023", .. }))
+    let bad_weights = try execute_statement(mut db, "SELECT ts_rank(ARRAY[0.1, 0.2, 0.4, 1.5], 'a:1'::tsvector, 'a'::tsquery)", fts_t_params())
+    assert(bad_weights is .Err(.Runtime { code: "22023", .. }))
+}
+
+test "FTS catalog DDL and mapping changes" {
+    let db = Database.new()
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config")? == "36")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_dict")? == "36")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_parser")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_template")? == "5")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config_map")? == "684")
+
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH DICTIONARY fts_unit_dict (TEMPLATE = simple)", fts_t_params())?) == "CREATE TEXT SEARCH DICTIONARY")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH CONFIGURATION fts_unit_cfg (PARSER = default)", fts_t_params())?) == "CREATE TEXT SEARCH CONFIGURATION")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH CONFIGURATION fts_unit_cfg ADD MAPPING FOR asciiword WITH fts_unit_dict", fts_t_params())?) == "ALTER TEXT SEARCH CONFIGURATION")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config")? == "37")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_dict")? == "37")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config_map")? == "685")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('fts_unit_cfg', 'The Quick Brown Fox 123')")? == "'brown':3 'fox':4 'quick':2 'the':1")
+
+    let dup = try execute_statement(mut db, "CREATE TEXT SEARCH DICTIONARY fts_unit_dict (TEMPLATE = simple)", fts_t_params())
+    assert(dup is .Err(.Runtime { code: "42710", .. }))
+    let dependent = try execute_statement(mut db, "DROP TEXT SEARCH DICTIONARY fts_unit_dict", fts_t_params())
+    assert(dependent is .Err(.Runtime { code: "2BP01", .. }))
+
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH CONFIGURATION fts_unit_cfg ALTER MAPPING FOR asciiword WITH simple", fts_t_params())?) == "ALTER TEXT SEARCH CONFIGURATION")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('fts_unit_cfg', 'The Quick Brown Fox 123')")? == "'brown':3 'fox':4 'quick':2 'the':1")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH CONFIGURATION fts_unit_cfg DROP MAPPING FOR asciiword", fts_t_params())?) == "ALTER TEXT SEARCH CONFIGURATION")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('fts_unit_cfg', 'The Quick Brown Fox 123')")? == "")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH CONFIGURATION fts_unit_cfg RENAME TO fts_unit_cfg2", fts_t_params())?) == "ALTER TEXT SEARCH CONFIGURATION")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config WHERE cfgname = 'fts_unit_cfg2'")? == "1")
+    assert(fts_t_cmd(execute_statement(mut db, "DROP TEXT SEARCH CONFIGURATION fts_unit_cfg2", fts_t_params())?) == "DROP TEXT SEARCH CONFIGURATION")
+    assert(fts_t_cmd(execute_statement(mut db, "DROP TEXT SEARCH DICTIONARY fts_unit_dict", fts_t_params())?) == "DROP TEXT SEARCH DICTIONARY")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config")? == "36")
+
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH DICTIONARY fts_unit_english (TEMPLATE = snowball, Language = english, StopWords = english)", fts_t_params())?) == "CREATE TEXT SEARCH DICTIONARY")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH CONFIGURATION fts_unit_engcfg (PARSER = default)", fts_t_params())?) == "CREATE TEXT SEARCH CONFIGURATION")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH CONFIGURATION fts_unit_engcfg ADD MAPPING FOR asciiword WITH fts_unit_english", fts_t_params())?) == "ALTER TEXT SEARCH CONFIGURATION")
+    assert(fts_t_scalar(mut db, "SELECT to_tsvector('fts_unit_engcfg', 'The Running Dogs')")? == "'dog':3 'run':2")
+
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH PARSER fts_unit_parser (START = prsd_start, GETTOKEN = prsd_nexttoken, END = prsd_end, LEXTYPES = prsd_lextype)", fts_t_params())?) == "CREATE TEXT SEARCH PARSER")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH TEMPLATE fts_unit_template (LEXIZE = dsimple_lexize)", fts_t_params())?) == "CREATE TEXT SEARCH TEMPLATE")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_parser")? == "2")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_template")? == "6")
+    assert(fts_t_scalar(mut db, "SELECT prsheadline FROM pg_ts_parser WHERE prsname = 'fts_unit_parser'")? == "-")
+    assert(fts_t_scalar(mut db, "SELECT tmplinit FROM pg_ts_template WHERE tmplname = 'fts_unit_template'")? == "-")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH PARSER fts_unit_parser RENAME TO fts_unit_parser2", fts_t_params())?) == "ALTER TEXT SEARCH PARSER")
+    assert(fts_t_cmd(execute_statement(mut db, "ALTER TEXT SEARCH TEMPLATE fts_unit_template RENAME TO fts_unit_template2", fts_t_params())?) == "ALTER TEXT SEARCH TEMPLATE")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_parser WHERE prsname = 'fts_unit_parser2'")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_template WHERE tmplname = 'fts_unit_template2'")? == "1")
+    assert(fts_t_cmd(execute_statement(mut db, "DROP TEXT SEARCH PARSER fts_unit_parser2", fts_t_params())?) == "DROP TEXT SEARCH PARSER")
+    assert(fts_t_cmd(execute_statement(mut db, "DROP TEXT SEARCH TEMPLATE fts_unit_template2", fts_t_params())?) == "DROP TEXT SEARCH TEMPLATE")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_parser")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_template")? == "5")
+
+    assert(fts_t_cmd(execute_statement(mut db, "BEGIN", fts_t_params())?) == "BEGIN")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH DICTIONARY fts_sp_dict (TEMPLATE = simple)", fts_t_params())?) == "CREATE TEXT SEARCH DICTIONARY")
+    assert(fts_t_cmd(execute_statement(mut db, "SAVEPOINT fts_sp", fts_t_params())?) == "SAVEPOINT")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TEXT SEARCH CONFIGURATION fts_sp_cfg (PARSER = default)", fts_t_params())?) == "CREATE TEXT SEARCH CONFIGURATION")
+    assert(fts_t_cmd(execute_statement(mut db, "ROLLBACK TO SAVEPOINT fts_sp", fts_t_params())?) == "ROLLBACK")
+    assert(fts_t_cmd(execute_statement(mut db, "COMMIT", fts_t_params())?) == "COMMIT")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_dict WHERE dictname = 'fts_sp_dict'")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_ts_config WHERE cfgname = 'fts_sp_cfg'")? == "0")
+    assert(fts_t_cmd(execute_statement(mut db, "DROP TEXT SEARCH DICTIONARY fts_sp_dict", fts_t_params())?) == "DROP TEXT SEARCH DICTIONARY")
+}
+
+test "FTS table DML, indexes, rollback, and savepoints" {
+    let db = Database.new()
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE TABLE fts_unit_docs (id int PRIMARY KEY, body text, tsv tsvector)", fts_t_params())?) == "CREATE TABLE")
+    assert(fts_t_cmd(execute_statement(mut db, "INSERT INTO fts_unit_docs VALUES (1, 'The quick brown fox', to_tsvector('english', 'The quick brown fox')), (2, 'Lazy dog sleeps', to_tsvector('english', 'Lazy dog sleeps'))", fts_t_params())?) == "INSERT 0 2")
+    assert(fts_t_scalar(mut db, "SELECT id FROM fts_unit_docs WHERE tsv @@ to_tsquery('english', 'fox')")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT id FROM fts_unit_docs WHERE tsv @@ to_tsquery('english', 'dog & sleep')")? == "2")
+    assert(fts_t_scalar(mut db, "SELECT id FROM fts_unit_docs WHERE tsv @@ to_tsquery('english', '!fox')")? == "2")
+    assert(fts_t_cmd(execute_statement(mut db, "UPDATE fts_unit_docs SET tsv = to_tsvector('english', 'postgresql search') WHERE id = 2", fts_t_params())?) == "UPDATE 1")
+    assert(fts_t_scalar(mut db, "SELECT id FROM fts_unit_docs WHERE tsv @@ to_tsquery('english', 'postgresql')")? == "2")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE INDEX fts_unit_docs_gin ON fts_unit_docs USING gin (tsv)", fts_t_params())?) == "CREATE INDEX")
+    assert(fts_t_cmd(execute_statement(mut db, "CREATE INDEX fts_unit_docs_gist ON fts_unit_docs USING gist (tsv)", fts_t_params())?) == "CREATE INDEX")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_indexes WHERE tablename = 'fts_unit_docs' AND indexdef LIKE '%USING gin%'")? == "1")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM pg_indexes WHERE tablename = 'fts_unit_docs' AND indexdef LIKE '%USING gist%'")? == "1")
+
+    assert(fts_t_cmd(execute_statement(mut db, "BEGIN", fts_t_params())?) == "BEGIN")
+    assert(fts_t_cmd(execute_statement(mut db, "INSERT INTO fts_unit_docs VALUES (3, 'temporary', to_tsvector('simple', 'temporary'))", fts_t_params())?) == "INSERT 0 1")
+    assert(fts_t_cmd(execute_statement(mut db, "ROLLBACK", fts_t_params())?) == "ROLLBACK")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM fts_unit_docs")? == "2")
+
+    assert(fts_t_cmd(execute_statement(mut db, "BEGIN", fts_t_params())?) == "BEGIN")
+    assert(fts_t_cmd(execute_statement(mut db, "INSERT INTO fts_unit_docs VALUES (3, 'kept', to_tsvector('simple', 'kept'))", fts_t_params())?) == "INSERT 0 1")
+    assert(fts_t_cmd(execute_statement(mut db, "SAVEPOINT fts_sp", fts_t_params())?) == "SAVEPOINT")
+    assert(fts_t_cmd(execute_statement(mut db, "INSERT INTO fts_unit_docs VALUES (4, 'saved', to_tsvector('simple', 'saved'))", fts_t_params())?) == "INSERT 0 1")
+    assert(fts_t_cmd(execute_statement(mut db, "ROLLBACK TO SAVEPOINT fts_sp", fts_t_params())?) == "ROLLBACK")
+    assert(fts_t_cmd(execute_statement(mut db, "COMMIT", fts_t_params())?) == "COMMIT")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM fts_unit_docs")? == "3")
+    assert(fts_t_scalar(mut db, "SELECT body FROM fts_unit_docs WHERE id = 2")? == "Lazy dog sleeps")
+    assert(fts_t_scalar(mut db, "SELECT id FROM fts_unit_docs WHERE tsv @@ to_tsquery('simple', 'kept')")? == "3")
+    assert(fts_t_scalar(mut db, "SELECT count(*) FROM fts_unit_docs WHERE tsv @@ to_tsquery('simple', 'saved')")? == "0")
+}
+
+test "FTS DDL and table data persist through checkpoint" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TEXT SEARCH DICTIONARY fts_persist_dict (TEMPLATE = snowball, Language = english, StopWords = english)", fts_t_params())?
+        let _ = pdb.execute("CREATE TEXT SEARCH CONFIGURATION fts_persist_cfg (PARSER = default)", fts_t_params())?
+        let _ = pdb.execute("ALTER TEXT SEARCH CONFIGURATION fts_persist_cfg ADD MAPPING FOR asciiword WITH fts_persist_dict", fts_t_params())?
+        let _ = pdb.execute("CREATE TABLE fts_persist_docs (id int PRIMARY KEY, tsv tsvector)", fts_t_params())?
+        let _ = pdb.execute("INSERT INTO fts_persist_docs VALUES (1, to_tsvector('fts_persist_cfg', 'The Running Dogs')), (2, to_tsvector('english', 'Lazy dog'))", fts_t_params())?
+        let _ = pdb.execute("CREATE INDEX fts_persist_docs_gin ON fts_persist_docs USING gin (tsv)", fts_t_params())?
+        let _ = pdb.execute("CHECKPOINT", fts_t_params())?
+
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", fts_t_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TEXT SEARCH DICTIONARY fts_rolled_dict (TEMPLATE = simple)", fts_t_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", fts_t_params())?
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = fts_t_rows(reopened.execute("SELECT id, tsv FROM fts_persist_docs ORDER BY id", fts_t_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("'dog':3 'run':2"))
+        assert(value_text(rows.rows[1][1]) == .Some("'dog':2 'lazi':1"))
+        let matched = fts_t_rows(reopened.execute("SELECT id FROM fts_persist_docs WHERE tsv @@ to_tsquery('english', 'run & dog') ORDER BY id", fts_t_params())?)
+        assert(matched.rows.len() == 1)
+        assert(value_text(matched.rows[0][0]) == .Some("1"))
+        let custom = fts_t_rows(reopened.execute("SELECT to_tsvector('fts_persist_cfg', 'Jumping Cats')", fts_t_params())?)
+        assert(value_text(custom.rows[0][0]) == .Some("'cat':2 'jump':1"))
+        let index = fts_t_rows(reopened.execute("SELECT count(*) FROM pg_indexes WHERE tablename = 'fts_persist_docs' AND indexdef LIKE '%USING gin%'", fts_t_params())?)
+        assert(value_text(index.rows[0][0]) == .Some("1"))
+        let rolled = fts_t_rows(reopened.execute("SELECT count(*) FROM pg_ts_dict WHERE dictname = 'fts_rolled_dict'", fts_t_params())?)
+        assert(value_text(rolled.rows[0][0]) == .Some("0"))
+    }
+}

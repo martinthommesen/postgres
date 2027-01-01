@@ -1,0 +1,336 @@
+namespace postgres.sql
+
+fn fn_empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn fn_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn fn_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            "".clone()
+        },
+    }
+}
+
+test "SQL function scalar expressions and FROM" {
+    let db = Database.new()
+    let created = execute_statement(mut db, r#"CREATE FUNCTION add2(a int, b int) RETURNS int LANGUAGE SQL IMMUTABLE AS $$SELECT a + b$$"#, fn_empty_params())?
+    assert(fn_command(move created) == "CREATE FUNCTION")
+    let direct = fn_rows(execute_statement(mut db, "SELECT add2(2, 3)", fn_empty_params())?)
+    assert(direct.rows.len() == 1)
+    assert(value_text(direct.rows[0][0]) == .Some("5"))
+    let _ = execute_statement(mut db, "CREATE TABLE fn_t (id int, v int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO fn_t VALUES (1, 10), (2, 20), (3, 30)", fn_empty_params())?
+    let projected = fn_rows(execute_statement(mut db, "SELECT id, add2(v, id) AS total FROM fn_t WHERE add2(v, 0) > 15 ORDER BY id", fn_empty_params())?)
+    assert(projected.rows.len() == 2)
+    assert(value_text(projected.rows[0][0]) == .Some("2"))
+    assert(value_text(projected.rows[0][1]) == .Some("22"))
+    assert(value_text(projected.rows[1][1]) == .Some("33"))
+    let from_fn = fn_rows(execute_statement(mut db, "SELECT * FROM add2(4, 5)", fn_empty_params())?)
+    assert(from_fn.rows.len() == 1)
+    assert(value_text(from_fn.rows[0][0]) == .Some("9"))
+}
+
+test "SQL function RETURNS TABLE and SETOF" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION series3(n int) RETURNS SETOF int LANGUAGE SQL AS $$SELECT generate_series(1, n)$$"#, fn_empty_params())?
+    let rows = fn_rows(execute_statement(mut db, "SELECT * FROM series3(3)", fn_empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[2][0]) == .Some("3"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pairs(n int) RETURNS TABLE (a int, b int) LANGUAGE SQL AS $$SELECT x, x * x FROM generate_series(1, n) AS x$$"#, fn_empty_params())?
+    let pairs = fn_rows(execute_statement(mut db, "SELECT a, b FROM pairs(2) ORDER BY a", fn_empty_params())?)
+    assert(pairs.rows.len() == 2)
+    assert(value_text(pairs.rows[1][1]) == .Some("4"))
+}
+
+test "PL/pgSQL scalar variables and control flow" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_abs(n int) RETURNS int LANGUAGE plpgsql AS $$DECLARE r int; BEGIN IF n < 0 THEN r := -n; ELSE r := n; END IF; RETURN r; END;$$"#, fn_empty_params())?
+    let rows = fn_rows(execute_statement(mut db, "SELECT pl_abs(-7), pl_abs(4)", fn_empty_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("7"))
+    assert(value_text(rows.rows[0][1]) == .Some("4"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_sum(n int) RETURNS int LANGUAGE plpgsql AS $$DECLARE total int := 0; i int; BEGIN FOR i IN 1..n LOOP total := total + i; END LOOP; RETURN total; END;$$"#, fn_empty_params())?
+    let sums = fn_rows(execute_statement(mut db, "SELECT pl_sum(10)", fn_empty_params())?)
+    assert(value_text(sums.rows[0][0]) == .Some("55"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_while(n int) RETURNS int LANGUAGE plpgsql AS $$DECLARE total int := 0; BEGIN WHILE n > 0 LOOP total := total + n; n := n - 1; END LOOP; RETURN total; END;$$"#, fn_empty_params())?
+    let whiles = fn_rows(execute_statement(mut db, "SELECT pl_while(4)", fn_empty_params())?)
+    assert(value_text(whiles.rows[0][0]) == .Some("10"))
+}
+
+test "PL/pgSQL loops RAISE EXCEPTION and SELECT INTO" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pl_t (id int, v int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pl_t VALUES (1, 10), (2, 20)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_total() RETURNS int LANGUAGE plpgsql AS $$DECLARE s int; BEGIN SELECT sum(v) INTO s FROM pl_t; RETURN s; END;$$"#, fn_empty_params())?
+    let rows = fn_rows(execute_statement(mut db, "SELECT pl_total()", fn_empty_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("30"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_raise(n int) RETURNS int LANGUAGE plpgsql AS $$BEGIN IF n < 0 THEN RAISE EXCEPTION 'negative value: %', n; END IF; RETURN n; END;$$"#, fn_empty_params())?
+    let raised = execute_statement(mut db, "SELECT pl_raise(-3)", fn_empty_params()) catch {
+        error => {
+            match error {
+                .Runtime { code, message } => {
+                    assert(code == "P0001")
+                    assert(message == "negative value: -3")
+                },
+                _ => assert(false),
+            }
+            return
+        },
+    }
+    let _ = raised
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_safe() RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN 1 / 0; EXCEPTION WHEN division_by_zero THEN RETURN 42; END;$$"#, fn_empty_params())?
+    let safe = fn_rows(execute_statement(mut db, "SELECT pl_safe()", fn_empty_params())?)
+    assert(value_text(safe.rows[0][0]) == .Some("42"))
+}
+
+test "PL/pgSQL SETOF RETURN NEXT and PERFORM plus DO and CALL" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_nums(n int) RETURNS SETOF int LANGUAGE plpgsql AS $$DECLARE i int := 1; BEGIN WHILE i <= n LOOP RETURN NEXT i; i := i + 1; END LOOP; RETURN; END;$$"#, fn_empty_params())?
+    let nums = fn_rows(execute_statement(mut db, "SELECT * FROM pl_nums(3)", fn_empty_params())?)
+    assert(nums.rows.len() == 3)
+    assert(value_text(nums.rows[2][0]) == .Some("3"))
+    let _ = execute_statement(mut db, "CREATE TABLE pl_log (msg text)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION pl_ins(x text) RETURNS void LANGUAGE plpgsql AS $$BEGIN INSERT INTO pl_log VALUES (x); END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE PROCEDURE pl_add_log(x text) LANGUAGE plpgsql AS $$BEGIN INSERT INTO pl_log VALUES (x); END;$$"#, fn_empty_params())?
+    let called = execute_statement(mut db, "CALL pl_add_log('from call')", fn_empty_params())?
+    assert(fn_command(move called) == "CALL")
+    let done = execute_statement(mut db, r#"DO $$BEGIN INSERT INTO pl_log VALUES ('from do'); END;$$"#, fn_empty_params())?
+    assert(fn_command(move done) == "DO")
+    let logged = fn_rows(execute_statement(mut db, "SELECT msg FROM pl_log ORDER BY msg", fn_empty_params())?)
+    assert(logged.rows.len() == 2)
+    assert(value_text(logged.rows[0][0]) == .Some("from call"))
+    assert(value_text(logged.rows[1][0]) == .Some("from do"))
+}
+
+test "triggers BEFORE INSERT UPDATE DELETE with NEW OLD and WHEN" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE tr_t (id int, v int, note text)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tr_before_ins() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.note := 'ins:' || TG_OP || ':' || TG_TABLE_NAME || ':' || TG_WHEN; RETURN NEW; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER tr_t_bi BEFORE INSERT ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_before_ins()", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tr_t VALUES (1, 5, 'x'), (2, 15, 'y')", fn_empty_params())?
+    let rows = fn_rows(execute_statement(mut db, "SELECT id, note FROM tr_t ORDER BY id", fn_empty_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("ins:INSERT:tr_t:BEFORE"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tr_before_upd() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.v := OLD.v + NEW.v; RETURN NEW; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER tr_t_bu BEFORE UPDATE ON tr_t FOR EACH ROW WHEN (NEW.id = 2) EXECUTE FUNCTION tr_before_upd()", fn_empty_params())?
+    let _ = execute_statement(mut db, "UPDATE tr_t SET v = 10 WHERE id = 2", fn_empty_params())?
+    let updated = fn_rows(execute_statement(mut db, "SELECT v FROM tr_t WHERE id = 2", fn_empty_params())?)
+    assert(value_text(updated.rows[0][0]) == .Some("25"))
+    let _ = execute_statement(mut db, "CREATE TABLE tr_log (op text, oldv int, newv int)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tr_log_fn() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO tr_log VALUES (TG_OP, OLD.v, NEW.v); RETURN NULL; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER tr_t_au AFTER UPDATE ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_log_fn()", fn_empty_params())?
+    let _ = execute_statement(mut db, "UPDATE tr_t SET v = 40 WHERE id = 1", fn_empty_params())?
+    let logged = fn_rows(execute_statement(mut db, "SELECT op, oldv, newv FROM tr_log", fn_empty_params())?)
+    assert(logged.rows.len() == 1)
+    assert(value_text(logged.rows[0][0]) == .Some("UPDATE"))
+    assert(value_text(logged.rows[0][1]) == .Some("5"))
+    assert(value_text(logged.rows[0][2]) == .Some("40"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tr_skip_del() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF OLD.id = 1 THEN RETURN NULL; END IF; RETURN OLD; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER tr_t_bd BEFORE DELETE ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_skip_del()", fn_empty_params())?
+    let _ = execute_statement(mut db, "DELETE FROM tr_t", fn_empty_params())?
+    let remaining = fn_rows(execute_statement(mut db, "SELECT id FROM tr_t", fn_empty_params())?)
+    assert(remaining.rows.len() == 1)
+    assert(value_text(remaining.rows[0][0]) == .Some("1"))
+}
+
+test "statement and truncate triggers plus catalog rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE st_t (id int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE st_log (ev text)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION st_trig() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO st_log VALUES (TG_WHEN || ':' || TG_OP || ':' || TG_TABLE_NAME); RETURN NULL; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER st_i AFTER INSERT ON st_t FOR EACH STATEMENT EXECUTE FUNCTION st_trig()", fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER st_t AFTER TRUNCATE ON st_t FOR EACH STATEMENT EXECUTE FUNCTION st_trig()", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO st_t VALUES (1), (2)", fn_empty_params())?
+    let _ = execute_statement(mut db, "TRUNCATE TABLE st_t", fn_empty_params())?
+    let log = fn_rows(execute_statement(mut db, "SELECT ev FROM st_log ORDER BY ev", fn_empty_params())?)
+    assert(log.rows.len() == 2)
+    assert(value_text(log.rows[0][0]) == .Some("AFTER:INSERT:st_t"))
+    assert(value_text(log.rows[1][0]) == .Some("AFTER:TRUNCATE:st_t"))
+    let procs = fn_rows(execute_statement(mut db, "SELECT proname, prorettype FROM pg_proc WHERE proname = 'st_trig'", fn_empty_params())?)
+    assert(procs.rows.len() == 1)
+    assert(value_text(procs.rows[0][1]) == .Some("2279"))
+    let triggers = fn_rows(execute_statement(mut db, "SELECT tgname FROM pg_trigger ORDER BY tgname", fn_empty_params())?)
+    assert(triggers.rows.len() == 2)
+    assert(value_text(triggers.rows[0][0]) == .Some("st_i"))
+    let defs = fn_rows(execute_statement(mut db, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'st_i'", fn_empty_params())?)
+    assert(defs.rows.len() == 1)
+    assert(value_text(defs.rows[0][0]) == .Some("CREATE TRIGGER st_i AFTER INSERT ON public.st_t FOR EACH STATEMENT EXECUTE FUNCTION st_trig()"))
+    let _ = execute_statement(mut db, "DROP TRIGGER st_i ON st_t", fn_empty_params())?
+    let after_drop = fn_rows(execute_statement(mut db, "SELECT count(*) FROM pg_trigger", fn_empty_params())?)
+    assert(value_text(after_drop.rows[0][0]) == .Some("1"))
+}
+
+test "recursive SQL and PL/pgSQL functions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION fact_sql(n int) RETURNS int LANGUAGE SQL AS $$SELECT CASE WHEN n <= 1 THEN 1 ELSE n * fact_sql(n - 1) END$$"#, fn_empty_params())?
+    let sql_rows = fn_rows(execute_statement(mut db, "SELECT fact_sql(6)", fn_empty_params())?)
+    assert(value_text(sql_rows.rows[0][0]) == .Some("720"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION fact_pl(n int) RETURNS int LANGUAGE plpgsql AS $$BEGIN IF n <= 1 THEN RETURN 1; END IF; RETURN n * fact_pl(n - 1); END;$$"#, fn_empty_params())?
+    let pl_rows = fn_rows(execute_statement(mut db, "SELECT fact_pl(5)", fn_empty_params())?)
+    assert(value_text(pl_rows.rows[0][0]) == .Some("120"))
+}
+
+test "function and trigger catalog metadata plus UPDATE OF" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE cat_t (id int, a int, b int)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION cat_add(x int, y int) RETURNS int LANGUAGE SQL STABLE STRICT AS $$SELECT x + y$$"#, fn_empty_params())?
+    let proc = fn_rows(execute_statement(mut db, "SELECT prokind, proisstrict, provolatile, pronargs, prorettype, proargtypes FROM pg_proc WHERE proname = 'cat_add'", fn_empty_params())?)
+    assert(proc.rows.len() == 1)
+    assert(value_text(proc.rows[0][0]) == .Some("f"))
+    assert(value_text(proc.rows[0][1]) == .Some("t"))
+    assert(value_text(proc.rows[0][2]) == .Some("s"))
+    assert(value_text(proc.rows[0][3]) == .Some("2"))
+    assert(value_text(proc.rows[0][4]) == .Some("23"))
+    let args = fn_rows(execute_statement(mut db, "SELECT pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname = 'cat_add'", fn_empty_params())?)
+    assert(value_text(args.rows[0][0]) == .Some("x integer, y integer"))
+    assert(value_text(args.rows[0][1]) == .Some("integer"))
+    let strict_null = fn_rows(execute_statement(mut db, "SELECT cat_add(NULL, 1)", fn_empty_params())?)
+    assert(strict_null.rows[0][0] is .Null)
+    let _ = execute_statement(mut db, "CREATE TABLE cat_log (tag text)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION cat_trig() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO cat_log VALUES (TG_OP); RETURN NEW; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER cat_t_uoa BEFORE UPDATE OF a ON cat_t FOR EACH ROW EXECUTE FUNCTION cat_trig()", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO cat_t VALUES (1, 10, 20)", fn_empty_params())?
+    let _ = execute_statement(mut db, "UPDATE cat_t SET b = 30 WHERE id = 1", fn_empty_params())?
+    let no_log = fn_rows(execute_statement(mut db, "SELECT count(*) FROM cat_log", fn_empty_params())?)
+    assert(value_text(no_log.rows[0][0]) == .Some("0"))
+    let _ = execute_statement(mut db, "UPDATE cat_t SET a = 15 WHERE id = 1", fn_empty_params())?
+    let logged = fn_rows(execute_statement(mut db, "SELECT tag FROM cat_log", fn_empty_params())?)
+    assert(logged.rows.len() == 1)
+    assert(value_text(logged.rows[0][0]) == .Some("UPDATE"))
+}
+
+test "function and trigger DDL transactionality" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE tx_t (id int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "BEGIN", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tx_fn() RETURNS int LANGUAGE SQL AS $$SELECT 7$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", fn_empty_params())?
+    let missing = try execute_statement(mut db, "SELECT tx_fn()", fn_empty_params())
+    assert(missing is .Err(.Runtime { code: "42883", .. }))
+    assert(db.functions.len() == 0)
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION tx_fn() RETURNS int LANGUAGE SQL AS $$SELECT 7$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "BEGIN", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE OR REPLACE FUNCTION tx_fn() RETURNS int LANGUAGE SQL AS $$SELECT 9$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "ROLLBACK", fn_empty_params())?
+    let kept = fn_rows(execute_statement(mut db, "SELECT tx_fn()", fn_empty_params())?)
+    assert(value_text(kept.rows[0][0]) == .Some("7"))
+}
+
+test "functions and triggers persist through WAL replay and checkpoints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE pf_t (id int PRIMARY KEY, v int)", fn_empty_params())?
+        let _ = pdb.execute(r#"CREATE FUNCTION pf_double(x int) RETURNS int LANGUAGE SQL AS $$SELECT x * 2$$"#, fn_empty_params())?
+        let _ = pdb.execute(r#"CREATE FUNCTION pf_trig() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.v := NEW.v + 1; RETURN NEW; END;$$"#, fn_empty_params())?
+        let _ = pdb.execute("CREATE TRIGGER pf_t_bi BEFORE INSERT ON pf_t FOR EACH ROW EXECUTE FUNCTION pf_trig()", fn_empty_params())?
+        let _ = pdb.execute("INSERT INTO pf_t VALUES (1, 10)", fn_empty_params())?
+        let wal_only = PersistentDb.open(dir)?
+        let first = fn_rows(wal_only.execute("SELECT pf_double(v) FROM pf_t WHERE id = 1", fn_empty_params())?)
+        assert(value_text(first.rows[0][0]) == .Some("22"))
+        let _ = pdb.execute("CHECKPOINT", fn_empty_params())?
+        let _ = pdb.execute(r#"CREATE FUNCTION pf_pl(x int) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN x + 100; END;$$"#, fn_empty_params())?
+        let _ = pdb.execute("INSERT INTO pf_t VALUES (2, 20)", fn_empty_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = fn_rows(reopened.execute("SELECT id, v, pf_double(v), pf_pl(v) FROM pf_t ORDER BY id", fn_empty_params())?)
+        assert(rows.rows.len() == 2)
+        assert(value_text(rows.rows[0][1]) == .Some("11"))
+        assert(value_text(rows.rows[0][2]) == .Some("22"))
+        assert(value_text(rows.rows[0][3]) == .Some("111"))
+        assert(value_text(rows.rows[1][1]) == .Some("21"))
+        assert(value_text(rows.rows[1][2]) == .Some("42"))
+        assert(value_text(rows.rows[1][3]) == .Some("121"))
+        let _ = reopened.execute("INSERT INTO pf_t VALUES (3, 5)", fn_empty_params())?
+        let after = fn_rows(reopened.execute("SELECT v FROM pf_t WHERE id = 3", fn_empty_params())?)
+        assert(value_text(after.rows[0][0]) == .Some("6"))
+    }
+}
+
+test "INSTEAD OF triggers on views for INSERT UPDATE DELETE" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE io_base (id int PRIMARY KEY, v int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW io_view AS SELECT id, v FROM io_base", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION io_ins() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO io_base VALUES (NEW.id, NEW.v); RETURN NEW; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER io_ins_t INSTEAD OF INSERT ON io_view FOR EACH ROW EXECUTE FUNCTION io_ins()", fn_empty_params())?
+    let ins = execute_statement(mut db, "INSERT INTO io_view VALUES (1, 10), (2, 20)", fn_empty_params())?
+    assert(fn_command(move ins) == "INSERT 0 2")
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION io_upd() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE io_base SET v = NEW.v WHERE id = OLD.id; RETURN NEW; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER io_upd_t INSTEAD OF UPDATE ON io_view FOR EACH ROW EXECUTE FUNCTION io_upd()", fn_empty_params())?
+    let upd = execute_statement(mut db, "UPDATE io_view SET v = v + 5 WHERE id = 1", fn_empty_params())?
+    assert(fn_command(move upd) == "UPDATE 1")
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION io_del() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN DELETE FROM io_base WHERE id = OLD.id; RETURN OLD; END;$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TRIGGER io_del_t INSTEAD OF DELETE ON io_view FOR EACH ROW EXECUTE FUNCTION io_del()", fn_empty_params())?
+    let del = execute_statement(mut db, "DELETE FROM io_view WHERE id = 2", fn_empty_params())?
+    assert(fn_command(move del) == "DELETE 1")
+    let rows = fn_rows(execute_statement(mut db, "SELECT id, v FROM io_base ORDER BY id", fn_empty_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("15"))
+    let trigs = fn_rows(execute_statement(mut db, "SELECT count(*) FROM pg_trigger WHERE tgtype >= 64", fn_empty_params())?)
+    assert(value_text(trigs.rows[0][0]) == .Some("3"))
+}
+
+test "user functions in INSERT VALUES aggregates HAVING and joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION uf_inc(x int) RETURNS int LANGUAGE SQL IMMUTABLE AS $$SELECT x + 1$$"#, fn_empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE uf_t (id int, v int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO uf_t VALUES (1, uf_inc(9)), (2, uf_inc(19)), (3, uf_inc(29))", fn_empty_params())?
+    let agg = fn_rows(execute_statement(mut db, "SELECT sum(uf_inc(v)), count(*) FROM uf_t HAVING sum(uf_inc(v)) > 50", fn_empty_params())?)
+    assert(agg.rows.len() == 1)
+    assert(value_text(agg.rows[0][0]) == .Some("63"))
+    let grouped = fn_rows(execute_statement(mut db, "SELECT v % 3 AS parity, sum(uf_inc(v)) FROM uf_t GROUP BY v % 3 HAVING sum(uf_inc(v)) > 0 ORDER BY parity", fn_empty_params())?)
+    assert(grouped.rows.len() == 3)
+    let joined = fn_rows(execute_statement(mut db, "SELECT u.id, g FROM uf_t u JOIN generate_series(1, 2) AS g ON u.id = g WHERE uf_inc(u.v) > 20 ORDER BY u.id, g", fn_empty_params())?)
+    assert(joined.rows.len() == 1)
+    assert(value_text(joined.rows[0][1]) == .Some("2"))
+    let meta = fn_rows(execute_statement(mut db, "SELECT uf_inc(v) AS x FROM uf_t WHERE id = 1", fn_empty_params())?)
+    assert(meta.columns[0].type_oid == 23)
+}
+
+test "tagged dollar quoting and single-quoted function bodies" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION dq_tag(x int) RETURNS int LANGUAGE SQL AS $body$SELECT x * 3$body$"#, fn_empty_params())?
+    let tagged = fn_rows(execute_statement(mut db, "SELECT dq_tag(7)", fn_empty_params())?)
+    assert(value_text(tagged.rows[0][0]) == .Some("21"))
+    let _ = execute_statement(mut db, "CREATE FUNCTION dq_single(x int) RETURNS int LANGUAGE SQL AS 'SELECT x + 4'", fn_empty_params())?
+    let single = fn_rows(execute_statement(mut db, "SELECT dq_single(5)", fn_empty_params())?)
+    assert(value_text(single.rows[0][0]) == .Some("9"))
+    let _ = execute_statement(mut db, "CREATE TABLE dq_log (msg text)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"DO $do$BEGIN INSERT INTO dq_log VALUES ('tagged do'); END;$do$"#, fn_empty_params())?
+    let logged = fn_rows(execute_statement(mut db, "SELECT msg FROM dq_log", fn_empty_params())?)
+    assert(logged.rows.len() == 1)
+    assert(value_text(logged.rows[0][0]) == .Some("tagged do"))
+}
+
+test "RETURN QUERY nested EXCEPTION and DROP PROCEDURE" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE rq_t (id int, v int)", fn_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO rq_t VALUES (1, 5), (2, 15), (3, 25)", fn_empty_params())?
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION rq_high(minv int) RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN QUERY SELECT v FROM rq_t WHERE v >= minv ORDER BY v; END;$$"#, fn_empty_params())?
+    let rows = fn_rows(execute_statement(mut db, "SELECT * FROM rq_high(10) ORDER BY 1", fn_empty_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][0]) == .Some("15"))
+    let _ = execute_statement(mut db, r#"CREATE FUNCTION rq_nested() RETURNS int LANGUAGE plpgsql AS $$DECLARE r int := 0; BEGIN BEGIN r := 1 / 0; EXCEPTION WHEN others THEN r := 9; END; RETURN r; END;$$"#, fn_empty_params())?
+    let nested = fn_rows(execute_statement(mut db, "SELECT rq_nested()", fn_empty_params())?)
+    assert(value_text(nested.rows[0][0]) == .Some("9"))
+    let _ = execute_statement(mut db, r#"CREATE PROCEDURE rq_proc(x int) LANGUAGE plpgsql AS $$BEGIN PERFORM x; END;$$"#, fn_empty_params())?
+    let called = execute_statement(mut db, "CALL rq_proc(1)", fn_empty_params())?
+    assert(fn_command(move called) == "CALL")
+    let dropped = execute_statement(mut db, "DROP PROCEDURE rq_proc(int)", fn_empty_params())?
+    assert(fn_command(move dropped) == "DROP PROCEDURE")
+    let missing = try execute_statement(mut db, "CALL rq_proc(1)", fn_empty_params())
+    assert(missing is .Err(.Runtime { code: "42883", .. }))
+}

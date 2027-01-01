@@ -1,7 +1,7 @@
 namespace postgres.sql
 
 fn starts_row_query(token: view Token) -> bool {
-    token.kind == .Ident("select") || token.kind == .Ident("values")
+    token.kind == .Ident("select") || token.kind == .Ident("values") || token.kind == .Ident("table")
 }
 
 // Each entry is a half-open token range. Keeping expressions intact lets
@@ -18,12 +18,12 @@ fn parse_values_rows(tokens: [Token]) -> (Vec<Vec<(u64, u64)>>, u64) fails { Sql
         let start = at + 1
         let depth: u64 = 0
         for i in start..close + 1 {
+            if tokens[i].kind == .Ident("default") {
+                fail .Syntax { message: "DEFAULT is not allowed in this context", position: tokens[i].start }
+            }
             if i == close || (depth == 0 && tokens[i].kind == .Symbol(44)) {
                 if i == start {
                     fail .Syntax { message: "expected expression in VALUES", position: tokens[i].start }
-                }
-                if tokens[start].kind == .Ident("default") {
-                    fail .Syntax { message: "DEFAULT is not allowed in this context", position: tokens[start].start }
                 }
                 row.push((start, i))
                 start = i + 1
@@ -77,13 +77,18 @@ fn values_columns(tokens: [Token], rows: [Vec<(u64, u64)>], params: [Option<Valu
             if first == stop {
                 fail .Syntax { message: "expected expression in VALUES", position: tokens[first].start }
             }
+            for i in first..stop {
+                if input_token_is_column(tokens, first, i) {
+                    let (name, _) = read_name(tokens, i)?
+                    if tokens[i + 1].kind == .Symbol(46) {
+                        fail .Runtime { code: "42P01", message: "missing FROM-clause entry for table \"${name}\"" }
+                    }
+                    fail .Runtime { code: "42703", message: "column \"${name}\" does not exist" }
+                }
+            }
             let expr = pt_clone_range(tokens, first, stop)
             let info = group_column_info(expr, "", [], [], source, params)?
             if expression_is_predicate(expr, 0, expr.len() - 1) { info.type_oid = 16 }
-            if info.type_oid == 0 && stop == first + 1 && input_token_is_column(expr, 0, 0) {
-                let (name, _) = read_name(expr, 0)?
-                fail .Runtime { code: "42703", message: "column \"${name}\" does not exist" }
-            }
             if r == 0 { modifier = info.type_modifier }
             else if types[0] != info.type_oid || modifier != info.type_modifier { modifier = -1 }
             types.push(info.type_oid)
@@ -97,7 +102,7 @@ fn values_columns(tokens: [Token], rows: [Vec<(u64, u64)>], params: [Option<Valu
     columns
 }
 
-fn execute_values(tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
+fn execute_values(db: Database, tokens: [Token], params: [Option<Value>]) -> StatementResult fails { SqlError } {
     let (ranges, at) = parse_values_rows(tokens)?
     let columns = values_columns(tokens, ranges, params)?
     let rows = Vec.with_capacity<Vec<Value>>(ranges.len())
@@ -107,11 +112,11 @@ fn execute_values(tokens: [Token], params: [Option<Value>]) -> StatementResult f
         for c in 0..columns.len() {
             let (start, end) = expressions[c]
             let (value, next) = if expression_is_predicate(tokens, start, end) {
-                let (truth, stop) = eval_row_predicate_or(tokens, start, params, source, [])?
+                let (truth, stop) = eval_row_predicate_or(db, tokens, start, params, source, [])?
                 let result: Value = match truth { .Some(flag) => .Bool(flag), .None => .Null }
                 (result, stop)
             } else {
-                eval_expression(tokens, start, params)?
+                eval_expression_db(db, tokens, start, params)?
             }
             if next != end {
                 fail .Syntax { message: "unexpected token in VALUES", position: tokens[next].start }
@@ -122,5 +127,5 @@ fn execute_values(tokens: [Token], params: [Option<Value>]) -> StatementResult f
     }
     let result = ResultSet { columns, rows }
     if tokens[at].kind == .End { return .Rows(result) }
-    .Rows(apply_set_trailing_clause(tokens, at, params, move result)?)
+    .Rows(apply_set_trailing_clause(db, tokens, at, params, move result)?)
 }

@@ -1,0 +1,219 @@
+namespace postgres.protocol
+
+fn cb_params() -> Vec<Option<postgres.sql.Value>> {
+    Vec.new<Option<postgres.sql.Value>>()
+}
+
+fn cb_hex(text: str) -> Vec<u8> {
+    std.text.from_hex(text) ?? Vec.new<u8>()
+}
+
+fn cb_header(flags: u32, extension: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(19)
+    out.push_bytes([80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0])
+    out.push_u32_be(flags)
+    out.push_u32_be(std.i32.to_u32(extension))
+    out.into_vec()
+}
+
+fn cb_parse_copy_error(sql: str, code: str, message: str) -> () {
+    let result = try postgres.sql.parse_copy(sql)
+    match result {
+        .Err(.Runtime { code: found_code, message: found_message }) => {
+            assert(found_code == code)
+            assert(found_message == message)
+        },
+        _ => assert(false),
+    }
+}
+
+fn cb_parse_values_error(data: [u8], resolved: [(str, u32)], code: str, message: str) -> () {
+    let result = try copy_parse_binary_values(data, resolved)
+    match result {
+        .Err(.Runtime { code: found_code, message: found_message }) => {
+            assert(found_code == code)
+            assert(found_message == message)
+        },
+        _ => assert(false),
+    }
+}
+
+test "COPY parser accepts binary format in WITH, bare option lists and legacy syntax" {
+    let with_spec = postgres.sql.parse_copy("COPY t TO STDOUT WITH (FORMAT binary)")?
+    assert(with_spec is .Some(postgres.sql.CopySpec { format: 2, .. }))
+    let bare_spec = postgres.sql.parse_copy("COPY t FROM STDIN (FORMAT binary)")?
+    assert(bare_spec is .Some(postgres.sql.CopySpec { format: 2, .. }))
+    let legacy_spec = postgres.sql.parse_copy("COPY t TO STDOUT BINARY")?
+    assert(legacy_spec is .Some(postgres.sql.CopySpec { format: 2, .. }))
+    let text_bare = postgres.sql.parse_copy("COPY t TO STDOUT (FORMAT csv, HEADER true)")?
+    assert(text_bare is .Some(postgres.sql.CopySpec { format: 1, header: true, .. }))
+
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT binary, DELIMITER ',')", "42601", "cannot specify DELIMITER in BINARY mode")
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT binary, NULL 'x')", "42601", "cannot specify NULL in BINARY mode")
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT binary, HEADER true)", "0A000", "cannot specify HEADER in BINARY mode")
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT binary, QUOTE 'x')", "0A000", "COPY QUOTE requires CSV mode")
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT binary, ESCAPE 'x')", "0A000", "COPY ESCAPE requires CSV mode")
+    cb_parse_copy_error("COPY t TO STDOUT (FORMAT unknown)", "22023", "COPY format \"unknown\" not recognized")
+}
+
+test "binary COPY output matches the PostgreSQL signature, header, tuples and trailer" {
+    let set = postgres.sql.ResultSet {
+        columns: [
+            postgres.sql.ResultColumnInfo { name: "id", type_oid: 23, type_size: 4, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "name", type_oid: 25, type_size: -1, type_modifier: -1 },
+        ].to_vec()
+        rows: [
+            [postgres.sql.Value.Int(1), postgres.sql.Value.Text("a")].to_vec(),
+            [postgres.sql.Value.Int(2), postgres.sql.Value.Null].to_vec(),
+        ].to_vec()
+    }
+    let encoded = copy_format_binary(set)?
+    let expected = cb_hex("5047434f50590aff0d0a00000000000000000000020000000400000001000000016100020000000400000002ffffffffffff")
+    assert(std.bytes.eq(encoded, expected))
+}
+
+test "binary COPY round-trips scalar, numeric, bytea and null values" {
+    let set = postgres.sql.ResultSet {
+        columns: [
+            postgres.sql.ResultColumnInfo { name: "id", type_oid: 23, type_size: 4, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "flag", type_oid: 16, type_size: 1, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "score", type_oid: 701, type_size: 8, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "amount", type_oid: 1700, type_size: -1, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "raw", type_oid: 17, type_size: -1, type_modifier: -1 },
+            postgres.sql.ResultColumnInfo { name: "label", type_oid: 25, type_size: -1, type_modifier: -1 },
+        ].to_vec()
+        rows: [
+            [
+                postgres.sql.Value.Int(42),
+                postgres.sql.Value.Bool(true),
+                postgres.sql.Value.Float(1.5),
+                postgres.sql.Value.Numeric("12.340"),
+                postgres.sql.Value.Bytea([0u8, 1, 255].to_vec()),
+                postgres.sql.Value.Text("hello"),
+            ].to_vec(),
+            [
+                postgres.sql.Value.Int(-7),
+                postgres.sql.Value.Bool(false),
+                postgres.sql.Value.Float(-0.25),
+                postgres.sql.Value.Numeric("0"),
+                postgres.sql.Value.Null,
+                postgres.sql.Value.Null,
+            ].to_vec(),
+        ].to_vec()
+    }
+    let encoded = copy_format_binary(set)?
+    let resolved = [
+        ("id", 23u32),
+        ("flag", 16u32),
+        ("score", 701u32),
+        ("amount", 1700u32),
+        ("raw", 17u32),
+        ("label", 25u32),
+    ].to_vec()
+    let parsed = copy_parse_binary_values(encoded, resolved)?
+    assert(parsed.len() == 2)
+    assert(parsed[0][0] is .Int(42))
+    assert(parsed[0][1] is .Bool(true))
+    assert(postgres.sql.value_text(parsed[0][2]) == .Some("1.5"))
+    assert(postgres.sql.value_text(parsed[0][3]) == .Some("12.340"))
+    assert(postgres.sql.value_text(parsed[0][4]) == .Some("\\x0001ff"))
+    assert(postgres.sql.value_text(parsed[0][5]) == .Some("hello"))
+    assert(parsed[1][0] is .Int(-7))
+    assert(parsed[1][1] is .Bool(false))
+    assert(postgres.sql.value_text(parsed[1][2]) == .Some("-0.25"))
+    assert(postgres.sql.value_text(parsed[1][3]) == .Some("0"))
+    assert(parsed[1][4] is .Null)
+    assert(parsed[1][5] is .Null)
+}
+
+test "binary COPY parser reports PostgreSQL header and tuple errors" {
+    let resolved = [("id", 23u32), ("name", 25u32)].to_vec()
+    cb_parse_values_error(cb_hex("424144"), resolved, "22P04", "COPY file signature not recognized")
+    cb_parse_values_error(cb_hex("5047434f50590aff0d0a00"), resolved, "22P04", "invalid COPY file header (missing flags)")
+    cb_parse_values_error(cb_header(65536, 0), resolved, "22P04", "invalid COPY file header (WITH OIDS)")
+    cb_parse_values_error(cb_header(131072, 0), resolved, "22P04", "unrecognized critical flags in COPY file header")
+    let no_length = cb_hex("5047434f50590aff0d0a0000000000")
+    cb_parse_values_error(no_length, resolved, "22P04", "invalid COPY file header (missing length)")
+    cb_parse_values_error(cb_header(0, -1), resolved, "22P04", "invalid COPY file header (missing length)")
+    cb_parse_values_error(cb_header(0, 5), resolved, "22P04", "invalid COPY file header (wrong length)")
+    cb_parse_values_error(cb_header(0, 0), resolved, "22P04", "unexpected EOF in COPY data")
+
+    let one_column = cb_header(0, 0)
+    one_column.push_bytes([0, 1])
+    cb_parse_values_error(one_column, resolved, "22P04", "wrong number of fields in COPY data")
+
+    let bad_size = cb_header(0, 0)
+    bad_size.push_bytes([0, 2, 255, 255, 255, 254])
+    cb_parse_values_error(bad_size, resolved, "22P04", "invalid field size")
+
+    let eof_field = cb_header(0, 0)
+    eof_field.push_bytes([0, 2, 0, 0, 0, 4, 0, 0])
+    cb_parse_values_error(eof_field, resolved, "22P04", "unexpected EOF in COPY data")
+
+    let trailing = cb_header(0, 0)
+    trailing.push_bytes([255, 255, 88])
+    cb_parse_values_error(trailing, resolved, "22P04", "received copy data after EOF marker")
+}
+
+test "extended protocol COPY returns a copy request for STDIN and streams frames for STDOUT" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE ext_copy (id int, name text)", cb_params())?
+        let dbs = postgres.sql.DbSession.new()
+        let session = ExtendedSession.new()
+
+        let parsed_out = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Parse(ParseCommand { statement: "out", query: "COPY ext_copy TO STDOUT (FORMAT binary)", param_types: Vec.new<u32>() }))?
+        assert(decode_frame(parsed_out[0])?.tag == MSG_PARSE_COMPLETE)
+        let bound_out = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "pout", statement: "out", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: Vec.new<u16>() }))?
+        assert(decode_frame(bound_out[0])?.tag == MSG_BIND_COMPLETE)
+        let out_reply = handle_extended_persistent_reply(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "pout", max_rows: 0 }))?
+        assert(out_reply.copy is .None)
+        let out_response = decode_frame(out_reply.frames[0])?
+        assert(out_response.tag == MSG_COPY_OUT_RESPONSE)
+        assert(std.bytes.eq(out_response.payload, [1, 0, 2, 0, 1, 0, 1]))
+        let binary_payload = decode_frame(out_reply.frames[1])?
+        assert(binary_payload.tag == MSG_COPY_DATA)
+        assert(std.bytes.eq(binary_payload.payload, cb_hex("5047434f50590aff0d0a000000000000000000ffff")))
+        assert(decode_frame(out_reply.frames[2])?.tag == MSG_COPY_DONE)
+        assert(decode_frame(out_reply.frames[3])?.tag == MSG_COMMAND_COMPLETE)
+        assert(out_reply.frames.len() == 4)
+        let synced = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        assert(decode_frame(synced[0])?.payload[0] == TX_IDLE)
+
+        let parsed_in = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Parse(ParseCommand { statement: "in", query: "COPY ext_copy FROM STDIN (FORMAT binary)", param_types: Vec.new<u32>() }))?
+        assert(decode_frame(parsed_in[0])?.tag == MSG_PARSE_COMPLETE)
+        let bound_in = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "pin", statement: "in", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: Vec.new<u16>() }))?
+        assert(decode_frame(bound_in[0])?.tag == MSG_BIND_COMPLETE)
+        let in_reply = handle_extended_persistent_reply(mut session, mut pdb, mut dbs, FrontendMessage.Execute(ExecuteCommand { portal: "pin", max_rows: 0 }))?
+        assert(in_reply.copy is .Some(_))
+        let in_response = decode_frame(in_reply.frames[0])?
+        assert(in_response.tag == MSG_COPY_IN_RESPONSE)
+        assert(std.bytes.eq(in_response.payload, [1, 0, 2, 0, 1, 0, 1]))
+        let spec = match in_reply.copy {
+            .Some(value) => value,
+            .None => {
+                assert(false)
+                postgres.sql.CopySpec { direction: 9, table: "", columns: Vec.new<str>(), format: 2, header: false, delimiter: 9, null_text: "\\N", quote: 34, escape: 34 }
+            },
+        }
+        let row_payload = cb_header(0, 0)
+        row_payload.push_bytes([0, 2, 0, 0, 0, 4, 0, 0, 0, 7, 0, 0, 0, 1, 120, 255, 255])
+        let (ok, count, frames) = copy_in_stream_responses(mut pdb, mut dbs, spec, row_payload.view_of())?
+        assert(ok && count == 1)
+        assert(decode_frame(frames[0])?.tag == MSG_COMMAND_COMPLETE)
+        complete_copy_portal(mut session, in_reply.copy_portal, count)
+        let synced_in = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?
+        assert(decode_frame(synced_in[0])?.payload[0] == TX_IDLE)
+        let selected = postgres.sql.execute_statement(mut pdb.db, "SELECT id, name FROM ext_copy", cb_params())?
+        match selected {
+            .Rows(set) => {
+                assert(set.rows.len() == 1)
+                assert(set.rows[0][0] is .Int(7))
+                assert(postgres.sql.value_text(set.rows[0][1]) == .Some("x"))
+            },
+            .Command(_) => assert(false),
+        }
+    }
+}

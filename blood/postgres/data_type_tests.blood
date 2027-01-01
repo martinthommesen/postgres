@@ -1,0 +1,189 @@
+namespace postgres.sql
+
+fn dt_select(sql: str) -> Vec<ResultColumn> {
+    eval_select(sql) catch {
+        _ => {
+            assert(false)
+            Vec.new<ResultColumn>()
+        }
+    }
+}
+
+fn dt_text(sql: str, index: u64) -> Option<str> {
+    let columns = dt_select(sql)
+    if index >= columns.len() {
+        return .None
+    }
+    value_text(columns[index].value)
+}
+
+test "uuid literals casts comparisons and binary layout" {
+    let columns = dt_select("SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'::uuid, UUID '{a0ee-bc99-9c0b-4ef8-bb6d-6bb9bd380a11}'")
+    assert(value_text(columns[0].value) == .Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
+    assert(value_text(columns[1].value) == .Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
+    assert(value_text(columns[2].value) == .Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
+    assert(value_type_oid(columns[0].value) == 2950)
+    assert(dt_text("SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid", 0) == .Some("t"))
+    assert(dt_text("SELECT '00000000-0000-0000-0000-000000000001'::uuid < '00000000-0000-0000-0000-000000000002'::uuid", 0) == .Some("t"))
+    assert(dt_text("SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid::text", 0) == .Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"))
+    assert((try eval_select("SELECT 'not-a-uuid'::uuid")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "inet and cidr input output casts operators and functions" {
+    assert(dt_text("SELECT '192.168.1.5'::inet", 0) == .Some("192.168.1.5"))
+    assert(dt_text("SELECT '192.168.1.5/24'::inet", 0) == .Some("192.168.1.5/24"))
+    assert(dt_text("SELECT '192.168.1.0/24'::cidr", 0) == .Some("192.168.1.0/24"))
+    assert(dt_text("SELECT '::1'::inet", 0) == .Some("::1"))
+    assert(dt_text("SELECT '2001:0db8:0000:0000:0000:0000:0000:0001'::inet", 0) == .Some("2001:db8::1"))
+    assert(dt_text("SELECT '2001:db8::/32'::cidr", 0) == .Some("2001:db8::/32"))
+    assert(dt_text("SELECT '192.168.1.5'::inet::text", 0) == .Some("192.168.1.5/32"))
+    assert(dt_text("SELECT '192.168.1.5/24'::inet::cidr", 0) == .Some("192.168.1.0/24"))
+    assert((try eval_select("SELECT '192.168.1.5/24'::cidr")) is .Err(.Runtime { code: "22P02", .. }))
+    assert(dt_text("SELECT '192.168.1.5'::inet + 10, 10 + '192.168.1.5'::inet, '192.168.1.5'::inet - 10", 0) == .Some("192.168.1.15"))
+    assert(dt_text("SELECT '192.168.1.5'::inet + 10, 10 + '192.168.1.5'::inet, '192.168.1.5'::inet - 10", 1) == .Some("192.168.1.15"))
+    assert(dt_text("SELECT '192.168.1.5'::inet + 10, 10 + '192.168.1.5'::inet, '192.168.1.5'::inet - 10", 2) == .Some("192.168.0.251"))
+    assert(dt_text("SELECT '192.168.1.5'::inet - '192.168.1.4'::inet", 0) == .Some("1"))
+    assert(dt_text("SELECT '192.168.1.0/24'::cidr & '192.168.1.128/25'::inet", 0) == .Some("192.168.1.0/25"))
+    assert(dt_text("SELECT '192.168.1.5/24'::inet | '10.0.0.1/8'::inet", 0) == .Some("202.168.1.5/24"))
+    assert(dt_text("SELECT ~'192.168.1.5/24'::inet", 0) == .Some("63.87.254.250/24"))
+    assert(dt_text("SELECT '192.168.1.5/24'::inet << '192.168.1.0/24'::inet, '192.168.1.0/24'::inet << '192.168.1.0/16'::inet, '192.168.1.0/24'::inet <<= '192.168.1.0/24'::inet", 0) == .Some("f"))
+    assert(dt_text("SELECT '192.168.1.5/24'::inet << '192.168.1.0/24'::inet, '192.168.1.0/24'::inet << '192.168.1.0/16'::inet, '192.168.1.0/24'::inet <<= '192.168.1.0/24'::inet", 1) == .Some("t"))
+    assert(dt_text("SELECT '192.168.1.0/24'::inet && '192.168.1.128/25'::inet, '192.168.1.0/24'::inet && '192.168.2.0/24'::inet", 0) == .Some("t"))
+    assert(dt_text("SELECT '192.168.1.0/24'::inet && '192.168.1.128/25'::inet, '192.168.1.0/24'::inet && '192.168.2.0/24'::inet", 1) == .Some("f"))
+    assert(dt_text("SELECT family('::1'::inet), masklen('192.168.1.5/24'::inet), host('192.168.1.5/24'::inet), hostmask('192.168.1.5/24'::inet), netmask('192.168.1.5/24'::inet)", 0) == .Some("6"))
+    assert(dt_text("SELECT family('::1'::inet), masklen('192.168.1.5/24'::inet), host('192.168.1.5/24'::inet), hostmask('192.168.1.5/24'::inet), netmask('192.168.1.5/24'::inet)", 1) == .Some("24"))
+    assert(dt_text("SELECT family('::1'::inet), masklen('192.168.1.5/24'::inet), host('192.168.1.5/24'::inet), hostmask('192.168.1.5/24'::inet), netmask('192.168.1.5/24'::inet)", 2) == .Some("192.168.1.5"))
+    assert(dt_text("SELECT family('::1'::inet), masklen('192.168.1.5/24'::inet), host('192.168.1.5/24'::inet), hostmask('192.168.1.5/24'::inet), netmask('192.168.1.5/24'::inet)", 3) == .Some("0.0.0.255"))
+    assert(dt_text("SELECT family('::1'::inet), masklen('192.168.1.5/24'::inet), host('192.168.1.5/24'::inet), hostmask('192.168.1.5/24'::inet), netmask('192.168.1.5/24'::inet)", 4) == .Some("255.255.255.0"))
+    assert(dt_text("SELECT network('192.168.1.5/24'::inet), broadcast('192.168.1.5/24'::inet), abbrev('192.168.1.5/24'::inet)", 0) == .Some("192.168.1.0/24"))
+    assert(dt_text("SELECT network('192.168.1.5/24'::inet), broadcast('192.168.1.5/24'::inet), abbrev('192.168.1.5/24'::inet)", 1) == .Some("192.168.1.255/24"))
+    assert(dt_text("SELECT set_masklen('192.168.1.5'::inet, 24), set_masklen('192.168.1.0/24'::cidr, 16), inet_merge('192.168.1.0/24'::inet, '192.168.2.0/24'::inet), inet_same_family('::1'::inet, '10.0.0.1'::inet)", 0) == .Some("192.168.1.5/24"))
+    assert(dt_text("SELECT set_masklen('192.168.1.5'::inet, 24), set_masklen('192.168.1.0/24'::cidr, 16), inet_merge('192.168.1.0/24'::inet, '192.168.2.0/24'::inet), inet_same_family('::1'::inet, '10.0.0.1'::inet)", 1) == .Some("192.168.0.0/16"))
+    assert(dt_text("SELECT set_masklen('192.168.1.5'::inet, 24), set_masklen('192.168.1.0/24'::cidr, 16), inet_merge('192.168.1.0/24'::inet, '192.168.2.0/24'::inet), inet_same_family('::1'::inet, '10.0.0.1'::inet)", 2) == .Some("192.168.0.0/22"))
+    assert(dt_text("SELECT set_masklen('192.168.1.5'::inet, 24), set_masklen('192.168.1.0/24'::cidr, 16), inet_merge('192.168.1.0/24'::inet, '192.168.2.0/24'::inet), inet_same_family('::1'::inet, '10.0.0.1'::inet)", 3) == .Some("f"))
+    assert(dt_text("SELECT '192.168.1.5'::inet < '192.168.1.5/24'::inet, '192.168.1.5/24'::inet < '192.168.1.5'::inet, '10.0.0.1/8'::inet < '192.168.1.5/24'::inet", 0) == .Some("f"))
+    assert(dt_text("SELECT '192.168.1.5'::inet < '192.168.1.5/24'::inet, '192.168.1.5/24'::inet < '192.168.1.5'::inet, '10.0.0.1/8'::inet < '192.168.1.5/24'::inet", 1) == .Some("t"))
+    assert(dt_text("SELECT '192.168.1.5'::inet < '192.168.1.5/24'::inet, '192.168.1.5/24'::inet < '192.168.1.5'::inet, '10.0.0.1/8'::inet < '192.168.1.5/24'::inet", 2) == .Some("t"))
+}
+
+test "macaddr and macaddr8 parsing formatting casts and functions" {
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr, MACADDR '08-00-2B-01-02-03', '08002b:010203'::macaddr, '0800.2b01.0203'::macaddr", 0) == .Some("08:00:2b:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr, MACADDR '08-00-2B-01-02-03', '08002b:010203'::macaddr, '0800.2b01.0203'::macaddr", 1) == .Some("08:00:2b:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr, MACADDR '08-00-2B-01-02-03', '08002b:010203'::macaddr, '0800.2b01.0203'::macaddr", 2) == .Some("08:00:2b:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr, MACADDR '08-00-2B-01-02-03', '08002b:010203'::macaddr, '0800.2b01.0203'::macaddr", 3) == .Some("08:00:2b:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr::macaddr8, '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr, '08:00:2b:ff:fe:01:02:03'::macaddr8", 0) == .Some("08:00:2b:ff:fe:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr::macaddr8, '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr, '08:00:2b:ff:fe:01:02:03'::macaddr8", 1) == .Some("08:00:2b:01:02:03"))
+    assert(dt_text("SELECT '08:00:2b:01:02:03'::macaddr::macaddr8, '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr, '08:00:2b:ff:fe:01:02:03'::macaddr8", 2) == .Some("08:00:2b:ff:fe:01:02:03"))
+    assert(dt_text("SELECT trunc('08:00:2b:01:02:03'::macaddr), macaddr8_set7bit('08:00:2b:01:02:03'::macaddr8)", 0) == .Some("08:00:2b:00:00:00"))
+    assert(dt_text("SELECT trunc('08:00:2b:01:02:03'::macaddr), macaddr8_set7bit('08:00:2b:01:02:03'::macaddr8)", 1) == .Some("0a:00:2b:ff:fe:01:02:03"))
+    assert((try eval_select("SELECT '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr")) is .Ok(_))
+    assert((try eval_select("SELECT '09:00:2b:fe:fe:01:02:03'::macaddr8::macaddr")) is .Err(.Runtime { code: "22003", .. }))
+}
+
+test "bit and varbit literals casts operators and functions" {
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 0) == .Some("101"))
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 1) == .Some("10100"))
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 2) == .Some("101"))
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 3) == .Some("10"))
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 4) == .Some("101"))
+    assert(dt_text("SELECT B'101', B'101'::bit(5), '10101'::bit(3), '101'::varbit(2), '101'::varbit(5), X'1F'", 5) == .Some("00011111"))
+    assert(dt_text("SELECT B'101'::bit(3) & B'110'::bit(3), B'101'::bit(3) | B'110'::bit(3), B'101'::bit(3) # B'110'::bit(3), ~B'101'::bit(3)", 0) == .Some("100"))
+    assert(dt_text("SELECT B'101'::bit(3) & B'110'::bit(3), B'101'::bit(3) | B'110'::bit(3), B'101'::bit(3) # B'110'::bit(3), ~B'101'::bit(3)", 1) == .Some("111"))
+    assert(dt_text("SELECT B'101'::bit(3) & B'110'::bit(3), B'101'::bit(3) | B'110'::bit(3), B'101'::bit(3) # B'110'::bit(3), ~B'101'::bit(3)", 2) == .Some("011"))
+    assert(dt_text("SELECT B'101'::bit(3) & B'110'::bit(3), B'101'::bit(3) | B'110'::bit(3), B'101'::bit(3) # B'110'::bit(3), ~B'101'::bit(3)", 3) == .Some("010"))
+    assert(dt_text("SELECT B'101'::bit(3) << 1, B'101'::bit(3) >> 1, B'10'::varbit || B'01'::varbit, B'101'::bit(3) << -1", 0) == .Some("010"))
+    assert(dt_text("SELECT B'101'::bit(3) << 1, B'101'::bit(3) >> 1, B'10'::varbit || B'01'::varbit, B'101'::bit(3) << -1", 1) == .Some("010"))
+    assert(dt_text("SELECT B'101'::bit(3) << 1, B'101'::bit(3) >> 1, B'10'::varbit || B'01'::varbit, B'101'::bit(3) << -1", 2) == .Some("1001"))
+    assert(dt_text("SELECT B'101'::bit(3) << 1, B'101'::bit(3) >> 1, B'10'::varbit || B'01'::varbit, B'101'::bit(3) << -1", 3) == .Some("010"))
+    assert(dt_text("SELECT B'101'::int, 5::bit(4), (-1)::bit(4), 5::bit(8), 5::bit", 0) == .Some("5"))
+    assert(dt_text("SELECT B'101'::int, 5::bit(4), (-1)::bit(4), 5::bit(8), 5::bit", 1) == .Some("0101"))
+    assert(dt_text("SELECT B'101'::int, 5::bit(4), (-1)::bit(4), 5::bit(8), 5::bit", 2) == .Some("1111"))
+    assert(dt_text("SELECT B'101'::int, 5::bit(4), (-1)::bit(4), 5::bit(8), 5::bit", 3) == .Some("00000101"))
+    assert(dt_text("SELECT B'101'::int, 5::bit(4), (-1)::bit(4), 5::bit(8), 5::bit", 4) == .Some("1"))
+    assert(dt_text("SELECT B'111'::int, B'1111'::int, B'11111111111111111111111111111111'::int, B'1111111111111111111111111111111111111111111111111111111111111111'::bigint", 0) == .Some("7"))
+    assert(dt_text("SELECT B'111'::int, B'1111'::int, B'11111111111111111111111111111111'::int, B'1111111111111111111111111111111111111111111111111111111111111111'::bigint", 1) == .Some("15"))
+    assert(dt_text("SELECT B'111'::int, B'1111'::int, B'11111111111111111111111111111111'::int, B'1111111111111111111111111111111111111111111111111111111111111111'::bigint", 2) == .Some("-1"))
+    assert(dt_text("SELECT B'111'::int, B'1111'::int, B'11111111111111111111111111111111'::int, B'1111111111111111111111111111111111111111111111111111111111111111'::bigint", 3) == .Some("-1"))
+    assert(dt_text("SELECT length(B'101'), bit_length(B'101'), octet_length(B'10101'), get_bit(B'10101', 1), set_bit(B'10101', 1, 1)", 0) == .Some("3"))
+    assert(dt_text("SELECT length(B'101'), bit_length(B'101'), octet_length(B'10101'), get_bit(B'10101', 1), set_bit(B'10101', 1, 1)", 1) == .Some("3"))
+    assert(dt_text("SELECT length(B'101'), bit_length(B'101'), octet_length(B'10101'), get_bit(B'10101', 1), set_bit(B'10101', 1, 1)", 2) == .Some("1"))
+    assert(dt_text("SELECT length(B'101'), bit_length(B'101'), octet_length(B'10101'), get_bit(B'10101', 1), set_bit(B'10101', 1, 1)", 3) == .Some("0"))
+    assert(dt_text("SELECT length(B'101'), bit_length(B'101'), octet_length(B'10101'), get_bit(B'10101', 1), set_bit(B'10101', 1, 1)", 4) == .Some("11101"))
+    assert(dt_text("SELECT B'10'::bit(2) = '10'::varbit, B'10'::bit(2) < B'11'::bit(2), '10'::varbit < '100'::varbit", 0) == .Some("t"))
+    assert(dt_text("SELECT B'10'::bit(2) = '10'::varbit, B'10'::bit(2) < B'11'::bit(2), '10'::varbit < '100'::varbit", 1) == .Some("t"))
+    assert(dt_text("SELECT B'10'::bit(2) = '10'::varbit, B'10'::bit(2) < B'11'::bit(2), '10'::varbit < '100'::varbit", 2) == .Some("t"))
+}
+
+test "money input output casts operators and comparisons" {
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 0) == .Some("$1,234.56"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 1) == .Some("-$1,234.56"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 2) == .Some("$1,234.56"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 3) == .Some("-$1,234.56"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 4) == .Some("$0.01"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 5) == .Some("$1.50"))
+    assert(dt_text("SELECT '$1,234.56'::money, '($1,234.56)'::money, '1234.56'::money, '-1234.56'::money, '0.01'::money, '1.5'::money, '1.555'::money", 6) == .Some("$1.56"))
+    assert(dt_text("SELECT 1234::numeric::money, 1234::int::money, 1234::bigint::money, 1234::money::numeric, 1234::money::text", 0) == .Some("$1,234.00"))
+    assert(dt_text("SELECT 1234::numeric::money, 1234::int::money, 1234::bigint::money, 1234::money::numeric, 1234::money::text", 1) == .Some("$1,234.00"))
+    assert(dt_text("SELECT 1234::numeric::money, 1234::int::money, 1234::bigint::money, 1234::money::numeric, 1234::money::text", 2) == .Some("$1,234.00"))
+    assert(dt_text("SELECT 1234::numeric::money, 1234::int::money, 1234::bigint::money, 1234::money::numeric, 1234::money::text", 3) == .Some("1234.00"))
+    assert(dt_text("SELECT 1234::numeric::money, 1234::int::money, 1234::bigint::money, 1234::money::numeric, 1234::money::text", 4) == .Some("$1,234.00"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 0) == .Some("$1,235.00"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 1) == .Some("$3.75"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 2) == .Some("$10.00"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 3) == .Some("$10.00"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 4) == .Some("$2.50"))
+    assert(dt_text("SELECT '$1,234.56'::money + '$0.44'::money, '$5.00'::money - '$1.25'::money, '$5.00'::money * 2, 2 * '$5.00'::money, '$5.00'::money / 2, '$5.00'::money / '$2.00'::money", 5) == .Some("2.5"))
+    assert(dt_text("SELECT '$5.00'::money = '$5.00'::money, '$5.00'::money < '$6.00'::money, '$5.00'::money > '$6.00'::money", 0) == .Some("t"))
+    assert(dt_text("SELECT '$5.00'::money = '$5.00'::money, '$5.00'::money < '$6.00'::money, '$5.00'::money > '$6.00'::money", 1) == .Some("t"))
+    assert(dt_text("SELECT '$5.00'::money = '$5.00'::money, '$5.00'::money < '$6.00'::money, '$5.00'::money > '$6.00'::money", 2) == .Some("f"))
+    assert((try eval_select("SELECT 'not money'::money")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "xml validation casts and functions" {
+    assert(dt_text("SELECT '<a b=\"1\">x</a>'::xml, XML '<root><child/></root>', xmlconcat('<a/>'::xml, '<b/>'::xml)", 0) == .Some("<a b=\"1\">x</a>"))
+    assert(dt_text("SELECT '<a b=\"1\">x</a>'::xml, XML '<root><child/></root>', xmlconcat('<a/>'::xml, '<b/>'::xml)", 1) == .Some("<root><child/></root>"))
+    assert(dt_text("SELECT '<a b=\"1\">x</a>'::xml, XML '<root><child/></root>', xmlconcat('<a/>'::xml, '<b/>'::xml)", 2) == .Some("<a/><b/>"))
+    assert(dt_text("SELECT '<a/>'::xml::text, xml_is_well_formed('<a/>'), xml_is_well_formed('<a>'), xml_is_well_formed_document('<a/>'), xml_is_well_formed_content('<a/>')", 0) == .Some("<a/>"))
+    assert(dt_text("SELECT '<a/>'::xml::text, xml_is_well_formed('<a/>'), xml_is_well_formed('<a>'), xml_is_well_formed_document('<a/>'), xml_is_well_formed_content('<a/>')", 1) == .Some("t"))
+    assert(dt_text("SELECT '<a/>'::xml::text, xml_is_well_formed('<a/>'), xml_is_well_formed('<a>'), xml_is_well_formed_document('<a/>'), xml_is_well_formed_content('<a/>')", 2) == .Some("f"))
+    assert(dt_text("SELECT '<a/>'::xml::text, xml_is_well_formed('<a/>'), xml_is_well_formed('<a>'), xml_is_well_formed_document('<a/>'), xml_is_well_formed_content('<a/>')", 3) == .Some("t"))
+    assert(dt_text("SELECT '<a/>'::xml::text, xml_is_well_formed('<a/>'), xml_is_well_formed('<a>'), xml_is_well_formed_document('<a/>'), xml_is_well_formed_content('<a/>')", 4) == .Some("t"))
+    assert((try eval_select("SELECT '<a>'::xml")) is .Err(.Runtime { code: "22P02", .. }))
+}
+
+test "timestamptz and timetz literals casts arithmetic and functions" {
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz, '2024-01-02 03:04:05.123456-05:30'::timestamptz, '2024-01-02T03:04:05Z'::timestamptz, '2024-01-02'::timestamptz", 0) == .Some("2024-01-02 01:04:05+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz, '2024-01-02 03:04:05.123456-05:30'::timestamptz, '2024-01-02T03:04:05Z'::timestamptz, '2024-01-02'::timestamptz", 0) == .Some("2024-01-02 01:04:05+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz, '2024-01-02 03:04:05.123456-05:30'::timestamptz, '2024-01-02T03:04:05Z'::timestamptz, '2024-01-02'::timestamptz", 1) == .Some("2024-01-02 08:34:05.123456+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz, '2024-01-02 03:04:05.123456-05:30'::timestamptz, '2024-01-02T03:04:05Z'::timestamptz, '2024-01-02'::timestamptz", 2) == .Some("2024-01-02 03:04:05+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz, '2024-01-02 03:04:05.123456-05:30'::timestamptz, '2024-01-02T03:04:05Z'::timestamptz, '2024-01-02'::timestamptz", 3) == .Some("2024-01-02 00:00:00+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz::timestamp, '2024-01-02 03:04:05'::timestamp::timestamptz, '2024-01-02'::date::timestamptz, '2024-01-02 03:04:05+02'::timestamptz + INTERVAL '1 month', '2024-01-02 03:04:05+02'::timestamptz - TIMESTAMP '2024-01-01 00:00:00'", 0) == .Some("2024-01-02 01:04:05"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz::timestamp, '2024-01-02 03:04:05'::timestamp::timestamptz, '2024-01-02'::date::timestamptz, '2024-01-02 03:04:05+02'::timestamptz + INTERVAL '1 month', '2024-01-02 03:04:05+02'::timestamptz - TIMESTAMP '2024-01-01 00:00:00'", 1) == .Some("2024-01-02 03:04:05+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz::timestamp, '2024-01-02 03:04:05'::timestamp::timestamptz, '2024-01-02'::date::timestamptz, '2024-01-02 03:04:05+02'::timestamptz + INTERVAL '1 month', '2024-01-02 03:04:05+02'::timestamptz - TIMESTAMP '2024-01-01 00:00:00'", 2) == .Some("2024-01-02 00:00:00+00"))
+    assert(dt_text("SELECT '2024-01-02 03:04:05+02'::timestamptz::timestamp, '2024-01-02 03:04:05'::timestamp::timestamptz, '2024-01-02'::date::timestamptz, '2024-01-02 03:04:05+02'::timestamptz + INTERVAL '1 month', '2024-01-02 03:04:05+02'::timestamptz - TIMESTAMP '2024-01-01 00:00:00'", 3) == .Some("2024-02-02 01:04:05+00"))
+    assert(dt_text("SELECT extract(epoch from '2024-01-02 03:04:05+02'::timestamptz), extract(hour from '2024-01-02 03:04:05+02'::timestamptz), date_trunc('hour', '2024-01-02 03:04:05+02'::timestamptz), make_timestamptz(2024,1,2,3,4,5,'+02'), timezone('UTC', '2024-01-02 03:04:05+02'::timestamptz)", 0) == .Some("1704157445.000000"))
+    assert(dt_text("SELECT extract(epoch from '2024-01-02 03:04:05+02'::timestamptz), extract(hour from '2024-01-02 03:04:05+02'::timestamptz), date_trunc('hour', '2024-01-02 03:04:05+02'::timestamptz), make_timestamptz(2024,1,2,3,4,5,'+02'), timezone('UTC', '2024-01-02 03:04:05+02'::timestamptz)", 1) == .Some("1"))
+    assert(dt_text("SELECT extract(epoch from '2024-01-02 03:04:05+02'::timestamptz), extract(hour from '2024-01-02 03:04:05+02'::timestamptz), date_trunc('hour', '2024-01-02 03:04:05+02'::timestamptz), make_timestamptz(2024,1,2,3,4,5,'+02'), timezone('UTC', '2024-01-02 03:04:05+02'::timestamptz)", 2) == .Some("2024-01-02 01:00:00+00"))
+    assert(dt_text("SELECT extract(epoch from '2024-01-02 03:04:05+02'::timestamptz), extract(hour from '2024-01-02 03:04:05+02'::timestamptz), date_trunc('hour', '2024-01-02 03:04:05+02'::timestamptz), make_timestamptz(2024,1,2,3,4,5,'+02'), timezone('UTC', '2024-01-02 03:04:05+02'::timestamptz)", 3) == .Some("2024-01-02 01:04:05+00"))
+    assert(dt_text("SELECT extract(epoch from '2024-01-02 03:04:05+02'::timestamptz), extract(hour from '2024-01-02 03:04:05+02'::timestamptz), date_trunc('hour', '2024-01-02 03:04:05+02'::timestamptz), make_timestamptz(2024,1,2,3,4,5,'+02'), timezone('UTC', '2024-01-02 03:04:05+02'::timestamptz)", 4) == .Some("2024-01-02 01:04:05"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz, '03:04:05'::timetz, '03:04:05.123456-05:30'::timetz, '03:04:05+02'::timetz::text, '03:04:05+02'::timetz::time", 0) == .Some("03:04:05+02"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz, '03:04:05'::timetz, '03:04:05.123456-05:30'::timetz, '03:04:05+02'::timetz::text, '03:04:05+02'::timetz::time", 1) == .Some("03:04:05+00"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz, '03:04:05'::timetz, '03:04:05.123456-05:30'::timetz, '03:04:05+02'::timetz::text, '03:04:05+02'::timetz::time", 2) == .Some("03:04:05.123456-05:30"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz, '03:04:05'::timetz, '03:04:05.123456-05:30'::timetz, '03:04:05+02'::timetz::text, '03:04:05+02'::timetz::time", 3) == .Some("03:04:05+02"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz, '03:04:05'::timetz, '03:04:05.123456-05:30'::timetz, '03:04:05+02'::timetz::text, '03:04:05+02'::timetz::time", 4) == .Some("03:04:05"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz + INTERVAL '1 hour', '03:04:05+02'::timetz = '01:04:05+00'::timetz, '03:04:05+02'::timetz < '02:04:05+00'::timetz, extract(epoch from '03:04:05+02'::timetz)", 0) == .Some("04:04:05+02"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz + INTERVAL '1 hour', '03:04:05+02'::timetz = '01:04:05+00'::timetz, '03:04:05+02'::timetz < '02:04:05+00'::timetz, extract(epoch from '03:04:05+02'::timetz)", 1) == .Some("f"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz + INTERVAL '1 hour', '03:04:05+02'::timetz = '01:04:05+00'::timetz, '03:04:05+02'::timetz < '02:04:05+00'::timetz, extract(epoch from '03:04:05+02'::timetz)", 2) == .Some("t"))
+    assert(dt_text("SELECT '03:04:05+02'::timetz + INTERVAL '1 hour', '03:04:05+02'::timetz = '01:04:05+00'::timetz, '03:04:05+02'::timetz < '02:04:05+00'::timetz, extract(epoch from '03:04:05+02'::timetz)", 3) == .Some("3845.000000"))
+}
+
+test "typed jsonpath literals casts and jsonb path functions" {
+    assert(dt_text("SELECT '$.a'::jsonpath, '$.\"a b\"'::jsonpath", 0) == .Some("$.\"a\""))
+    assert(dt_text("SELECT '$.a'::jsonpath, '$.\"a b\"'::jsonpath", 1) == .Some("$.\"a b\""))
+    assert(dt_text("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'::jsonpath), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1'::jsonpath), jsonb_path_query_first('{\"a\":2}', '$.a'::jsonpath)", 0) == .Some("t"))
+    assert(dt_text("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'::jsonpath), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1'::jsonpath), jsonb_path_query_first('{\"a\":2}', '$.a'::jsonpath)", 1) == .Some("t"))
+    assert(dt_text("SELECT jsonb_path_exists('{\"a\":1}'::jsonb, '$.a'::jsonpath), jsonb_path_match('{\"a\":1}'::jsonb, '$.a == 1'::jsonpath), jsonb_path_query_first('{\"a\":2}', '$.a'::jsonpath)", 2) == .Some("2"))
+    assert(dt_text("SELECT jsonb_path_exists('{\"a\":1}', '$.a'::jsonpath), '$.a'::jsonpath::text", 0) == .Some("t"))
+    assert(dt_text("SELECT jsonb_path_exists('{\"a\":1}', '$.a'::jsonpath), '$.a'::jsonpath::text", 1) == .Some("$.\"a\""))
+    assert((try eval_select("SELECT 'bad'::jsonpath")) is .Err(.Runtime { code: "22P02", .. }))
+}

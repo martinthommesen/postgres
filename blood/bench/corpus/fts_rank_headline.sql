@@ -1,0 +1,13 @@
+SELECT ts_rank('a:1'::tsvector, 'a'::tsquery);
+SELECT ts_rank('a:1,3'::tsvector, 'a'::tsquery);
+SELECT ts_rank('a:1A'::tsvector, 'a'::tsquery);
+SELECT ts_rank('a:1 b:2 c:3'::tsvector, 'a & b'::tsquery);
+SELECT ts_rank('a:1 b:2 c:3'::tsvector, 'a & c'::tsquery);
+SELECT ts_rank('a:1 b:2 c:3'::tsvector, 'a & b & c'::tsquery);
+SELECT ts_rank('a:1 b:2 c:3'::tsvector, 'a | b'::tsquery);
+SELECT ts_rank(to_tsvector('english','The quick brown fox jumps over the lazy dog'), to_tsquery('english','fox'));
+SELECT ts_rank(to_tsvector('english','The quick brown fox jumps over the lazy dog'), to_tsquery('english','fox & dog'));
+SELECT ts_rank_cd('a:1 b:2 c:3'::tsvector, 'a & b'::tsquery);
+SELECT ts_rank_cd('a:1 b:2 c:3'::tsvector, 'a & c'::tsquery);
+SELECT ts_rank_cd('a:1 b:2 c:3'::tsvector, 'a & b & c'::tsquery);
+SELECT ts_rank_cd(to_tsvector('english','The quick brown fox jumps over the lazy dog'), to_tsquery('english','fox & dog'));

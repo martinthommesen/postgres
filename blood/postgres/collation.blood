@@ -1,0 +1,851 @@
+namespace postgres.sql
+
+fn collation_builtin(oid: u64, name: str, provider: u8, encoding: i32, collate: str, ctype: str, locale: str, version: str) -> CollationDef {
+    CollationDef {
+        oid
+        name: name.clone()
+        owner: CAT_BOOTSTRAP_SUPERUSER
+        provider
+        deterministic: true
+        encoding
+        collate: collate.clone()
+        ctype: ctype.clone()
+        locale: locale.clone()
+        rules: ""
+        version: version.clone()
+        builtin: true
+    }
+}
+
+pub fn builtin_collations() -> Vec<CollationDef> {
+    let out = Vec.new<CollationDef>()
+    out.push(collation_builtin(100, "default", 100, -1, "", "", "", ""))
+    out.push(collation_builtin(811, "pg_c_utf8", 98, 6, "", "", "C.UTF-8", "1"))
+    out.push(collation_builtin(950, "C", 99, -1, "C", "C", "", ""))
+    out.push(collation_builtin(951, "POSIX", 99, -1, "POSIX", "POSIX", "", ""))
+    out.push(collation_builtin(962, "ucs_basic", 98, 6, "", "", "C", "1"))
+    out.push(collation_builtin(963, "unicode", 105, -1, "", "", "und", ""))
+    out.push(collation_builtin(6411, "pg_unicode_fast", 98, 6, "", "", "PG_UNICODE_FAST", "1"))
+    out.push(collation_builtin(12449, "C.UTF-8", 99, 6, "C.UTF-8", "C.UTF-8", "", ""))
+    out.push(collation_builtin(12450, "en_US.UTF-8", 99, 6, "en_US.UTF-8", "en_US.UTF-8", "", ""))
+    out
+}
+
+pub fn all_collations(db: view Database) -> Vec<CollationDef> {
+    let out = Vec.new<CollationDef>()
+    let builtins = builtin_collations()
+    for entry in move builtins {
+        out.push(entry)
+    }
+    for i in 0..db.collations.len() {
+        out.push(db.collations[i].clone())
+    }
+    out
+}
+
+fn collation_provider_char(code: u8) -> str {
+    if code == 100 {
+        "d"
+    } else if code == 99 {
+        "c"
+    } else if code == 98 {
+        "b"
+    } else if code == 105 {
+        "i"
+    } else {
+        "c"
+    }
+}
+
+fn collation_provider_code(name: str) -> Option<u8> {
+    let lowered = std.text.ascii_lower_str(std.text.trim(name))
+    if lowered == "libc" || lowered == "c" {
+        .Some(99)
+    } else if lowered == "builtin" || lowered == "b" {
+        .Some(98)
+    } else if lowered == "icu" || lowered == "i" {
+        .Some(105)
+    } else {
+        .None
+    }
+}
+
+pub fn collation_name_needs_quotes(name: str) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    let lowered = std.text.ascii_lower_str(name)
+    if lowered == "default" || lowered == "user" || lowered == "all" || lowered == "order" || lowered == "group" || lowered == "table" || lowered == "select" || lowered == "from" || lowered == "where" || lowered == "and" || lowered == "or" || lowered == "not" || lowered == "null" || lowered == "true" || lowered == "false" {
+        return true
+    }
+    let first = name.byte(0)
+    if !((first >= 97 && first <= 122) || first == 95) {
+        return true
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn collation_quote_ident(name: str) -> str {
+    if !collation_name_needs_quotes(name) {
+        return name.clone()
+    }
+    let out = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+pub fn collation_format_qualified(schema: str, name: str) -> str {
+    let quoted = collation_quote_ident(name)
+    if schema == "" || schema == "public" || schema == "pg_catalog" {
+        return quoted
+    }
+    let out = collation_quote_ident(schema)
+    out.push(".")
+    out.push(quoted)
+    out
+}
+
+fn collation_display_from_def(entry: view CollationDef) -> str {
+    if entry.builtin {
+        return collation_format_qualified("pg_catalog", entry.name.clone())
+    }
+    let schema = object_schema(entry.name)
+    collation_format_qualified(schema, object_basename(entry.name))
+}
+
+pub fn collation_display_name_by_oid(db: view Database, oid: u64) -> Option<str> {
+    let entries = all_collations(db)
+    for entry in entries {
+        if entry.oid == oid {
+            return .Some(collation_display_from_def(entry))
+        }
+    }
+    .None
+}
+
+pub fn resolve_collation_oid(db: view Database, schema: str, name: str) -> u64 fails { SqlError } {
+    let lookup_schema = resolve_schema_alias(db, schema)
+    if schema != "" && !schema_exists(db, lookup_schema) {
+        let message = "schema \"${schema}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    let entries = all_collations(db)
+    for entry in entries {
+        let entry_schema = if entry.builtin { "pg_catalog" } else { object_schema(entry.name) }
+        let entry_name = object_basename(entry.name)
+        if entry_name != name {
+            continue
+        }
+        if schema != "" {
+            if entry_schema == lookup_schema {
+                return entry.oid
+            }
+        } else if entry_schema == "pg_catalog" || entry_schema == "public" {
+            return entry.oid
+        }
+    }
+    if schema == "" {
+        let schemas = search_path_schemas(db)
+        for entry in entries {
+            if entry.builtin {
+                continue
+            }
+            let entry_schema = object_schema(entry.name)
+            for candidate in schemas {
+                if candidate == entry_schema && object_basename(entry.name) == name {
+                    return entry.oid
+                }
+            }
+        }
+    }
+    let display = if schema == "" { name.clone() } else { "${schema}.${name}" }
+    let message = "collation \"${display}\" for encoding \"UTF8\" does not exist"
+    fail .Runtime { code: "42704", message }
+}
+
+fn find_custom_collation_index(db: view Database, schema: str, name: str) -> Option<u64> {
+    for i in 0..db.collations.len() {
+        let entry_schema = object_schema(db.collations[i].name)
+        if entry_schema == schema && object_basename(db.collations[i].name) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_custom_collation_by_ref(db: view Database, schema_raw: str, name: str) -> Option<u64> {
+    if schema_raw != "" {
+        let schema = resolve_schema_alias(db, schema_raw)
+        return find_custom_collation_index(db, schema, name)
+    }
+    for i in 0..db.collations.len() {
+        if object_basename(db.collations[i].name) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn pg_collation_columns() -> Vec<ColumnDef> {
+    cat_cols_named([
+        "oid", "collname", "collnamespace", "collowner", "collprovider", "collisdeterministic", "collencoding",
+        "collcollate", "collctype", "colllocale", "collicurules", "collversion",
+    ], [
+        CAT_OID, CAT_NAME, CAT_OID, CAT_OID, CAT_CHAR, CAT_BOOL, CAT_INT4,
+        CAT_TEXT, CAT_TEXT, CAT_TEXT, CAT_TEXT, CAT_TEXT,
+    ])
+}
+
+pub fn pg_collation_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let entries = all_collations(db)
+    for entry in entries {
+        let collation_ns = if entry.builtin {
+            CAT_PG_CATALOG_NS
+        } else {
+            let schema = object_schema(entry.name)
+            schema_oid_for_name(db, schema)
+        }
+        rows.push(cat_row([
+            cat_oid(entry.oid), cat_name(if entry.builtin { entry.name.clone() } else { object_basename(entry.name) }), cat_oid(collation_ns), cat_oid(entry.owner),
+            cat_char(collation_provider_char(entry.provider)), cat_bool(entry.deterministic), cat_int(entry.encoding.to_i64().to_u64()),
+            if entry.collate == "" { .Null } else { cat_text(entry.collate.clone()) },
+            if entry.ctype == "" { .Null } else { cat_text(entry.ctype.clone()) },
+            if entry.locale == "" { .Null } else { cat_text(entry.locale.clone()) },
+            if entry.rules == "" { .Null } else { cat_text(entry.rules.clone()) },
+            if entry.version == "" { .Null } else { cat_text(entry.version.clone()) },
+        ]))
+    }
+    rows
+}
+
+pub fn collation_actual_version(db: view Database, value: view Value) -> Value {
+    let mut_oid: u64 = 0
+    let mut_name = ""
+    match value {
+        .Int(number) => {
+            if number < 0 {
+                return Value.Null
+            }
+            mut_oid = number.to_u64()
+        },
+        .Text(text) => mut_name = text.clone(),
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    let entries = all_collations(db)
+    for entry in entries {
+        let matches = if mut_name != "" {
+            if entry.builtin {
+                entry.name == mut_name
+            } else {
+                object_basename(entry.name) == mut_name
+            }
+        } else {
+            entry.oid == mut_oid
+        }
+        if matches {
+            if entry.version == "" {
+                return Value.Null
+            }
+            return Value.Text(entry.version.clone())
+        }
+    }
+    Value.Null
+}
+
+pub fn collation_oid_for_column(db: view Database, column: view ColumnDef) -> u64 {
+    if column.collation_oid != 0 {
+        return column.collation_oid
+    }
+    if column.type_oid == 25 || column.type_oid == 1043 || column.type_oid == 1042 {
+        return 100
+    }
+    0
+}
+
+fn collation_token_lookup(db: view Database, tokens: [Token], start: u64, end: u64) -> Option<str> {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident("collate") => {
+                if depth == 0 && i + 1 < end {
+                    let parsed = read_qualified_name_parts(tokens, i + 1) catch {
+                        _ => return .None,
+                    }
+                    let schema = parsed.0
+                    let name = parsed.1
+                    if schema != "" {
+                        let resolved_schema = resolve_schema_alias(db, schema)
+                        return .Some(collation_format_qualified(resolved_schema, name))
+                    }
+                    return .Some(collation_format_qualified("public", name))
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn collation_for_constant(db: view Database, tokens: [Token], start: u64, end: u64) -> str {
+    match collation_token_lookup(db, tokens, start, end) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    // Text and unknown literals carry the database default collation.
+    "\"default\""
+}
+
+pub fn collation_for_source(db: view Database, tokens: [Token], start: u64, end: u64, source: view JoinSourceData) -> str {
+    match collation_token_lookup(db, tokens, start, end) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    if end == start + 1 && tokens[start].kind is .Ident(_) {
+        let column_name = match tokens[start].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        let found = find_column(source.columns, column_name)
+        if found is .Some(index) {
+            let oid = collation_oid_for_column(db, source.columns[index])
+            if oid != 0 {
+                match collation_display_name_by_oid(db, oid) {
+                    .Some(name) => return name,
+                    .None => (),
+                }
+            }
+        }
+    }
+    "\"default\""
+}
+
+pub fn collation_for_source_builtin(tokens: [Token], start: u64, end: u64, source: view JoinSourceData) -> str {
+    match collation_token_lookup_static(tokens, start, end) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    if end == start + 1 && tokens[start].kind is .Ident(_) {
+        let column_name = match tokens[start].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        let found = find_column(source.columns, column_name)
+        if found is .Some(index) {
+            let column = source.columns[index]
+            let oid = if column.collation_oid != 0 {
+                column.collation_oid
+            } else if column.type_oid == 25 || column.type_oid == 1043 || column.type_oid == 1042 {
+                100
+            } else {
+                0
+            }
+            for entry in builtin_collations() {
+                if entry.oid == oid {
+                    return collation_format_qualified("pg_catalog", entry.name.clone())
+                }
+            }
+        }
+    }
+    "\"default\""
+}
+
+fn collation_token_lookup_static(tokens: [Token], start: u64, end: u64) -> Option<str> {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident("collate") => {
+                if depth == 0 && i + 1 < end {
+                    let mut_schema = ""
+                    let mut_name = match tokens[i + 1].kind {
+                        .Ident(word) => word.clone(),
+                        .QuotedIdent(word) => word.clone(),
+                        _ => "",
+                    }
+                    if i + 3 < end && tokens[i + 2].kind == .Symbol(46) {
+                        mut_schema = match tokens[i + 1].kind {
+                            .Ident(word) => word.clone(),
+                            .QuotedIdent(word) => word.clone(),
+                            _ => "",
+                        }
+                        mut_name = match tokens[i + 3].kind {
+                            .Ident(word) => word.clone(),
+                            .QuotedIdent(word) => word.clone(),
+                            _ => "",
+                        }
+                    }
+                    if mut_schema == "pg_catalog" {
+                        mut_schema = ""
+                    }
+                    return .Some(collation_format_qualified(mut_schema, mut_name))
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+fn collation_parse_option_value(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .String(text) => (text.clone(), at + 1),
+        .Ident(word) => (word.clone(), at + 1),
+        .QuotedIdent(word) => (word.clone(), at + 1),
+        .Int(number) => (std.text.show(number), at + 1),
+        .Symbol(61) => collation_parse_option_value(tokens, at + 1)?,
+        _ => fail .Syntax { message: "expected collation option value", position: tokens[at].start },
+    }
+}
+
+fn collation_bool_option(text: str) -> Option<bool> {
+    let lowered = std.text.ascii_lower_str(std.text.trim(text))
+    if lowered == "true" || lowered == "on" || lowered == "yes" || lowered == "1" || lowered == "t" {
+        .Some(true)
+    } else if lowered == "false" || lowered == "off" || lowered == "no" || lowered == "0" || lowered == "f" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn execute_create_collation(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_not_exists = match_if_not_exists(tokens, at)
+    if if_not_exists {
+        at += 3
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let schema = if schema_raw != "" {
+        let resolved = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        resolved
+    } else {
+        let schemas = search_path_schemas(db)
+        if schemas.len() > 0 {
+            schemas[0].clone()
+        } else {
+            "public"
+        }
+    }
+    require_schema_privilege(db, schema, PRIV_CREATE)?
+    let qualified = qualify_in_schema(schema, raw_name.clone())
+    if find_custom_collation_index(db, schema, raw_name.clone()) is .Some(_) {
+        if if_not_exists {
+            let end_cursor = at
+            while tokens[end_cursor].kind != .End && tokens[end_cursor].kind != .Symbol(59) {
+                end_cursor += 1
+            }
+            finish_statement(tokens, end_cursor)?
+            return .Command("CREATE COLLATION")
+        }
+        let message = "collation \"${raw_name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    for builtin in builtin_collations() {
+        if schema == "pg_catalog" && builtin.name == raw_name {
+            let message = "collation \"${raw_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+    }
+    let provider: u8 = 99
+    let deterministic = true
+    let encoding: i32 = 6
+    let collate = ""
+    let ctype = ""
+    let locale = ""
+    let rules = ""
+    let version = ""
+    let from_collation = false
+    if tokens[at].kind == .Ident("from") {
+        at += 1
+        from_collation = true
+        let (source_schema, source_name, after_source) = read_qualified_name_parts(tokens, at)?
+        at = after_source
+        let source_oid = resolve_collation_oid(db, source_schema, source_name)?
+        let entries = all_collations(db)
+        for entry in entries {
+            if entry.oid == source_oid {
+                provider = entry.provider
+                deterministic = entry.deterministic
+                encoding = entry.encoding
+                collate = entry.collate.clone()
+                ctype = entry.ctype.clone()
+                locale = entry.locale.clone()
+                rules = entry.rules.clone()
+                version = entry.version.clone()
+            }
+        }
+    } else if tokens[at].kind == .Symbol(40) {
+        at += 1
+        if tokens[at].kind == .Ident("from") {
+            at += 1
+            let (source_schema, source_name, after_source) = read_qualified_name_parts(tokens, at)?
+            at = after_source
+            let source_oid = resolve_collation_oid(db, source_schema, source_name)?
+            let entries = all_collations(db)
+            for entry in entries {
+                if entry.oid == source_oid {
+                    provider = entry.provider
+                    deterministic = entry.deterministic
+                    encoding = entry.encoding
+                    collate = entry.collate.clone()
+                    ctype = entry.ctype.clone()
+                    locale = entry.locale.clone()
+                    rules = entry.rules.clone()
+                    version = entry.version.clone()
+                }
+            }
+        } else {
+            let mut_locale = ""
+            let mut_lc_collate = ""
+            let mut_lc_ctype = ""
+            let mut_has_locale = false
+            let mut_has_collate = false
+            let mut_has_ctype = false
+            let mut_provider: Option<u8> = .None
+            let mut_deterministic: Option<bool> = .None
+            loop {
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                let option = match tokens[at].kind {
+                    .Ident(word) => std.text.ascii_lower_str(word.clone()),
+                    _ => fail .Syntax { message: "expected collation option", position: tokens[at].start },
+                }
+                at += 1
+                let parsed = collation_parse_option_value(tokens, at)?
+                let value = parsed.0
+                at = parsed.1
+                if option == "locale" {
+                    mut_locale = value
+                    mut_has_locale = true
+                } else if option == "lc_collate" {
+                    mut_lc_collate = value
+                    mut_has_collate = true
+                } else if option == "lc_ctype" {
+                    mut_lc_ctype = value
+                    mut_has_ctype = true
+                } else if option == "provider" {
+                    mut_provider = match collation_provider_code(value) {
+                        .Some(code) => .Some(code),
+                        .None => {
+                            let message = "invalid collation provider: \"${value}\""
+                            fail .Runtime { code: "22023", message }
+                        },
+                    }
+                } else if option == "deterministic" {
+                    mut_deterministic = match collation_bool_option(value) {
+                        .Some(flag) => .Some(flag),
+                        .None => {
+                            let message = "invalid value for parameter \"deterministic\": \"${value}\""
+                            fail .Runtime { code: "22023", message }
+                        },
+                    }
+                } else if option == "rules" {
+                    // ICU rules are accepted and recorded in the catalog.
+                } else if option == "version" {
+                    // Explicit version is accepted and recorded.
+                } else {
+                    let message = "collation option \"${option}\" not recognized"
+                    fail .Runtime { code: "42601", message }
+                }
+                if tokens[at].kind == .Symbol(44) {
+                    at += 1
+                    continue
+                }
+                if tokens[at].kind == .Symbol(41) {
+                    at += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in collation options", position: tokens[at].start }
+            }
+            if mut_provider is .Some(code) {
+                provider = code
+            }
+            if mut_deterministic is .Some(flag) {
+                deterministic = flag
+            }
+            if provider == 105 {
+                locale = mut_locale
+                collate = mut_lc_collate
+                ctype = mut_lc_ctype
+                encoding = -1
+            } else {
+                let libc_locale = if mut_has_locale { mut_locale.clone() } else if mut_has_collate { mut_lc_collate.clone() } else if mut_has_ctype { mut_lc_ctype.clone() } else { "" }
+                collate = if mut_has_collate { mut_lc_collate } else { libc_locale.clone() }
+                ctype = if mut_has_ctype { mut_lc_ctype } else { libc_locale.clone() }
+                locale = ""
+                encoding = 6
+            }
+            if !deterministic && provider != 105 {
+                // The built-in/libc providers do not implement nondeterministic comparison.
+                // Keep accepting the catalog flag for ICU, reject for libc like PostgreSQL.
+                let message = "nondeterministic collations not supported with this provider"
+                fail .Runtime { code: "0A000", message }
+            }
+        }
+    } else {
+        fail .Syntax { message: "expected FROM or ( after collation name", position: tokens[at].start }
+    }
+    finish_statement(tokens, at)?
+    let oid = db.next_collation_oid
+    db.next_collation_oid += 1
+    db.collations.push(CollationDef {
+        oid
+        name: qualified
+        owner: current_user_oid(db)
+        provider
+        deterministic
+        encoding
+        collate
+        ctype
+        locale
+        rules
+        version
+        builtin: false
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE COLLATION")
+}
+
+fn collation_owner_check(db: view Database, entry: view CollationDef) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) || user_oid == entry.owner {
+        return
+    }
+    let message = "must be owner of collation ${object_basename(entry.name)}"
+    fail .Runtime { code: "42501", message }
+}
+
+fn execute_alter_collation(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let index = match find_custom_collation_by_ref(db, schema_raw, raw_name.clone()) {
+        .Some(value) => value,
+        .None => {
+            let message = "collation \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    collation_owner_check(db, db.collations[index])?
+    let action = match tokens[at].kind {
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected ALTER COLLATION action", position: tokens[at].start },
+    }
+    if action == "rename" {
+        at += 1
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[at].start }
+        }
+        at += 1
+        let (new_name, after_new) = read_name(tokens, at)?
+        finish_statement(tokens, after_new)?
+        let schema = object_schema(db.collations[index].name)
+        if find_custom_collation_index(db, schema, new_name.clone()) is .Some(_) {
+            let message = "collation \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.collations[index].name = qualify_in_schema(schema, new_name)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER COLLATION")
+    }
+    if action == "owner" {
+        at += 1
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[at].start }
+        }
+        at += 1
+        let (role_name, after_role) = read_name(tokens, at)?
+        finish_statement(tokens, after_role)?
+        let role_oid = match role_oid_by_name(db, role_name.clone()) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${role_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.collations[index].owner = role_oid
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER COLLATION")
+    }
+    if action == "set" {
+        at += 1
+        if tokens[at].kind != .Ident("schema") {
+            fail .Syntax { message: "expected SCHEMA after SET", position: tokens[at].start }
+        }
+        at += 1
+        let (raw_schema, after_schema) = read_name(tokens, at)?
+        finish_statement(tokens, after_schema)?
+        let new_schema = resolve_schema_alias(db, raw_schema)
+        if !schema_exists(db, new_schema) {
+            let message = "schema \"${raw_schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        require_schema_privilege(db, new_schema, PRIV_CREATE)?
+        let base = object_basename(db.collations[index].name)
+        if find_custom_collation_index(db, new_schema, base.clone()) is .Some(_) {
+            let message = "collation \"${base}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.collations[index].name = qualify_in_schema(new_schema, base)
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER COLLATION")
+    }
+    fail .Syntax { message: "unexpected ALTER COLLATION action", position: tokens[at].start }
+}
+
+fn execute_drop_collation(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let names = Vec.new<(str, str)>()
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+        names.push((schema_raw, raw_name))
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for pair in names {
+        let schema_raw = pair.0
+        let raw_name = pair.1
+        match find_custom_collation_by_ref(db, schema_raw, raw_name.clone()) {
+            .Some(index) => {
+                collation_owner_check(db, db.collations[index])?
+                let _ = std.Vec.try_remove(mut db.collations, index)
+                db.last_statement_wrote = true
+                db.last_statement_temp = false
+            },
+            .None => {
+                let builtin = for builtin in builtin_collations() {
+                    if builtin.name == raw_name && (schema_raw == "" || schema_raw == "pg_catalog") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if builtin {
+                    let message = "cannot drop collation ${raw_name} because it is required by the database system"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                if !if_exists {
+                    let message = "collation \"${raw_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                }
+            },
+        }
+    }
+    .Command("DROP COLLATION")
+}
+
+pub fn skip_collate_clause(tokens: [Token], at: u64) -> u64 {
+    let cursor = at
+    while cursor < tokens.len() && tokens[cursor].kind == .Ident("collate") {
+        cursor += 1
+        if cursor < tokens.len() {
+            cursor += 1
+        }
+        if cursor < tokens.len() && tokens[cursor].kind == .Symbol(46) {
+            cursor += 1
+            if cursor < tokens.len() {
+                cursor += 1
+            }
+        }
+    }
+    cursor
+}
+
+pub fn collation_for_tokens_static(tokens: [Token], start: u64, end: u64) -> str {
+    let depth: u64 = 0
+    let i = start
+    while i < end {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident("collate") => {
+                if depth == 0 && i + 1 < end {
+                    let schema = ""
+                    let name = match tokens[i + 1].kind {
+                        .Ident(word) => word.clone(),
+                        .QuotedIdent(word) => word.clone(),
+                        _ => "",
+                    }
+                    let mut_name = name
+                    let mut_schema = schema
+                    if i + 3 < end && tokens[i + 2].kind == .Symbol(46) {
+                        mut_schema = match tokens[i + 1].kind {
+                            .Ident(word) => word.clone(),
+                            .QuotedIdent(word) => word.clone(),
+                            _ => "",
+                        }
+                        mut_name = match tokens[i + 3].kind {
+                            .Ident(word) => word.clone(),
+                            .QuotedIdent(word) => word.clone(),
+                            _ => "",
+                        }
+                    }
+                    if mut_schema == "pg_catalog" {
+                        mut_schema = ""
+                    }
+                    return collation_format_qualified(mut_schema, mut_name)
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    "\"default\""
+}
+
+pub fn validate_collate_clauses(db: view Database, tokens: [Token]) -> () fails { SqlError } {
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].kind == .Ident("collate") {
+            let (schema_raw, name, _after) = read_qualified_name_parts(tokens, i + 1)?
+            let _ = resolve_collation_oid(db, schema_raw, name)?
+            i += 2
+            continue
+        }
+        i += 1
+    }
+}
+
+pub fn collation_expr_is_unknown_literal(tokens: [Token], start: u64, end: u64) -> bool {
+    end == start + 1 && tokens[start].kind is .String(_)
+}

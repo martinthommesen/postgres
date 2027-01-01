@@ -1,0 +1,381 @@
+namespace postgres.sql
+
+fn ctn_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn ctn_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn ctn_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+test "cursors scroll, move, close, and hold across transactions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE ctn_cur (id int, label text)", ctn_params())?
+        let _ = pdb.execute("INSERT INTO ctn_cur VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')", ctn_params())?
+        assert(ctn_command(pdb.execute_session(mut dbs, "BEGIN", ctn_params())?) == "BEGIN")
+        assert(ctn_command(pdb.execute_session(mut dbs, "DECLARE c SCROLL CURSOR FOR SELECT id FROM ctn_cur ORDER BY id", ctn_params())?) == "DECLARE CURSOR")
+        assert((try pdb.execute_session(mut dbs, "DECLARE c CURSOR FOR SELECT 1", ctn_params())) is .Err(.Runtime { code: "42P03", .. }))
+        assert(dbs.failed)
+        assert(ctn_command(pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?) == "ROLLBACK")
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE c SCROLL CURSOR FOR SELECT id FROM ctn_cur ORDER BY id", ctn_params())?
+        let first = ctn_rows(pdb.execute_session(mut dbs, "FETCH c", ctn_params())?)
+        assert(first.rows.len() == 1 && first.rows[0][0] is .Int(1))
+        let next = ctn_rows(pdb.execute_session(mut dbs, "FETCH NEXT c", ctn_params())?)
+        assert(next.rows.len() == 1 && next.rows[0][0] is .Int(2))
+        assert(ctn_command(pdb.execute_session(mut dbs, "MOVE c", ctn_params())?) == "MOVE 1")
+        let after_move = ctn_rows(pdb.execute_session(mut dbs, "FETCH c", ctn_params())?)
+        assert(after_move.rows.len() == 1 && after_move.rows[0][0] is .Int(4))
+        let prior = ctn_rows(pdb.execute_session(mut dbs, "FETCH PRIOR c", ctn_params())?)
+        assert(prior.rows.len() == 1 && prior.rows[0][0] is .Int(3))
+        let last = ctn_rows(pdb.execute_session(mut dbs, "FETCH ABSOLUTE -1 c", ctn_params())?)
+        assert(last.rows.len() == 1 && last.rows[0][0] is .Int(5))
+        let back = ctn_rows(pdb.execute_session(mut dbs, "FETCH BACKWARD 2 c", ctn_params())?)
+        assert(back.rows.len() == 2 && back.rows[0][0] is .Int(4) && back.rows[1][0] is .Int(3))
+        let all = ctn_rows(pdb.execute_session(mut dbs, "FETCH FORWARD ALL c", ctn_params())?)
+        assert(all.rows.len() == 2 && all.rows[0][0] is .Int(4) && all.rows[1][0] is .Int(5))
+        assert(ctn_command(pdb.execute_session(mut dbs, "CLOSE c", ctn_params())?) == "CLOSE CURSOR")
+        assert((try pdb.execute_session(mut dbs, "FETCH c", ctn_params())) is .Err(.Runtime { code: "34000", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM ctn_cur ORDER BY id", ctn_params())?
+        let held_first = ctn_rows(pdb.execute_session(mut dbs, "FETCH h", ctn_params())?)
+        assert(held_first.rows.len() == 1 && held_first.rows[0][0] is .Int(1))
+        assert(ctn_command(pdb.execute_session(mut dbs, "COMMIT", ctn_params())?) == "COMMIT")
+        let held_outside = ctn_rows(pdb.execute_session(mut dbs, "FETCH h", ctn_params())?)
+        assert(held_outside.rows.len() == 1 && held_outside.rows[0][0] is .Int(2))
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let held_inside = ctn_rows(pdb.execute_session(mut dbs, "FETCH h", ctn_params())?)
+        assert(held_inside.rows.len() == 1 && held_inside.rows[0][0] is .Int(3))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+        let held_after_rollback = ctn_rows(pdb.execute_session(mut dbs, "FETCH h", ctn_params())?)
+        assert(held_after_rollback.rows.len() == 1 && held_after_rollback.rows[0][0] is .Int(4))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE gone CURSOR WITH HOLD FOR SELECT 1", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "FETCH gone", ctn_params())) is .Err(.Runtime { code: "34000", .. }))
+    }
+}
+
+test "cursor errors, savepoint rollback, binary metadata, and non-select rejection" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        assert((try pdb.execute_session(mut dbs, "DECLARE c CURSOR FOR SELECT 1", ctn_params())) is .Err(.Runtime { code: "25P01", .. }))
+        let _ = pdb.execute("CREATE TABLE ctn_err (id int)", ctn_params())?
+        let _ = pdb.execute("INSERT INTO ctn_err VALUES (1), (2)", ctn_params())?
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE ns NO SCROLL CURSOR FOR SELECT id FROM ctn_err ORDER BY id", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "FETCH ns", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "FETCH PRIOR ns", ctn_params())) is .Err(.Runtime { code: "55000", .. }))
+        assert(dbs.failed)
+        assert(ctn_command(pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?) == "ROLLBACK")
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE sc CURSOR FOR SELECT 1", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO s", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "FETCH sc", ctn_params())) is .Err(.Runtime { code: "34000", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE bc BINARY CURSOR FOR SELECT id FROM ctn_err ORDER BY id", ctn_params())?
+        let binary = ctn_rows(pdb.execute_session(mut dbs, "FETCH bc", ctn_params())?)
+        assert(binary.binary)
+        assert(binary.columns.len() == 1 && binary.columns[0].type_oid == 23)
+        assert(binary.rows.len() == 1 && binary.rows[0][0] is .Int(1))
+        assert(ctn_command(pdb.execute_session(mut dbs, "CLOSE ALL", ctn_params())?) == "CLOSE CURSOR ALL")
+        assert((try pdb.execute_session(mut dbs, "DECLARE bad CURSOR FOR INSERT INTO ctn_err VALUES (3)", ctn_params())) is .Err(.Runtime { code: "42601", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+    }
+}
+
+test "prepared transactions survive WAL and checkpoint recovery with parameters" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let dbs = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE ctn_px (id int PRIMARY KEY, label text)", ctn_params())?
+        let _ = pdb.execute("INSERT INTO ctn_px VALUES (1, 'a')", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let mut_params = Vec.with_capacity<Option<Value>>(2)
+        mut_params.push(.Some(.Int(2)))
+        mut_params.push(.Some(.Text("b")))
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO ctn_px VALUES ($1, $2)", mut_params)?
+        assert(ctn_command(pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'wal_g1'", ctn_params())?) == "PREPARE TRANSACTION")
+        assert(dbs.tx is .None)
+        let before = ctn_rows(pdb.execute_session(mut dbs, "SELECT id FROM ctn_px ORDER BY id", ctn_params())?)
+        assert(before.rows.len() == 1)
+        let catalog = ctn_rows(pdb.execute_session(mut dbs, "SELECT gid, owner, database FROM pg_prepared_xacts", ctn_params())?)
+        assert(catalog.rows.len() == 1 && value_text(catalog.rows[0][0]) == .Some("wal_g1"))
+        assert(value_text(catalog.rows[0][1]) == .Some("postgres") && value_text(catalog.rows[0][2]) == .Some("postgres"))
+
+        let reopened = PersistentDb.open(dir)?
+        let reopened_session = DbSession.new()
+        let pending_catalog = ctn_rows(reopened.execute_session(mut reopened_session, "SELECT gid FROM pg_prepared_xacts", ctn_params())?)
+        assert(pending_catalog.rows.len() == 1 && value_text(pending_catalog.rows[0][0]) == .Some("wal_g1"))
+        let still_hidden = ctn_rows(reopened.execute_session(mut reopened_session, "SELECT id FROM ctn_px ORDER BY id", ctn_params())?)
+        assert(still_hidden.rows.len() == 1)
+        assert(ctn_command(reopened.execute_session(mut reopened_session, "COMMIT PREPARED 'wal_g1'", ctn_params())?) == "COMMIT PREPARED")
+        let committed = ctn_rows(reopened.execute_session(mut reopened_session, "SELECT id, label FROM ctn_px ORDER BY id", ctn_params())?)
+        assert(committed.rows.len() == 2 && committed.rows[1][0] is .Int(2) && value_text(committed.rows[1][1]) == .Some("b"))
+        assert(ctn_rows(reopened.execute_session(mut reopened_session, "SELECT gid FROM pg_prepared_xacts", ctn_params())?).rows.len() == 0)
+
+        let _ = reopened.execute_session(mut reopened_session, "BEGIN", ctn_params())?
+        let _ = reopened.execute_session(mut reopened_session, "UPDATE ctn_px SET label = 'changed' WHERE id = 1", ctn_params())?
+        let _ = reopened.execute_session(mut reopened_session, "CREATE TABLE ctn_px_new (id int)", ctn_params())?
+        let _ = reopened.execute_session(mut reopened_session, "INSERT INTO ctn_px_new VALUES (9)", ctn_params())?
+        let _ = reopened.execute_session(mut reopened_session, "PREPARE TRANSACTION 'ckpt_g1'", ctn_params())?
+        let _ = reopened.checkpoint()?
+        let after_checkpoint = PersistentDb.open(dir)?
+        let checkpoint_session = DbSession.new()
+        assert(ctn_rows(after_checkpoint.execute_session(mut checkpoint_session, "SELECT gid FROM pg_prepared_xacts", ctn_params())?).rows.len() == 1)
+        assert(value_text(ctn_rows(after_checkpoint.execute_session(mut checkpoint_session, "SELECT label FROM ctn_px WHERE id = 1", ctn_params())?).rows[0][0]) == .Some("a"))
+        assert((try after_checkpoint.execute_session(mut checkpoint_session, "SELECT * FROM ctn_px_new", ctn_params())) is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "prepared transactions checkpoint recovery commits or rolls back pending DDL" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let dbs = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE ctn_ckpt (id int, label text)", ctn_params())?
+        let _ = pdb.execute("INSERT INTO ctn_ckpt VALUES (1, 'a')", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "UPDATE ctn_ckpt SET label = 'changed' WHERE id = 1", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE ctn_ckpt_new (id int)", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO ctn_ckpt_new VALUES (9)", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'ckpt_g1'", ctn_params())?
+        let _ = pdb.checkpoint()?
+        let reopened = PersistentDb.open(dir)?
+        let session = DbSession.new()
+        let prepared = ctn_rows(reopened.execute_session(mut session, "SELECT gid FROM pg_prepared_xacts", ctn_params())?)
+        assert(prepared.rows.len() == 1 && value_text(prepared.rows[0][0]) == .Some("ckpt_g1"))
+        assert(value_text(ctn_rows(reopened.execute_session(mut session, "SELECT label FROM ctn_ckpt WHERE id = 1", ctn_params())?).rows[0][0]) == .Some("a"))
+        assert((try reopened.execute_session(mut session, "SELECT * FROM ctn_ckpt_new", ctn_params())) is .Err(.Runtime { code: "42P01", .. }))
+        assert(ctn_command(reopened.execute_session(mut session, "COMMIT PREPARED 'ckpt_g1'", ctn_params())?) == "COMMIT PREPARED")
+        assert(value_text(ctn_rows(reopened.execute_session(mut session, "SELECT label FROM ctn_ckpt WHERE id = 1", ctn_params())?).rows[0][0]) == .Some("changed"))
+        let created = ctn_rows(reopened.execute_session(mut session, "SELECT id FROM ctn_ckpt_new", ctn_params())?)
+        assert(created.rows.len() == 1 && created.rows[0][0] is .Int(9))
+
+        let _ = reopened.execute_session(mut session, "BEGIN", ctn_params())?
+        let _ = reopened.execute_session(mut session, "UPDATE ctn_ckpt SET label = 'rolled' WHERE id = 1", ctn_params())?
+        let _ = reopened.execute_session(mut session, "CREATE TABLE ctn_ckpt_rb (id int)", ctn_params())?
+        let _ = reopened.execute_session(mut session, "PREPARE TRANSACTION 'ckpt_g2'", ctn_params())?
+        let _ = reopened.checkpoint()?
+        let again = PersistentDb.open(dir)?
+        let session2 = DbSession.new()
+        assert(ctn_command(again.execute_session(mut session2, "ROLLBACK PREPARED 'ckpt_g2'", ctn_params())?) == "ROLLBACK PREPARED")
+        assert(value_text(ctn_rows(again.execute_session(mut session2, "SELECT label FROM ctn_ckpt WHERE id = 1", ctn_params())?).rows[0][0]) == .Some("changed"))
+        assert((try again.execute_session(mut session2, "SELECT * FROM ctn_ckpt_rb", ctn_params())) is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "prepared transaction limits, disabled mode, errors, and restrictions" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE ctn_lim (id int)", ctn_params())?
+        pdb.db.max_prepared_transactions = 1
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO ctn_lim VALUES (1)", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'lim1'", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'lim2'", ctn_params())) is .Err(.Runtime { code: "53200", .. }))
+        assert(dbs.tx is .None)
+        assert(ctn_command(pdb.execute_session(mut dbs, "ROLLBACK PREPARED 'lim1'", ctn_params())?) == "ROLLBACK PREPARED")
+
+        pdb.db.max_prepared_transactions = 0
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'disabled'", ctn_params())) is .Err(.Runtime { code: "55000", .. }))
+        assert(dbs.tx is .None)
+
+        pdb.db.max_prepared_transactions = 4
+        assert(ctn_command(pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'outside'", ctn_params())?) == "ROLLBACK")
+        assert((try pdb.execute_session(mut dbs, "COMMIT PREPARED 'missing'", ctn_params())) is .Err(.Runtime { code: "42704", .. }))
+        assert((try pdb.execute_session(mut dbs, "ROLLBACK PREPARED 'missing'", ctn_params())) is .Err(.Runtime { code: "42704", .. }))
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "COMMIT PREPARED 'missing'", ctn_params())) is .Err(.Runtime { code: "25001", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "NOTIFY lim_ch, 'x'", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'notify_bad'", ctn_params())) is .Err(.Runtime { code: "0A000", .. }))
+        assert(dbs.tx is .None)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "LISTEN lim_ch", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'listen_bad'", ctn_params())) is .Err(.Runtime { code: "0A000", .. }))
+        assert(dbs.tx is .None)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "DECLARE hold_bad CURSOR WITH HOLD FOR SELECT 1", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'cursor_bad'", ctn_params())) is .Err(.Runtime { code: "0A000", .. }))
+        assert(dbs.tx is .None)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO ctn_lim VALUES (2)", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'dup'", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        assert((try pdb.execute_session(mut dbs, "PREPARE TRANSACTION 'dup'", ctn_params())) is .Err(.Runtime { code: "42710", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK PREPARED 'dup'", ctn_params())?
+    }
+}
+
+test "prepared transactions retain row locks until commit or rollback prepared" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let first = DbSession.new()
+        let second = DbSession.new()
+        let _ = pdb.execute("CREATE TABLE ctn_lock (id int PRIMARY KEY, label text)", ctn_params())?
+        let _ = pdb.execute("INSERT INTO ctn_lock VALUES (1, 'a')", ctn_params())?
+        let _ = pdb.execute_session(mut first, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut first, "SELECT * FROM ctn_lock WHERE id = 1 FOR UPDATE", ctn_params())?
+        let _ = pdb.execute_session(mut first, "PREPARE TRANSACTION 'lock_g1'", ctn_params())?
+        assert((try pdb.execute_session(mut second, "SELECT * FROM ctn_lock WHERE id = 1 FOR UPDATE NOWAIT", ctn_params())) is .Err(.Runtime { code: "55P03", .. }))
+        let _ = pdb.execute_session(mut first, "COMMIT PREPARED 'lock_g1'", ctn_params())?
+        let locked = ctn_rows(pdb.execute_session(mut second, "SELECT * FROM ctn_lock WHERE id = 1 FOR UPDATE NOWAIT", ctn_params())?)
+        assert(locked.rows.len() == 1)
+        let _ = pdb.execute_session(mut second, "ROLLBACK", ctn_params())?
+    }
+}
+
+test "LISTEN and NOTIFY commit transactionally with duplicate folding and delivery" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let listener = DbSession.new()
+        let sender = DbSession.new()
+        assert(ctn_command(pdb.execute_session(mut listener, "LISTEN ctn_a", ctn_params())?) == "LISTEN")
+        assert(ctn_command(pdb.execute_session(mut listener, "LISTEN ctn_b", ctn_params())?) == "LISTEN")
+        let channels = ctn_rows(pdb.execute_session(mut listener, "SELECT pg_listening_channels() ORDER BY 1", ctn_params())?)
+        assert(channels.rows.len() == 2 && value_text(channels.rows[0][0]) == .Some("ctn_a") && value_text(channels.rows[1][0]) == .Some("ctn_b"))
+
+        let _ = pdb.execute_session(mut sender, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_a, 'one'", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_a, 'one'", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "SELECT pg_notify('ctn_a', 'two')", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_b, 'three'", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_a", ctn_params())?
+        assert(notify_take_queued(mut pdb, listener.session_id).len() == 0)
+        let _ = pdb.execute_session(mut sender, "COMMIT", ctn_params())?
+        let delivered = notify_take_queued(mut pdb, listener.session_id)
+        assert(delivered.len() == 4)
+        assert(delivered[0].channel == "ctn_a" && delivered[0].payload == "one")
+        assert(delivered[1].channel == "ctn_a" && delivered[1].payload == "two")
+        assert(delivered[2].channel == "ctn_b" && delivered[2].payload == "three")
+        assert(delivered[3].channel == "ctn_a" && delivered[3].payload == "")
+        assert(delivered[0].sender_pid == sender.session_id.to_u32())
+
+        let _ = pdb.execute_session(mut sender, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_a, 'rolled'", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "ROLLBACK", ctn_params())?
+        assert(notify_take_queued(mut pdb, listener.session_id).len() == 0)
+
+        let _ = pdb.execute_session(mut listener, "UNLISTEN ctn_a", ctn_params())?
+        let _ = pdb.execute_session(mut sender, "NOTIFY ctn_a, 'ignored'", ctn_params())?
+        assert(notify_take_queued(mut pdb, listener.session_id).len() == 0)
+        let remaining = ctn_rows(pdb.execute_session(mut listener, "SELECT pg_listening_channels()", ctn_params())?)
+        assert(remaining.rows.len() == 1 && value_text(remaining.rows[0][0]) == .Some("ctn_b"))
+    }
+}
+
+test "LISTEN, UNLISTEN, and NOTIFY savepoint and validation semantics" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "LISTEN committed_ch", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "LISTEN pending_ch", ctn_params())?
+        let during = ctn_rows(pdb.execute_session(mut dbs, "SELECT pg_listening_channels() ORDER BY 1", ctn_params())?)
+        assert(during.rows.len() == 1 && value_text(during.rows[0][0]) == .Some("committed_ch"))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", ctn_params())?
+        let after_rollback = ctn_rows(pdb.execute_session(mut dbs, "SELECT pg_listening_channels()", ctn_params())?)
+        assert(after_rollback.rows.len() == 1 && value_text(after_rollback.rows[0][0]) == .Some("committed_ch"))
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "NOTIFY sp_ch, 'rolled'", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO s", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "COMMIT", ctn_params())?
+        assert(notify_take_queued(mut pdb, dbs.session_id).len() == 0)
+
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ctn_params())?
+        let _ = pdb.execute_session(mut dbs, "UNLISTEN committed_ch", ctn_params())?
+        let still = ctn_rows(pdb.execute_session(mut dbs, "SELECT pg_listening_channels()", ctn_params())?)
+        assert(still.rows.len() == 1)
+        let _ = pdb.execute_session(mut dbs, "COMMIT", ctn_params())?
+        assert(ctn_rows(pdb.execute_session(mut dbs, "SELECT pg_listening_channels()", ctn_params())?).rows.len() == 0)
+
+        assert((try pdb.execute_session(mut dbs, "SELECT pg_notify('', 'x')", ctn_params())) is .Err(.Runtime { code: "22023", .. }))
+        assert((try pdb.execute_session(mut dbs, "SELECT pg_notify('ch')", ctn_params())) is .Err(.Runtime { code: "42883", .. }))
+        assert((try pdb.execute_session(mut dbs, "NOTIFY ch, NULL", ctn_params())) is .Err(.Syntax { .. }))
+        let usage = ctn_rows(pdb.execute_session(mut dbs, "SELECT pg_notification_queue_usage()", ctn_params())?)
+        let usage_is_zero = match usage.rows[0][0] {
+            .Float(number) => number == 0.0,
+            _ => false,
+        }
+        assert(usage.rows.len() == 1 && usage_is_zero)
+    }
+}
+
+test "pg_notify function in SELECT delivers on statement completion and keeps void metadata" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let listener = DbSession.new()
+        let sender = DbSession.new()
+        let _ = pdb.execute_session(mut listener, "LISTEN fn_ch", ctn_params())?
+        let result = ctn_rows(pdb.execute_session(mut sender, "SELECT pg_notify('fn_ch', 'payload')", ctn_params())?)
+        assert(result.rows.len() == 1 && value_text(result.rows[0][0]) == .Some(""))
+        assert(result.columns.len() == 1 && result.columns[0].type_oid == 2278 && result.columns[0].name == "pg_notify")
+        let delivered = notify_take_queued(mut pdb, listener.session_id)
+        assert(delivered.len() == 1 && delivered[0].channel == "fn_ch" && delivered[0].payload == "payload")
+        let _ = pdb.execute_session(mut sender, "BEGIN", ctn_params())?
+        let in_tx = ctn_rows(pdb.execute_session(mut sender, "SELECT pg_notify($1, $2)", [.Some(.Text("fn_ch")), .Some(.Text("later"))])?)
+        assert(in_tx.columns[0].type_oid == 2278)
+        assert(notify_take_queued(mut pdb, listener.session_id).len() == 0)
+        let _ = pdb.execute_session(mut sender, "COMMIT", ctn_params())?
+        let later = notify_take_queued(mut pdb, listener.session_id)
+        assert(later.len() == 1 && later[0].payload == "later")
+    }
+}

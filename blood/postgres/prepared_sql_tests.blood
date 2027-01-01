@@ -166,6 +166,18 @@ test "parses DEALLOCATE variants and distinguishes quoted all" {
         .Some(.Deallocate { name }) => assert(name == .Some("Mixed")),
         _ => assert(false),
     }
+    match parse_prepared_sql("DEALLOCATE prepare")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE;")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
+    match parse_prepared_sql("DEALLOCATE PREPARE prepare")? {
+        .Some(.Deallocate { name }) => assert(name == .Some("prepare")),
+        _ => assert(false),
+    }
     match parse_prepared_sql("DEALLOCATE ALL")? {
         .Some(.Deallocate { name }) => assert(name.is_none()),
         _ => assert(false),
@@ -210,6 +222,6 @@ test "malformed prepared statements fail with syntax or catalog errors" {
     assert((try parse_prepared_sql("EXECUTE p 1")) is .Err(.Syntax { .. }))
     assert((try parse_prepared_sql("EXECUTE Mixed Name(1)")) is .Err(.Syntax { .. }))
     assert((try parse_prepared_sql("DEALLOCATE")) is .Err(.Syntax { .. }))
-    assert((try parse_prepared_sql("DEALLOCATE PREPARE")) is .Err(.Syntax { .. }))
+    assert((try parse_prepared_sql("DEALLOCATE PREPARE ALL extra")) is .Err(.Syntax { .. }))
     assert((try parse_prepared_sql("DEALLOCATE p extra")) is .Err(.Syntax { .. }))
 }

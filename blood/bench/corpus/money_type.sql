@@ -1,0 +1,16 @@
+SELECT '$1,234.56'::money, '-$1,234.56'::money, '1234.567'::money, '($12.34)'::money;
+SELECT '1234.56'::numeric::money, 12::money, 123456789::money;
+SELECT '$12.34'::money::numeric, '$1,234.56'::money::text;
+SELECT '$10.00'::money + '$2.50'::money, '$10.00'::money - '$2.50'::money, '$10.00'::money * 2, '$10.00'::money / 4;
+SELECT '$10.00'::money = '$10.00'::money, '$10.00'::money < '$20.00'::money, '$10.00'::money > '$5.00'::money;
+CREATE TABLE diff_money (id integer PRIMARY KEY, amount money);
+INSERT INTO diff_money VALUES (1, '$1,234.56'), (2, '-$12.34'), (3, '0'), (4, NULL);
+SELECT id, amount FROM diff_money ORDER BY amount;
+SELECT id FROM diff_money WHERE amount >= '$0'::money ORDER BY id;
+SELECT min(amount), max(amount), count(amount) FROM diff_money;
+SELECT amount, count(*) FROM diff_money GROUP BY amount ORDER BY amount;
+CREATE INDEX diff_money_idx ON diff_money (amount);
+SELECT id FROM diff_money WHERE amount = '$1,234.56'::money;
+CREATE TABLE diff_copy_money (amount money);
+INSERT INTO diff_copy_money VALUES ('$1,234.56'), (NULL);
+COPY diff_copy_money TO STDOUT;

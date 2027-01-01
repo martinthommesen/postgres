@@ -1,0 +1,225 @@
+namespace postgres.sql
+
+test "self joins qualify aliases and reject duplicate table names" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_p (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_q (id int, p_id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_p VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_q VALUES (10,1,100),(11,1,200),(12,2,300),(13,3,400)", empty_params())?
+
+    let pairs = require_rows(execute_statement(mut db, "SELECT a.id, b.id FROM js_p a JOIN js_p b ON a.grp = b.grp AND a.id < b.id ORDER BY a.id, b.id", empty_params())?)
+    assert(pairs.rows.len() == 1)
+    assert(value_text(pairs.rows[0][0]) == .Some("1"))
+    assert(value_text(pairs.rows[0][1]) == .Some("2"))
+
+    let chain = require_rows(execute_statement(mut db, "SELECT a.id, count(*) AS n FROM js_p a JOIN js_q x ON a.id = x.p_id JOIN js_p b ON b.id = a.id GROUP BY a.id ORDER BY a.id", empty_params())?)
+    assert(chain.rows.len() == 3)
+    assert(value_text(chain.rows[0][1]) == .Some("2"))
+    assert(value_text(chain.rows[2][0]) == .Some("3"))
+
+    let stars = require_rows(execute_statement(mut db, "SELECT a.*, b.id AS bid FROM js_p a JOIN js_p b ON a.id = b.id WHERE a.id = 1", empty_params())?)
+    assert(stars.rows.len() == 1)
+    assert(stars.rows[0].len() == 4)
+    assert(value_text(stars.rows[0][3]) == .Some("1"))
+
+    let duplicate_table = try execute_statement(mut db, "SELECT * FROM js_p, js_p", empty_params())
+    assert(duplicate_table is .Err(.Runtime { code: "42712", .. }))
+    let duplicate_alias = try execute_statement(mut db, "SELECT * FROM js_p a JOIN js_p a ON a.id = a.id", empty_params())
+    assert(duplicate_alias is .Err(.Runtime { code: "42712", .. }))
+}
+
+test "joins combine with grouping expressions ordinals and ordered aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_g (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_h (id int, g_id int, w int, flag bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_g VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_h VALUES (10,1,100,true),(11,1,200,false),(12,2,300,true),(13,3,40,false)", empty_params())?
+
+    let ordered = require_rows(execute_statement(mut db, "SELECT g.grp, count(*) AS n, sum(h.w) AS s FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY g.grp ORDER BY s DESC, g.grp", empty_params())?)
+    assert(ordered.rows.len() == 2)
+    assert(value_text(ordered.rows[0][0]) == .Some("a"))
+    assert(value_text(ordered.rows[0][2]) == .Some("600"))
+    assert(value_text(ordered.rows[1][0]) == .Some("b"))
+
+    let grouped_expr = require_rows(execute_statement(mut db, "SELECT upper(g.grp) AS ug, count(*) AS n FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY upper(g.grp) ORDER BY 1", empty_params())?)
+    assert(grouped_expr.rows.len() == 2)
+    assert(value_text(grouped_expr.rows[0][0]) == .Some("A"))
+    assert(value_text(grouped_expr.rows[0][1]) == .Some("3"))
+
+    let ordinal = require_rows(execute_statement(mut db, "SELECT g.grp, h.flag, count(*) AS n FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY 1, 2 ORDER BY 1, 2", empty_params())?)
+    assert(ordinal.rows.len() == 3)
+    assert(value_text(ordinal.rows[0][1]) == .Some("f"))
+
+    let having_subquery = require_rows(execute_statement(mut db, "SELECT g.grp, count(*) AS n FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY g.grp HAVING count(*) > (SELECT 1) ORDER BY g.grp", empty_params())?)
+    assert(having_subquery.rows.len() == 1)
+    assert(value_text(having_subquery.rows[0][0]) == .Some("a"))
+    assert(value_text(having_subquery.rows[0][1]) == .Some("3"))
+
+    let select_subquery = require_rows(execute_statement(mut db, "SELECT g.grp, (SELECT count(*) FROM js_h x WHERE x.g_id = g.id) AS c FROM js_g g GROUP BY g.grp, g.id ORDER BY g.grp, g.id", empty_params())?)
+    assert(select_subquery.rows.len() == 4)
+    assert(value_text(select_subquery.rows[0][1]) == .Some("2"))
+    assert(value_text(select_subquery.rows[2][1]) == .Some("1"))
+
+    let outer_aggregate = require_rows(execute_statement(mut db, "SELECT g.grp, count(*) AS n FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY g.grp HAVING EXISTS (SELECT 1 FROM js_h x WHERE x.w = max(h.w)) ORDER BY g.grp", empty_params())?)
+    assert(outer_aggregate.rows.len() == 2)
+
+    let aggregate_group = try execute_statement(mut db, "SELECT g.grp, count(*) FROM js_g g JOIN js_h h ON g.id = h.g_id GROUP BY count(*)", empty_params())
+    assert(aggregate_group is .Err(.Runtime { code: "42803", .. }))
+}
+
+test "lateral sources in multi-source comma joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_l (id int PRIMARY KEY, n int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_m (id int, l_id int, amt int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_l VALUES (1,2),(2,1),(3,0)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_m VALUES (10,1,100),(11,1,200),(12,2,150)", empty_params())?
+
+    let trailing = require_rows(execute_statement(mut db, "SELECT l.id, g.x, m.amt FROM js_l l, js_m m, LATERAL generate_series(1, l.n) AS g(x) WHERE m.l_id = l.id ORDER BY l.id, g.x, m.amt", empty_params())?)
+    assert(trailing.rows.len() == 5)
+    assert(value_text(trailing.rows[0][1]) == .Some("1"))
+    assert(value_text(trailing.rows[4][2]) == .Some("150"))
+
+    let middle = require_rows(execute_statement(mut db, "SELECT l.id, g.x, m.amt FROM js_l l, LATERAL generate_series(1, l.n) AS g(x), js_m m WHERE m.l_id = l.id ORDER BY l.id, g.x, m.amt", empty_params())?)
+    assert(middle.rows.len() == 5)
+    assert(value_text(middle.rows[0][0]) == .Some("1"))
+    assert(value_text(middle.rows[4][0]) == .Some("2"))
+
+    let chained = require_rows(execute_statement(mut db, "SELECT l.id, g.x, h.y FROM js_l l, LATERAL generate_series(1, l.n) AS g(x), LATERAL generate_series(g.x, g.x + 1) AS h(y) ORDER BY l.id, g.x, h.y", empty_params())?)
+    assert(chained.rows.len() == 6)
+
+    let derived = require_rows(execute_statement(mut db, "SELECT l.id, s.c, s.m FROM js_l l, LATERAL (SELECT count(*) AS c, max(amt) AS m FROM js_m WHERE js_m.l_id = l.id) AS s ORDER BY l.id", empty_params())?)
+    assert(derived.rows.len() == 3)
+    assert(value_text(derived.rows[0][1]) == .Some("2"))
+    assert(value_text(derived.rows[1][2]) == .Some("150"))
+    assert(value_text(derived.rows[2][1]) == .Some("0"))
+
+    let subquery_arg = require_rows(execute_statement(mut db, "SELECT l.id, g.x FROM js_l l, LATERAL generate_series(1, (SELECT count(*) FROM js_m WHERE js_m.l_id = l.id)) AS g(x) ORDER BY l.id, g.x", empty_params())?)
+    assert(subquery_arg.rows.len() == 3)
+    assert(value_text(subquery_arg.rows[0][1]) == .Some("1"))
+    assert(value_text(subquery_arg.rows[2][1]) == .Some("1"))
+}
+
+test "mixed explicit and comma join trees" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_x (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_y (id int PRIMARY KEY, x_id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_z (id int PRIMARY KEY, y_id int, tag text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_x VALUES (1,10),(2,20)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_y VALUES (10,1,100),(20,2,200)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_z VALUES (100,10,'p'),(200,20,'q')", empty_params())?
+
+    let right_join = require_rows(execute_statement(mut db, "SELECT x.id, y.w, z.tag FROM js_x x, js_y y JOIN js_z z ON z.y_id = y.id WHERE y.x_id = x.id ORDER BY x.id", empty_params())?)
+    assert(right_join.rows.len() == 2)
+    assert(value_text(right_join.rows[0][2]) == .Some("p"))
+    assert(value_text(right_join.rows[1][1]) == .Some("200"))
+
+    let left_join = require_rows(execute_statement(mut db, "SELECT x.id, y.w, z.tag FROM js_x x JOIN js_y y ON x.id = y.x_id, js_z z WHERE z.y_id = y.id ORDER BY x.id", empty_params())?)
+    assert(left_join.rows.len() == 2)
+    assert(value_text(left_join.rows[1][2]) == .Some("q"))
+
+    let grouped = require_rows(execute_statement(mut db, "SELECT x.id, count(*) AS n, sum(y.w) AS s FROM js_x x JOIN js_y y ON x.id = y.x_id, js_z z WHERE z.y_id = y.id GROUP BY x.id ORDER BY x.id", empty_params())?)
+    assert(grouped.rows.len() == 2)
+    assert(value_text(grouped.rows[0][1]) == .Some("1"))
+    assert(value_text(grouped.rows[0][2]) == .Some("100"))
+
+    let self_mixed = require_rows(execute_statement(mut db, "SELECT x.id, x2.id, y.w FROM js_x x JOIN js_y y ON x.id = y.x_id, js_x x2 WHERE x2.id = x.id ORDER BY x.id", empty_params())?)
+    assert(self_mixed.rows.len() == 2)
+    assert(value_text(self_mixed.rows[1][1]) == .Some("2"))
+}
+
+test "using and natural joins coalesce columns" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_u (id int PRIMARY KEY, x text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_v (id int, x text, w int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_w (id int, y text, z int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_u VALUES (1,'a',10),(2,'b',20),(4,'d',NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_v VALUES (1,'a',100),(1,'a',150),(2,'b',200),(5,'e',500)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_w VALUES (1,'p',1000),(2,'q',2000)", empty_params())?
+
+    let inner = require_rows(execute_statement(mut db, "SELECT * FROM js_u JOIN js_v USING (id, x) ORDER BY id, w", empty_params())?)
+    assert(inner.rows.len() == 3)
+    assert(inner.rows[0].len() == 4)
+    assert(value_text(inner.rows[0][0]) == .Some("1"))
+    assert(value_text(inner.rows[0][1]) == .Some("a"))
+    assert(value_text(inner.rows[2][3]) == .Some("200"))
+
+    let full = require_rows(execute_statement(mut db, "SELECT * FROM js_u FULL JOIN js_v USING (id) ORDER BY id, js_u.id NULLS LAST, w", empty_params())?)
+    assert(full.rows.len() == 5)
+    assert(value_text(full.rows[4][0]) == .Some("5"))
+    assert(value_text(full.rows[4][4]) == .Some("500"))
+
+    let qualified = require_rows(execute_statement(mut db, "SELECT u.id, v.id, id, u.v, v.w FROM js_u u JOIN js_v v USING (id) ORDER BY u.id, v.w", empty_params())?)
+    assert(qualified.rows.len() == 3)
+    assert(value_text(qualified.rows[0][0]) == .Some("1"))
+    assert(value_text(qualified.rows[0][2]) == .Some("1"))
+
+    let natural = require_rows(execute_statement(mut db, "SELECT * FROM js_u NATURAL JOIN js_v ORDER BY id, w", empty_params())?)
+    assert(natural.rows.len() == 3)
+    assert(natural.rows[0].len() == 4)
+    assert(value_text(natural.rows[0][0]) == .Some("1"))
+
+    let nested = require_rows(execute_statement(mut db, "SELECT * FROM js_u JOIN js_v USING (id) JOIN js_w USING (id) ORDER BY id, w", empty_params())?)
+    assert(nested.rows.len() == 3)
+    assert(nested.rows[0].len() == 7)
+    assert(value_text(nested.rows[0][0]) == .Some("1"))
+    assert(value_text(nested.rows[0][6]) == .Some("1000"))
+
+    let comma_using = require_rows(execute_statement(mut db, "SELECT * FROM js_u, js_v JOIN js_w USING (id) ORDER BY js_u.id, js_v.w", empty_params())?)
+    assert(comma_using.rows.len() == 9)
+    assert(comma_using.rows[0].len() == 8)
+    assert(value_text(comma_using.rows[0][0]) == .Some("1"))
+    assert(value_text(comma_using.rows[0][3]) == .Some("1"))
+
+    let ambiguous = try execute_statement(mut db, "SELECT id FROM js_u, js_v JOIN js_w USING (id)", empty_params())
+    assert(ambiguous is .Err(.Runtime { code: "42702", .. }))
+}
+
+test "subqueries in joined grouped and constant queries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE js_s (id int PRIMARY KEY, grp text, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE js_t (id int, s_id int, amt int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_s VALUES (1,'a',10),(2,'a',20),(3,'b',30),(4,'c',NULL)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO js_t VALUES (10,1,100),(11,1,200),(12,2,300),(13,3,NULL)", empty_params())?
+
+    let scalar_where = require_rows(execute_statement(mut db, "SELECT s.id, t.amt FROM js_s s JOIN js_t t ON s.id = t.s_id WHERE t.amt > (SELECT avg(amt) FROM js_t) ORDER BY s.id, t.amt", empty_params())?)
+    assert(scalar_where.rows.len() == 1)
+    assert(value_text(scalar_where.rows[0][0]) == .Some("2"))
+    assert(value_text(scalar_where.rows[0][1]) == .Some("300"))
+
+    let in_join = require_rows(execute_statement(mut db, "SELECT s.id, t.amt FROM js_s s JOIN js_t t ON s.id = t.s_id WHERE s.id IN (SELECT s_id FROM js_t WHERE amt > 150) ORDER BY s.id, t.amt", empty_params())?)
+    assert(in_join.rows.len() == 3)
+    assert(value_text(in_join.rows[0][0]) == .Some("1"))
+    assert(value_text(in_join.rows[2][0]) == .Some("2"))
+
+    let not_in = require_rows(execute_statement(mut db, "SELECT s.id FROM js_s s WHERE s.id NOT IN (SELECT s_id FROM js_t WHERE amt > 150) ORDER BY s.id", empty_params())?)
+    assert(not_in.rows.len() == 2)
+    assert(value_text(not_in.rows[0][0]) == .Some("3"))
+
+    let exists_agg = require_rows(execute_statement(mut db, "SELECT s.id FROM js_s s WHERE EXISTS (SELECT count(*) FROM js_t WHERE js_t.s_id = s.id) ORDER BY s.id", empty_params())?)
+    assert(exists_agg.rows.len() == 4)
+
+    let not_exists_agg = require_rows(execute_statement(mut db, "SELECT s.id FROM js_s s WHERE NOT EXISTS (SELECT count(*) FROM js_t WHERE js_t.s_id = s.id) ORDER BY s.id", empty_params())?)
+    assert(not_exists_agg.rows.len() == 0)
+
+    let correlated_both = require_rows(execute_statement(mut db, "SELECT s.id, t.amt, (SELECT count(*) FROM js_t x WHERE x.s_id = s.id AND x.amt >= t.amt) AS c FROM js_s s JOIN js_t t ON s.id = t.s_id ORDER BY s.id, t.amt", empty_params())?)
+    assert(correlated_both.rows.len() == 4)
+    assert(value_text(correlated_both.rows[0][2]) == .Some("2"))
+    assert(value_text(correlated_both.rows[1][2]) == .Some("1"))
+
+    let any_all = require_rows(execute_statement(mut db, "SELECT s.id FROM js_s s WHERE s.id = ANY (SELECT s_id FROM js_t WHERE amt > 150) AND s.id > ALL (SELECT s_id FROM js_t WHERE amt < 200) ORDER BY s.id", empty_params())?)
+    assert(any_all.rows.len() == 1)
+    assert(value_text(any_all.rows[0][0]) == .Some("2"))
+
+    let constant_scalar = require_rows(execute_statement(mut db, "SELECT (SELECT count(*) FROM js_s) AS n, (SELECT max(val) FROM js_s) + 1 AS m", empty_params())?)
+    assert(constant_scalar.rows.len() == 1)
+    assert(value_text(constant_scalar.rows[0][0]) == .Some("4"))
+    assert(value_text(constant_scalar.rows[0][1]) == .Some("31"))
+
+    let constant_where = require_rows(execute_statement(mut db, "SELECT 1 WHERE EXISTS (SELECT 1 FROM js_s WHERE id = 1) AND 1 IN (SELECT id FROM js_s)", empty_params())?)
+    assert(constant_where.rows.len() == 1)
+    let filtered = require_rows(execute_statement(mut db, "SELECT 1 WHERE 99 IN (SELECT id FROM js_s)", empty_params())?)
+    assert(filtered.rows.len() == 0)
+
+    let multiple_rows = try execute_statement(mut db, "SELECT s.id FROM js_s s WHERE s.id = (SELECT s_id FROM js_t)", empty_params())
+    assert(multiple_rows is .Err(.Runtime { code: "21000", .. }))
+}

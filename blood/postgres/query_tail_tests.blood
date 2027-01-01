@@ -1,0 +1,93 @@
+namespace postgres.sql
+
+test "query tails fetch offset and limit variants over values and set operations" {
+    let db = Database.new()
+    let page = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (4), (2) ORDER BY column1 OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", empty_params())?)
+    assert(page.rows.len() == 2 && page.rows[0][0] is .Int(2) && page.rows[1][0] is .Int(3))
+    let first = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (2) ORDER BY column1 OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY", empty_params())?)
+    assert(first.rows.len() == 1 && first.rows[0][0] is .Int(2))
+    let default_first = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (2) ORDER BY column1 FETCH FIRST ROWS ONLY", empty_params())?)
+    assert(default_first.rows.len() == 1 && default_first.rows[0][0] is .Int(1))
+    let null_fetch = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (2) ORDER BY column1 FETCH FIRST NULL ROWS ONLY", empty_params())?)
+    assert(null_fetch.rows.len() == 3)
+    let rounded = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (2) ORDER BY column1 LIMIT 1.5", empty_params())?)
+    assert(rounded.rows.len() == 2 && rounded.rows[0][0] is .Int(1) && rounded.rows[1][0] is .Int(2))
+    let offset_rows = set_types_rows(execute_statement(mut db, "VALUES (3), (1), (2) ORDER BY column1 OFFSET 1 ROWS LIMIT 1", empty_params())?)
+    assert(offset_rows.rows.len() == 1 && offset_rows.rows[0][0] is .Int(2))
+    let union_page = set_types_rows(execute_statement(mut db, "SELECT 3 AS n UNION SELECT 1 UNION SELECT 2 ORDER BY n OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY", empty_params())?)
+    assert(union_page.rows.len() == 1 && union_page.rows[0][0] is .Int(2))
+    let null_limits = set_types_rows(execute_statement(mut db, "VALUES (2), (1) ORDER BY column1 LIMIT NULL OFFSET NULL", empty_params())?)
+    assert(null_limits.rows.len() == 2 && null_limits.rows[0][0] is .Int(1))
+    let all_offset = set_types_rows(execute_statement(mut db, "VALUES (2), (1) ORDER BY column1 LIMIT ALL OFFSET 1", empty_params())?)
+    assert(all_offset.rows.len() == 1 && all_offset.rows[0][0] is .Int(2))
+}
+
+test "query tail syntax and coercion errors are raised during Describe" {
+    let db = Database.new()
+    for sql in [
+        "VALUES (1) LIMIT 1 garbage",
+        "VALUES (1) LIMIT 1 LIMIT 2",
+        "VALUES (1) LIMIT 1 ORDER BY 1",
+        "VALUES (1) LIMIT",
+        "VALUES (1) OFFSET",
+        "VALUES (1) OFFSET 1 OFFSET 2",
+        "VALUES (1) FETCH",
+        "VALUES (1) FETCH FIRST",
+        "VALUES (1) FETCH FIRST 1 ROWS",
+        "VALUES (1) FETCH FIRST 1 ROWS ONLY ROWS",
+        "VALUES (1) FETCH FIRST ALL ROWS ONLY",
+        "VALUES (1) ORDER BY 1.0",
+        "VALUES (1) ORDER BY 'x'",
+        "SELECT 1 ORDER BY 1.0",
+        "SELECT 1 FETCH FIRST ALL ROWS ONLY",
+        "SELECT 1 OFFSET ALL",
+    ] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Syntax { .. }))
+        assert((try execute_statement(mut db, sql, empty_params())) is .Err(.Syntax { .. }))
+    }
+    for sql in ["VALUES (1) LIMIT 'x'", "VALUES (1) OFFSET 'x'", "VALUES (1) FETCH FIRST 'x' ROWS ONLY", "SELECT 1 UNION SELECT 2 LIMIT 'x'"] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Runtime { code: "22P02", .. }))
+        assert((try execute_statement(mut db, sql, empty_params())) is .Err(.Runtime { code: "22P02", .. }))
+    }
+    for sql in ["VALUES (1) LIMIT true", "VALUES (1) OFFSET true", "VALUES (1) FETCH FIRST true ROWS ONLY"] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Runtime { code: "42804", .. }))
+        assert((try execute_statement(mut db, sql, empty_params())) is .Err(.Runtime { code: "42804", .. }))
+    }
+    assert(describe_query(db, 0, "VALUES (1) ORDER BY column1 LIMIT -1", [])?.len() == 1)
+    assert((try execute_statement(mut db, "VALUES (1) ORDER BY column1 LIMIT -1", empty_params())) is .Err(.Runtime { code: "2201W", .. }))
+    assert(describe_query(db, 0, "VALUES (1) ORDER BY column1 OFFSET '-1'", [])?.len() == 1)
+    assert((try execute_statement(mut db, "VALUES (1) ORDER BY column1 OFFSET '-1'", empty_params())) is .Err(.Runtime { code: "2201X", .. }))
+    assert(describe_query(db, 0, "VALUES (1) ORDER BY column1 FETCH FIRST -1 ROWS ONLY", [])?.len() == 1)
+    assert((try execute_statement(mut db, "VALUES (1) ORDER BY column1 FETCH FIRST -1 ROWS ONLY", empty_params())) is .Err(.Runtime { code: "2201W", .. }))
+}
+
+test "query tail ORDER BY errors match output columns and aliases" {
+    let db = Database.new()
+    for sql in ["VALUES (1) ORDER BY 0", "VALUES (1) ORDER BY 2", "VALUES (1) ORDER BY -1", "VALUES (1) ORDER BY (-1)", "SELECT 1 AS a, 2 AS b ORDER BY 3", "SELECT 1 AS a, 2 AS b ORDER BY -1"] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Runtime { code: "42P10", .. }))
+        assert((try execute_statement(mut db, sql, empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    }
+    for sql in ["VALUES (1) ORDER BY missing", "VALUES (1) ORDER BY column2", "SELECT 1 AS a ORDER BY a+0", "SELECT 1 UNION SELECT 2 ORDER BY missing"] {
+        assert((try describe_query(db, 0, sql, [])) is .Err(.Runtime { code: "42703", .. }))
+        assert((try execute_statement(mut db, sql, empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    }
+    assert((try describe_query(db, 0, "VALUES (1) ORDER BY absent.id", [])) is .Err(.Runtime { code: "42P01", .. }))
+    assert((try execute_statement(mut db, "VALUES (1) ORDER BY absent.id", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    assert((try describe_query(db, 0, "SELECT 1 AS a, 2 AS a ORDER BY a", [])) is .Err(.Runtime { code: "42702", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 AS a, 2 AS a ORDER BY a", empty_params())) is .Err(.Runtime { code: "42702", .. }))
+    assert((try describe_query(db, 0, "SELECT 1 UNION SELECT 2 ORDER BY 1+0", [])) is .Err(.Runtime { code: "0A000", .. }))
+    assert((try execute_statement(mut db, "SELECT 1 UNION SELECT 2 ORDER BY 1+0", empty_params())) is .Err(.Runtime { code: "0A000", .. }))
+    let alias = set_types_rows(execute_statement(mut db, "SELECT 1 AS a ORDER BY (a)", empty_params())?)
+    assert(alias.rows.len() == 1 && alias.rows[0][0] is .Int(1))
+}
+
+test "query tail parameter inference resolves FETCH OFFSET and LIMIT arguments" {
+    let db = Database.new()
+    assert(infer_parameter_types(db, 0, "VALUES (1) FETCH FIRST $1 ROWS ONLY", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "VALUES (1) OFFSET $1 ROWS FETCH NEXT $2 ROWS ONLY", [])? == [20u32, 20u32])
+    assert(infer_parameter_types(db, 0, "SELECT 1 FETCH FIRST $1 ROWS ONLY", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "SELECT 1 OFFSET $1 ROWS", [])? == [20u32])
+    assert(infer_parameter_types(db, 0, "SELECT 2 AS n UNION SELECT 1 ORDER BY 1 OFFSET $1 ROWS FETCH FIRST $2 ROWS ONLY", [])? == [20u32, 20u32])
+    assert(describe_query(db, 0, "VALUES (1) FETCH FIRST $1 ROWS ONLY", [20u32])?.len() == 1)
+    assert((try describe_query(db, 0, "VALUES (1) FETCH FIRST $1 ROWS ONLY", [])) is .Err(.MissingParameter { .. }))
+}

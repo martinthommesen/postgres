@@ -1,0 +1,45 @@
+SELECT '[1,5)'::int4range, '[1,5]'::int4range, 'empty'::int4range, '(,5]'::int4range, '[1,)'::int4range;
+SELECT int4range(1,5), int4range(1,5,'[]'), int4range(1,5,'(]'), int4range(1,5,'[)'), int4range(NULL,5), int4range(1,NULL), int4range(NULL,NULL);
+SELECT lower('[1,5)'::int4range), upper('[1,5)'::int4range), lower('(1,5]'::int4range), upper('(1,5]'::int4range), lower('empty'::int4range), upper('empty'::int4range);
+SELECT lower_inc('[1,5)'::int4range), upper_inc('[1,5)'::int4range), lower_inf('(,5]'::int4range), upper_inf('[1,)'::int4range), isempty('empty'::int4range);
+SELECT '[1,5)'::int4range @> 3, '[1,5)'::int4range <@ '[0,10)'::int4range, '[1,5)'::int4range && '[3,8)'::int4range;
+SELECT '[1,5)'::int4range << '[6,9)'::int4range, '[6,9)'::int4range >> '[1,5)'::int4range, '[1,5)'::int4range &< '[3,8)'::int4range, '[1,5)'::int4range &> '[3,8)'::int4range, '[1,3)'::int4range -|- '[3,5)'::int4range;
+SELECT '[1,5)'::int4range + '[5,9)'::int4range, '[1,5)'::int4range * '[3,8)'::int4range, '[1,5)'::int4range - '[1,2)'::int4range, range_merge('[1,5)'::int4range, '[7,9)'::int4range);
+SELECT '{[1,3),[5,7)}'::int4multirange, '{}'::int4multirange, int4multirange(int4range(1,3), int4range(5,7)), int4multirange(), int4multirange(NULL);
+SELECT '{[1,3),[3,5)}'::int4multirange, '{[1,3),[2,5)}'::int4multirange, '{empty,[1,3)}'::int4multirange, '{(,5]}'::int4multirange;
+SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange), isempty('{}'::int4multirange), lower_inc('{[1,3),[5,7)}'::int4multirange), upper_inc('{[1,3),[5,7)}'::int4multirange), lower_inf('{(,3)}'::int4multirange), upper_inf('{[1,)}'::int4multirange);
+SELECT lower('{}'::int4multirange), upper('{}'::int4multirange), lower_inc('{}'::int4multirange), upper_inc('{}'::int4multirange), lower_inf('{}'::int4multirange), upper_inf('{}'::int4multirange);
+SELECT range_merge('{[1,3),[5,7)}'::int4multirange), range_merge('{[1,3)}'::int4multirange), range_merge('{}'::int4multirange);
+SELECT '{[1,3),[5,7)}'::int4multirange @> 2, '{[1,3),[5,7)}'::int4multirange @> 4, '{[1,3),[5,7)}'::int4multirange @> '{[2,3)}'::int4multirange, '{[1,3)}'::int4multirange <@ '{[0,10)}'::int4multirange, '{[1,3)}'::int4multirange && '{[2,5)}'::int4multirange;
+SELECT '{[1,3)}'::int4multirange + '{[5,7)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange - '{[2,3)}'::int4multirange, '{[1,3),[5,7)}'::int4multirange * '{[2,6)}'::int4multirange;
+SELECT '{[1,3)}'::int4multirange << '{[5,7)}'::int4multirange, '{[5,7)}'::int4multirange >> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange &< '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange &> '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange -|- '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange -|- '{[3,5)}'::int4multirange;
+SELECT '{[1,3)}'::int4multirange @> 'empty'::int4range, 'empty'::int4range <@ '{[1,3)}'::int4multirange, '{}'::int4multirange <@ '[1,3)'::int4range, '{}'::int4multirange @> '[1,3)'::int4range;
+SELECT '{[1,3),[5,7)}'::int4multirange @> '[2,3)'::int4range, '[2,3)'::int4range <@ '{[1,3),[5,7)}'::int4multirange, '{[1,3)}'::int4multirange <@ '[0,10)'::int4range, '[0,10)'::int4range @> '{[1,3)}'::int4multirange;
+SELECT '{[1,3),[5,7)}'::int4multirange << '[8,9)'::int4range, '{[1,3),[5,7)}'::int4multirange << '[7,9)'::int4range, '{[1,3),[5,7)}'::int4multirange &< '[2,9)'::int4range, '{[1,3)}'::int4multirange -|- '[5,7)'::int4range;
+SELECT '{[1,3)}'::int4multirange = '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange <> '{[1,3)}'::int4multirange, '{[1,3)}'::int4multirange < '{[2,5)}'::int4multirange, '{[1,3)}'::int4multirange >= '{[1,3)}'::int4multirange;
+SELECT int4range(1,3)::int4multirange, multirange(int4range(1,3)), multirange('empty'::int4range);
+SELECT ARRAY['{[1,3)}'::int4multirange, '{}'::int4multirange], ARRAY['[1,3)'::int4range, 'empty'::int4range];
+CREATE TABLE diff_mr (id integer PRIMARY KEY, r int4range, m int4multirange, arr int4multirange[]);
+INSERT INTO diff_mr VALUES
+  (1, '[1,5)', '{[1,3),[5,7)}', ARRAY['{[1,3)}'::int4multirange, '{}'::int4multirange]),
+  (2, 'empty', '{}', NULL),
+  (3, NULL, NULL, NULL);
+SELECT id, r, m, arr FROM diff_mr ORDER BY id;
+SELECT id FROM diff_mr WHERE m @> 2 ORDER BY id;
+SELECT id FROM diff_mr WHERE m && '{[6,9)}'::int4multirange ORDER BY id;
+SELECT id FROM diff_mr WHERE r <@ '[0,10)'::int4range ORDER BY id;
+SELECT m, count(*) FROM diff_mr GROUP BY m ORDER BY m;
+SELECT r, count(*) FROM diff_mr GROUP BY r ORDER BY r;
+COPY diff_mr TO STDOUT;
+SELECT typname, typtype, typcategory, typlen, typalign, typstorage, typarray FROM pg_type WHERE typname IN ('int4range','int4multirange','_int4range','_int4multirange') ORDER BY typname;
+SELECT rngtypid, rngsubtype, rngmultitypid FROM pg_range WHERE rngtypid IN (3904, 3926) ORDER BY rngtypid;
+SELECT format_type(3904, -1), format_type(4451, -1), format_type(3905, -1), format_type(6150, -1);
+DROP TABLE diff_mr;
+CREATE TYPE diff_probe_range AS RANGE (subtype = int4);
+SELECT diff_probe_range(1,3), diff_probe_range(1,3,'[]'), diff_probe_range(NULL,5);
+SELECT '{[1,3)}'::diff_probe_multirange, diff_probe_multirange(diff_probe_range(1,3)), diff_probe_multirange();
+SELECT '[1,3)'::diff_probe_range::diff_probe_multirange;
+SELECT typname, typtype, typcategory FROM pg_type WHERE typname IN ('diff_probe_range','diff_probe_multirange','_diff_probe_range','_diff_probe_multirange') ORDER BY typname;
+SELECT rngsubtype FROM pg_range WHERE rngtypid IN (SELECT oid FROM pg_type WHERE typname = 'diff_probe_range');
+DROP TYPE diff_probe_range;
+SELECT count(*) FROM pg_type WHERE typname LIKE 'diff_probe_%';

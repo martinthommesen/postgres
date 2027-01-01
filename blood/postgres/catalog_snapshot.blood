@@ -5,7 +5,42 @@ pub struct CatalogSnapshot {
     pub stale: bool
     pub tables: Vec<Table>
     pub views: Vec<ViewDef>
+    pub rules: Vec<RuleDef>
+    pub table_of_types: Vec<(str, str)>
     pub publications: Vec<Publication>
+    pub functions: Vec<UserFunction>
+    pub triggers: Vec<TriggerDef>
+    pub languages: Vec<ProceduralLanguage>
+    pub extensions: Vec<ExtensionDef>
+    pub fdws: Vec<ForeignDataWrapperDef>
+    pub foreign_servers: Vec<ForeignServerDef>
+    pub user_mappings: Vec<UserMappingDef>
+    pub foreign_tables: Vec<ForeignTableDef>
+    pub schemas: Vec<SchemaDef>
+    pub sequences: Vec<SequenceDef>
+    pub roles: Vec<Role>
+    pub role_members: Vec<RoleMembership>
+    pub acls: Vec<AclEntry>
+    pub next_role_oid: u64
+    pub next_member_oid: u64
+    pub comments: Vec<CommentEntry>
+    pub statistics: Vec<StatisticEntry>
+    pub types: Vec<UserType>
+    pub casts: Vec<UserCast>
+    pub operators: Vec<UserOperator>
+    pub opclasses: Vec<UserOpClass>
+    pub fts_configs: Vec<FtsConfigDef>
+    pub fts_dicts: Vec<FtsDictDef>
+    pub fts_parsers: Vec<FtsParserDef>
+    pub fts_templates: Vec<FtsTemplateDef>
+    pub fts_maps: Vec<FtsMapEntry>
+    pub next_fts_oid: u64
+    pub collations: Vec<CollationDef>
+    pub conversions: Vec<ConversionDef>
+    pub aggregates: Vec<AggregateDef>
+    pub next_collation_oid: u64
+    pub next_conversion_oid: u64
+    pub next_aggregate_oid: u64
 }
 
 pub fn snapshot_catalog(db: view Database, xid: u64) -> CatalogSnapshot {
@@ -14,7 +49,42 @@ pub fn snapshot_catalog(db: view Database, xid: u64) -> CatalogSnapshot {
         stale: false
         tables: db.tables.clone()
         views: db.views.clone()
+        rules: db.rules.clone()
+        table_of_types: db.table_of_types.clone()
         publications: db.publications.clone()
+        functions: db.functions.clone()
+        triggers: db.triggers.clone()
+        languages: db.languages.clone()
+        extensions: db.extensions.clone()
+        fdws: db.fdws.clone()
+        foreign_servers: db.foreign_servers.clone()
+        user_mappings: db.user_mappings.clone()
+        foreign_tables: db.foreign_tables.clone()
+        schemas: db.schemas.clone()
+        sequences: db.sequences.clone()
+        roles: db.roles.clone()
+        role_members: db.role_members.clone()
+        acls: db.acls.clone()
+        next_role_oid: db.next_role_oid
+        next_member_oid: db.next_member_oid
+        comments: db.comments.clone()
+        statistics: db.statistics.clone()
+        types: db.types.clone()
+        casts: db.casts.clone()
+        operators: db.operators.clone()
+        opclasses: db.opclasses.clone()
+        fts_configs: db.fts_configs.clone()
+        fts_dicts: db.fts_dicts.clone()
+        fts_parsers: db.fts_parsers.clone()
+        fts_templates: db.fts_templates.clone()
+        fts_maps: db.fts_maps.clone()
+        next_fts_oid: db.next_fts_oid
+        collations: db.collations.clone()
+        conversions: db.conversions.clone()
+        aggregates: db.aggregates.clone()
+        next_collation_oid: db.next_collation_oid
+        next_conversion_oid: db.next_conversion_oid
+        next_aggregate_oid: db.next_aggregate_oid
     }
 }
 
@@ -23,8 +93,84 @@ pub fn swap_catalog(mut db: Database, mut catalog: CatalogSnapshot) -> () {
     catalog.tables = old_tables
     let old_views = std.mem.replace(mut db.views, move catalog.views)
     catalog.views = old_views
+    let old_rules = std.mem.replace(mut db.rules, move catalog.rules)
+    catalog.rules = old_rules
+    let old_table_of_types = std.mem.replace(mut db.table_of_types, move catalog.table_of_types)
+    catalog.table_of_types = old_table_of_types
     let old_publications = std.mem.replace(mut db.publications, move catalog.publications)
     catalog.publications = old_publications
+    let old_functions = std.mem.replace(mut db.functions, move catalog.functions)
+    catalog.functions = old_functions
+    let old_triggers = std.mem.replace(mut db.triggers, move catalog.triggers)
+    catalog.triggers = old_triggers
+    let old_languages = std.mem.replace(mut db.languages, move catalog.languages)
+    catalog.languages = old_languages
+    let old_extensions = std.mem.replace(mut db.extensions, move catalog.extensions)
+    catalog.extensions = old_extensions
+    let old_fdws = std.mem.replace(mut db.fdws, move catalog.fdws)
+    catalog.fdws = old_fdws
+    let old_servers = std.mem.replace(mut db.foreign_servers, move catalog.foreign_servers)
+    catalog.foreign_servers = old_servers
+    let old_mappings = std.mem.replace(mut db.user_mappings, move catalog.user_mappings)
+    catalog.user_mappings = old_mappings
+    let old_foreign_tables = std.mem.replace(mut db.foreign_tables, move catalog.foreign_tables)
+    catalog.foreign_tables = old_foreign_tables
+    let old_schemas = std.mem.replace(mut db.schemas, move catalog.schemas)
+    catalog.schemas = old_schemas
+    let old_sequences = std.mem.replace(mut db.sequences, move catalog.sequences)
+    catalog.sequences = old_sequences
+    let old_roles = std.mem.replace(mut db.roles, move catalog.roles)
+    catalog.roles = old_roles
+    let old_members = std.mem.replace(mut db.role_members, move catalog.role_members)
+    catalog.role_members = old_members
+    let old_acls = std.mem.replace(mut db.acls, move catalog.acls)
+    catalog.acls = old_acls
+    let old_role_oid = db.next_role_oid
+    db.next_role_oid = catalog.next_role_oid
+    catalog.next_role_oid = old_role_oid
+    let old_member_oid = db.next_member_oid
+    db.next_member_oid = catalog.next_member_oid
+    catalog.next_member_oid = old_member_oid
+    let old_comments = std.mem.replace(mut db.comments, move catalog.comments)
+    catalog.comments = old_comments
+    let old_statistics = std.mem.replace(mut db.statistics, move catalog.statistics)
+    catalog.statistics = old_statistics
+    let old_types = std.mem.replace(mut db.types, move catalog.types)
+    catalog.types = old_types
+    let old_casts = std.mem.replace(mut db.casts, move catalog.casts)
+    catalog.casts = old_casts
+    let old_operators = std.mem.replace(mut db.operators, move catalog.operators)
+    catalog.operators = old_operators
+    let old_opclasses = std.mem.replace(mut db.opclasses, move catalog.opclasses)
+    catalog.opclasses = old_opclasses
+    let old_fts_configs = std.mem.replace(mut db.fts_configs, move catalog.fts_configs)
+    catalog.fts_configs = old_fts_configs
+    let old_fts_dicts = std.mem.replace(mut db.fts_dicts, move catalog.fts_dicts)
+    catalog.fts_dicts = old_fts_dicts
+    let old_fts_parsers = std.mem.replace(mut db.fts_parsers, move catalog.fts_parsers)
+    catalog.fts_parsers = old_fts_parsers
+    let old_fts_templates = std.mem.replace(mut db.fts_templates, move catalog.fts_templates)
+    catalog.fts_templates = old_fts_templates
+    let old_fts_maps = std.mem.replace(mut db.fts_maps, move catalog.fts_maps)
+    catalog.fts_maps = old_fts_maps
+    let old_fts_oid = db.next_fts_oid
+    db.next_fts_oid = catalog.next_fts_oid
+    catalog.next_fts_oid = old_fts_oid
+    let old_collations = std.mem.replace(mut db.collations, move catalog.collations)
+    catalog.collations = old_collations
+    let old_conversions = std.mem.replace(mut db.conversions, move catalog.conversions)
+    catalog.conversions = old_conversions
+    let old_aggregates = std.mem.replace(mut db.aggregates, move catalog.aggregates)
+    catalog.aggregates = old_aggregates
+    let old_collation_oid = db.next_collation_oid
+    db.next_collation_oid = catalog.next_collation_oid
+    catalog.next_collation_oid = old_collation_oid
+    let old_conversion_oid = db.next_conversion_oid
+    db.next_conversion_oid = catalog.next_conversion_oid
+    catalog.next_conversion_oid = old_conversion_oid
+    let old_aggregate_oid = db.next_aggregate_oid
+    db.next_aggregate_oid = catalog.next_aggregate_oid
+    catalog.next_aggregate_oid = old_aggregate_oid
 }
 
 fn catalog_position(db: view Database, xid: u64) -> Option<u64> {
@@ -61,10 +207,12 @@ fn execute_catalog_query(mut db: Database, tokens: [Token], sql: str, params: [O
     let keyword = match tokens[0].kind {
         .Ident("with") => keyword_from_sql(sql)?,
         .Ident(name) => name.clone(),
+        .Symbol(40) => "select".clone(),
         _ => fail .Syntax { message: "syntax error", position: tokens[0].start },
     }
+    let select_into_write = keyword == "select" && has_top_level_into(tokens)
     let position = catalog_position(db, xid)
-    if position is .None && (keyword == "create" || keyword == "alter" || keyword == "drop") {
+    if position is .None && (keyword == "create" || keyword == "alter" || keyword == "drop" || keyword == "refresh" || keyword == "import" || select_into_write || keyword == "grant" || keyword == "revoke" || keyword == "comment") {
         for other in snapshot.active {
             if catalog_position(db, other) is .None {
                 fail .Runtime { code: "40001", message: "could not serialize schema change with concurrent transaction" }
@@ -90,13 +238,23 @@ fn execute_catalog_query(mut db: Database, tokens: [Token], sql: str, params: [O
             .None => fail .Runtime { code: "XX000", message: "missing staged catalog" },
         }
     }
-    if writes_database(keyword) { invalidate_catalogs(mut db) }
+    if writes_database(keyword) || select_into_write { invalidate_catalogs(mut db) }
     execute_catalog_body(mut db, tokens, sql, params, xid, snapshot)?
 }
 
 fn execute_catalog_body(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
-    if tokens[0].kind == .Ident("with") {
-        return execute_recursive_cte(mut db, tokens, sql, params, xid, snapshot)?
+    let foldable = tokens.len() > 0 && (tokens[0].kind == .Ident("select") || tokens[0].kind == .Ident("with") || tokens[0].kind == .Ident("insert") || tokens[0].kind == .Ident("update") || tokens[0].kind == .Ident("delete") || tokens[0].kind == .Ident("merge"))
+    if foldable && query_has_catalog_functions(tokens) {
+        let folded = fold_catalog_functions(mut db, tokens, params, xid, snapshot)?
+        if tokens[0].kind == .Ident("with") {
+            return execute_with_statement(mut db, folded, sql, params, xid, snapshot)?
+        }
+        return execute_with_xid(mut db, folded, sql, params, xid, snapshot)?
     }
-    execute_with_xid(mut db, tokens, sql, params, xid, snapshot)?
+    let result = if tokens[0].kind == .Ident("with") {
+        execute_with_statement(mut db, tokens, sql, params, xid, snapshot)?
+    } else {
+        execute_with_xid(mut db, tokens, sql, params, xid, snapshot)?
+    }
+    format_regclass_result(db, move result)
 }

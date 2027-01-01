@@ -3,7 +3,7 @@ namespace postgres.sql
 // Analyze only the output list and the schemas it references. In particular,
 // neither table scans nor evaluation of parameter or column values belongs here.
 pub fn describe_query(db: view Database, xid: u64, sql: str, param_types: [u32]) -> Vec<ResultColumnInfo> fails { SqlError } {
-    let tokens = lex(sql)?
+    let tokens = rewrite_table_shorthand(lex(sql)?)
     for i in 0..tokens.len() {
         if tokens[i].kind is .Param(index) {
             if index == 0 || index.to_u64() > param_types.len() {
@@ -19,9 +19,135 @@ pub fn describe_query(db: view Database, xid: u64, sql: str, param_types: [u32])
     describe_tokens(tokens, db.tables, db.views, 0)?
 }
 
+fn find_describe_tail_start(tokens: [Token], start: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 {
+                if name == "limit" || name == "offset" || name == "fetch" {
+                    return .Some(i)
+                }
+                if name == "order" && tokens[i + 1].kind == .Ident("by") {
+                    return .Some(i)
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+fn describe_validate_order(tokens: [Token], at: u64, columns: [ResultColumnInfo], source: view JoinSourceData, aggregate: bool) -> u64 fails { SqlError } {
+    let cursor = at
+    if tokens[cursor].kind != .Ident("order") {
+        return cursor
+    }
+    cursor += 1
+    if tokens[cursor].kind != .Ident("by") {
+        fail .Syntax { message: "expected BY", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let use_output_source = source.columns.len() == 0 && source.extra_columns.len() == 0
+    let select_prefix = parse_select_prefix(tokens)?
+    let distinct = select_prefix.distinct && !select_prefix.has_on
+    loop {
+        let end = find_order_item_end(tokens, cursor)
+        if cursor == end {
+            fail .Syntax { message: "expected ORDER BY expression", position: tokens[cursor].start }
+        }
+        let (first, stop) = pt_trim_parens(tokens, cursor, end)?
+        let signed_position = signed_int_position(tokens, first, stop)
+        if signed_position is .Some(position) {
+            if position < 1 || position.to_u64() > columns.len() {
+                fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+            }
+        } else if first + 1 == stop && tokens[first].kind is .Int(position) {
+            if position < 1 || position.to_u64() > columns.len() {
+                fail .Runtime { code: "42P10", message: "ORDER BY position is not in select list" }
+            }
+        } else if order_constant_keyword(tokens, first, stop) {
+            fail .Syntax { message: "non-integer constant in ORDER BY", position: tokens[first].start }
+        } else if first + 1 == stop && (tokens[first].kind is .Ident(_) || tokens[first].kind is .QuotedIdent(_)) {
+            let (order_name, _) = read_name(tokens, first)?
+            let found = find_output_info_checked(columns, order_name)?
+            if found is .None {
+                if use_output_source {
+                    fail .Runtime { code: "42703", message: "column \"${order_name}\" does not exist" }
+                }
+                let column = expression_column(tokens, first, first, source)?
+                if column is .None {
+                    fail .Runtime { code: "42703", message: "column \"${order_name}\" does not exist" }
+                }
+                if distinct {
+                    fail .Runtime { code: "42P10", message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list" }
+                }
+            }
+        } else {
+            if first == stop || (tokens[first].kind is .Int(_) && tokens[first + 1].kind is .Ident(_)) {
+                fail .Syntax { message: "invalid ORDER BY expression", position: tokens[first].start }
+            }
+            if use_output_source {
+                let derived = empty_group_source()
+                let _ = bind_input_expression(tokens, first, stop, derived)?
+            } else if aggregate {
+                let _ = bind_input_expression(tokens, first, stop, source) catch {
+                    _ => Vec.new<Token>(),
+                }
+            } else {
+                let _ = bind_input_expression(tokens, first, stop, source)?
+            }
+        }
+        let (desc, nulls_first, next) = parse_sort_direction(tokens, end)?
+        cursor = next
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    cursor
+}
+
 fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u64) -> Vec<ResultColumnInfo> fails { SqlError } {
     if depth > 64 {
         fail .Runtime { code: "54001", message: "query nesting is too deep" }
+    }
+    if tokens[0].kind == .Ident("explain") {
+        let parsed = parse_explain(tokens)?
+        let inner_start = parsed.1
+        let columns = Vec.new<ResultColumnInfo>()
+        columns.push(ResultColumnInfo { name: "QUERY PLAN", type_oid: 25, type_size: -1, type_modifier: -1 })
+        return columns
+    }
+    if tokens[0].kind == .Ident("show") {
+        let columns = Vec.new<ResultColumnInfo>()
+        if tokens[1].kind == .Ident("all") {
+            columns.push(ResultColumnInfo { name: "name", type_oid: 25, type_size: -1, type_modifier: -1 })
+            columns.push(ResultColumnInfo { name: "setting", type_oid: 25, type_size: -1, type_modifier: -1 })
+            columns.push(ResultColumnInfo { name: "description", type_oid: 25, type_size: -1, type_modifier: -1 })
+            return columns
+        }
+        let column_name = if tokens[1].kind == .Ident("all") {
+            "name".clone()
+        } else if tokens[1].kind == .Ident("time") && tokens[2].kind == .Ident("zone") {
+            "TimeZone".clone()
+        } else if tokens[1].kind == .Ident("transaction") && tokens[2].kind == .Ident("isolation") {
+            "transaction_isolation".clone()
+        } else {
+            match tokens[1].kind {
+                .Ident(name) => name.clone(),
+                .QuotedIdent(name) => name.clone(),
+                _ => "setting".clone(),
+            }
+        }
+        columns.push(ResultColumnInfo { name: column_name, type_oid: 25, type_size: -1, type_modifier: -1 })
+        return columns
     }
     if tokens[0].kind == .Ident("with") {
         if tokens[1].kind == .Ident("recursive") {
@@ -57,16 +183,17 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
                 fail .Syntax { message: "each query must have the same number of columns", position: tokens[op.index].start }
             }
             let result = resolve_set_operation_columns(columns, other, left, right_tokens, op.kind)?
-            let _ = parse_output_order(tokens, tail, result)?
+            let (_, after_order) = parse_output_order(tokens, tail, result)?
+            let parsed_limits = parse_tail_limits_for_parse(tokens, after_order)?
+            finish_statement(tokens, parsed_limits.next)?
             return result
         }
         if tokens[0].kind == .Ident("values") {
             let (rows, at) = parse_values_rows(tokens)?
             let result = values_columns(tokens, rows, [])?
             let (_, next) = parse_output_order(tokens, at, result)?
-            if tokens[next].kind != .Ident("limit") && tokens[next].kind != .Ident("offset") {
-                finish_statement(tokens, next)?
-            }
+            let parsed_limits = parse_tail_limits_for_parse(tokens, next)?
+            finish_statement(tokens, parsed_limits.next)?
             return result
         }
         let (items, at) = parse_group_items(tokens)?
@@ -86,7 +213,14 @@ fn describe_tokens(tokens: [Token], tables: [Table], views: [ViewDef], depth: u6
                 source.extra_columns = move right.columns
             }
         }
-        return describe_items(tokens, items, source)?
+        let described = describe_items(tokens, items, source)?
+        let tail = find_describe_tail_start(tokens, at)
+        if tail is .Some(index) {
+            let after_order = describe_validate_order(tokens, index, described, source, is_aggregate_query(tokens))?
+            let parsed_limits = parse_tail_limits_for_parse(tokens, after_order)?
+            finish_statement(tokens, parsed_limits.next)?
+        }
+        return described
     }
     if tokens[0].kind == .Ident("insert") || tokens[0].kind == .Ident("update") || tokens[0].kind == .Ident("delete") {
         let target: u64 = if tokens[0].kind == .Ident("update") { 1 } else { 2 }
@@ -215,6 +349,11 @@ fn describe_items(tokens: [Token], items: [(u64, u64, str)], source: view JoinSo
     let columns = Vec.new<ResultColumnInfo>()
     let keys = Vec.new<u64>()
     for i in 0..source.columns.len() + source.extra_columns.len() { keys.push(i) }
+    let defs = Vec.new<NamedWindow>()
+    let clause = parse_window_clause(tokens)
+    if clause is .Some(found) {
+        defs = found.1
+    }
     for item in items {
         let (start, end, alias) = item
         let qualified_star = end == start + 3 && tokens[start + 1].kind == .Symbol(46) && tokens[start + 2].kind == .Symbol(42)
@@ -237,8 +376,11 @@ fn describe_items(tokens: [Token], items: [(u64, u64, str)], source: view JoinSo
             continue
         }
         let calls = Vec.new<AggregateCall>()
-        let expr = bind_group_expression(tokens, start, end, source, keys, [], mut calls)?
-        let info = group_column_info(expr, alias, keys, calls, source, [])?
+        let windows = Vec.new<WindowCall>()
+        let bound = bind_group_expression_impl(tokens, start, end, source, keys, [], [], mut calls, mut windows, defs, true)?
+        let expr = rewrite_window_slots(bound, keys.len() + calls.len())
+        let type_calls = window_type_calls(calls, windows)
+        let info = group_column_info(expr, alias, keys, type_calls, source, [])?
         if expression_is_predicate(expr, 0, expr.len() - 1) {
             info.type_oid = 16
         } else if info.type_oid == 0 {

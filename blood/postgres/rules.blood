@@ -1,0 +1,1220 @@
+namespace postgres.sql
+
+pub struct RuleAction {
+    pub kind: u8
+    pub tokens: Vec<Token>
+    pub has_returning: bool
+    pub returning_count: u64
+}
+
+pub struct RuleDef {
+    pub name: str
+    pub table: str
+    // 1 SELECT, 2 UPDATE, 3 INSERT, 4 DELETE (pg_rewrite ev_type)
+    pub event: u8
+    pub instead: bool
+    pub has_where: bool
+    pub where_tokens: Vec<Token>
+    pub actions: Vec<RuleAction>
+    // 0 origin (O), 1 disabled (D), 2 replica (R), 3 always (A)
+    pub enabled: u8
+    pub definition_sql: str
+}
+
+pub struct RuleRowResult {
+    pub suppress: bool
+    pub returned: Vec<Vec<Value>>
+}
+
+fn rule_quote_ident(name: str) -> str {
+    if is_plain_sql_ident(name) {
+        return name.clone()
+    }
+    quoted_sql_ident_text(name)
+}
+
+fn rule_event_code(word: str) -> Option<u8> {
+    if word == "select" {
+        .Some(1)
+    } else if word == "update" {
+        .Some(2)
+    } else if word == "insert" {
+        .Some(3)
+    } else if word == "delete" {
+        .Some(4)
+    } else {
+        .None
+    }
+}
+
+fn rule_event_name(event: u8) -> str {
+    if event == 1 {
+        "SELECT"
+    } else if event == 2 {
+        "UPDATE"
+    } else if event == 3 {
+        "INSERT"
+    } else {
+        "DELETE"
+    }
+}
+
+fn rule_event_char(event: u8) -> str {
+    if event == 1 {
+        "1"
+    } else if event == 2 {
+        "2"
+    } else if event == 3 {
+        "3"
+    } else {
+        "4"
+    }
+}
+
+fn rule_enabled_char(enabled: u8) -> str {
+    if enabled == 1 {
+        "D"
+    } else if enabled == 2 {
+        "R"
+    } else if enabled == 3 {
+        "A"
+    } else {
+        "O"
+    }
+}
+
+fn rule_action_kind(tokens: [Token]) -> u8 {
+    match tokens[0].kind {
+        .Ident(word) => {
+            if word == "select" || word == "with" {
+                1
+            } else if word == "insert" {
+                3
+            } else if word == "update" {
+                2
+            } else if word == "delete" {
+                4
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn rule_find_top_keyword(tokens: [Token], start: u64, word: str) -> Option<u64> {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { break },
+            .End => break,
+            .Ident(name) => if depth == 0 && name == word {
+                return .Some(i)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    .None
+}
+
+fn rule_scan_relation_refs(db: view Database, tokens: [Token]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let depth: u64 = 0
+    let from_flags = Vec.filled<bool>(tokens.len() + 2, false)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            i += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "from" {
+                from_flags[depth] = true
+            } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "fetch" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" || lowered == "on" || lowered == "using" {
+                from_flags[depth] = false
+            }
+        }
+        let mut_prev_is_table_position = false
+        if i > 0 {
+            match tokens[i - 1].kind {
+                .Ident(previous) => {
+                    if previous == "from" || previous == "join" || previous == "into" {
+                        mut_prev_is_table_position = true
+                    }
+                },
+                .Symbol(44) => {
+                    if from_flags[depth] {
+                        mut_prev_is_table_position = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        if i == 1 {
+            match tokens[0].kind {
+                .Ident(first) => {
+                    if first == "update" || first == "delete" {
+                        mut_prev_is_table_position = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        if mut_prev_is_table_position && (token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) {
+            let parsed = read_qualified_name_parts(tokens, i) catch {
+                _ => return out
+            }
+            let after_name = parsed.2
+            match resolve_relation_lookup(db, parsed.0, parsed.1) {
+                .Some(key) => out.push(key),
+                .None => (),
+            }
+            i = after_name
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn rule_relation_has_edge(db: view Database, from: str, to: str, skip_index: u64) -> bool {
+    for r in 0..db.rules.len() {
+        if r == skip_index {
+            continue
+        }
+        let rule = db.rules[r]
+        if rule.table != from || rule.enabled == 1 {
+            continue
+        }
+        for a in 0..rule.actions.len() {
+            let refs = rule_scan_relation_refs(db, rule.actions[a].tokens)
+            for k in 0..refs.len() {
+                if refs[k] == to {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rule_cycle_reaches(db: view Database, current: str, target: str, visited: Vec<str>, depth: u64, skip_index: u64) -> bool {
+    if current == target {
+        return true
+    }
+    if depth > 32 {
+        return false
+    }
+    for r in 0..db.rules.len() {
+        if r == skip_index {
+            continue
+        }
+        let rule = db.rules[r]
+        if rule.table != current || rule.enabled == 1 {
+            continue
+        }
+        for a in 0..rule.actions.len() {
+            let refs = rule_scan_relation_refs(db, rule.actions[a].tokens)
+            for k in 0..refs.len() {
+                let next = refs[k]
+                if next == target {
+                    return true
+                }
+                if visited.contains(next) {
+                    continue
+                }
+                let mut_next = Vec.with_capacity<str>(visited.len() + 1)
+                for v in visited {
+                    mut_next.push(v.clone())
+                }
+                mut_next.push(next.clone())
+                if rule_cycle_reaches(db, next, target, mut_next, depth + 1, skip_index) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rule_action_target_columns(db: view Database, tokens: [Token]) -> Option<(str, Vec<ColumnDef>)> {
+    let kind = rule_action_kind(tokens)
+    let mut_name_at: u64 = 0
+    if kind == 3 {
+        match rule_find_top_keyword(tokens, 1, "into") {
+            .Some(pos) => mut_name_at = pos + 1,
+            .None => return .None,
+        }
+    } else if kind == 2 {
+        mut_name_at = 1
+    } else if kind == 4 {
+        match rule_find_top_keyword(tokens, 1, "from") {
+            .Some(pos) => mut_name_at = pos + 1,
+            .None => return .None,
+        }
+    } else {
+        return .None
+    }
+    let parsed = read_qualified_name_parts(tokens, mut_name_at) catch {
+        _ => return .None
+    }
+    let key = match resolve_relation_lookup(db, parsed.0, parsed.1) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if find_table(db.tables, key) is .Some(index) {
+        let columns = Vec.new<ColumnDef>()
+        for c in 0..db.tables[index].columns.len() {
+            columns.push(clone_column_def(db.tables[index].columns[c]))
+        }
+        return .Some((key, columns))
+    }
+    if find_view(db, key) is .Some(index) {
+        let columns = Vec.new<ColumnDef>()
+        let infos = cat_view_columns(db, db.views[index], db.current_xid, make_snapshot(db, db.current_xid))
+        for c in 0..infos.len() {
+            columns.push(function_column(infos[c].name.clone(), infos[c].type_oid, infos[c].type_size))
+        }
+        return .Some((key, columns))
+    }
+    .None
+}
+
+fn rule_action_returning_index(tokens: [Token]) -> Option<u64> {
+    rule_find_top_keyword(tokens, 1, "returning")
+}
+
+fn rule_parse_actions(db: view Database, action_tokens: Vec<Vec<Token>>) -> Vec<RuleAction> fails { SqlError } {
+    let out = Vec.new<RuleAction>()
+    for i in 0..action_tokens.len() {
+        let stmt = action_tokens[i]
+        let kind = rule_action_kind(stmt)
+        let mut_has_returning = false
+        let mut_returning_count: u64 = 0
+        let returning_index = rule_action_returning_index(stmt)
+        if returning_index is .Some(pos) {
+            mut_has_returning = true
+            match rule_action_target_columns(db, stmt) {
+                .Some(target) => {
+                    let parsed = parse_returning_clause(stmt, pos, target.1)?
+                    match parsed.0 {
+                        .Some(spec) => mut_returning_count = spec.columns.len(),
+                        .None => mut_returning_count = 0
+                    }
+                    if mut_returning_count < target.1.len() {
+                        fail .Runtime { code: "42P17", message: "RETURNING list has too few entries" }
+                    }
+                    if mut_returning_count > target.1.len() {
+                        fail .Runtime { code: "42P17", message: "RETURNING list has too many entries" }
+                    }
+                },
+                .None => {
+                    // Count returning expressions without a known target relation.
+                    let mut_count: u64 = 1
+                    let depth: u64 = 0
+                    let cursor = pos + 1
+                    while cursor < stmt.len() {
+                        match stmt[cursor].kind {
+                            .Symbol(40) => depth += 1,
+                            .Symbol(41) => if depth > 0 { depth -= 1 },
+                            .Symbol(44) => if depth == 0 { mut_count += 1 },
+                            .End => break,
+                            _ => (),
+                        }
+                        cursor += 1
+                    }
+                    mut_returning_count = mut_count
+                },
+            }
+        }
+        out.push(RuleAction { kind, tokens: clone_token_vec(stmt), has_returning: mut_has_returning, returning_count: mut_returning_count })
+    }
+    out
+}
+
+fn rule_action_sql(action: view RuleAction) -> str {
+    if action.kind == 0 {
+        return "NOTHING".clone()
+    }
+    render_tokens_sql(action.tokens)
+}
+
+fn rule_definition_sql(rule: view RuleDef) -> str {
+    let out = "CREATE RULE "
+    out.push(rule_quote_ident(rule.name))
+    out.push(" AS ON ")
+    out.push(rule_event_name(rule.event))
+    out.push(" TO ")
+    out.push(rule.table)
+    if rule.has_where {
+        out.push(" WHERE (")
+        out.push(render_tokens_sql(rule.where_tokens))
+        out.push(")")
+    }
+    if rule.instead {
+        out.push(" DO INSTEAD ")
+    } else {
+        out.push(" DO ALSO ")
+    }
+    if rule.actions.len() == 1 {
+        out.push(rule_action_sql(rule.actions[0]))
+    } else {
+        out.push("(")
+        for i in 0..rule.actions.len() {
+            if i > 0 {
+                out.push("; ")
+            }
+            out.push(rule_action_sql(rule.actions[i]))
+        }
+        out.push(")")
+    }
+    out
+}
+
+fn rule_action_tokens_from(tokens: [Token], start: u64, end: u64) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let cursor = start
+    while cursor < end {
+        out.push(clone_token(tokens[cursor]))
+        cursor += 1
+    }
+    let end_pos = if end > start {
+        tokens[end - 1].end
+    } else if start < tokens.len() {
+        tokens[start].start
+    } else {
+        0
+    }
+    out.push(Token { kind: .End, start: end_pos, end: end_pos })
+    out
+}
+
+fn rule_find_action_end(tokens: [Token], start: u64) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Symbol(59) => if depth == 0 { return i },
+            .End => return i,
+            _ => (),
+        }
+        i += 1
+    }
+    i
+}
+
+fn rule_action_statement_ok(tokens: [Token]) -> bool {
+    match tokens[0].kind {
+        .Ident(word) => word == "select" || word == "with" || word == "insert" || word == "update" || word == "delete",
+        _ => false,
+    }
+}
+
+pub fn execute_create_rule(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let or_replace = false
+    if tokens[at].kind == .Ident("or") {
+        if tokens[at + 1].kind != .Ident("replace") {
+            fail .Syntax { message: "expected REPLACE after OR", position: tokens[at + 1].start }
+        }
+        or_replace = true
+        at += 2
+    }
+    if tokens[at].kind != .Ident("rule") {
+        fail .Syntax { message: "expected RULE", position: tokens[at].start }
+    }
+    at += 1
+    let (raw_name, after_name) = read_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in CREATE RULE", position: tokens[at].start }
+    }
+    at += 1
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in CREATE RULE", position: tokens[at].start }
+    }
+    at += 1
+    let event_word = match tokens[at].kind {
+        .Ident(word) => std.text.ascii_lower_str(word),
+        _ => fail .Syntax { message: "expected event in CREATE RULE", position: tokens[at].start },
+    }
+    at += 1
+    let event = match rule_event_code(event_word) {
+        .Some(code) => code,
+        .None => fail .Syntax { message: "expected SELECT, UPDATE, INSERT, or DELETE", position: tokens[at - 1].start },
+    }
+    if tokens[at].kind != .Ident("to") {
+        fail .Syntax { message: "expected TO in CREATE RULE", position: tokens[at].start }
+    }
+    at += 1
+    let (schema_raw, rel_raw, after_rel) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { rel_raw.clone() } else { "${schema_raw}.${rel_raw}" }
+    at = after_rel
+    if schema_raw != "" {
+        let resolved_schema = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved_schema) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+    }
+    let table_key = match resolve_relation_lookup(db, schema_raw, rel_raw) {
+        .Some(value) => value,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    if event == 1 {
+        if find_table(db.tables, table_key) is .Some(_) {
+            let message = "relation \"${rel_raw}\" cannot have ON SELECT rules"
+            fail .Runtime { code: "42809", message }
+        }
+        let message = "\"${rel_raw}\" is already a view"
+        fail .Runtime { code: "55000", message }
+    }
+    let mut_has_where = false
+    let mut_where_tokens = Vec.new<Token>()
+    if tokens[at].kind == .Ident("where") {
+        mut_has_where = true
+        let where_start = at + 1
+        let mut_depth: u64 = 0
+        let mut_cursor = where_start
+        let mut_where_end: u64 = 0
+        while mut_cursor < tokens.len() {
+            match tokens[mut_cursor].kind {
+                .Symbol(40) | .Symbol(91) => mut_depth += 1,
+                .Symbol(41) | .Symbol(93) => if mut_depth > 0 { mut_depth -= 1 },
+                .Ident(word) => if mut_depth == 0 && word == "do" {
+                    mut_where_end = mut_cursor
+                    break
+                },
+                .End => {
+                    mut_where_end = mut_cursor
+                    break
+                },
+                _ => (),
+            }
+            mut_cursor += 1
+        }
+        if mut_where_end == 0 {
+            mut_where_end = mut_cursor
+        }
+        mut_where_tokens = rule_action_tokens_from(tokens, where_start, mut_where_end)
+        at = mut_where_end
+    }
+    if tokens[at].kind != .Ident("do") {
+        fail .Syntax { message: "expected DO in CREATE RULE", position: tokens[at].start }
+    }
+    at += 1
+    let mut_instead = false
+    if tokens[at].kind == .Ident("instead") {
+        mut_instead = true
+        at += 1
+    } else if tokens[at].kind == .Ident("also") {
+        at += 1
+    }
+    let action_tokens = Vec.new<Vec<Token>>()
+    if tokens[at].kind == .Ident("nothing") {
+        let nothing_tokens = Vec.new<Token>()
+        nothing_tokens.push(Token { kind: .End, start: tokens[at].start, end: tokens[at].end })
+        action_tokens.push(nothing_tokens)
+        at += 1
+    } else if tokens[at].kind == .Symbol(40) {
+        let close = find_matching_paren(tokens, at)?
+        let mut_cursor = at + 1
+        let mut_start = at + 1
+        let mut_depth: u64 = 0
+        while mut_cursor < close {
+            match tokens[mut_cursor].kind {
+                .Symbol(40) | .Symbol(91) => mut_depth += 1,
+                .Symbol(41) | .Symbol(93) => if mut_depth > 0 { mut_depth -= 1 },
+                .Symbol(59) => if mut_depth == 0 {
+                    if mut_cursor > mut_start {
+                        let stmt = rule_action_tokens_from(tokens, mut_start, mut_cursor)
+                        if !rule_action_statement_ok(stmt) {
+                            fail .Syntax { message: "invalid rule action statement", position: stmt[0].start }
+                        }
+                        action_tokens.push(stmt)
+                    }
+                    mut_start = mut_cursor + 1
+                },
+                _ => (),
+            }
+            mut_cursor += 1
+        }
+        if close > mut_start {
+            let stmt = rule_action_tokens_from(tokens, mut_start, close)
+            if !rule_action_statement_ok(stmt) {
+                fail .Syntax { message: "invalid rule action statement", position: stmt[0].start }
+            }
+            action_tokens.push(stmt)
+        }
+        at = close + 1
+    } else {
+        let action_end = rule_find_action_end_safe(tokens, at)
+        let stmt = rule_action_tokens_from(tokens, at, action_end)
+        if !rule_action_statement_ok(stmt) {
+            fail .Syntax { message: "invalid rule action statement", position: stmt[0].start }
+        }
+        action_tokens.push(stmt)
+        at = action_end
+    }
+    if action_tokens.len() == 0 {
+        fail .Syntax { message: "rule must have at least one action", position: tokens[at].start }
+    }
+    finish_statement(tokens, at)?
+    let actions = rule_parse_actions(db, action_tokens)?
+    // Reject recursion: the rule's own action must not reference the target
+    // relation, directly or through a chain of existing rules.
+    for a in 0..actions.len() {
+        let refs = rule_scan_relation_refs(db, actions[a].tokens)
+        for k in 0..refs.len() {
+            if refs[k] == table_key {
+                let message = "infinite recursion detected in rules for relation \"${object_basename(table_key)}\""
+                fail .Runtime { code: "42P17", message }
+            }
+        }
+    }
+    let mut_existing: Option<u64> = .None
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].name == raw_name {
+            mut_existing = .Some(r)
+        }
+    }
+    if mut_existing is .Some(_) && !or_replace {
+        let message = "rule \"${raw_name}\" for relation \"${display}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    // Check that adding this rule does not create a rule cycle between relations.
+    let skip_index: u64 = match mut_existing {
+        .Some(index) => index,
+        .None => db.rules.len()
+    }
+    for a in 0..actions.len() {
+        let refs = rule_scan_relation_refs(db, actions[a].tokens)
+        for k in 0..refs.len() {
+            let next = refs[k]
+            if rule_cycle_reaches(db, next, table_key, Vec.new<str>(), 0, skip_index) {
+                let message = "infinite recursion detected in rules for relation \"${object_basename(table_key)}\""
+                fail .Runtime { code: "42P17", message }
+            }
+        }
+    }
+    let mut_enabled: u8 = 0
+    if mut_existing is .Some(index) {
+        mut_enabled = db.rules[index].enabled
+    }
+    let rule = RuleDef {
+        name: raw_name.clone()
+        table: table_key.clone()
+        event
+        instead: mut_instead
+        has_where: mut_has_where
+        where_tokens: mut_where_tokens
+        actions
+        enabled: mut_enabled
+        definition_sql: "".clone()
+    }
+    let rendered = rule_definition_sql(rule)
+    rule.definition_sql = rendered
+    match mut_existing {
+        .Some(index) => db.rules[index] = rule,
+        .None => db.rules.push(rule),
+    }
+    let _ = sql
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE RULE")
+}
+
+fn rule_find_action_end_safe(tokens: [Token], start: u64) -> u64 {
+    rule_find_action_end(tokens, start)
+}
+
+pub fn execute_drop_rule(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let (raw_name, after_name) = read_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in DROP RULE", position: tokens[at].start }
+    }
+    at += 1
+    let (schema_raw, rel_raw, after_rel) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { rel_raw.clone() } else { "${schema_raw}.${rel_raw}" }
+    at = after_rel
+    let table_key = match resolve_relation_lookup(db, schema_raw, rel_raw) {
+        .Some(value) => value,
+        .None => {
+            if if_exists {
+                return .Command("DROP RULE")
+            }
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    let mut_found: Option<u64> = .None
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].name == raw_name {
+            mut_found = .Some(r)
+            break
+        }
+    }
+    match mut_found {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut db.rules, index)
+            comment_remove_entry(mut db, COMMENT_RULE, table_key.clone(), raw_name.clone())
+            db.last_statement_wrote = true
+            .Command("DROP RULE")
+        },
+        .None => {
+            if if_exists {
+                return .Command("DROP RULE")
+            }
+            let message = "rule \"${raw_name}\" for relation \"${display}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+pub fn execute_alter_rule(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let (raw_name, after_name) = read_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON in ALTER RULE", position: tokens[at].start }
+    }
+    at += 1
+    let (schema_raw, rel_raw, after_rel) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { rel_raw.clone() } else { "${schema_raw}.${rel_raw}" }
+    at = after_rel
+    let table_key = match resolve_relation_lookup(db, schema_raw, rel_raw) {
+        .Some(value) => value,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    if tokens[at].kind != .Ident("rename") || tokens[at + 1].kind != .Ident("to") {
+        fail .Unsupported { feature: "ALTER RULE action", position: tokens[at].start }
+    }
+    let (new_name, after_new) = read_name(tokens, at + 2)?
+    finish_statement(tokens, after_new)?
+    let mut_found: Option<u64> = .None
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].name == raw_name {
+            mut_found = .Some(r)
+            break
+        }
+    }
+    match mut_found {
+        .Some(index) => {
+            for r in 0..db.rules.len() {
+                if r != index && db.rules[r].table == table_key && db.rules[r].name == new_name {
+                    let message = "rule \"${new_name}\" for relation \"${display}\" already exists"
+                    fail .Runtime { code: "42710", message }
+                }
+            }
+            db.rules[index].name = new_name.clone()
+            db.rules[index].definition_sql = rule_definition_sql(db.rules[index])
+            comment_rename_rule(mut db, table_key, raw_name, new_name)
+            db.last_statement_wrote = true
+            .Command("ALTER RULE")
+        },
+        .None => {
+            let message = "rule \"${raw_name}\" for relation \"${display}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+fn comment_rename_rule(mut db: Database, table_key: str, old_name: str, new_name: str) {
+    for i in 0..db.comments.len() {
+        let entry = db.comments[i]
+        if entry.kind == COMMENT_RULE && entry.object_name == table_key && entry.subname == old_name {
+            db.comments[i].subname = new_name.clone()
+        }
+    }
+}
+
+pub fn execute_alter_table_rule_action(mut db: Database, table_key: str, tokens: [Token], at: u64) -> StatementResult fails { SqlError } {
+    let table_name = object_basename(table_key)
+    let action = match tokens[at].kind {
+        .Ident(word) => std.text.ascii_lower_str(word),
+        _ => fail .Syntax { message: "expected ENABLE or DISABLE", position: tokens[at].start },
+    }
+    let mut_cursor = at + 1
+    let mut_enabled: u8 = 0
+    if action == "enable" {
+        if tokens[mut_cursor].kind == .Ident("replica") {
+            mut_enabled = 2
+            mut_cursor += 1
+        } else if tokens[mut_cursor].kind == .Ident("always") {
+            mut_enabled = 3
+            mut_cursor += 1
+        }
+    } else if action == "disable" {
+        mut_enabled = 1
+    } else {
+        fail .Syntax { message: "expected ENABLE or DISABLE", position: tokens[at].start }
+    }
+    if tokens[mut_cursor].kind != .Ident("rule") {
+        fail .Syntax { message: "expected RULE", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let mut_target_all = false
+    let mut_target_name = ""
+    if tokens[mut_cursor].kind == .Ident("all") {
+        mut_target_all = true
+        mut_cursor += 1
+    } else {
+        let (name, after) = read_name(tokens, mut_cursor)?
+        mut_target_name = name
+        mut_cursor = after
+    }
+    finish_statement(tokens, mut_cursor)?
+    if find_view(db, table_key) is .Some(_) {
+        let verb = if action == "enable" { "ENABLE" } else { "DISABLE" }
+        let message = "ALTER action ${verb} RULE cannot be performed on relation \"${object_basename(table_key)}\""
+        fail .Runtime { code: "0A000", message }
+    }
+    let mut_changed = false
+    for r in 0..db.rules.len() {
+        if db.rules[r].table != table_key {
+            continue
+        }
+        if mut_target_all || db.rules[r].name == mut_target_name {
+            db.rules[r].enabled = mut_enabled
+            db.rules[r].definition_sql = rule_definition_sql(db.rules[r])
+            mut_changed = true
+        }
+    }
+    if !mut_changed && !mut_target_all {
+        let message = "rule \"${mut_target_name}\" for relation \"${table_name}\" does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    db.last_statement_wrote = true
+    .Command("ALTER TABLE")
+}
+
+pub fn rule_oid_lookup(db: view Database, table_key: str, rule_name: str) -> Option<u64> {
+    if rule_name == "_RETURN" {
+        for v in 0..db.views.len() {
+            if db.views[v].name == table_key {
+                return .Some(50000 + v)
+            }
+        }
+        return .None
+    }
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].name == rule_name {
+            return .Some(52000 + r)
+        }
+    }
+    .None
+}
+
+pub fn rule_definition_by_oid(db: view Database, oid: u64) -> Option<str> {
+    for v in 0..db.views.len() {
+        if 50000 + v == oid {
+            let view = db.views[v]
+            let out = "CREATE RULE \"_RETURN\" AS ON SELECT TO "
+            out.push(view.name)
+            out.push(" DO INSTEAD ")
+            out.push(render_tokens_sql(view.tokens))
+            out.push(";")
+            return .Some(out)
+        }
+    }
+    for r in 0..db.rules.len() {
+        if 52000 + r == oid {
+            let out = db.rules[r].definition_sql.clone()
+            out.push(";")
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn pg_rewrite_columns() -> Vec<ColumnDef> {
+    cat_cols_named([
+        "oid", "rulename", "ev_class", "ev_type", "ev_enabled", "is_instead", "ev_qual", "ev_action",
+    ], [
+        CAT_OID, CAT_NAME, CAT_OID, CAT_CHAR, CAT_CHAR, CAT_BOOL, CAT_NODE_TREE, CAT_NODE_TREE,
+    ])
+}
+
+pub fn pg_rewrite_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let index = build_catalog_index(db)
+    for v in 0..db.views.len() {
+        let view = db.views[v]
+        let action_sql = render_tokens_sql(view.tokens)
+        rows.push(cat_row([
+            cat_oid(50000 + v), cat_name("_RETURN"), cat_oid(index.view_oids[v]), cat_char("1"),
+            cat_char("O"), cat_bool(true), cat_text(""), cat_text(action_sql),
+        ]))
+    }
+    for r in 0..db.rules.len() {
+        let rule = db.rules[r]
+        let class_oid: u64 = 0
+        for t in 0..db.tables.len() {
+            if db.tables[t].name == rule.table {
+                class_oid = index.table_oids[t]
+            }
+        }
+        if class_oid == 0 {
+            for v in 0..db.views.len() {
+                if db.views[v].name == rule.table {
+                    class_oid = index.view_oids[v]
+                }
+            }
+        }
+        let action_sql = ""
+        for a in 0..rule.actions.len() {
+            if a > 0 {
+                action_sql.push("; ")
+            }
+            action_sql.push(rule_action_sql(rule.actions[a]))
+        }
+        rows.push(cat_row([
+            cat_oid(52000 + r), cat_name(rule.name.clone()), cat_oid(class_oid), cat_char(rule_event_char(rule.event)),
+            cat_char(rule_enabled_char(rule.enabled)), cat_bool(rule.instead),
+            cat_text(if rule.has_where { render_tokens_sql(rule.where_tokens) } else { "".clone() }),
+            cat_text(action_sql),
+        ]))
+    }
+    rows
+}
+
+pub fn pg_rules_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["schemaname", "tablename", "rulename", "definition"], [CAT_NAME, CAT_NAME, CAT_NAME, CAT_TEXT])
+}
+
+pub fn pg_rules_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for r in 0..db.rules.len() {
+        let rule = db.rules[r]
+        rows.push(cat_row([
+            cat_name(object_schema(rule.table)), cat_name(object_basename(rule.table)),
+            cat_name(rule.name.clone()), cat_text(rule.definition_sql.clone()),
+        ]))
+    }
+    rows
+}
+
+pub fn pg_views_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["schemaname", "viewname", "viewowner", "definition"], [CAT_NAME, CAT_NAME, CAT_NAME, CAT_TEXT])
+}
+
+pub fn pg_views_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for v in 0..db.views.len() {
+        let view = db.views[v]
+        let owner = "postgres".clone()
+        match role_name_by_oid(db, view.owner) {
+            .Some(name) => owner = name,
+            .None => (),
+        }
+        rows.push(cat_row([
+            cat_name(object_schema(view.name)), cat_name(object_basename(view.name)),
+            cat_name(owner), cat_text(cat_view_definition(view)),
+        ]))
+    }
+    rows
+}
+
+pub fn table_has_rules(db: view Database, table_key: str, event: u8) -> bool {
+    for r in 0..db.rules.len() {
+        if db.rules[r].table == table_key && db.rules[r].event == event && db.rules[r].enabled != 1 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn rule_value_tokens(db: view Database, table_key: str, column_index: u64, value: view Value) -> Vec<Token> {
+    let _ = db
+    let _ = table_key
+    let _ = column_index
+    let sql = ""
+    append_sql_literal(mut sql, value)
+    let tokens = lex(sql) catch {
+        _ => {
+            let fallback = Vec.new<Token>()
+            fallback.push(Token { kind: .Ident("null"), start: 0, end: 0 })
+            fallback.push(Token { kind: .End, start: 0, end: 0 })
+            return fallback
+        },
+    }
+    let out = Vec.new<Token>()
+    for i in 0..tokens.len() {
+        if tokens[i].kind != .End {
+            out.push(clone_token(tokens[i]))
+        }
+    }
+    if out.len() == 0 {
+        out.push(Token { kind: .Ident("null"), start: 0, end: 0 })
+    }
+    out
+}
+
+pub fn rule_substitute_tokens(db: view Database, table_key: str, tokens: [Token], old_values: [Value], new_values: [Value], has_old: bool, has_new: bool) -> Vec<Token> fails { SqlError } {
+    let columns: Vec<ColumnDef> = match find_table(db.tables, table_key) {
+        .Some(index) => {
+            let cols = Vec.new<ColumnDef>()
+            for c in 0..db.tables[index].columns.len() {
+                cols.push(clone_column_def(db.tables[index].columns[c]))
+            }
+            cols
+        },
+        .None => {
+            let cols = Vec.new<ColumnDef>()
+            match find_view(db, table_key) {
+                .Some(index) => {
+                    let infos = cat_view_columns(db, db.views[index], db.current_xid, make_snapshot(db, db.current_xid))
+                    for c in 0..infos.len() {
+                        cols.push(function_column(infos[c].name.clone(), infos[c].type_oid, infos[c].type_size))
+                    }
+                },
+                .None => (),
+            }
+            cols
+        },
+    }
+    let out = Vec.new<Token>()
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .End {
+            out.push(clone_token(token))
+            break
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if (lowered == "old" || lowered == "new") && tokens[i + 1].kind == .Symbol(46) {
+                let use_old = lowered == "old"
+                if use_old && !has_old {
+                    let message = "there is no OLD row in rule for relation \"${object_basename(table_key)}\""
+                    fail .Runtime { code: "42P17", message }
+                }
+                if !use_old && !has_new {
+                    let message = "there is no NEW row in rule for relation \"${object_basename(table_key)}\""
+                    fail .Runtime { code: "42P17", message }
+                }
+                if tokens[i + 2].kind == .Symbol(42) {
+                    out.push(Token { kind: .Symbol(40), start: token.start, end: token.end })
+                    let values = if use_old { old_values } else { new_values }
+                    for c in 0..values.len() {
+                        if c > 0 {
+                            out.push(Token { kind: .Symbol(44), start: token.start, end: token.start })
+                        }
+                        let literal = rule_value_tokens(db, table_key, c, values[c])
+                        for k in 0..literal.len() {
+                            out.push(clone_token(literal[k]))
+                        }
+                    }
+                    out.push(Token { kind: .Symbol(41), start: token.start, end: token.end })
+                    i += 3
+                    continue
+                }
+                let (column_name, after_column) = read_name(tokens, i + 2)?
+                let column_index = match find_column(columns, column_name) {
+                    .Some(index) => index,
+                    .None => {
+                        let message = "column \"${column_name}\" does not exist"
+                        fail .Runtime { code: "42703", message }
+                    },
+                }
+                let values = if use_old { old_values } else { new_values }
+                if column_index >= values.len() {
+                    fail .Runtime { code: "42703", message: "column \"${column_name}\" does not exist" }
+                }
+                let literal = rule_value_tokens(db, table_key, column_index, values[column_index])
+                for k in 0..literal.len() {
+                    out.push(clone_token(literal[k]))
+                }
+                i = after_column
+                continue
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+fn rule_condition_matches(db: view Database, rule: view RuleDef, table_key: str, old_values: [Value], new_values: [Value], has_old: bool, has_new: bool, params: [Option<Value>]) -> bool fails { SqlError } {
+    if !rule.has_where {
+        return true
+    }
+    let substituted = rule_substitute_tokens(db, table_key, rule.where_tokens, old_values, new_values, has_old, has_new)?
+    let source = empty_group_source()
+    source.db = source_db(db)
+    let empty_row = Vec.new<Value>()
+    row_matches_tokens(db, substituted, params, source, empty_row)?
+}
+
+pub fn rule_validate_returning(db: view Database, table_key: str, event: u8, tokens: [Token], returning_at: u64, table_columns: [ColumnDef]) -> () fails { SqlError } {
+    if returning_at == 0 {
+        return
+    }
+    let outer_parsed = parse_returning_clause(tokens, returning_at, table_columns)?
+    let outer_count = match outer_parsed.0 {
+        .Some(spec) => spec.columns.len(),
+        .None => return,
+    }
+    let mut_has_instead = false
+    for r in 0..db.rules.len() {
+        let rule = db.rules[r]
+        if rule.table != table_key || rule.event != event || rule.enabled == 1 || !rule.instead {
+            continue
+        }
+        mut_has_instead = true
+        for a in 0..rule.actions.len() {
+            let action = rule.actions[a]
+            if action.kind == 0 || !action.has_returning {
+                let message = "cannot perform ${rule_event_name(event)} RETURNING on relation \"${object_basename(table_key)}\""
+                fail .Runtime { code: "0A000", message }
+            }
+            let _ = outer_count
+        }
+    }
+    let _ = mut_has_instead
+}
+
+fn rule_strip_returning_add_star(tokens: [Token]) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    let mut_cursor: u64 = 0
+    let returning_index = rule_action_returning_index(tokens)
+    match returning_index {
+        .Some(pos) => {
+            for i in 0..pos {
+                out.push(clone_token(tokens[i]))
+            }
+        },
+        .None => {
+            for i in 0..tokens.len() {
+                if tokens[i].kind != .End {
+                    out.push(clone_token(tokens[i]))
+                }
+            }
+        },
+    }
+    let pos = if tokens.len() > 0 { tokens[tokens.len() - 1].end } else { 0 }
+    out.push(Token { kind: .Ident("returning"), start: pos, end: pos })
+    out.push(Token { kind: .Symbol(42), start: pos, end: pos })
+    out.push(Token { kind: .End, start: pos, end: pos })
+    out
+}
+
+pub fn rule_apply_row(mut db: Database, table_key: str, event: u8, old_values: [Value], new_values: [Value], tokens: [Token], returning_at: u64, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> RuleRowResult fails { SqlError } {
+    let result = RuleRowResult { suppress: false, returned: Vec.new<Vec<Value>>() }
+    if !table_has_rules(db, table_key, event) {
+        return result
+    }
+    if db.rule_depth > 64 {
+        let message = "infinite recursion detected in rules for relation \"${object_basename(table_key)}\""
+        fail .Runtime { code: "42P17", message }
+    }
+    let has_old = event == 2 || event == 4
+    let has_new = event == 2 || event == 3
+    for r in 0..db.rules.len() {
+        let rule = db.rules[r].clone()
+        if rule.table != table_key || rule.event != event || rule.enabled == 1 {
+            continue
+        }
+        if !rule_condition_matches(db, rule, table_key, old_values, new_values, has_old, has_new, params)? {
+            continue
+        }
+        if rule.instead {
+            result.suppress = true
+        }
+        for a in 0..rule.actions.len() {
+            let action = rule.actions[a]
+            if action.kind == 0 {
+                continue
+            }
+            let substituted = rule_substitute_tokens(db, table_key, action.tokens, old_values, new_values, has_old, has_new)?
+            db.rule_depth += 1
+            if rule.instead && returning_at != 0 && action.has_returning {
+                match rule_action_target_columns(db, action.tokens) {
+                    .Some(target) => {
+                        let target_key = target.0
+                        let target_columns = target.1
+                        let exec_tokens = rule_strip_returning_add_star(substituted)
+                        let executed = execute_with_xid(mut db, exec_tokens, "", params, xid, snapshot) catch {
+                            error => {
+                                db.rule_depth -= 1
+                                fail error
+                            },
+                        }
+                        match move executed {
+                            .Rows(set) => {
+                                let outer_parsed = parse_returning_clause(tokens, returning_at, target_columns)?
+                                let spec = match outer_parsed.0 {
+                                    .Some(found) => found,
+                                    .None => {
+                                        db.rule_depth -= 1
+                                        return result
+                                    },
+                                }
+                                let built = build_returning_result(db, tokens, params, target_key, target_columns, spec, set.rows) catch {
+                                    error => {
+                                        db.rule_depth -= 1
+                                        fail error
+                                    },
+                                }
+                                for row_index in 0..built.rows.len() {
+                                    result.returned.push(clone_row_values(built.rows[row_index]))
+                                }
+                            },
+                            .Command(_) => (),
+                        }
+                    },
+                    .None => {
+                        let _ = execute_with_xid(mut db, substituted, "", params, xid, snapshot) catch {
+                            error => {
+                                db.rule_depth -= 1
+                                fail error
+                            },
+                        }
+                    },
+                }
+            } else {
+                let _ = execute_with_xid(mut db, substituted, "", params, xid, snapshot) catch {
+                    error => {
+                        db.rule_depth -= 1
+                        fail error
+                    },
+                }
+            }
+            db.rule_depth -= 1
+        }
+    }
+    result
+}

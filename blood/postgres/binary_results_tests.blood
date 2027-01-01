@@ -215,3 +215,113 @@ test "binary result encoders reject unsupported or mismatched values cleanly" {
     let wrong_lowers = [1i64, 2i64].to_vec()
     assert((try binary_result_value(postgres.sql.Value.BoundedArray(single, 23, wrong_lowers), 1007)) is .Err(.Runtime { code: "22P03", .. }))
 }
+
+test "binary result extended builtins match C PostgreSQL payloads" {
+    let uuid_value = postgres.sql.Value.Uuid(0xa0ee_bc99_9c0b_4ef8, 0xbb6d_6bb9_bd38_0a11)
+    assert(std.bytes.eq(binary_result_value(uuid_value, 2950)?, [
+        160, 238, 188, 153, 156, 11, 78, 248, 187, 109, 107, 185, 189, 56, 10, 17,
+    ]))
+    let inet_value = postgres.sql.Value.Inet(2, 24, false, [192u8, 168, 1, 5].to_vec())
+    assert(std.bytes.eq(binary_result_value(inet_value, 869)?, [2, 24, 0, 4, 192, 168, 1, 5]))
+    let cidr_value = postgres.sql.Value.Inet(2, 24, true, [192u8, 168, 1, 0].to_vec())
+    assert(std.bytes.eq(binary_result_value(cidr_value, 650)?, [2, 24, 1, 4, 192, 168, 1, 0]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Macaddr(0x0800_2b01_0203), 829)?, [8, 0, 43, 1, 2, 3]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Macaddr8(0x0800_2bff_fe01_0203), 774)?, [8, 0, 43, 255, 254, 1, 2, 3]))
+    let bit_bytes = [0xa0u8].to_vec()
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Bit(3, bit_bytes.clone()), 1560)?, [0, 0, 0, 3, 160]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Varbit(3, bit_bytes), 1562)?, [0, 0, 0, 3, 160]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Money(123456), 790)?, [0, 0, 0, 0, 0, 1, 226, 64]))
+    let ts_micros: i64 = 1_704_157_445_000_000
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.TimestampTz(ts_micros), 1184)?, [
+        0, 2, 176, 234, 215, 238, 171, 64,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Timetz(45_000_000_000, -7200), 1266)?, [
+        0, 0, 0, 10, 122, 53, 130, 0, 255, 255, 227, 224,
+    ]))
+    assert(std.bytes.eq(binary_result_value(postgres.sql.Value.Jsonpath("$.\"a\""), 4072)?, [
+        1, 36, 46, 34, 97, 34,
+    ]))
+}
+
+test "binary result extended builtins round trip through parameter decoding" {
+    assert(binary_roundtrip_text(postgres.sql.Value.Uuid(0xa0ee_bc99_9c0b_4ef8, 0xbb6d_6bb9_bd38_0a11), 2950)? == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    assert(binary_roundtrip_text(postgres.sql.Value.Inet(2, 24, false, [192u8, 168, 1, 5].to_vec()), 869)? == "192.168.1.5/24")
+    assert(binary_roundtrip_text(postgres.sql.Value.Inet(2, 24, true, [192u8, 168, 1, 0].to_vec()), 650)? == "192.168.1.0/24")
+    assert(binary_roundtrip_text(postgres.sql.Value.Macaddr(0x0800_2b01_0203), 829)? == "08:00:2b:01:02:03")
+    assert(binary_roundtrip_text(postgres.sql.Value.Macaddr8(0x0800_2bff_fe01_0203), 774)? == "08:00:2b:ff:fe:01:02:03")
+    let bit_bytes = [0xa0u8].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Bit(3, bit_bytes.clone()), 1560)? == "101")
+    assert(binary_roundtrip_text(postgres.sql.Value.Varbit(3, bit_bytes), 1562)? == "101")
+    assert(binary_roundtrip_text(postgres.sql.Value.Money(123456), 790)? == "$1,234.56")
+    assert(binary_roundtrip_text(postgres.sql.Value.TimestampTz(1_704_157_445_000_000), 1184)? == "2024-01-02 01:04:05+00")
+    assert(binary_roundtrip_text(postgres.sql.Value.Timetz(45_000_000_000, -7200), 1266)? == "12:30:00+02")
+    assert(binary_roundtrip_text(postgres.sql.Value.Jsonpath("$.\"a\""), 4072)? == "$.\"a\"")
+}
+
+test "binary user type values encode and decode with database catalog" {
+    let db = postgres.sql.Database.new()
+    let params = Vec.new<Option<postgres.sql.Value>>()
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TYPE bin_mood AS ENUM ('sad', 'ok')", params)?
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TYPE bin_comp AS (a int, b text)", params)?
+    let _ = postgres.sql.execute_statement(mut db, "CREATE TYPE bin_rng AS RANGE (subtype = int4)", params)?
+    let enum_oid = db.types[0].oid
+    let comp_oid = db.types[1].oid
+    let rng_oid = db.types[2].oid
+    let enum_value = postgres.sql.Value.Enum(enum_oid, 1, "ok")
+    let enum_bytes = binary_result_value(enum_value, enum_oid)?
+    assert(std.bytes.eq(enum_bytes, [111, 107]))
+    let enum_decoded = match decode_param_db(db, enum_oid, 1, Option.Some(enum_bytes))? {
+        .Some(value) => value,
+        _ => postgres.sql.Value.Null,
+    }
+    assert(postgres.sql.value_text(enum_decoded) == .Some("ok"))
+    let comp_fields = [postgres.sql.Value.Int(10), postgres.sql.Value.Text("x")].to_vec()
+    let comp_value = postgres.sql.Value.Composite(comp_oid, comp_fields)
+    let comp_bytes = binary_result_value(comp_value, comp_oid)?
+    assert(std.bytes.eq(comp_bytes, [
+        0, 0, 0, 2,
+        0, 0, 0, 23, 0, 0, 0, 4, 0, 0, 0, 10,
+        0, 0, 0, 25, 0, 0, 0, 1, 120,
+    ]))
+    let comp_decoded = match decode_param_db(db, comp_oid, 1, Option.Some(comp_bytes))? {
+        .Some(value) => value,
+        _ => postgres.sql.Value.Null,
+    }
+    assert(postgres.sql.value_text(comp_decoded) == .Some("(10,x)"))
+    let range_value = postgres.sql.Value.Range(rng_oid, 6, [postgres.sql.Value.Int(1)].to_vec(), [postgres.sql.Value.Int(5)].to_vec())
+    let range_bytes = binary_result_value(range_value, rng_oid)?
+    assert(std.bytes.eq(range_bytes, [
+        6,
+        0, 0, 0, 4, 0, 0, 0, 1,
+        0, 0, 0, 4, 0, 0, 0, 5,
+    ]))
+    let range_decoded = match decode_param_db(db, rng_oid, 1, Option.Some(range_bytes))? {
+        .Some(value) => value,
+        _ => postgres.sql.Value.Null,
+    }
+    assert(postgres.sql.value_text(range_decoded) == .Some("[1,5]"))
+}
+
+
+test "binary geometry range and multirange values round trip" {
+    let point = postgres.sql.Value.Point(1.5, -2.0)
+    assert(std.bytes.eq(binary_result_value(point, 600)?, [
+        63, 248, 0, 0, 0, 0, 0, 0,
+        192, 0, 0, 0, 0, 0, 0, 0,
+    ]))
+    assert(binary_roundtrip_text(point, 600)? == "(1.5,-2)")
+    assert(binary_roundtrip_text(postgres.sql.Value.Lseg(0.0, 0.0, 3.0, 4.0), 601)? == "[(0,0),(3,4)]")
+    assert(binary_roundtrip_text(postgres.sql.Value.Line(1.0, -1.0, 1.0), 628)? == "{1,-1,1}")
+    assert(binary_roundtrip_text(postgres.sql.Value.Box(3.0, 4.0, 0.0, 0.0), 603)? == "(3,4),(0,0)")
+    let path_points = [postgres.sql.GeoPoint { x: 0.0, y: 0.0 }, postgres.sql.GeoPoint { x: 3.0, y: 0.0 }].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Path(true, path_points), 602)? == "[(0,0),(3,0)]")
+    let polygon_points = [postgres.sql.GeoPoint { x: 0.0, y: 0.0 }, postgres.sql.GeoPoint { x: 3.0, y: 0.0 }, postgres.sql.GeoPoint { x: 3.0, y: 4.0 }].to_vec()
+    assert(binary_roundtrip_text(postgres.sql.Value.Polygon(polygon_points), 604)? == "((0,0),(3,0),(3,4))")
+    assert(binary_roundtrip_text(postgres.sql.Value.Circle(1.0, 2.0, 3.0), 718)? == "<(1,2),3>")
+    let range_value = postgres.sql.Value.Range(3904, 2, [postgres.sql.Value.Int(1)].to_vec(), [postgres.sql.Value.Int(3)].to_vec())
+    assert(binary_roundtrip_text(range_value, 3904)? == "[1,3)")
+    let multirange_value = postgres.sql.Value.Multirange(4451, [range_value].to_vec())
+    assert(binary_roundtrip_text(multirange_value, 4451)? == "{[1,3)}")
+    let empty_multirange = postgres.sql.Value.Multirange(4451, Vec.new<postgres.sql.Value>())
+    assert(binary_roundtrip_text(empty_multirange, 4451)? == "{}")
+}

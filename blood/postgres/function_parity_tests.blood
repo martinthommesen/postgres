@@ -1,0 +1,148 @@
+namespace postgres.sql
+
+test "JSONPath methods and query features" {
+    let rows = eval_select("SELECT jsonb_path_query_array('{\"x\": \"20\", \"y\": 32}', '$.keyvalue()')")?
+    assert(value_text(rows[0].value) == .Some("[{\"id\": 0, \"key\": \"x\", \"value\": \"20\"}, {\"id\": 0, \"key\": \"y\", \"value\": 32}]"))
+    let methods = eval_select("SELECT jsonb_path_query_first('1234.5678', '$.decimal(6, 2)'), jsonb_path_query_first('{\"len\": \"1.9\"}', '$.len.double()'), jsonb_path_query_array('[1, \"yes\", false, 0]', '$[*].boolean()'), jsonb_path_query_array('[1.23, \"xyz\", false]', '$[*].string()')")?
+    assert(value_text(methods[0].value) == .Some("1234.57"))
+    assert(value_text(methods[1].value) == .Some("1.9"))
+    assert(value_text(methods[2].value) == .Some("[true, true, false, false]"))
+    assert(value_text(methods[3].value) == .Some("[\"1.23\", \"xyz\", \"false\"]"))
+    let datetimes = eval_select("SELECT jsonb_path_query_first('\"2023-08-15 12:34:56\"', '$.timestamp()'), jsonb_path_query_first('\"2023-08-15 12:34:56.789\"', '$.timestamp(2)'), jsonb_path_query_first('\"2023-08-15 12:34:56 +05:30\"', '$.timestamp_tz()'), jsonb_path_query_first('\"2023-08-15\"', '$.date()'), jsonb_path_query_first('\"12:34:56\"', '$.time()'), jsonb_path_query_array('[\"12:30\", \"18:40\"]', '$[*].datetime(\"HH24:MI\")')")?
+    assert(value_text(datetimes[0].value) == .Some("\"2023-08-15T12:34:56\""))
+    assert(value_text(datetimes[1].value) == .Some("\"2023-08-15T12:34:56.79\""))
+    assert(value_text(datetimes[2].value) == .Some("\"2023-08-15T12:34:56+05:30\""))
+    assert(value_text(datetimes[3].value) == .Some("\"2023-08-15\""))
+    assert(value_text(datetimes[4].value) == .Some("\"12:34:56\""))
+    assert(value_text(datetimes[5].value) == .Some("[\"12:30:00\", \"18:40:00\"]"))
+    let accessors = eval_select("SELECT jsonb_path_query_array('{\"a\":[1,2,3,4,5]}', '$.a[1 to 3]'), jsonb_path_query_array('{\"a\":[1,2,3,4,5]}', '$.a[0, 2, last]'), jsonb_path_query_array('{\"a\":{\"b\":1},\"c\":2}', '$.**'), jsonb_path_query_array('{\"a\":{\"b\":1},\"c\":2}', '$.**{1}')")?
+    assert(value_text(accessors[0].value) == .Some("[2, 3, 4]"))
+    assert(value_text(accessors[1].value) == .Some("[1, 3, 5]"))
+    assert(value_text(accessors[2].value) == .Some("[{\"a\": {\"b\": 1}, \"c\": 2}, {\"b\": 1}, 1, 2]"))
+    assert(value_text(accessors[3].value) == .Some("[{\"b\": 1}, 2]"))
+    let filters = eval_select("SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] ? (@ >= $$min && @ <= $$max)', '{\"min\":2,\"max\":3}'), jsonb_path_exists('{\"a\":[1,2,3]}', '$.a[*] ? (@ >= $$min)', '{\"min\":2}'), jsonb_path_match('{\"a\":1}', '$.a == $$x', '{\"x\":1}'), jsonb_path_query_array('[1, 3, 7, \"foo\"]', '$[*] ? ((@ > 0) is unknown)'), jsonb_path_query_array('[\"a\", \"b\", \"c\"]', '$[*] ? (@ <= \"b\")'), jsonb_path_query_array('[\"a.c\", \"abc\"]', '$[*] ? (@ like_regex \"a.c\" flag \"q\")'), jsonb_path_query_first('{\"x\":[1,2],\"y\":[2,4]}', 'strict $.* ? (exists (@ ? (@[*] > 2)))')")?
+    assert(value_text(filters[0].value) == .Some("2"))
+    assert(value_text(filters[1].value) == .Some("t"))
+    assert(value_text(filters[2].value) == .Some("t"))
+    assert(value_text(filters[3].value) == .Some("[\"foo\"]"))
+    assert(value_text(filters[4].value) == .Some("[\"a\", \"b\"]"))
+    assert(value_text(filters[5].value) == .Some("[\"a.c\"]"))
+    assert(value_text(filters[6].value) == .Some("[2, 4]"))
+    let predicate = eval_select("SELECT jsonb_path_query_first('{\"a\":1}', '$.a == 2'), jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] > 1'), jsonb_path_exists('{\"a\":1}', '$.a == 2'), jsonb_path_match('{\"a\":1}', '$.a == 2')")?
+    assert(value_text(predicate[0].value) == .Some("false"))
+    assert(value_text(predicate[1].value) == .Some("true"))
+    assert(value_text(predicate[2].value) == .Some("t"))
+    assert(value_text(predicate[3].value) == .Some("f"))
+}
+
+test "advanced regex predicates and replacement" {
+    let matches = eval_select("SELECT regexp_like('abc123', '[[:alpha:]]+[[:digit:]]+'), regexp_like('abc', '^[[:alpha:]]{3}$'), regexp_like('aaa', 'a{2,4}'), regexp_like('ab', 'a{3}'), regexp_like('abc', 'a(?:b|c)c'), regexp_like('foo bar', '\\ybar\\y'), regexp_like('foobar', '\\ybar\\y'), regexp_like('ABC', '^abc$', 'i')")?
+    assert(value_text(matches[0].value) == .Some("t"))
+    assert(value_text(matches[1].value) == .Some("t"))
+    assert(value_text(matches[2].value) == .Some("t"))
+    assert(value_text(matches[3].value) == .Some("f"))
+    assert(value_text(matches[4].value) == .Some("t"))
+    assert(value_text(matches[5].value) == .Some("t"))
+    assert(value_text(matches[6].value) == .Some("f"))
+    assert(value_text(matches[7].value) == .Some("t"))
+    let operators = eval_select("SELECT 'abc' ~ 'b', 'ABC' ~* 'abc', 'abc' !~ 'z', 'abc' !~* 'b'")?
+    assert(value_text(operators[0].value) == .Some("t"))
+    assert(value_text(operators[1].value) == .Some("t"))
+    assert(value_text(operators[2].value) == .Some("t"))
+    assert(value_text(operators[3].value) == .Some("f"))
+    let replacements = eval_select("SELECT regexp_replace('abc123def456', '[0-9]+', '#'), regexp_replace('abc123def456', '[0-9]+', '#', 'g'), regexp_replace('abc123', '([a-z]+)([0-9]+)', '\\2-\\1')")?
+    assert(value_text(replacements[0].value) == .Some("abc#def456"))
+    assert(value_text(replacements[1].value) == .Some("abc#def#"))
+    assert(value_text(replacements[2].value) == .Some("123-abc"))
+    let captures = eval_select("SELECT regexp_match('foobarbequebar', '(bar)(beque)'), regexp_match('foobarbequebar', 'bar'), regexp_match('foobar', '(xyz)'), regexp_split_to_array('the quick brown fox', '\\s+'), regexp_count('the quick brown fox', '\\s+'), regexp_substr('the quick brown fox', '\\w+', 1, 2)")?
+    assert(value_text(captures[0].value) == .Some("{bar,beque}"))
+    assert(value_text(captures[1].value) == .Some("{bar}"))
+    assert(captures[2].value is .Null)
+    assert(value_text(captures[3].value) == .Some("{the,quick,brown,fox}"))
+    assert(value_text(captures[4].value) == .Some("3"))
+    assert(value_text(captures[5].value) == .Some("quick"))
+}
+
+test "additional scalar string numeric date and JSON functions" {
+    let temporal = eval_select("SELECT make_date(2024,2,29), make_time(12,34,56.5), make_timestamp(2024,2,29,12,34,56.5), isfinite(DATE '2024-01-01'), justify_days(INTERVAL '35 days'), justify_hours(INTERVAL '27 hours'), justify_interval(INTERVAL '35 days 27 hours'), date_bin(INTERVAL '15 minutes', TIMESTAMP '2024-01-01 12:34:56', TIMESTAMP '2024-01-01 00:00:00')")?
+    assert(value_text(temporal[0].value) == .Some("2024-02-29"))
+    assert(value_text(temporal[1].value) == .Some("12:34:56.5"))
+    assert(value_text(temporal[2].value) == .Some("2024-02-29 12:34:56.5"))
+    assert(value_text(temporal[3].value) == .Some("t"))
+    assert(value_text(temporal[4].value) == .Some("1 mon 5 days"))
+    assert(value_text(temporal[5].value) == .Some("1 day 03:00:00"))
+    assert(value_text(temporal[6].value) == .Some("1 mon 6 days 03:00:00"))
+    assert(value_text(temporal[7].value) == .Some("2024-01-01 12:30:00"))
+    let numeric = eval_select("SELECT to_hex(255), to_bin(10), to_oct(8), scale('123.4500'::numeric), min_scale('123.4500'::numeric), trim_scale('123.4500'::numeric), num_nulls(1,NULL,NULL), num_nonnulls(1,NULL,NULL), bit_length('abc'), bit_length('\\x0102'::bytea), gcd(12,18), lcm(4,6), div(-7,2), log(100), cbrt(-8), degrees(pi()), radians(180), width_bucket(5.35, 0.024, 10.06, 5)")?
+    assert(value_text(numeric[0].value) == .Some("ff"))
+    assert(value_text(numeric[1].value) == .Some("1010"))
+    assert(value_text(numeric[2].value) == .Some("10"))
+    assert(value_text(numeric[3].value) == .Some("4"))
+    assert(value_text(numeric[4].value) == .Some("2"))
+    assert(value_text(numeric[5].value) == .Some("123.45"))
+    assert(value_text(numeric[6].value) == .Some("2"))
+    assert(value_text(numeric[7].value) == .Some("1"))
+    assert(value_text(numeric[8].value) == .Some("24"))
+    assert(value_text(numeric[9].value) == .Some("16"))
+    assert(value_text(numeric[10].value) == .Some("6"))
+    assert(value_text(numeric[11].value) == .Some("12"))
+    assert(value_text(numeric[12].value) == .Some("-3"))
+    assert(value_text(numeric[13].value) == .Some("2"))
+    assert(value_text(numeric[14].value) == .Some("-2"))
+    assert(value_text(numeric[15].value) == .Some("180"))
+    assert(value_text(numeric[16].value) == .Some("3.141592653589793"))
+    assert(value_text(numeric[17].value) == .Some("3"))
+    let json = eval_select("SELECT to_json(ARRAY[1,2]), array_to_json(ARRAY['a','b']), json_typeof('{\"a\":1}'::json), json_array_length('[1,2,3]'::json), json_strip_nulls('{\"a\":null,\"b\":1}'::json), JSON_OBJECT('a': 1, 'b': 'x'), JSON_OBJECT('a': 1 RETURNING jsonb), JSON_ARRAY(1, 2, 3), JSON_ARRAY('a', NULL, true), JSON_ARRAY('a', NULL, true NULL ON NULL), JSON_OBJECT('a': NULL, 'b': 1 ABSENT ON NULL), JSON_VALUE('{\"a\":\"x\"}', '$.a'), JSON_EXISTS('{\"a\":1}', '$.a'), JSON_QUERY('{\"a\":[1,2]}', '$.a')")?
+    assert(value_text(json[0].value) == .Some("[1,2]"))
+    assert(value_text(json[1].value) == .Some("[\"a\",\"b\"]"))
+    assert(value_text(json[2].value) == .Some("object"))
+    assert(value_text(json[3].value) == .Some("3"))
+    assert(value_text(json[4].value) == .Some("{\"b\":1}"))
+    assert(value_text(json[5].value) == .Some("{\"a\" : 1, \"b\" : \"x\"}"))
+    assert(value_text(json[6].value) == .Some("{\"a\": 1}"))
+    assert(value_text(json[7].value) == .Some("[1, 2, 3]"))
+    assert(value_text(json[8].value) == .Some("[\"a\", true]"))
+    assert(value_text(json[9].value) == .Some("[\"a\", null, true]"))
+    assert(value_text(json[10].value) == .Some("{\"b\" : 1}"))
+    assert(value_text(json[11].value) == .Some("x"))
+    assert(value_text(json[12].value) == .Some("t"))
+    assert(value_text(json[13].value) == .Some("[1, 2]"))
+}
+
+test "broader set-returning functions in SELECT FROM and joins" {
+    let constant_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM string_to_table('a,b,c', ',')", empty_params())?)
+    assert(constant_rows.rows.len() == 3)
+    let split_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM regexp_split_to_table('a1b22c', '[0-9]+')", empty_params())?)
+    assert(split_rows.rows.len() == 3)
+    assert(value_text(split_rows.rows[0][0]) == .Some("a"))
+    assert(value_text(split_rows.rows[1][0]) == .Some("b"))
+    assert(value_text(split_rows.rows[2][0]) == .Some("c"))
+    let matched_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM regexp_matches('foobarbequebar', 'bar', 'g')", empty_params())?)
+    assert(matched_rows.rows.len() == 2)
+    assert(value_text(matched_rows.rows[0][0]) == .Some("{bar}"))
+    let groups_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM regexp_matches('foobarbequebar', '(bar)(beque)')", empty_params())?)
+    assert(groups_rows.rows.len() == 1)
+    assert(value_text(groups_rows.rows[0][0]) == .Some("{bar,beque}"))
+    let subscripts_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM generate_subscripts(ARRAY['a','b','c'], 1)", empty_params())?)
+    assert(subscripts_rows.rows.len() == 3)
+    assert(value_text(subscripts_rows.rows[2][0]) == .Some("3"))
+    let reverse_rows = require_rows(execute_statement(mut Database.new(), "SELECT * FROM generate_subscripts('[0:2]={10,20,30}'::int[], 1, true)", empty_params())?)
+    assert(reverse_rows.rows.len() == 3)
+    assert(value_text(reverse_rows.rows[0][0]) == .Some("2"))
+    assert(value_text(reverse_rows.rows[2][0]) == .Some("0"))
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE srf_words (id int PRIMARY KEY, s text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO srf_words VALUES (1,'a,b'),(2,'c,d')", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT w.id, t.v FROM srf_words AS w JOIN string_to_table(w.s, ',') AS t(v) ON true ORDER BY w.id", empty_params())?)
+    assert(joined.rows.len() == 4)
+    assert(value_text(joined.rows[0][0]) == .Some("1"))
+    assert(value_text(joined.rows[0][1]) == .Some("a"))
+    assert(value_text(joined.rows[3][0]) == .Some("2"))
+    assert(value_text(joined.rows[3][1]) == .Some("d"))
+    let regex_joined = require_rows(execute_statement(mut db, "SELECT w.id, t.v FROM srf_words AS w CROSS JOIN regexp_split_to_table(w.s, ',') AS t(v) ORDER BY w.id", empty_params())?)
+    assert(regex_joined.rows.len() == 4)
+    let path_tz = require_rows(execute_statement(mut db, "SELECT * FROM jsonb_path_query_tz('{\"a\":[1,2,3]}'::jsonb, '$.a[*]') AS p(v) ORDER BY v", empty_params())?)
+    assert(path_tz.rows.len() == 3)
+    let lateral = require_rows(execute_statement(mut db, "SELECT w.id, g.v FROM srf_words AS w, LATERAL regexp_split_to_table(w.s, ',') AS g(v) ORDER BY w.id", empty_params())?)
+    assert(lateral.rows.len() == 4)
+}

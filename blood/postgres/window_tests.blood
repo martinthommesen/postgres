@@ -1,0 +1,192 @@
+namespace postgres.sql
+
+fn window_test_float(value: view Value) -> f64 {
+    match value {
+        .Float(number) => number,
+        _ => 999.0,
+    }
+}
+
+test "window ranking and aggregate functions follow partitions and peers" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE w (g text, n int, b bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO w VALUES ('a',1,true),('a',2,false),('a',2,true),('a',5,NULL),('b',10,true),('b',20,false),('c',NULL,NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT g, n, row_number() OVER (PARTITION BY g ORDER BY n), rank() OVER (PARTITION BY g ORDER BY n), dense_rank() OVER (PARTITION BY g ORDER BY n), percent_rank() OVER (PARTITION BY g ORDER BY n), cume_dist() OVER (PARTITION BY g ORDER BY n) FROM w ORDER BY g, n NULLS LAST, row_number() OVER (PARTITION BY g ORDER BY n)", empty_params())?)
+    assert(rows.rows.len() == 7)
+    assert(rows.columns[2].name == "row_number" && rows.columns[2].type_oid == 20)
+    assert(rows.columns[3].type_oid == 20 && rows.columns[4].type_oid == 20)
+    assert(rows.columns[5].type_oid == 701 && rows.columns[6].type_oid == 701)
+    assert(rows.rows[0][2] is .Int(1) && rows.rows[0][3] is .Int(1) && rows.rows[0][4] is .Int(1))
+    assert(rows.rows[1][2] is .Int(2) && rows.rows[1][3] is .Int(2) && rows.rows[1][4] is .Int(2))
+    assert(rows.rows[2][2] is .Int(3) && rows.rows[2][3] is .Int(2) && rows.rows[2][4] is .Int(2))
+    assert(rows.rows[3][2] is .Int(4) && rows.rows[3][3] is .Int(4) && rows.rows[3][4] is .Int(3))
+    assert(window_test_float(rows.rows[0][5]) == 0.0)
+    assert(window_test_float(rows.rows[3][5]) == 1.0)
+    assert(window_test_float(rows.rows[4][6]) == 0.5 && window_test_float(rows.rows[5][6]) == 1.0)
+
+    let sums = require_rows(execute_statement(mut db, "SELECT g, n, sum(n) OVER (PARTITION BY g ORDER BY n), avg(n) OVER (PARTITION BY g ORDER BY n), min(n) OVER (PARTITION BY g ORDER BY n), max(n) OVER (PARTITION BY g ORDER BY n), count(*) OVER (PARTITION BY g ORDER BY n), count(n) OVER (PARTITION BY g) FROM w ORDER BY g, n NULLS LAST, row_number() OVER (PARTITION BY g ORDER BY n)", empty_params())?)
+    assert(sums.columns[2].type_oid == 20 && sums.columns[3].type_oid == 1700)
+    assert(sums.rows[1][2] is .Int(5) && sums.rows[2][2] is .Int(5))
+    assert(sums.rows[1][3] is .Numeric("1.6666666666666667"))
+    assert(sums.rows[0][6] is .Int(1) && sums.rows[2][6] is .Int(3))
+    assert(sums.rows[0][7] is .Int(4) && sums.rows[3][7] is .Int(4))
+    assert(sums.rows[6][2] is .Null && sums.rows[6][4] is .Null && sums.rows[6][5] is .Null)
+
+    let logical = require_rows(execute_statement(mut db, "SELECT g, bool_and(b) OVER (PARTITION BY g), bool_or(b) OVER (PARTITION BY g), every(b) OVER (PARTITION BY g) FROM w WHERE g IN ('a','b') ORDER BY g, n NULLS LAST, row_number() OVER (PARTITION BY g ORDER BY n)", empty_params())?)
+    assert(logical.columns[1].type_oid == 16 && logical.columns[2].type_oid == 16)
+    assert(logical.rows[0][1] is .Bool(false) && logical.rows[1][1] is .Bool(false))
+    assert(logical.rows[1][2] is .Bool(true))
+}
+
+test "window frame clauses, defaults, groups, ranges and exclusions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE f (n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO f VALUES (1),(2),(2),(3),(NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n), sum(n) OVER (), sum(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), sum(n) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(n) OVER (ORDER BY n GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM f ORDER BY n NULLS LAST, row_number() OVER (ORDER BY n NULLS LAST, n)", empty_params())?)
+    assert(rows.rows.len() == 5)
+    assert(rows.rows[0][1] is .Int(1) && rows.rows[1][1] is .Int(5) && rows.rows[2][1] is .Int(5))
+    assert(rows.rows[3][1] is .Int(8) && rows.rows[4][1] is .Int(8))
+    assert(rows.rows[0][2] is .Int(8) && rows.rows[4][2] is .Int(8))
+    assert(rows.rows[1][3] is .Int(3) && rows.rows[2][3] is .Int(4))
+    assert(rows.rows[0][4] is .Int(5) && rows.rows[1][4] is .Int(8) && rows.rows[3][4] is .Int(7))
+    assert(rows.rows[1][5] is .Int(5) && rows.rows[3][5] is .Int(7))
+
+    let excluded = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW), sum(n) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP), sum(n) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES), sum(n) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS) FROM f ORDER BY n NULLS LAST, row_number() OVER (ORDER BY n NULLS LAST, n)", empty_params())?)
+    assert(excluded.rows[0][1] is .Null)
+    assert(excluded.rows[1][1] is .Int(1) && excluded.rows[2][1] is .Int(3))
+    assert(excluded.rows[1][2] is .Int(1) && excluded.rows[2][2] is .Int(1))
+    assert(excluded.rows[1][3] is .Int(3) && excluded.rows[2][3] is .Int(3))
+    assert(excluded.rows[3][4] is .Int(8))
+
+    let desc = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n DESC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING), sum(n) OVER (ORDER BY n ASC NULLS FIRST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM f ORDER BY n NULLS LAST, row_number() OVER (ORDER BY n NULLS LAST, n)", empty_params())?)
+    assert(desc.rows[0][1] is .Int(5) && desc.rows[1][1] is .Int(8) && desc.rows[3][1] is .Int(7))
+    assert(desc.rows[0][2] is .Int(5) && desc.rows[4][2] is .Null)
+
+    let bounds = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), sum(n) OVER (ORDER BY n ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), sum(n) OVER (ORDER BY n GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING), sum(n) OVER (ORDER BY n GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM f ORDER BY n NULLS LAST, row_number() OVER (ORDER BY n NULLS LAST, n)", empty_params())?)
+    assert(bounds.rows[0][1] is .Null && bounds.rows[1][1] is .Int(1))
+    assert(bounds.rows[0][2] is .Int(4) && bounds.rows[2][2] is .Int(3))
+    assert(bounds.rows[1][3] is .Int(1) && bounds.rows[3][3] is .Int(5))
+    assert(bounds.rows[0][4] is .Int(7) && bounds.rows[1][4] is .Int(3) && bounds.rows[2][4] is .Int(3))
+}
+
+test "window value functions and named windows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE v (id int, g text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO v VALUES (1,'a',1),(2,'a',2),(3,'a',2),(4,'a',5),(5,'b',10),(6,'b',20),(7,'c',NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, lag(n) OVER w, lead(n, 2, -1) OVER w, lag(n, -1, 99) OVER w, lag(n, 1, 2.5) OVER w, first_value(n) OVER w, last_value(n) OVER w, nth_value(n, 2) OVER w FROM v WINDOW w AS (ORDER BY id) ORDER BY id", empty_params())?)
+    assert(rows.columns[1].name == "lag" && rows.columns[1].type_oid == 23)
+    assert(rows.rows[0][1] is .Null && rows.rows[0][2] is .Int(2) && rows.rows[0][3] is .Int(2) && window_test_float(rows.rows[0][4]) == 2.5)
+    assert(rows.rows[5][2] is .Int(-1) && rows.rows[6][1] is .Int(20))
+    assert(rows.rows[1][5] is .Int(1) && rows.rows[1][6] is .Int(2) && rows.rows[1][7] is .Int(2))
+    assert(rows.rows[0][7] is .Null)
+
+    let ntile_rows = require_rows(execute_statement(mut db, "SELECT id, ntile(3) OVER (ORDER BY id), ntile(10) OVER (ORDER BY id), row_number() OVER (PARTITION BY g ORDER BY n NULLS LAST), rank() OVER (ORDER BY n NULLS LAST) FROM v ORDER BY id", empty_params())?)
+    assert(ntile_rows.columns[1].type_oid == 23)
+    assert(ntile_rows.rows[0][1] is .Int(1) && ntile_rows.rows[2][1] is .Int(1) && ntile_rows.rows[3][1] is .Int(2))
+    assert(ntile_rows.rows[6][2] is .Int(7) && ntile_rows.rows[1][3] is .Int(2))
+    assert(ntile_rows.rows[2][3] is .Int(3) && ntile_rows.rows[4][3] is .Int(1))
+    assert(ntile_rows.rows[0][4] is .Int(1) && ntile_rows.rows[1][4] is .Int(2) && ntile_rows.rows[2][4] is .Int(2))
+
+    let extended = require_rows(execute_statement(mut db, "SELECT id, row_number() OVER (w ORDER BY n DESC NULLS LAST, id) FROM v WINDOW w AS (PARTITION BY g) ORDER BY id", empty_params())?)
+    assert(extended.rows[0][1] is .Int(4) && extended.rows[3][1] is .Int(1))
+    assert(extended.rows[4][1] is .Int(2) && extended.rows[5][1] is .Int(1))
+}
+
+test "windows run after filtering, grouping and having and before distinct and limits" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE g (grp text, n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO g VALUES ('a',1),('a',2),('a',5),('b',10),('b',20),('c',NULL)", empty_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT grp, count(*) AS c, rank() OVER (ORDER BY count(*) DESC, grp) AS rk, sum(count(*)) OVER () AS total, cume_dist() OVER (ORDER BY count(*)) AS cd FROM g GROUP BY grp HAVING count(*) > 0 ORDER BY grp", empty_params())?)
+    assert(rows.rows.len() == 3)
+    assert(rows.rows[0][0] is .Text("a") && rows.rows[0][1] is .Int(3) && rows.rows[0][2] is .Int(1) && rows.rows[0][3] is .Numeric("6"))
+    assert(rows.rows[1][2] is .Int(2) && rows.rows[2][2] is .Int(3))
+
+    let sums = require_rows(execute_statement(mut db, "SELECT grp, sum(n) AS s, row_number() OVER (ORDER BY sum(n) DESC NULLS LAST, grp) AS rn FROM g GROUP BY grp ORDER BY grp", empty_params())?)
+    assert(sums.rows[0][2] is .Int(2) && sums.rows[1][2] is .Int(1) && sums.rows[2][2] is .Int(3))
+
+    let filtered = require_rows(execute_statement(mut db, "SELECT grp, n, sum(n) OVER (PARTITION BY grp ORDER BY n) FROM g WHERE n IS NOT NULL ORDER BY grp, n", empty_params())?)
+    assert(filtered.rows.len() == 5 && filtered.rows[2][2] is .Int(8))
+
+    let distinct = require_rows(execute_statement(mut db, "SELECT DISTINCT grp, count(*) OVER (PARTITION BY grp) FROM g ORDER BY grp", empty_params())?)
+    assert(distinct.rows.len() == 3 && distinct.rows[0][1] is .Int(3) && distinct.rows[2][1] is .Int(1))
+
+    let limited = require_rows(execute_statement(mut db, "SELECT grp, row_number() OVER (ORDER BY grp) AS rn FROM g GROUP BY grp ORDER BY rn DESC LIMIT 2 OFFSET 1", empty_params())?)
+    assert(limited.rows.len() == 2 && limited.rows[0][0] is .Text("b") && limited.rows[1][0] is .Text("a"))
+
+    let order_expr = require_rows(execute_statement(mut db, "SELECT grp, n FROM g WHERE n IS NOT NULL ORDER BY row_number() OVER (ORDER BY n DESC), n", empty_params())?)
+    assert(order_expr.rows[0][1] is .Int(20) && order_expr.rows[4][1] is .Int(1))
+
+    let alias_order = require_rows(execute_statement(mut db, "SELECT grp, count(*) OVER (PARTITION BY grp) AS c FROM g ORDER BY c DESC, grp", empty_params())?)
+    assert(alias_order.rows[0][0] is .Text("a") && alias_order.rows[3][0] is .Text("b") && alias_order.rows[5][0] is .Text("c"))
+}
+
+test "windows work over joins, derived tables, table functions and empty input" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE j1 (id int, grp text, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE j2 (id int, w int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO j1 VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'b',15)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO j2 VALUES (1,100),(2,200),(4,50)", empty_params())?
+    let joined = require_rows(execute_statement(mut db, "SELECT j1.id, j1.grp, j2.w, row_number() OVER (PARTITION BY j1.grp ORDER BY j1.v), sum(j1.v) OVER (PARTITION BY j1.grp), count(*) OVER () FROM j1 JOIN j2 ON j1.id = j2.id ORDER BY j1.id", empty_params())?)
+    assert(joined.rows.len() == 3 && joined.rows[0][3] is .Int(1) && joined.rows[1][3] is .Int(2))
+    assert(joined.rows[0][4] is .Int(30) && joined.rows[0][5] is .Int(3))
+
+    let left_join = require_rows(execute_statement(mut db, "SELECT j1.id, rank() OVER (ORDER BY j2.w DESC NULLS LAST), count(*) OVER () FROM j1 LEFT JOIN j2 ON j1.id = j2.id ORDER BY j1.id", empty_params())?)
+    assert(left_join.rows[2][1] is .Int(4) && left_join.rows[3][1] is .Int(3) && left_join.rows[2][2] is .Int(4))
+
+    let grouped_join = require_rows(execute_statement(mut db, "SELECT j1.grp, sum(j2.w), rank() OVER (ORDER BY sum(j2.w) DESC NULLS LAST) FROM j1 LEFT JOIN j2 ON j1.id = j2.id GROUP BY j1.grp ORDER BY j1.grp", empty_params())?)
+    assert(grouped_join.rows[0][2] is .Int(1) && grouped_join.rows[1][2] is .Int(2))
+
+    let derived = require_rows(execute_statement(mut db, "SELECT id, rn FROM (SELECT id, row_number() OVER (PARTITION BY grp ORDER BY v) AS rn FROM j1) AS d WHERE rn <= 2 ORDER BY id", empty_params())?)
+    assert(derived.rows.len() == 4 && derived.rows[1][1] is .Int(2) && derived.rows[3][1] is .Int(2))
+
+    let series = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM generate_series(1, 3) AS s(n) ORDER BY n", empty_params())?)
+    assert(series.rows[0][1] is .Int(1) && series.rows[1][1] is .Int(3) && series.rows[2][1] is .Int(5))
+
+    let constant = require_rows(execute_statement(mut db, "SELECT row_number() OVER (), sum(5) OVER (), lag(7, 1, 9) OVER ()", empty_params())?)
+    assert(constant.rows.len() == 1 && constant.rows[0][0] is .Int(1) && constant.rows[0][1] is .Int(5) && constant.rows[0][2] is .Int(9))
+
+    let empty = require_rows(execute_statement(mut db, "SELECT id, row_number() OVER (), count(*) OVER () FROM j1 WHERE id > 99", empty_params())?)
+    assert(empty.rows.len() == 0)
+
+    let implicit = require_rows(execute_statement(mut db, "SELECT count(*), row_number() OVER () FROM j1 WHERE id > 99", empty_params())?)
+    assert(implicit.rows.len() == 1 && implicit.rows[0][0] is .Int(0) && implicit.rows[0][1] is .Int(1))
+}
+
+test "window parameters and error cases" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE p (n int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO p VALUES (1),(2),(3)", empty_params())?
+    let params: [Option<Value>] = [Option.Some(Value.Int(2)), Option.Some(Value.Int(10))]
+    let rows = require_rows(execute_statement(mut db, "SELECT n, sum(n) OVER (ORDER BY n ROWS BETWEEN $1 PRECEDING AND CURRENT ROW), lag(n, $1, $2) OVER (ORDER BY n), count(*) OVER () + $2 FROM p ORDER BY n", params)?)
+    assert(rows.rows[0][1] is .Int(1) && rows.rows[1][1] is .Int(3) && rows.rows[2][1] is .Int(6))
+    assert(rows.rows[0][2] is .Int(10) && rows.rows[1][2] is .Int(10) && rows.rows[2][2] is .Int(1))
+    assert(rows.rows[0][3] is .Int(13))
+
+    assert((try execute_statement(mut db, "SELECT ntile(0) OVER () FROM p", empty_params())) is .Err(.Runtime { code: "22014", .. }))
+    assert((try execute_statement(mut db, "SELECT nth_value(n, 0) OVER () FROM p", empty_params())) is .Err(.Runtime { code: "22016", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(n) OVER (ORDER BY n ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM p", empty_params())) is .Err(.Runtime { code: "22013", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(n) OVER (ORDER BY n ROWS BETWEEN NULL PRECEDING AND CURRENT ROW) FROM p", empty_params())) is .Err(.Runtime { code: "22023", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(n) OVER (ORDER BY n, n RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p", empty_params())) is .Err(.Runtime { code: "42P20", .. }))
+    assert((try execute_statement(mut db, "SELECT row_number() FILTER (WHERE true) OVER () FROM p", empty_params())) is .Err(.Runtime { code: "0A000", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(DISTINCT n) OVER () FROM p", empty_params())) is .Err(.Runtime { code: "0A000", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(n) OVER (ORDER BY n RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM p", empty_params())) is .Err(.Runtime { code: "22013", .. }))
+    assert((try execute_statement(mut db, "SELECT sum(n) FILTER (WHERE count(*) > 0) OVER () FROM p", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT n FROM p GROUP BY n HAVING row_number() OVER () > 0", empty_params())) is .Err(.Runtime { code: "42P20", .. }))
+    assert((try execute_statement(mut db, "SELECT n FROM p WHERE row_number() OVER () > 0", empty_params())) is .Err(.Runtime { code: "42P20", .. }))
+    assert((try execute_statement(mut db, "SELECT n FROM p GROUP BY row_number() OVER ()", empty_params())) is .Err(.Runtime { code: "42P20", .. }))
+    assert((try execute_statement(mut db, "SELECT row_number() OVER (ORDER BY n ROWS BETWEEN UNBOUNDED FOLLOWING AND CURRENT ROW) FROM p", empty_params())) is .Err(.Runtime { code: "42P20", .. }))
+}
+
+test "Describe reports window function names and types without running queries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE d (id int, n int, b bool)", empty_params())?
+    let before = db.next_xid
+    let columns = describe_query(db, 0, "SELECT row_number() OVER (), rank() OVER (ORDER BY n), ntile($1) OVER (), percent_rank() OVER (), lag(n, 1, 2) OVER (), sum(n) OVER (), avg(n) OVER (), bool_and(b) OVER (), count(*) OVER (), row_number() OVER w AS rn FROM d WINDOW w AS (PARTITION BY id ORDER BY n)", [23u32])?
+    let expected = [20u32, 20, 23, 701, 23, 20, 1700, 16, 20, 20]
+    assert(columns.len() == expected.len())
+    for i in 0..expected.len() {
+        assert(columns[i].type_oid == expected[i])
+    }
+    assert(columns[0].name == "row_number" && columns[5].name == "sum" && columns[9].name == "rn")
+    assert(db.next_xid == before)
+}

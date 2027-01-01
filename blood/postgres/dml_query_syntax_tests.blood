@@ -1,0 +1,260 @@
+namespace postgres.sql
+
+test "TABLE shorthand returns relation rows in derived and set queries" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_tbl (id int, label text)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_tbl VALUES (1, 'a'), (2, 'b')", empty_params())?
+    let plain = require_rows(execute_statement(mut db, "TABLE dml_tbl", empty_params())?)
+    assert(plain.rows.len() == 2)
+    assert(plain.rows[0][0] is .Int(1))
+    assert(plain.columns[0].name == "id")
+    let only = require_rows(execute_statement(mut db, "TABLE ONLY dml_tbl ORDER BY id DESC LIMIT 1", empty_params())?)
+    assert(only.rows.len() == 1)
+    assert(only.rows[0][0] is .Int(2))
+    let derived = require_rows(execute_statement(mut db, "SELECT id, label FROM (TABLE dml_tbl) AS s ORDER BY id", empty_params())?)
+    assert(derived.rows.len() == 2)
+    let combined = require_rows(execute_statement(mut db, "TABLE dml_tbl UNION ALL TABLE dml_tbl ORDER BY id, label", empty_params())?)
+    assert(combined.rows.len() == 4)
+    let cte_main = require_rows(execute_statement(mut db, "WITH q AS (TABLE dml_tbl) TABLE q ORDER BY id", empty_params())?)
+    assert(cte_main.rows.len() == 2 && cte_main.rows[0][0] is .Int(1))
+    assert((try execute_statement(mut db, "TABLE dml_missing", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+}
+
+test "DISTINCT ON selects first row per key with ORDER BY and LIMIT" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_do (a int, b int, c int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_do VALUES (1, 10, 1), (1, 20, 2), (2, 10, 3), (2, 30, 4), (NULL, 10, 5), (NULL, 20, 6)", empty_params())?
+    let first = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_do ORDER BY a, b", empty_params())?)
+    assert(first.rows.len() == 3)
+    assert(first.rows[0][0] is .Int(1) && first.rows[0][1] is .Int(10))
+    assert(first.rows[1][0] is .Int(2) && first.rows[1][1] is .Int(10))
+    assert(first.rows[2][0] is .Null && first.rows[2][1] is .Int(10))
+    let desc = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_do ORDER BY a, b DESC", empty_params())?)
+    assert(desc.rows.len() == 3)
+    assert(desc.rows[0][1] is .Int(20))
+    assert(desc.rows[1][1] is .Int(30))
+    assert(desc.rows[2][1] is .Int(20))
+    let limited = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_do ORDER BY a DESC NULLS LAST, b DESC LIMIT 2", empty_params())?)
+    assert(limited.rows.len() == 2)
+    assert(limited.rows[0][0] is .Int(2) && limited.rows[0][1] is .Int(30))
+    assert(limited.rows[1][0] is .Int(1) && limited.rows[1][1] is .Int(20))
+    let alias_order = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a AS x, b FROM dml_do ORDER BY x DESC, b", empty_params())?)
+    assert(alias_order.rows.len() == 3)
+    assert(alias_order.rows[0][0] is .Null)
+    let join_rows = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (l.a) l.a, l.b, r.c FROM dml_do l JOIN dml_do r ON l.a = r.a ORDER BY l.a, l.b DESC, r.c", empty_params())?)
+    assert(join_rows.rows.len() == 2)
+    assert(join_rows.rows[0][1] is .Int(20))
+    let derived = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (s.a) s.a, s.b FROM (SELECT a, b FROM dml_do WHERE c > 1) AS s ORDER BY s.a, s.b DESC", empty_params())?)
+    assert(derived.rows.len() == 3)
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_do ORDER BY b, a", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON (a) a FROM dml_do ORDER BY b", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON () a FROM dml_do", empty_params())) is .Err(.Syntax { .. }))
+}
+
+test "grouping sets, rollup, cube and GROUPING follow PostgreSQL semantics" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_gs (a int, b int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_gs VALUES (1,10,1),(1,20,2),(2,10,3),(2,NULL,4),(NULL,10,5)", empty_params())?
+    let sets = require_rows(execute_statement(mut db, "SELECT a, b, grouping(a), grouping(b), grouping(a,b), sum(v) FROM dml_gs GROUP BY GROUPING SETS ((a,b),(a),()) ORDER BY grouping(a,b), a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(sets.rows.len() == 9)
+    assert(sets.rows[0][0] is .Int(1) && sets.rows[0][1] is .Int(10) && sets.rows[0][2] is .Int(0) && sets.rows[0][3] is .Int(0) && sets.rows[0][4] is .Int(0) && sets.rows[0][5] is .Int(1))
+    assert(sets.rows[1][0] is .Int(1) && sets.rows[1][1] is .Int(20) && sets.rows[1][2] is .Int(0) && sets.rows[1][3] is .Int(0) && sets.rows[1][4] is .Int(0) && sets.rows[1][5] is .Int(2))
+    assert(sets.rows[2][0] is .Int(2) && sets.rows[2][1] is .Int(10) && sets.rows[2][5] is .Int(3))
+    assert(sets.rows[3][0] is .Int(2) && sets.rows[3][1] is .Null && sets.rows[3][2] is .Int(0) && sets.rows[3][3] is .Int(0) && sets.rows[3][5] is .Int(4))
+    assert(sets.rows[4][0] is .Null && sets.rows[4][1] is .Int(10) && sets.rows[4][2] is .Int(0) && sets.rows[4][3] is .Int(0) && sets.rows[4][5] is .Int(5))
+    assert(sets.rows[5][0] is .Int(1) && sets.rows[5][1] is .Null && sets.rows[5][2] is .Int(0) && sets.rows[5][3] is .Int(1) && sets.rows[5][4] is .Int(1) && sets.rows[5][5] is .Int(3))
+    assert(sets.rows[6][0] is .Int(2) && sets.rows[6][1] is .Null && sets.rows[6][2] is .Int(0) && sets.rows[6][3] is .Int(1) && sets.rows[6][4] is .Int(1) && sets.rows[6][5] is .Int(7))
+    assert(sets.rows[7][0] is .Null && sets.rows[7][1] is .Null && sets.rows[7][2] is .Int(0) && sets.rows[7][3] is .Int(1) && sets.rows[7][4] is .Int(1) && sets.rows[7][5] is .Int(5))
+    assert(sets.rows[8][0] is .Null && sets.rows[8][1] is .Null && sets.rows[8][2] is .Int(1) && sets.rows[8][3] is .Int(1) && sets.rows[8][4] is .Int(3) && sets.rows[8][5] is .Int(15))
+    let rollup = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_gs GROUP BY ROLLUP (a, b) ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(rollup.rows.len() == 9)
+    assert(rollup.rows[0][0] is .Int(1) && rollup.rows[0][1] is .Int(10) && rollup.rows[0][2] is .Int(1))
+    assert(rollup.rows[5][0] is .Int(2) && rollup.rows[5][1] is .Null && rollup.rows[5][2] is .Int(7))
+    assert(rollup.rows[8][0] is .Null && rollup.rows[8][1] is .Null && rollup.rows[8][2] is .Int(15))
+    let cube = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_gs GROUP BY CUBE (a, b) ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(cube.rows.len() == 12)
+    let empty = require_rows(execute_statement(mut db, "SELECT sum(v), count(*) FROM dml_gs WHERE v > 99 GROUP BY ()", empty_params())?)
+    assert(empty.rows.len() == 1 && empty.rows[0][0] is .Null && empty.rows[0][1] is .Int(0))
+    let empty_sets = require_rows(execute_statement(mut db, "SELECT a, sum(v) FROM dml_gs WHERE v > 99 GROUP BY GROUPING SETS ((a),()) ORDER BY a NULLS LAST", empty_params())?)
+    assert(empty_sets.rows.len() == 1 && empty_sets.rows[0][0] is .Null && empty_sets.rows[0][1] is .Null)
+    let mixed = require_rows(execute_statement(mut db, "SELECT a, sum(v) FROM dml_gs GROUP BY a, ROLLUP(b) ORDER BY a NULLS LAST, grouping(b), b NULLS LAST", empty_params())?)
+    assert(mixed.rows.len() == 8)
+    let having = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_gs GROUP BY GROUPING SETS ((a,b),(a),()) HAVING grouping(b)=0 ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(having.rows.len() == 5)
+    let filtered = require_rows(execute_statement(mut db, "SELECT a, count(*) FILTER (WHERE v>1) FROM dml_gs GROUP BY ROLLUP(a) ORDER BY a NULLS LAST", empty_params())?)
+    assert(filtered.rows.len() == 4)
+    assert(filtered.rows[0][1] is .Int(1))
+    assert(filtered.rows[3][1] is .Int(4))
+    let window = require_rows(execute_statement(mut db, "SELECT a, sum(sum(v)) OVER (ORDER BY a NULLS LAST) FROM dml_gs GROUP BY ROLLUP(a) ORDER BY a NULLS LAST", empty_params())?)
+    assert(window.rows.len() == 4)
+    assert((try execute_statement(mut db, "SELECT grouping(a) FROM dml_gs", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT grouping(b) FROM dml_gs GROUP BY a", empty_params())) is .Err(.Runtime { code: "42803", .. }))
+    assert((try execute_statement(mut db, "SELECT grouping() FROM dml_gs GROUP BY a", empty_params())) is .Err(.Syntax { .. }))
+}
+
+test "MERGE handles matched update delete and not matched insert" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_mt (id int PRIMARY KEY, val int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dml_ms (id int, val int, del bool)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_mt VALUES (1,10),(2,20),(3,30)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_ms VALUES (1,11,false),(2,22,true),(4,44,false),(5,55,true)", empty_params())?
+    let returned = require_rows(execute_statement(mut db, "MERGE INTO dml_mt AS t USING dml_ms AS s ON t.id=s.id WHEN MATCHED AND s.del THEN DELETE WHEN MATCHED THEN UPDATE SET val=s.val WHEN NOT MATCHED AND s.del THEN DO NOTHING WHEN NOT MATCHED THEN INSERT (id,val) VALUES (s.id,s.val) RETURNING t.*, s.*", empty_params())?)
+    assert(returned.rows.len() == 3)
+    assert(returned.rows[0][0] is .Int(1) && returned.rows[0][1] is .Int(11) && returned.rows[0][2] is .Int(1) && returned.rows[0][3] is .Int(11) && returned.rows[0][4] is .Bool(false))
+    assert(returned.rows[1][0] is .Int(2) && returned.rows[1][1] is .Int(20))
+    assert(returned.rows[2][0] is .Int(4) && returned.rows[2][1] is .Int(44))
+    let after = require_rows(execute_statement(mut db, "SELECT id, val FROM dml_mt ORDER BY id", empty_params())?)
+    assert(after.rows.len() == 3)
+    assert(after.rows[0][0] is .Int(1) && after.rows[0][1] is .Int(11))
+    assert(after.rows[1][0] is .Int(3) && after.rows[1][1] is .Int(30))
+    assert(after.rows[2][0] is .Int(4) && after.rows[2][1] is .Int(44))
+    let star = require_rows(execute_statement(mut db, "MERGE INTO dml_mt t USING dml_ms s ON t.id=s.id WHEN MATCHED THEN DO NOTHING RETURNING *", empty_params())?)
+    assert(star.rows.len() == 0)
+    assert(star.columns.len() == 5)
+    assert(star.columns[0].name == "id" && star.columns[1].name == "val" && star.columns[2].name == "del")
+    assert(star.columns[3].name == "id" && star.columns[4].name == "val")
+    let tag_result = execute_statement(mut db, "MERGE INTO dml_mt t USING dml_ms s ON t.id=s.id WHEN MATCHED AND t.id=99 THEN DELETE WHEN MATCHED THEN DELETE", empty_params())?
+    assert(tag_result is .Command("MERGE 2"))
+    let remaining = require_rows(execute_statement(mut db, "SELECT id FROM dml_mt ORDER BY id", empty_params())?)
+    assert(remaining.rows.len() == 1 && remaining.rows[0][0] is .Int(3))
+}
+
+test "MERGE BY SOURCE and BY TARGET clauses and errors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_mt2 (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dml_ms2 (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_mt2 VALUES (1,10),(2,20)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_ms2 VALUES (1,100),(3,300)", empty_params())?
+    let updated = execute_statement(mut db, "MERGE INTO dml_mt2 USING dml_ms2 ON dml_mt2.id=dml_ms2.id WHEN MATCHED THEN UPDATE SET v=dml_ms2.v WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=-1", empty_params())?
+    assert(updated is .Command("MERGE 2"))
+    let rows1 = require_rows(execute_statement(mut db, "SELECT id, v FROM dml_mt2 ORDER BY id", empty_params())?)
+    assert(rows1.rows[0][1] is .Int(100) && rows1.rows[1][1] is .Int(-1))
+    let ret = require_rows(execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_ms2 s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.*, t.*", empty_params())?)
+    assert(ret.rows.len() == 1)
+    assert(ret.rows[0][0] is .Null && ret.rows[0][1] is .Null && ret.rows[0][2] is .Int(2) && ret.rows[0][3] is .Int(-1))
+    let inserted = require_rows(execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_ms2 s ON t.id=s.id WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (s.id, s.v) RETURNING t.*", empty_params())?)
+    assert(inserted.rows.len() == 1)
+    let rows2 = require_rows(execute_statement(mut db, "SELECT id, v FROM dml_mt2 ORDER BY id", empty_params())?)
+    assert(rows2.rows.len() == 2 && rows2.rows[1][0] is .Int(3) && rows2.rows[1][1] is .Int(300))
+    let derived = require_rows(execute_statement(mut db, "MERGE INTO dml_mt2 t USING (SELECT id, v FROM dml_ms2 WHERE id=1) AS s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v + 1 RETURNING t.id, t.v", empty_params())?)
+    assert(derived.rows.len() == 1 && derived.rows[0][0] is .Int(1) && derived.rows[0][1] is .Int(101))
+    let derived_ret = require_rows(execute_statement(mut db, "MERGE INTO dml_mt2 t USING (SELECT id, v FROM dml_ms2 WHERE id=1) AS s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v + 2 RETURNING t.id, t.v, s.id AS sid, s.v AS sv", empty_params())?)
+    assert(derived_ret.rows.len() == 1 && derived_ret.rows[0][0] is .Int(1) && derived_ret.rows[0][1] is .Int(102) && derived_ret.rows[0][2] is .Int(1) && derived_ret.rows[0][3] is .Int(100))
+    let _ = execute_statement(mut db, "CREATE TABLE dml_dup (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_dup VALUES (1,100),(1,101)", empty_params())?
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=s.v", empty_params())) is .Err(.Runtime { code: "21000", .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN MATCHED THEN DO NOTHING WHEN MATCHED THEN DELETE", empty_params())) is .Err(.Runtime { code: "42601", .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN NOT MATCHED THEN UPDATE SET v=1", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN NOT MATCHED BY SOURCE THEN INSERT VALUES (s.id,s.v)", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN MATCHED THEN UPDATE SET v=1, v=2", empty_params())) is .Err(.Runtime { code: "42601", .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id WHEN MATCHED THEN UPDATE SET missing=1", empty_params())) is .Err(.Runtime { code: "42703", .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 t USING dml_dup s ON t.id=s.id", empty_params())) is .Err(.Syntax { .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_missing USING dml_ms2 ON true WHEN MATCHED THEN DELETE", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+    assert((try execute_statement(mut db, "MERGE INTO dml_mt2 USING dml_missing ON true WHEN MATCHED THEN DELETE", empty_params())) is .Err(.Runtime { code: "42P01", .. }))
+}
+
+test "constant SELECT evaluates function comparisons and boolean predicates" {
+    let db = Database.new()
+    let rows = require_rows(execute_statement(mut db, "SELECT pg_backend_pid() > 0, 1 + 2 = 3, 1 = 2, upper('abc') = 'ABC', NULL IS NULL, 2 BETWEEN 1 AND 3, 'a' LIKE 'a%'", empty_params())?)
+    assert(rows.rows.len() == 1)
+    assert(rows.rows[0][0] is .Bool(true))
+    assert(rows.rows[0][1] is .Bool(true))
+    assert(rows.rows[0][2] is .Bool(false))
+    assert(rows.rows[0][3] is .Bool(true))
+    assert(rows.rows[0][4] is .Bool(true))
+    assert(rows.rows[0][5] is .Bool(true))
+    assert(rows.rows[0][6] is .Bool(true))
+    let truth = require_rows(execute_statement(mut db, "SELECT true AND NOT false, false OR NULL, 2 IN (1,2,3)", empty_params())?)
+    assert(truth.rows[0][0] is .Bool(true))
+    assert(truth.rows[0][1] is .Null)
+    assert(truth.rows[0][2] is .Bool(true))
+    assert((try execute_statement(mut db, "SELECT pg_backend_pid() >", empty_params())) is .Err(.Syntax { .. }))
+}
+
+test "DISTINCT ON combines with grouping, windows and expressions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_dw (a int, b int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_dw VALUES (1,10,1),(1,20,2),(2,10,3),(2,30,4),(NULL,10,5),(NULL,20,6)", empty_params())?
+    let grouped = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, sum(b) FROM dml_dw GROUP BY a ORDER BY a NULLS LAST", empty_params())?)
+    assert(grouped.rows.len() == 3)
+    assert(grouped.rows[0][0] is .Int(1) && grouped.rows[0][1] is .Int(30))
+    assert(grouped.rows[2][0] is .Null && grouped.rows[2][1] is .Int(30))
+    let sets = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b, sum(v) FROM dml_dw GROUP BY GROUPING SETS ((a,b),(a)) ORDER BY a NULLS LAST, grouping(a,b), b NULLS LAST", empty_params())?)
+    assert(sets.rows.len() == 3)
+    assert(sets.rows[0][0] is .Int(1) && sets.rows[0][1] is .Int(10))
+    assert(sets.rows[1][0] is .Int(2) && sets.rows[1][1] is .Int(10))
+    assert(sets.rows[2][0] is .Null && sets.rows[2][1] is .Int(10))
+    let windowed = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_dw ORDER BY a NULLS LAST, b", empty_params())?)
+    assert(windowed.rows.len() == 3)
+    let win = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b, row_number() OVER (ORDER BY b) FROM dml_dw ORDER BY a NULLS LAST, b", empty_params())?)
+    assert(win.rows.len() == 3)
+    let expr = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a+1) a, b FROM dml_dw ORDER BY a+1, b DESC", empty_params())?)
+    assert(expr.rows.len() == 3)
+    assert(expr.rows[0][1] is .Int(20))
+    let ordinal = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, b FROM dml_dw ORDER BY 1, 2 DESC", empty_params())?)
+    assert(ordinal.rows.len() == 3)
+    assert(ordinal.rows[0][1] is .Int(20))
+    let star = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) * FROM dml_dw ORDER BY a NULLS LAST, b", empty_params())?)
+    assert(star.rows.len() == 3 && star.rows[0][1] is .Int(10))
+    let only_star = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) * FROM dml_dw ORDER BY 1 NULLS LAST, 2", empty_params())?)
+    assert(only_star.rows.len() == 3)
+    let window_group = require_rows(execute_statement(mut db, "SELECT DISTINCT ON (a) a, sum(sum(v)) OVER (ORDER BY a NULLS LAST) FROM dml_dw GROUP BY ROLLUP(a) ORDER BY a NULLS LAST, grouping(a)", empty_params())?)
+    assert(window_group.rows.len() == 3)
+}
+
+test "grouping sets support bare sets, composite rollup, expressions and joins" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_ge (a int, b int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_ge VALUES (1,10,1),(1,20,2),(2,10,3)", empty_params())?
+    let bare = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_ge GROUP BY GROUPING SETS (a, b, ()) ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(bare.rows.len() == 5)
+    let composite = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_ge GROUP BY ROLLUP ((a,b), a) ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(composite.rows.len() == 7)
+    let expr = require_rows(execute_statement(mut db, "SELECT a+1, grouping(a+1), sum(v) FROM dml_ge GROUP BY ROLLUP (a+1) ORDER BY grouping(a+1), a+1 NULLS LAST", empty_params())?)
+    assert(expr.rows.len() == 3)
+    assert(expr.rows[0][0] is .Int(2) && expr.rows[0][1] is .Int(0) && expr.rows[0][2] is .Int(3))
+    assert(expr.rows[1][0] is .Int(3) && expr.rows[1][1] is .Int(0) && expr.rows[1][2] is .Int(3))
+    assert(expr.rows[2][0] is .Null && expr.rows[2][1] is .Int(1) && expr.rows[2][2] is .Int(6))
+    let mixed = require_rows(execute_statement(mut db, "SELECT a, b, sum(v) FROM dml_ge GROUP BY a, CUBE(b) ORDER BY a NULLS LAST, b NULLS LAST", empty_params())?)
+    assert(mixed.rows.len() == 5)
+    let duplicate = require_rows(execute_statement(mut db, "SELECT a, sum(v) FROM dml_ge GROUP BY GROUPING SETS ((a),(a)) ORDER BY a", empty_params())?)
+    assert(duplicate.rows.len() == 4)
+    let joined = require_rows(execute_statement(mut db, "SELECT l.a, sum(r.v) FROM dml_ge l JOIN dml_ge r ON l.a=r.a GROUP BY ROLLUP(l.a) ORDER BY l.a NULLS LAST", empty_params())?)
+    assert(joined.rows.len() == 3)
+    assert(joined.rows[2][0] is .Null && joined.rows[2][1] is .Int(9))
+    let derived = require_rows(execute_statement(mut db, "SELECT a, sum(v) FROM (SELECT a, v FROM dml_ge WHERE b=10) AS s GROUP BY GROUPING SETS ((a),()) ORDER BY a NULLS LAST", empty_params())?)
+    assert(derived.rows.len() == 3)
+    assert(derived.rows[2][0] is .Null && derived.rows[2][1] is .Int(4))
+    let windows = require_rows(execute_statement(mut db, "SELECT a, grouping(a), sum(v), sum(sum(v)) OVER (PARTITION BY grouping(a)) FROM dml_ge GROUP BY ROLLUP(a) ORDER BY grouping(a), a NULLS LAST", empty_params())?)
+    assert(windows.rows.len() == 3)
+}
+
+test "DISTINCT ON ORDER BY restrictions and describe metadata" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_dm (a int, b int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_dm VALUES (1,10),(1,20),(2,10)", empty_params())?
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON (l.a) l.a FROM dml_dm l JOIN dml_dm r ON l.a=r.a ORDER BY l.b", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON (a) a, sum(b) FROM dml_dm GROUP BY a ORDER BY sum(b)", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    assert((try execute_statement(mut db, "SELECT DISTINCT ON (a) a, row_number() OVER (ORDER BY b) FROM dml_dm ORDER BY b", empty_params())) is .Err(.Runtime { code: "42P10", .. }))
+    let described = describe_query(db, 0, "TABLE dml_dm", [])?
+    assert(described.len() == 2 && described[0].name == "a" && described[1].name == "b")
+    let grouped_desc = describe_query(db, 0, "SELECT a, grouping(a), sum(b) FROM dml_dm GROUP BY ROLLUP(a)", [])?
+    assert(grouped_desc.len() == 3 && grouped_desc[1].type_oid == 23)
+}
+
+test "MERGE INSERT DEFAULT VALUES and duplicate DO NOTHING" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE dml_mdef (id int DEFAULT 7, v int DEFAULT 3)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dml_msrc (x int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_msrc VALUES (1)", empty_params())?
+    let result = execute_statement(mut db, "MERGE INTO dml_mdef d USING dml_msrc s ON true WHEN NOT MATCHED BY TARGET THEN INSERT DEFAULT VALUES", empty_params())?
+    assert(result is .Command("MERGE 1"))
+    let rows = require_rows(execute_statement(mut db, "SELECT id, v FROM dml_mdef", empty_params())?)
+    assert(rows.rows.len() == 1 && rows.rows[0][0] is .Int(7) && rows.rows[0][1] is .Int(3))
+    let _ = execute_statement(mut db, "CREATE TABLE dml_mdup_t (id int PRIMARY KEY, v int)", empty_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE dml_mdup_s (id int, v int)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_mdup_t VALUES (1,10)", empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO dml_mdup_s VALUES (1,100),(1,101)", empty_params())?
+    let noop = execute_statement(mut db, "MERGE INTO dml_mdup_t t USING dml_mdup_s s ON t.id=s.id WHEN MATCHED THEN DO NOTHING", empty_params())?
+    assert(noop is .Command("MERGE 0"))
+}

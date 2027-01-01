@@ -82,7 +82,42 @@ test "swap catalog exchanges all three vectors without changing xid" {
         stale: false
         tables: Vec.new<Table>()
         views: Vec.new<ViewDef>()
+        comments: Vec.new<CommentEntry>()
+        rules: Vec.new<RuleDef>()
+        table_of_types: Vec.new<(str, str)>()
         publications: Vec.new<Publication>()
+        functions: Vec.new<UserFunction>()
+        triggers: Vec.new<TriggerDef>()
+        languages: Vec.new<ProceduralLanguage>()
+        extensions: Vec.new<ExtensionDef>()
+        fdws: Vec.new<ForeignDataWrapperDef>()
+        foreign_servers: Vec.new<ForeignServerDef>()
+        user_mappings: Vec.new<UserMappingDef>()
+        foreign_tables: Vec.new<ForeignTableDef>()
+        schemas: Vec.new<SchemaDef>()
+        sequences: Vec.new<SequenceDef>()
+        roles: Vec.new<Role>()
+        role_members: Vec.new<RoleMembership>()
+        acls: Vec.new<AclEntry>()
+        next_role_oid: 16384
+        next_member_oid: 16384
+        statistics: Vec.new<StatisticEntry>()
+        types: Vec.new<UserType>()
+        casts: Vec.new<UserCast>()
+        operators: Vec.new<UserOperator>()
+        opclasses: Vec.new<UserOpClass>()
+        fts_configs: Vec.new<FtsConfigDef>()
+        fts_dicts: Vec.new<FtsDictDef>()
+        fts_parsers: Vec.new<FtsParserDef>()
+        fts_templates: Vec.new<FtsTemplateDef>()
+        fts_maps: Vec.new<FtsMapEntry>()
+        next_fts_oid: 16384
+        collations: Vec.new<CollationDef>()
+        conversions: Vec.new<ConversionDef>()
+        aggregates: Vec.new<AggregateDef>()
+        next_collation_oid: 50000
+        next_conversion_oid: 60000
+        next_aggregate_oid: 70000
     }
     swap_catalog(mut db, mut catalog)
     assert(db.tables.len() == 0)
@@ -101,7 +136,42 @@ test "swap catalog exchanges all three vectors without changing xid" {
         stale: false
         tables: catalog.tables.clone()
         views: catalog.views.clone()
+        comments: catalog.comments.clone()
+        rules: catalog.rules.clone()
+        table_of_types: catalog.table_of_types.clone()
         publications: catalog.publications.clone()
+        functions: catalog.functions.clone()
+        triggers: catalog.triggers.clone()
+        languages: catalog.languages.clone()
+        extensions: catalog.extensions.clone()
+        fdws: catalog.fdws.clone()
+        foreign_servers: catalog.foreign_servers.clone()
+        user_mappings: catalog.user_mappings.clone()
+        foreign_tables: catalog.foreign_tables.clone()
+        schemas: catalog.schemas.clone()
+        sequences: catalog.sequences.clone()
+        roles: catalog.roles.clone()
+        role_members: catalog.role_members.clone()
+        acls: catalog.acls.clone()
+        next_role_oid: catalog.next_role_oid
+        next_member_oid: catalog.next_member_oid
+        statistics: catalog.statistics.clone()
+        types: catalog.types.clone()
+        casts: catalog.casts.clone()
+        operators: catalog.operators.clone()
+        opclasses: catalog.opclasses.clone()
+        fts_configs: catalog.fts_configs.clone()
+        fts_dicts: catalog.fts_dicts.clone()
+        fts_parsers: catalog.fts_parsers.clone()
+        fts_templates: catalog.fts_templates.clone()
+        fts_maps: catalog.fts_maps.clone()
+        next_fts_oid: catalog.next_fts_oid
+        collations: catalog.collations.clone()
+        conversions: catalog.conversions.clone()
+        aggregates: catalog.aggregates.clone()
+        next_collation_oid: catalog.next_collation_oid
+        next_conversion_oid: catalog.next_conversion_oid
+        next_aggregate_oid: catalog.next_aggregate_oid
     }
     swap_catalog(mut db, mut restored)
     assert(db.tables.len() == original_tables)
@@ -118,4 +188,48 @@ test "swap catalog exchanges all three vectors without changing xid" {
     assert(db.tables.len() == 0)
     assert(restored.tables.len() == original_tables)
     assert(restored.tables[0].name == "parent")
+}
+
+test "catalog snapshot clones check expressions, exclusions, and partial indexes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE snap_c (id int UNIQUE, code text, active bool, CONSTRAINT snap_c_code CHECK (id > 0 AND (code IS NULL OR code <> 'bad')), CONSTRAINT snap_c_ex EXCLUDE USING btree (code WITH =) WHERE (active))", snapshot_params())?
+    let _ = execute_statement(mut db, "CREATE UNIQUE INDEX snap_c_partial ON snap_c (id) WHERE active", snapshot_params())?
+    let snapshot = snapshot_catalog(db, 11)
+    assert(snapshot.tables[0].checks.len() == 1)
+    assert(snapshot.tables[0].checks[0].name == "snap_c_code")
+    assert(snapshot.tables[0].checks[0].tokens.len() > 1)
+    assert(snapshot.tables[0].exclusion_constraints.len() == 1)
+    assert(snapshot.tables[0].exclusion_constraints[0].name == "snap_c_ex")
+    assert(snapshot.tables[0].exclusion_constraints[0].has_where)
+    let partial_count: u64 = 0
+    for i in 0..snapshot.tables[0].indexes.len() {
+        if snapshot.tables[0].indexes[i].name == "snap_c_partial" {
+            partial_count += 1
+            assert(snapshot.tables[0].indexes[i].has_where)
+            assert(snapshot.tables[0].indexes[i].where_tokens.len() > 1)
+        }
+    }
+    assert(partial_count == 1)
+
+    snapshot.tables[0].checks[0].name = "mutated_check"
+    snapshot.tables[0].checks[0].tokens = Vec.new<Token>()
+    snapshot.tables[0].exclusion_constraints[0].name = "mutated_ex"
+    snapshot.tables[0].exclusion_constraints[0].where_tokens = Vec.new<Token>()
+    for i in 0..snapshot.tables[0].indexes.len() {
+        if snapshot.tables[0].indexes[i].name == "snap_c_partial" {
+            snapshot.tables[0].indexes[i].where_tokens = Vec.new<Token>()
+        }
+    }
+    assert(db.tables[0].checks[0].name == "snap_c_code")
+    assert(db.tables[0].checks[0].tokens.len() > 1)
+    assert(db.tables[0].exclusion_constraints[0].name == "snap_c_ex")
+    assert(db.tables[0].exclusion_constraints[0].where_tokens.len() > 1)
+
+    let _ = execute_statement(mut db, "ALTER TABLE snap_c DROP CONSTRAINT snap_c_code", snapshot_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE snap_c RENAME CONSTRAINT snap_c_ex TO snap_c_ex2", snapshot_params())?
+    let _ = execute_statement(mut db, "DROP INDEX snap_c_partial", snapshot_params())?
+    assert(snapshot.tables[0].checks.len() == 1)
+    assert(snapshot.tables[0].exclusion_constraints[0].name == "mutated_ex")
+    assert(db.tables[0].checks.len() == 0)
+    assert(db.tables[0].exclusion_constraints[0].name == "snap_c_ex2")
 }

@@ -1,0 +1,273 @@
+namespace postgres.sql
+
+@derive(Copy)
+pub struct TablesampleSpec {
+    pub method: u8
+    pub percent: f64
+    pub seed: u32
+}
+
+fn tablesample_value_f64(value: view Value) -> Option<f64> {
+    match value {
+        .Int(number) => .Some(number.to_f64()),
+        .Float(number) => .Some(number),
+        .Numeric(text) => {
+            let parsed = std.num.parse_f64(text) catch { _ => return .None }
+            .Some(parsed)
+        },
+        .Text(text) => {
+            let parsed = std.num.parse_f64(text) catch { _ => return .None }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+fn tablesample_hashfloat8(number: f64) -> u32 {
+    if number == 0.0 {
+        return 0
+    }
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_le(std.f64.to_bits(number))
+    pg_hash_bytes(bytes.view_of())
+}
+
+pub fn parse_tablesample_clause(tokens: [Token], at: u64, params: [Option<Value>]) -> (Option<TablesampleSpec>, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("tablesample") {
+        return (.None, at)
+    }
+    let parsed_method = read_name(tokens, at + 1)?
+    let method_name = parsed_method.0
+    let mut_cursor = parsed_method.1
+    let method: u8 = if method_name == "system" {
+        1
+    } else if method_name == "bernoulli" {
+        2
+    } else {
+        let message = "tablesample method ${method_name} does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    if tokens[mut_cursor].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after TABLESAMPLE method", position: tokens[mut_cursor].start }
+    }
+    let close = find_matching_paren(tokens, mut_cursor)?
+    let arg_start = mut_cursor + 1
+    if arg_start >= close {
+        let message = "tablesample method ${method_name} requires 1 argument, not 0"
+        fail .Runtime { code: "42883", message }
+    }
+    let evaluated = eval_expression(tokens, arg_start, params)?
+    if evaluated.1 != close {
+        let message = "tablesample method ${method_name} requires 1 argument"
+        fail .Runtime { code: "42883", message }
+    }
+    if evaluated.0 is .Null {
+        fail .Runtime { code: "22023", message: "TABLESAMPLE parameter cannot be null" }
+    }
+    let percent = match tablesample_value_f64(evaluated.0) {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "42804", message: "TABLESAMPLE parameter must be numeric" },
+    }
+    if std.f64.is_nan(percent) || percent < 0.0 || percent > 100.0 {
+        fail .Runtime { code: "22023", message: "sample percentage must be between 0 and 100" }
+    }
+    mut_cursor = close + 1
+    let seed: u32 = 0
+    if tokens[mut_cursor].kind == .Ident("repeatable") {
+        if tokens[mut_cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after REPEATABLE", position: tokens[mut_cursor + 1].start }
+        }
+        let rep_close = find_matching_paren(tokens, mut_cursor + 1)?
+        let rep_eval = eval_expression(tokens, mut_cursor + 2, params)?
+        if rep_eval.1 != rep_close {
+            fail .Syntax { message: "invalid REPEATABLE expression", position: tokens[rep_eval.1].start }
+        }
+        if rep_eval.0 is .Null {
+            fail .Runtime { code: "22023", message: "TABLESAMPLE REPEATABLE parameter cannot be null" }
+        }
+        let rep_value = match tablesample_value_f64(rep_eval.0) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "42804", message: "TABLESAMPLE REPEATABLE parameter must be numeric" },
+        }
+        seed = tablesample_hashfloat8(rep_value)
+        mut_cursor = rep_close + 1
+    }
+    (.Some(TablesampleSpec { method, percent, seed }), mut_cursor)
+}
+
+fn tablesample_cutoff(percent: f64) -> u64 {
+    let raw = std.f64.round(4294967296.0 * percent / 100.0)
+    if raw <= 0.0 {
+        return 0
+    }
+    if raw >= 4294967296.0 {
+        return 4294967296
+    }
+    raw.to_u64()
+}
+
+pub fn tablesample_row_selected(spec: view TablesampleSpec, block: u32, offset: u32) -> bool {
+    let cutoff = tablesample_cutoff(spec.percent)
+    if cutoff == 0 {
+        return false
+    }
+    if cutoff >= 4294967296 {
+        return true
+    }
+    let input = std.bytes.Bytes.with_capacity(12)
+    input.push_u32_le(block)
+    if spec.method == 2 {
+        input.push_u32_le(offset)
+    }
+    input.push_u32_le(spec.seed)
+    let hash = pg_hash_bytes(input.view_of()).to_u64()
+    hash < cutoff
+}
+
+pub fn sampled_relation_scan_rows(db: view Database, root_index: u64, only: bool, spec: view TablesampleSpec, xid: u64, snapshot: view Snapshot) -> (Vec<Vec<Value>>, Vec<u64>) fails { SqlError } {
+    let family = table_family_indices(db, root_index, !only)
+    let root_columns = db.tables[root_index].columns
+    let rows = Vec.new<Vec<Value>>()
+    let row_ids = Vec.new<u64>()
+    for fi in 0..family.len() {
+        let member_index = family[fi]
+        let member = db.tables[member_index]
+        let mapping = match parent_column_map(db, root_index, member_index) {
+            .Some(found) => found,
+            .None => {
+                let identity = Vec.with_capacity<u64>(root_columns.len())
+                for ci in 0..root_columns.len() {
+                    identity.push(ci)
+                }
+                identity
+            },
+        }
+        let table_oid = table_oid_for_index(db, member_index)
+        let positions = heap_row_positions(member)
+        for ri in 0..member.rows.len() {
+            let row = member.rows[ri]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            if !rls_row_allowed(db, member, row.values, RLS_SELECT, xid, snapshot)? {
+                continue
+            }
+            let pos = positions[ri]
+            if !tablesample_row_selected(spec, pos.0, pos.1) {
+                continue
+            }
+            let out = Vec.with_capacity<Value>(root_columns.len() + 1)
+            for ci in 0..root_columns.len() {
+                if mapping[ci] < row.values.len() {
+                    out.push(clone_value(row.values[mapping[ci]]))
+                } else {
+                    out.push(Value.Null)
+                }
+            }
+            if member_index != root_index && !rls_row_allowed(db, db.tables[root_index], out, RLS_SELECT, xid, snapshot)? {
+                continue
+            }
+            out.push(Value.Int(table_oid.to_i64()))
+            rows.push(out)
+            row_ids.push(row.row_id)
+        }
+    }
+    (rows, row_ids)
+}
+
+fn pg_align_up(offset: u64, alignment: u64) -> u64 {
+    ((offset + alignment - 1) / alignment) * alignment
+}
+
+fn pg_type_alignment(oid: u32) -> u64 {
+    if oid == 16 || oid == 18 {
+        1
+    } else if oid == 21 {
+        2
+    } else if oid == 20 || oid == 701 || oid == 1114 || oid == 1083 || oid == 1186 {
+        8
+    } else {
+        4
+    }
+}
+
+fn pg_value_storage_size(value: view Value, oid: u32) -> u64 {
+    if oid == 16 || oid == 18 {
+        return 1
+    }
+    if oid == 21 {
+        return 2
+    }
+    if oid == 23 || oid == 26 || oid == 700 || oid == 1082 {
+        return 4
+    }
+    if oid == 20 || oid == 701 || oid == 1114 || oid == 1083 {
+        return 8
+    }
+    if oid == 1186 {
+        return 16
+    }
+    let payload: u64 = match value {
+        .Text(text) => text.len(),
+        .Bytea(data) => data.len(),
+        .Numeric(text) => text.len(),
+        .Json(text) => text.len(),
+        .Jsonb(text) => text.len(),
+        _ => {
+            let rendered = value_text(value) ?? ""
+            rendered.len()
+        },
+    }
+    if payload <= 126 {
+        1 + payload
+    } else {
+        4 + payload
+    }
+}
+
+pub fn heap_tuple_storage_size(columns: [ColumnDef], values: [Value]) -> u64 {
+    let has_null = for i in 0..columns.len() {
+        if i < values.len() && values[i] is .Null {
+            break true
+        }
+    } else {
+        false
+    }
+    let mut_hoff = 24
+    if has_null {
+        let bitmap_bytes = (columns.len() + 7) / 8
+        mut_hoff = pg_align_up(23 + bitmap_bytes, 8)
+    }
+    let offset = mut_hoff
+    for i in 0..columns.len() {
+        if i >= values.len() || values[i] is .Null {
+            continue
+        }
+        let oid = columns[i].type_oid
+        let alignment = pg_type_alignment(oid)
+        let aligned = pg_align_up(offset, alignment)
+        offset = aligned + pg_value_storage_size(values[i], oid)
+    }
+    pg_align_up(offset, 8)
+}
+
+pub fn heap_row_positions(table: view Table) -> Vec<(u32, u32)> {
+    let positions = Vec.with_capacity<(u32, u32)>(table.rows.len())
+    let block: u32 = 0
+    let used: u64 = 0
+    let offset: u32 = 0
+    for ri in 0..table.rows.len() {
+        let row = table.rows[ri]
+        let tuple_size = heap_tuple_storage_size(table.columns, row.values)
+        let need = 4 + tuple_size
+        if used + need > 8168 && offset > 0 {
+            block += 1
+            used = 0
+            offset = 0
+        }
+        used += need
+        offset += 1
+        positions.push((block, offset))
+    }
+    positions
+}

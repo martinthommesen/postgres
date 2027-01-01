@@ -6,14 +6,41 @@ pub fn split_statements(sql: str) -> Vec<str> fails { SqlError } {
     let start: u64 = 0
     let end: u64 = 0
     let has_tokens = false
+    let depth: u64 = 0
     for token in tokens {
         match token.kind {
             .End => break,
-            .Symbol(59) => {
-                if has_tokens {
-                    statements.push(sql[start..end].clone())
+            .Symbol(40) | .Symbol(91) => {
+                depth += 1
+                if !has_tokens {
+                    start = token.start
+                    has_tokens = true
                 }
-                has_tokens = false
+                end = token.end
+            },
+            .Symbol(41) | .Symbol(93) => {
+                if depth > 0 {
+                    depth -= 1
+                }
+                if !has_tokens {
+                    start = token.start
+                    has_tokens = true
+                }
+                end = token.end
+            },
+            .Symbol(59) => {
+                if depth == 0 {
+                    if has_tokens {
+                        statements.push(sql[start..end].clone())
+                    }
+                    has_tokens = false
+                } else {
+                    if !has_tokens {
+                        start = token.start
+                        has_tokens = true
+                    }
+                    end = token.end
+                }
             },
             _ => {
                 if !has_tokens {

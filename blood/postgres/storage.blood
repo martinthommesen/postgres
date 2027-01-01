@@ -3,8 +3,10 @@ namespace postgres.sql
 const WAL_MAGIC: [u8] = [80, 71, 66, 87, 65, 76, 48, 49]
 const CHECKPOINT_MAGIC: [u8] = [80, 71, 66, 83, 78, 65, 80, 49]
 const SLOTS_MAGIC: [u8] = [80, 71, 66, 83, 76, 79, 84, 49]
+const TWO_PHASE_MAGIC: [u8] = [80, 71, 66, 50, 80, 67, 48, 49]
 const WAL_RECORD_HEADER: u64 = 20
 const WAL_MAX_RECORD: u64 = 64 * 1024 * 1024
+pub const LOGICAL_MESSAGE_SQL: str = "__blood_pg_logical_message__"
 
 @derive(Copy, Eq, Show)
 pub enum StorageError {
@@ -37,6 +39,24 @@ pub struct PersistentDb {
     pub default_session: DbSession
     pub dir: str
     pub slots: Vec<ReplicationSlot>
+    pub next_advisory_owner: u64
+    pub retry_lock_wait: bool
+    pub listeners: Vec<SessionListeners>
+    pub notification_queues: Vec<SessionNotificationQueue>
+    pub next_backend_pid: u64
+}
+
+pub fn clone_replication_slot(slot: view ReplicationSlot) -> ReplicationSlot {
+    ReplicationSlot { name: slot.name.clone(), logical: slot.logical, plugin: slot.plugin.clone(), lsn: slot.lsn, temporary: slot.temporary }
+}
+
+fn has_logical_replication_slot(slots: [ReplicationSlot]) -> bool {
+    for i in 0..slots.len() {
+        if slots[i].logical {
+            return true
+        }
+    }
+    false
 }
 
 pub fn replication_slot_index(db: view PersistentDb, name: str) -> Option<u64> {
@@ -54,7 +74,7 @@ pub fn replication_slot_add(mut db: PersistentDb, move slot: ReplicationSlot) ->
     }
     db.slots.push(slot)
     let path = "${db.dir}/replication_slots.pgslots"
-    write_replication_slots(path, db.slots)?
+    write_replication_slots(db.dir, path, db.slots)?
     true
 }
 
@@ -65,7 +85,7 @@ pub fn replication_slot_remove(mut db: PersistentDb, name: str) -> bool needs { 
             let removed = std.Vec.try_remove(mut db.slots, index)
             if removed is .Some(_) {
                 let path = "${db.dir}/replication_slots.pgslots"
-                write_replication_slots(path, db.slots)?
+                write_replication_slots(db.dir, path, db.slots)?
                 return true
             }
             false
@@ -74,7 +94,23 @@ pub fn replication_slot_remove(mut db: PersistentDb, name: str) -> bool needs { 
     }
 }
 
-fn write_replication_slots(path: str, slots: [ReplicationSlot]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn replication_slot_advance(mut db: PersistentDb, name: str, lsn: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = replication_slot_index(db, name)
+    match found {
+        .Some(index) => {
+            if lsn <= db.slots[index].lsn {
+                return false
+            }
+            db.slots[index].lsn = lsn
+            let path = "${db.dir}/replication_slots.pgslots"
+            write_replication_slots(db.dir, path, db.slots)?
+            true
+        },
+        .None => false,
+    }
+}
+
+fn write_replication_slots(dir: str, path: str, slots: [ReplicationSlot]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let persistent_count: u64 = 0
     for i in 0..slots.len() {
         if !slots[i].temporary {
@@ -97,54 +133,54 @@ fn write_replication_slots(path: str, slots: [ReplicationSlot]) -> () needs { st
         out.push_u64_be(slot.lsn)
         out.push_byte(if slot.temporary { 1 } else { 0 })
     }
-    std.sys.Fs.write_durable(path, out.view_of(), std.os.SyncMode.Stable)?
+    write_file_durable(dir, path, out.view_of())?
 }
 
-fn load_replication_slots(path: str) -> Vec<ReplicationSlot> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn load_replication_slots(path: str) -> Vec<ReplicationSlot> needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     let slots = Vec.new<ReplicationSlot>()
     if !std.sys.Fs.exists(path)? {
         return slots
     }
     let bytes = std.sys.Fs.read(path)?
     if bytes.len() < 12 || !std.bytes.eq(bytes[0..8], SLOTS_MAGIC) {
-        return slots
+        fail .BadHeader
     }
     let count = std.bytes.load_u32_be(bytes, 8).to_u64()
     let at: u64 = 12
     for _ in 0..count {
         if at + 4 > bytes.len() {
-            break
+            fail .BadHeader
         }
         let name_len = std.bytes.load_u32_be(bytes, at).to_u64()
         at += 4
         if at + name_len > bytes.len() {
-            break
+            fail .BadHeader
         }
         let name = match postgres.protocol.own_utf8(bytes[at..at + name_len]) {
             .Some(value) => value,
-            .None => break,
+            .None => fail .BadHeader,
         }
         at += name_len
         if at + 1 > bytes.len() {
-            break
+            fail .BadHeader
         }
         let logical = bytes[at] != 0
         at += 1
         if at + 4 > bytes.len() {
-            break
+            fail .BadHeader
         }
         let plugin_len = std.bytes.load_u32_be(bytes, at).to_u64()
         at += 4
         if at + plugin_len > bytes.len() {
-            break
+            fail .BadHeader
         }
         let plugin = match postgres.protocol.own_utf8(bytes[at..at + plugin_len]) {
             .Some(value) => value,
-            .None => break,
+            .None => fail .BadHeader,
         }
         at += plugin_len
         if at + 9 > bytes.len() {
-            break
+            fail .BadHeader
         }
         let lsn = std.bytes.load_u64_be(bytes, at)
         at += 8
@@ -152,51 +188,338 @@ fn load_replication_slots(path: str) -> Vec<ReplicationSlot> needs { std.sys.Fs 
         at += 1
         slots.push(ReplicationSlot { name, logical, plugin, lsn, temporary })
     }
+    if at != bytes.len() {
+        fail .BadHeader
+    }
     slots
 }
 
 pub struct DbSession {
     pub tx: Option<Transaction>
     pub pending: Vec<PendingWrite>
+    pub pending_savepoints: Vec<(str, u64)>
     pub failed: bool
+    pub lock_wait: bool
+    pub advisory_owner: u64
+    pub session_user: str
+    pub current_user: str
+    pub authenticated_user: str
+    pub tx_saved_session: str
+    pub tx_saved_current: str
+    pub tx_saved_auth: str
+    pub gucs: Vec<GucSetting>
+    pub session_id: u64
+    pub cursors: Vec<CursorState>
+    pub pending_listen_ops: Vec<ListenOp>
+    pub pending_listen_savepoints: Vec<(str, u64)>
+    pub application_name: str
+    pub client_encoding: str
 }
 
 pub fn DbSession.new() -> DbSession {
     DbSession {
         tx: .None
         pending: Vec.new<PendingWrite>()
+        pending_savepoints: Vec.new<(str, u64)>()
         failed: false
+        lock_wait: false
+        advisory_owner: 0
+        session_user: "postgres"
+        current_user: "postgres"
+        authenticated_user: "postgres"
+        tx_saved_session: ""
+        tx_saved_current: ""
+        tx_saved_auth: ""
+        gucs: Vec.new<GucSetting>()
+        session_id: 0
+        cursors: Vec.new<CursorState>()
+        pending_listen_ops: Vec.new<ListenOp>()
+        pending_listen_savepoints: Vec.new<(str, u64)>()
+        application_name: ""
+        client_encoding: ""
     }
 }
 
+fn sql_is_rollback_to_savepoint(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false
+    }
+    tokens.len() >= 2 && tokens[0].kind == .Ident("rollback") && tokens[1].kind == .Ident("to")
+}
+
+fn sql_savepoint_name(sql: str) -> Option<str> {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return .None
+    }
+    if tokens.len() == 0 {
+        return .None
+    }
+    let keyword = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => return .None,
+    }
+    let at: u64 = if keyword == "savepoint" {
+        1
+    } else if keyword == "release" {
+        if tokens[1].kind == .Ident("savepoint") { 2 } else { 1 }
+    } else if keyword == "rollback" && tokens[1].kind == .Ident("to") {
+        if tokens[2].kind == .Ident("savepoint") { 3 } else { 2 }
+    } else {
+        return .None
+    }
+    if at >= tokens.len() {
+        return .None
+    }
+    let raw = match tokens[at].kind {
+        .Ident(name) => name.clone(),
+        .QuotedIdent(name) => name.clone(),
+        _ => return .None,
+    }
+    .Some(std.text.ascii_lower_str(raw))
+}
+
+fn session_savepoint_rollback(mut session: DbSession, name: str) {
+    let i = session.pending_savepoints.len()
+    while i > 0 {
+        i -= 1
+        if session.pending_savepoints[i].0 == name {
+            let keep = session.pending_savepoints[i].1
+            while session.pending.len() > keep {
+                let _ = std.Vec.try_remove(mut session.pending, session.pending.len() - 1)
+            }
+            if i < session.pending_listen_savepoints.len() {
+                let keep_listen = session.pending_listen_savepoints[i].1
+                while session.pending_listen_ops.len() > keep_listen {
+                    let _ = std.Vec.try_remove(mut session.pending_listen_ops, session.pending_listen_ops.len() - 1)
+                }
+                while session.pending_listen_savepoints.len() > i + 1 {
+                    let _ = std.Vec.try_remove(mut session.pending_listen_savepoints, session.pending_listen_savepoints.len() - 1)
+                }
+            }
+            while session.pending_savepoints.len() > i + 1 {
+                let _ = std.Vec.try_remove(mut session.pending_savepoints, session.pending_savepoints.len() - 1)
+            }
+            return
+        }
+    }
+}
+
+fn session_savepoint_release(mut session: DbSession, name: str) {
+    let i = session.pending_savepoints.len()
+    while i > 0 {
+        i -= 1
+        if session.pending_savepoints[i].0 == name {
+            while session.pending_savepoints.len() > i {
+                let _ = std.Vec.try_remove(mut session.pending_savepoints, session.pending_savepoints.len() - 1)
+            }
+            while session.pending_listen_savepoints.len() > i {
+                let _ = std.Vec.try_remove(mut session.pending_listen_savepoints, session.pending_listen_savepoints.len() - 1)
+            }
+            return
+        }
+    }
+}
+
+pub fn session_clear_pending(mut session: DbSession) {
+    session.pending = Vec.new<PendingWrite>()
+    session.pending_savepoints = Vec.new<(str, u64)>()
+    session.pending_listen_ops = Vec.new<ListenOp>()
+    session.pending_listen_savepoints = Vec.new<(str, u64)>()
+}
+
+pub fn session_abort_transaction(mut session: DbSession) {
+    session_clear_pending(mut session)
+    session.tx = .None
+    session.failed = false
+    session.lock_wait = false
+    cursors_on_rollback(mut session)
+    notify_finish_rollback(mut session)
+}
+
 pub fn PersistentDb.fail_session(mut db: PersistentDb, mut session: DbSession) {
+    if session.lock_wait {
+        return
+    }
     if session.tx is .Some(tx) && !session.failed {
         if status_of(db.db, tx.xid) == TX_ACTIVE {
             abort_xid(mut db.db, tx.xid)
         }
-        session.pending = Vec.new<PendingWrite>()
+        session_clear_pending(mut session)
+        cursors_on_rollback(mut session)
+        notify_finish_rollback(mut session)
         session.failed = true
     }
 }
 
+fn restore_session_identity(mut db: PersistentDb, mut session: DbSession) {
+    if session.tx_saved_current != "" {
+        db.db.session_user = session.tx_saved_session.clone()
+        db.db.current_user = session.tx_saved_current.clone()
+        db.db.authenticated_user = session.tx_saved_auth.clone()
+    }
+    session.tx_saved_session = ""
+    session.tx_saved_current = ""
+    session.tx_saved_auth = ""
+}
+
+pub fn PersistentDb.release_session(mut db: PersistentDb, session: view DbSession) {
+    if session.advisory_owner != 0 {
+        release_advisory_owner(mut db.db, session.advisory_owner)
+        drop_session_temp_objects(mut db.db, session.advisory_owner)
+    }
+    notify_session_cleanup(mut db, session.session_id)
+}
+
+fn session_tx_error(mut db: PersistentDb, mut session: DbSession, tx: Transaction, move error: SqlError) -> SqlError needs { std.sys.Fs } {
+    if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+        if db.retry_lock_wait {
+            session.lock_wait = true
+            return error
+        }
+        append_session_abort(mut db, session)
+        db.fail_session(mut session)
+        return .Runtime { code: "55P03", message: "could not obtain lock" }
+    }
+    if transaction_has_savepoint(db.db, tx.xid) {
+        session.failed = true
+    } else {
+        append_session_abort(mut db, session)
+        db.fail_session(mut session)
+    }
+    error
+}
+
+fn append_session_abort(mut db: PersistentDb, session: view DbSession) needs { std.sys.Fs } {
+    if has_logical_replication_slot(db.slots) && session.pending.len() > 0 {
+        let _ = db.wal.append_aborted_transaction(session.pending) catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
+
+fn swap_session_gucs(mut db: PersistentDb, mut session: DbSession) {
+    let db_gucs = std.mem.replace(mut db.db.gucs, Vec.new<GucSetting>())
+    let session_gucs = std.mem.replace(mut session.gucs, db_gucs)
+    db.db.gucs = session_gucs
+}
+
 pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
+    db.db.session_user = session.session_user.clone()
+    db.db.current_user = session.current_user.clone()
+    db.db.authenticated_user = session.authenticated_user.clone()
+    db.db.pending_logical_messages = Vec.new<PendingLogicalMessage>()
+    swap_session_gucs(mut db, mut session)
+    let result = db.execute_session_inner(mut session, sql, params) catch {
+        error => {
+            db.db.pending_logical_messages = Vec.new<PendingLogicalMessage>()
+            session.session_user = db.db.session_user.clone()
+            session.current_user = db.db.current_user.clone()
+            session.authenticated_user = db.db.authenticated_user.clone()
+            swap_session_gucs(mut db, mut session)
+            fail error
+        },
+    }
+    session.session_user = db.db.session_user.clone()
+    session.current_user = db.db.current_user.clone()
+    session.authenticated_user = db.db.authenticated_user.clone()
+    let emitted = std.mem.replace(mut db.db.pending_logical_messages, Vec.new<PendingLogicalMessage>())
+    for i in 0..emitted.len() {
+        let message = emitted[i]
+        let encoded_params = logical_message_params(message.transactional, message.prefix.clone(), message.content)
+        if session.tx is .Some(_) && message.transactional {
+            let message_sql = ""
+            message_sql.push(LOGICAL_MESSAGE_SQL)
+            session.pending.push(PendingWrite { sql: message_sql, params: encoded_params })
+        } else {
+            let _ = db.wal.append(LOGICAL_MESSAGE_SQL, encoded_params) catch {
+                std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+            }
+        }
+    }
+    swap_session_gucs(mut db, mut session)
+    result
+}
+
+fn PersistentDb.execute_session_inner(mut db: PersistentDb, mut session: DbSession, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
+    session.lock_wait = false
+    if session.session_id == 0 {
+        session.session_id = db.next_backend_pid
+        db.next_backend_pid += 1
+    }
+    db.db.session_pid = session.session_id.to_u32()
+    let first_session = session.advisory_owner == 0
+    if session.advisory_owner == 0 {
+        session.advisory_owner = db.next_advisory_owner
+        db.next_advisory_owner += 1
+    }
+    db.db.advisory_owner = session.advisory_owner
+    db.db.current_wal_lsn = db.wal.next_lsn
+    let synced_slots = Vec.with_capacity<ReplicationSlot>(db.slots.len())
+    for i in 0..db.slots.len() {
+        synced_slots.push(clone_replication_slot(db.slots[i]))
+    }
+    db.db.replication_slots = synced_slots
+    db.db.session_key = session.advisory_owner
+    if first_session {
+        guc_initialize_session(mut db.db, session.application_name.clone(), session.client_encoding.clone())
+    }
+    db.db.last_statement_wrote = false
+    db.db.last_statement_temp = false
     let keyword = keyword_from_sql(sql) catch {
         error => {
-            if session.tx is .Some(_) {
+            if session.tx is .Some(tx) {
                 if session.failed {
                     fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
                 }
-                fail_session(mut db, mut session)
+                if transaction_has_savepoint(db.db, tx.xid) {
+                    session.failed = true
+                } else {
+                    append_session_abort(mut db, session)
+                    fail_session(mut db, mut session)
+                }
             }
             fail error
         },
     }
     if session.tx is .Some(tx) {
         if session.failed {
-            if keyword == "commit" || keyword == "rollback" {
-                session.pending = Vec.new<PendingWrite>()
-                session.tx = .None
+            if keyword == "rollback" && sql_is_rollback_to_savepoint(sql) {
+                refresh_foreign_tables(mut db.db, sql) catch {
+                    error => {
+                        if transaction_has_savepoint(db.db, tx.xid) {
+                            session.failed = true
+                        } else {
+                            append_session_abort(mut db, session)
+                            fail_session(mut db, mut session)
+                        }
+                        fail error
+                    },
+                }
+                let rollback_level = if sql_savepoint_name(sql) is .Some(name) { savepoint_level_for_name(db.db, tx.xid, name) } else { 0 }
+                let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+                    error => fail error,
+                }
                 session.failed = false
+                if sql_savepoint_name(sql) is .Some(name) {
+                    session_savepoint_rollback(mut session, name)
+                }
+                cursors_on_savepoint_rollback(mut session, rollback_level)
+                return result
+            }
+            if sql_is_commit_or_rollback_plain(sql) && (keyword == "commit" || keyword == "rollback" || keyword == "end" || keyword == "abort") {
+                if status_of(db.db, tx.xid) == TX_ACTIVE {
+                    if has_logical_replication_slot(db.slots) && session.pending.len() > 0 {
+                        let _ = db.wal.append_aborted_transaction(session.pending) catch {
+                            std.sys.IoError { .. } => (),
+                        }
+                    }
+                    abort_xid(mut db.db, tx.xid)
+                }
+                rollback_search_path_tx(mut db.db)
+                rollback_guc_tx(mut db.db)
+                session_abort_transaction(mut session)
+                restore_session_identity(mut db, mut session)
+                guc_end_transaction(mut db.db)
                 return .Command("ROLLBACK")
             }
             fail .Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }
@@ -204,14 +527,46 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
         if keyword == "begin" {
             return .Command("BEGIN")
         }
+        if keyword == "prepare" && sql_is_prepare_transaction(sql) {
+            return execute_prepare_transaction(mut db, mut session, tx, sql) catch {
+                error => {
+                    if status_of(db.db, tx.xid) == TX_ACTIVE {
+                        abort_xid(mut db.db, tx.xid)
+                    }
+                    session_abort_transaction(mut session)
+                    fail error
+                },
+            }
+        }
+        if sql_is_commit_prepared(sql) {
+            let error = SqlError.Runtime { code: "25001", message: "COMMIT PREPARED cannot run inside a transaction block" }
+            fail session_tx_error(mut db, mut session, tx, move error)
+        }
+        if sql_is_rollback_prepared(sql) {
+            let error = SqlError.Runtime { code: "25001", message: "ROLLBACK PREPARED cannot run inside a transaction block" }
+            fail session_tx_error(mut db, mut session, tx, move error)
+        }
         if keyword == "commit" {
             if status_of(db.db, tx.xid) != TX_ACTIVE {
-                session = DbSession.new()
+                rollback_search_path_tx(mut db.db)
+                guc_end_transaction(mut db.db)
+                session_abort_transaction(mut session)
                 fail .Runtime { code: "25000", message: "transaction is not active" }
+            }
+            validate_serializable_commit(mut db.db, tx.xid) catch {
+                error => {
+                    abort_xid(mut db.db, tx.xid)
+                    rollback_search_path_tx(mut db.db)
+                    rollback_guc_tx(mut db.db)
+                    session = DbSession.new()
+                    fail error
+                },
             }
             validate_catalog_commit(db.db, tx.xid) catch {
                 error => {
                     abort_xid(mut db.db, tx.xid)
+                    rollback_search_path_tx(mut db.db)
+                    rollback_guc_tx(mut db.db)
                     session = DbSession.new()
                     fail error
                 },
@@ -220,41 +575,159 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
                 db.wal.append_transaction(session.pending) catch {
                     std.sys.IoError { .. } => {
                         abort_xid(mut db.db, tx.xid)
+                        rollback_search_path_tx(mut db.db)
+                        rollback_guc_tx(mut db.db)
                         session = DbSession.new()
                         fail .Runtime { code: "58030", message: "could not write WAL" }
                     },
                 }
             }
+            commit_search_path_tx(mut db.db)
+            commit_guc_tx(mut db.db)
             commit_xid(mut db.db, tx.xid)
+            guc_end_transaction(mut db.db)
+            notify_finish_commit(mut db, mut session, tx.xid)
+            cursors_on_commit(mut session)
             session.pending = Vec.new<PendingWrite>()
+            session.pending_savepoints = Vec.new<(str, u64)>()
             session.tx = .None
+            session.tx_saved_session = ""
+            session.tx_saved_current = ""
+            session.tx_saved_auth = ""
+            session.failed = false
             return .Command("COMMIT")
         }
-        if keyword == "rollback" {
+        if keyword == "rollback" && !sql_is_rollback_to_savepoint(sql) {
             abort_transaction(mut db.db, tx)?
+            if has_logical_replication_slot(db.slots) && session.pending.len() > 0 {
+                db.wal.append_aborted_transaction(session.pending) catch {
+                    std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+                }
+            }
+            rollback_search_path_tx(mut db.db)
+            rollback_guc_tx(mut db.db)
+            notify_finish_rollback(mut session)
+            cursors_on_rollback(mut session)
             session.pending = Vec.new<PendingWrite>()
+            session.pending_savepoints = Vec.new<(str, u64)>()
+            session.pending_listen_savepoints = Vec.new<(str, u64)>()
             session.tx = .None
+            restore_session_identity(mut db, mut session)
+            session.failed = false
             return .Command("ROLLBACK")
         }
         if keyword == "checkpoint" {
+            append_session_abort(mut db, session)
             fail_session(mut db, mut session)
             fail .Runtime { code: "25001", message: "CHECKPOINT cannot run inside a transaction block" }
         }
-        let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+        if keyword == "declare" {
+            return execute_cursor_declare(mut db.db, mut session, sql, params, .Some(tx)) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "fetch" || keyword == "move" {
+            return execute_cursor_fetch(mut db.db, mut session, sql, keyword == "move", .Some(tx)) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "close" {
+            return execute_cursor_close(mut session, sql) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "listen" {
+            return notify_handle_listen(mut db, mut session, sql) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "unlisten" {
+            return notify_handle_unlisten(mut db, mut session, sql) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "notify" {
+            return notify_handle_notify(mut db, mut session, sql) catch {
+                error => fail session_tx_error(mut db, mut session, tx, move error),
+            }
+        }
+        if keyword == "select" || keyword == "with" || keyword == "values" {
+            if maybe_listening_channels_query(db, session, sql)? is .Some(result) {
+                return result
+            }
+        }
+        let rollback_level = if keyword == "rollback" && sql_is_rollback_to_savepoint(sql) {
+            if sql_savepoint_name(sql) is .Some(name) { savepoint_level_for_name(db.db, tx.xid, name) } else { 0 }
+        } else {
+            0
+        }
+        refresh_foreign_tables(mut db.db, sql) catch {
             error => {
-                fail_session(mut db, mut session)
+                if transaction_has_savepoint(db.db, tx.xid) {
+                    session.failed = true
+                } else {
+                    append_session_abort(mut db, session)
+                    fail_session(mut db, mut session)
+                }
                 fail error
             },
         }
-        if writes_database(keyword) {
-            queue_session_write(mut session, sql, params)
+        let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+            error => fail session_tx_error(mut db, mut session, tx, move error),
+        }
+        if (sql_writes_database(keyword, sql) || db.db.last_statement_wrote) && !db.db.last_statement_temp {
+            if sql_has_sequence_functions(sql) {
+                let _ = db.wal.append(sql, params) catch {
+                    std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+                }
+            } else {
+                queue_session_write(mut session, sql, params)
+                let fixup = owner_fixup_sql(db.db, sql)
+                if fixup != "" {
+                    queue_session_write(mut session, fixup, Vec.new<Option<Value>>())
+                }
+            }
+        }
+        if keyword == "savepoint" {
+            if sql_savepoint_name(sql) is .Some(name) {
+                session.pending_savepoints.push((name.clone(), session.pending.len()))
+                session.pending_listen_savepoints.push((name, session.pending_listen_ops.len()))
+            }
+        } else if keyword == "rollback" && sql_is_rollback_to_savepoint(sql) {
+            if sql_savepoint_name(sql) is .Some(name) {
+                session_savepoint_rollback(mut session, name)
+            }
+            cursors_on_savepoint_rollback(mut session, rollback_level)
+        } else if keyword == "release" {
+            if sql_savepoint_name(sql) is .Some(name) {
+                session_savepoint_release(mut session, name)
+            }
+        }
+        if sql_calls_pg_notify(sql) {
+            return notify_patch_pg_notify_result(sql, move result)
         }
         return result
     }
-    if keyword == "begin" {
-        let tx = begin_transaction(mut db.db)
+    if keyword == "begin" || keyword == "start" {
+        let tokens = lex(sql)?
+        let options = parse_begin_options(tokens, db.db.default_isolation, db.db.default_read_only)?
+        session.tx_saved_session = db.db.session_user.clone()
+        session.tx_saved_current = db.db.current_user.clone()
+        session.tx_saved_auth = db.db.authenticated_user.clone()
+        let tx = begin_transaction_with_options(mut db.db, options.0, options.1)
+        begin_search_path_tx(mut db.db)
+        begin_guc_tx(mut db.db)
         session.tx = .Some(tx)
         return .Command("BEGIN")
+    }
+    if keyword == "prepare" && sql_is_prepare_transaction(sql) {
+        return execute_prepare_outside_transaction(sql)?
+    }
+    if sql_is_commit_prepared(sql) {
+        return execute_finish_prepared_session(mut db, mut session, sql, true)?
+    }
+    if sql_is_rollback_prepared(sql) {
+        return execute_finish_prepared_session(mut db, mut session, sql, false)?
     }
     if keyword == "commit" {
         return .Command("COMMIT")
@@ -268,28 +741,225 @@ pub fn PersistentDb.execute_session(mut db: PersistentDb, mut session: DbSession
         }
         return .Command("CHECKPOINT")
     }
-    if !writes_database(keyword) {
-        return execute_statement(mut db.db, sql, params)?
+    if keyword == "declare" {
+        return execute_cursor_declare(mut db.db, mut session, sql, params, .None) catch {
+            error => {
+                if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+                    if db.retry_lock_wait {
+                        session.lock_wait = true
+                        fail error
+                    }
+                    fail .Runtime { code: "55P03", message: "could not obtain lock" }
+                }
+                fail error
+            },
+        }
+    }
+    if keyword == "fetch" || keyword == "move" {
+        return execute_cursor_fetch(mut db.db, mut session, sql, keyword == "move", .None) catch {
+            error => {
+                if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+                    if db.retry_lock_wait {
+                        session.lock_wait = true
+                        fail error
+                    }
+                    fail .Runtime { code: "55P03", message: "could not obtain lock" }
+                }
+                fail error
+            },
+        }
+    }
+    if keyword == "close" {
+        return execute_cursor_close(mut session, sql)?
+    }
+    if keyword == "listen" {
+        return notify_handle_listen(mut db, mut session, sql)?
+    }
+    if keyword == "unlisten" {
+        return notify_handle_unlisten(mut db, mut session, sql)?
+    }
+    if keyword == "notify" {
+        return notify_handle_notify(mut db, mut session, sql)?
+    }
+    if keyword == "select" || keyword == "with" || keyword == "values" {
+        if maybe_listening_channels_query(db, session, sql)? is .Some(result) {
+            return result
+        }
+        if sql_calls_pg_notify(sql) {
+            let tx = begin_transaction(mut db.db)
+            let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
+                error => {
+                    abort_xid(mut db.db, tx.xid)
+                    if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+                        if db.retry_lock_wait {
+                            session.lock_wait = true
+                            fail error
+                        }
+                        fail .Runtime { code: "55P03", message: "could not obtain lock" }
+                    }
+                    fail error
+                },
+            }
+            let events = notify_take_tx(mut db.db, tx.xid)
+            commit_xid(mut db.db, tx.xid)
+            let sender_pid = session.session_id.to_u32()
+            notify_deliver_events(mut db, sender_pid, events)
+            return notify_patch_pg_notify_result(sql, move result)
+        }
+    }
+    if !sql_writes_database(keyword, sql) {
+        refresh_foreign_tables(mut db.db, sql)?
+        let read_result = execute_statement(mut db.db, sql, params) catch {
+            error => {
+                if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+                    if db.retry_lock_wait {
+                        session.lock_wait = true
+                        fail error
+                    }
+                    fail .Runtime { code: "55P03", message: "could not obtain lock" }
+                }
+                fail error
+            },
+        }
+        if db.db.last_statement_wrote && !db.db.last_statement_temp {
+            let _ = db.wal.append(sql, params) catch {
+                std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+            }
+        }
+        let read_fixup = owner_fixup_sql(db.db, sql)
+        if read_fixup != "" && !db.db.last_statement_temp {
+            let _ = db.wal.append(read_fixup, Vec.new<Option<Value>>()) catch {
+                std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+            }
+        }
+        return read_result
     }
     let tx = begin_transaction(mut db.db)
     let result = execute_in_transaction(mut db.db, tx, sql, params) catch {
         error => {
             abort_xid(mut db.db, tx.xid)
+            if error is .Runtime { code: "BLOOD_LOCK_WAIT", .. } {
+                if db.retry_lock_wait {
+                    session.lock_wait = true
+                    fail error
+                }
+                fail .Runtime { code: "55P03", message: "could not obtain lock" }
+            }
             fail error
         },
     }
-    let _ = db.wal.append(sql, params) catch {
-        std.sys.IoError { .. } => {
-            abort_xid(mut db.db, tx.xid)
-            fail .Runtime { code: "58030", message: "could not write WAL" }
-        },
+    if (writes_database(keyword_safe(keyword)) || db.db.last_statement_wrote) && !db.db.last_statement_temp {
+        let _ = db.wal.append(sql, params) catch {
+            std.sys.IoError { .. } => {
+                abort_xid(mut db.db, tx.xid)
+                fail .Runtime { code: "58030", message: "could not write WAL" }
+            },
+        }
     }
+    let fixup = owner_fixup_sql(db.db, sql)
+    if fixup != "" && !db.db.last_statement_temp {
+        let _ = db.wal.append(fixup, Vec.new<Option<Value>>()) catch {
+            std.sys.IoError { .. } => {
+                abort_xid(mut db.db, tx.xid)
+                fail .Runtime { code: "58030", message: "could not write WAL" }
+            },
+        }
+    }
+    let events = notify_take_tx(mut db.db, tx.xid)
     commit_xid(mut db.db, tx.xid)
+    if events.len() > 0 {
+        let sender_pid = session.session_id.to_u32()
+        notify_deliver_events(mut db, sender_pid, events)
+    }
     result
 }
 
+fn keyword_safe(keyword: str) -> str {
+    keyword.clone()
+}
+
+fn sql_has_sequence_functions(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    query_has_sequence_functions(tokens)
+}
+
+fn owner_fixup_sql(db: view Database, sql: str) -> str {
+    if db.current_user == "postgres" {
+        return ""
+    }
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return "",
+    }
+    if tokens.len() < 3 || tokens[0].kind != .Ident("create") {
+        return ""
+    }
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("or") && tokens[at + 1].kind == .Ident("replace") {
+        at += 2
+    }
+    if tokens[at].kind == .Ident("global") || tokens[at].kind == .Ident("local") {
+        at += 1
+    }
+    if tokens[at].kind == .Ident("temp") || tokens[at].kind == .Ident("temporary") || tokens[at].kind == .Ident("unlogged") {
+        at += 1
+    }
+    if tokens[at].kind == .Ident("table") {
+        at += 1
+        if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("not") && tokens[at + 2].kind == .Ident("exists") {
+            at += 3
+        }
+        let parsed = read_name(tokens, at) catch { _ => return "" }
+        let out = "ALTER TABLE "
+        out.push(quote_ident(parsed.0))
+        out.push(" OWNER TO ")
+        out.push(quote_ident(db.current_user))
+        out.push(";")
+        return out
+    }
+    if tokens[at].kind == .Ident("view") {
+        at += 1
+        let parsed = read_name(tokens, at) catch { _ => return "" }
+        let out = "ALTER VIEW "
+        out.push(quote_ident(parsed.0))
+        out.push(" OWNER TO ")
+        out.push(quote_ident(db.current_user))
+        out.push(";")
+        return out
+    }
+    ""
+}
+
 fn writes_database(keyword: str) -> bool {
-    keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "truncate" || keyword == "alter"
+    keyword == "create" || keyword == "drop" || keyword == "insert" || keyword == "update" || keyword == "delete" || keyword == "merge" || keyword == "truncate" || keyword == "alter" || keyword == "call" || keyword == "do" || keyword == "refresh" || keyword == "grant" || keyword == "revoke" || keyword == "reindex" || keyword == "cluster" || keyword == "import" || keyword == "comment"
+}
+
+fn sql_writes_database(keyword: str, sql: str) -> bool {
+    if keyword == "comment" || keyword == "copy" {
+        return true
+    }
+    if keyword == "select" {
+        let tokens = lex(sql) catch {
+            _ => return false
+        }
+        return has_top_level_into(tokens)
+    }
+    if keyword == "with" {
+        let tokens = lex(sql) catch {
+            _ => return true
+        }
+        for i in 0..tokens.len() {
+            match tokens[i].kind {
+                .Ident(word) => if word == "insert" || word == "update" || word == "delete" || word == "merge" || word == "truncate" {
+                    return true
+                },
+                _ => (),
+            }
+        }
+        return false
+    }
+    writes_database(keyword)
 }
 
 fn queue_session_write(mut session: DbSession, sql: str, params: [Option<Value>]) {
@@ -308,16 +978,83 @@ pub fn PersistentDb.open_with_sync(dir: str, sync_ordered: bool) -> PersistentDb
     let owned_dir = ""
     owned_dir.push(dir)
     let checkpoint_path = "${dir}/checkpoint.pgsnap"
-    let (base_lsn, checkpoint_statements) = load_checkpoint(checkpoint_path)?
+    let (base_lsn, checkpoint_statements, checkpoint_prepared) = load_checkpoint(checkpoint_path)?
     let db = Database.new()
+    db.replay_mode = true
+    db.max_prepared_transactions = 1000000
     for statement in move checkpoint_statements {
         let _ = execute_statement(mut db, statement, Vec.new<Option<Value>>())?
     }
+    for entry in move checkpoint_prepared {
+        let tx = begin_transaction(mut db)
+        let restored_pending = std.mem.take(mut entry.pending)
+        for pending in restored_pending {
+            let outcome = execute_in_transaction(mut db, tx, pending.sql, pending.params) catch {
+                error => {
+                    abort_xid(mut db, tx.xid)
+                    fail error
+                },
+            }
+            let _ = outcome
+        }
+        database_register_prepared(mut db, tx.xid, entry.gid, entry.prepared, move restored_pending) catch {
+            error => {
+                abort_xid(mut db, tx.xid)
+                fail error
+            },
+        }
+    }
     let path = "${dir}/wal.log"
     let (next_lsn, records) = scan_wal(path, base_lsn + 1, true)?
+    let replay_in_tx = false
+    let replay_pending = Vec.new<PendingWrite>()
     for record in move records {
-        let _ = execute_statement(mut db, record.sql, record.params)?
+        if record.sql == LOGICAL_MESSAGE_SQL {
+            continue
+        }
+        if record.sql == "BEGIN" {
+            let _ = execute_statement(mut db, record.sql, record.params)?
+            replay_in_tx = true
+            replay_pending = Vec.new<PendingWrite>()
+            continue
+        }
+        if record.sql == "COMMIT" {
+            let _ = execute_statement(mut db, record.sql, record.params)?
+            replay_in_tx = false
+            replay_pending = Vec.new<PendingWrite>()
+            continue
+        }
+        if record.sql.starts_with("PREPARE TRANSACTION ") {
+            let _ = execute_statement(mut db, record.sql, record.params)?
+            let tokens = lex(record.sql)?
+            let gid = parse_prepared_gid(tokens, 2, "PREPARE TRANSACTION")?
+            if find_prepared_xact(db, gid) is .Some(index) {
+                db.prepared_xacts[index].pending = std.mem.take(mut replay_pending)
+            }
+            replay_in_tx = false
+            continue
+        }
+        if record.sql.starts_with("COMMIT PREPARED ") || record.sql.starts_with("ROLLBACK PREPARED ") {
+            let _ = execute_statement(mut db, record.sql, record.params)?
+            continue
+        }
+        let replayed = try execute_statement(mut db, record.sql, record.params)
+        match replayed {
+            .Ok(_) => (),
+            .Err(error) => {
+                if !sql_has_sequence_functions(record.sql) {
+                    fail error
+                }
+            },
+        }
+        if replay_in_tx {
+            let owned_sql = ""
+            owned_sql.push(record.sql)
+            replay_pending.push(PendingWrite { sql: owned_sql, params: clone_params(record.params) })
+        }
     }
+    db.replay_mode = false
+    db.max_prepared_transactions = 64
     let slots = load_replication_slots("${dir}/replication_slots.pgslots")?
     PersistentDb {
         db
@@ -325,6 +1062,11 @@ pub fn PersistentDb.open_with_sync(dir: str, sync_ordered: bool) -> PersistentDb
         default_session: DbSession.new()
         dir: owned_dir
         slots
+        next_advisory_owner: 1
+        retry_lock_wait: false
+        listeners: Vec.new<SessionListeners>()
+        notification_queues: Vec.new<SessionNotificationQueue>()
+        next_backend_pid: 4242
     }
 }
 
@@ -332,12 +1074,45 @@ pub fn PersistentDb.checkpoint(mut db: PersistentDb) -> u64 needs { std.sys.Fs }
     if db.wal.needs_recovery {
         fail std.sys.IoError { kind: .Invalid, path: db.wal.path.clone() }
     }
-    let statements = dump_statements(db.db)
     let base_lsn = db.wal.next_lsn - 1
+    let can_compact = true
+    for i in 0..db.slots.len() {
+        if db.slots[i].lsn <= base_lsn {
+            can_compact = false
+        }
+    }
+    if !can_compact {
+        // Keep the existing snapshot and WAL: a slot still needs records
+        // after that snapshot, so moving the checkpoint base forward would
+        // make them undecodable.
+        return base_lsn
+    }
+    let statements = dump_statements(db.db)
     let checkpoint_path = "${db.dir}/checkpoint.pgsnap"
-    write_checkpoint(db.dir, checkpoint_path, base_lsn, statements)?
+    write_checkpoint_state(db.dir, checkpoint_path, base_lsn, statements, db.db.prepared_xacts)?
     write_file_durable(db.dir, db.wal.path, WAL_MAGIC)?
     base_lsn
+}
+
+pub fn PersistentDb.read_snapshot(db: view PersistentDb) -> PersistentDb {
+    let snapshot_db = db.db.clone()
+    let synced_slots = Vec.with_capacity<ReplicationSlot>(db.slots.len())
+    for i in 0..db.slots.len() {
+        synced_slots.push(clone_replication_slot(db.slots[i]))
+    }
+    snapshot_db.replication_slots = synced_slots
+    PersistentDb {
+        db: snapshot_db
+        wal: Wal { path: db.wal.path.clone(), next_lsn: db.wal.next_lsn, sync_ordered: db.wal.sync_ordered, needs_recovery: true }
+        default_session: DbSession.new()
+        dir: db.dir.clone()
+        slots: Vec.new<ReplicationSlot>()
+        next_advisory_owner: 1
+        retry_lock_wait: false
+        listeners: Vec.new<SessionListeners>()
+        notification_queues: Vec.new<SessionNotificationQueue>()
+        next_backend_pid: 4242
+    }
 }
 
 pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Value>]) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
@@ -348,6 +1123,37 @@ pub fn PersistentDb.execute(mut db: PersistentDb, sql: str, params: [Option<Valu
         .Ok(value) => value,
         .Err(error) => fail error,
     }
+}
+
+fn logical_message_params(transactional: bool, prefix: str, content: [u8]) -> Vec<Option<Value>> {
+    let data = Vec.with_capacity<u8>(content.len())
+    for i in 0..content.len() {
+        data.push(content[i])
+    }
+    let params = Vec.with_capacity<Option<Value>>(3)
+    params.push(.Some(.Bool(transactional)))
+    params.push(.Some(.Text(prefix.clone())))
+    params.push(.Some(.Bytea(data)))
+    params
+}
+
+pub fn PersistentDb.emit_logical_message(mut db: PersistentDb, transactional: bool, prefix: str, content: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let params = logical_message_params(transactional, prefix, content)
+    db.wal.append(LOGICAL_MESSAGE_SQL, params)?
+}
+
+pub fn PersistentDb.emit_session_logical_message(mut db: PersistentDb, mut session: DbSession, transactional: bool, prefix: str, content: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if transactional && session.tx is .Some(_) {
+        if session.failed {
+            return false
+        }
+        let sql = ""
+        sql.push(LOGICAL_MESSAGE_SQL)
+        session.pending.push(PendingWrite { sql, params: logical_message_params(transactional, prefix, content) })
+        return true
+    }
+    let _ = db.emit_logical_message(transactional, prefix, content)?
+    true
 }
 
 fn Wal.write_batch(mut wal: Wal, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -395,6 +1201,53 @@ fn Wal.append_transaction(mut wal: Wal, entries: [PendingWrite]) -> () needs { s
     wal.next_lsn = lsn
 }
 
+fn Wal.append_aborted_transaction(mut wal: Wal, entries: [PendingWrite]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let has_data_write = false
+    for i in 0..entries.len() {
+        if entries[i].sql != LOGICAL_MESSAGE_SQL {
+            has_data_write = true
+        }
+    }
+    if !has_data_write {
+        return
+    }
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let lsn = wal.next_lsn
+    push_wal_record(mut bytes, lsn, "BEGIN", Vec.new<Option<Value>>())
+    lsn += 1
+    for i in 0..entries.len() {
+        push_wal_record(mut bytes, lsn, entries[i].sql, entries[i].params)
+        lsn += 1
+    }
+    push_wal_record(mut bytes, lsn, "ABORT", Vec.new<Option<Value>>())
+    lsn += 1
+    wal.write_batch(bytes.view_of())?
+    wal.next_lsn = lsn
+}
+
+fn Wal.append_prepare(mut wal: Wal, gid: str, entries: [PendingWrite]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let lsn = wal.next_lsn
+    push_wal_record(mut bytes, lsn, "BEGIN", Vec.new<Option<Value>>())
+    lsn += 1
+    for i in 0..entries.len() {
+        push_wal_record(mut bytes, lsn, entries[i].sql, entries[i].params)
+        lsn += 1
+    }
+    let marker = "PREPARE TRANSACTION "
+    marker.push(prepared_gid_sql_literal(gid))
+    push_wal_record(mut bytes, lsn, marker, Vec.new<Option<Value>>())
+    lsn += 1
+    wal.write_batch(bytes.view_of())?
+    wal.next_lsn = lsn
+}
+
+fn Wal.append_prepared_finish(mut wal: Wal, gid: str, is_commit: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marker = if is_commit { "COMMIT PREPARED " } else { "ROLLBACK PREPARED " }
+    marker.push(prepared_gid_sql_literal(gid))
+    let _ = wal.append(marker, Vec.new<Option<Value>>())?
+}
+
 fn Wal.append(mut wal: Wal, sql: str, params: [Option<Value>]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let lsn = wal.next_lsn
     let bytes = std.bytes.Bytes.with_capacity(WAL_RECORD_HEADER + 64)
@@ -419,8 +1272,9 @@ fn scan_wal(path: str, start_lsn: u64, recover_transactions: bool) -> (u64, Vec<
     let at: u64 = 8
     let valid_end: u64 = 8
     let expected_lsn: u64 = start_lsn
+    let saw_record = false
     // Only startup may repair the file. A replication read can begin inside a transaction.
-    let transaction_start: Option<(u64, u64)> = .None
+    let transaction_start: Option<(u64, u64, u64)> = .None
     while at + WAL_RECORD_HEADER <= bytes.len() {
         let payload_len = std.bytes.load_u32_be(bytes, at).to_u64()
         let lsn = std.bytes.load_u64_be(bytes, at + 4)
@@ -444,20 +1298,36 @@ fn scan_wal(path: str, start_lsn: u64, recover_transactions: bool) -> (u64, Vec<
             valid_end = at
             continue
         }
+        if !saw_record {
+            expected_lsn = lsn
+            saw_record = true
+        }
         if lsn != expected_lsn {
             break
         }
+        let skip_record = false
         if recover_transactions {
             if record.sql == "BEGIN" {
                 if transaction_start is .Some(_) {
                     break
                 }
-                transaction_start = .Some((at, records.len()))
-            } else if record.sql == "COMMIT" {
+                transaction_start = .Some((at, records.len(), lsn))
+            } else if record.sql == "COMMIT" || record.sql.starts_with("PREPARE TRANSACTION ") {
                 transaction_start = .None
+            } else if record.sql == "ABORT" {
+                match transaction_start {
+                    .Some(begin) => {
+                        std.Vec.truncate(mut records, begin.1)
+                        transaction_start = .None
+                        skip_record = true
+                    },
+                    .None => (),
+                }
             }
         }
-        records.push(record)
+        if !skip_record {
+            records.push(record)
+        }
         at = payload_start + payload_len
         valid_end = at
         expected_lsn += 1
@@ -465,7 +1335,7 @@ fn scan_wal(path: str, start_lsn: u64, recover_transactions: bool) -> (u64, Vec<
     if transaction_start is .Some(begin) {
         valid_end = begin.0
         std.Vec.truncate(mut records, begin.1)
-        expected_lsn = start_lsn + records.len()
+        expected_lsn = begin.2
     }
     if recover_transactions && valid_end < bytes.len() {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
@@ -576,6 +1446,170 @@ fn encode_param_value(value: view Value) -> Vec<u8> {
             out.push_u32_be(elements.len().to_u32())
             for i in 0..elements.len() {
                 let encoded = encode_param_value(elements[i])
+                out.push_bytes(encoded)
+            }
+        },
+        .Uuid(hi, lo) => {
+            out.push_byte(15)
+            out.push_u64_be(hi)
+            out.push_u64_be(lo)
+        },
+        .Inet(family, bits, is_cidr, addr) => {
+            out.push_byte(16)
+            out.push_byte(family)
+            out.push_byte(bits)
+            out.push_byte(if is_cidr { 1 } else { 0 })
+            out.push_u32_be(addr.len().to_u32())
+            for i in 0..addr.len() {
+                out.push_byte(addr[i])
+            }
+        },
+        .Macaddr(value) => {
+            out.push_byte(17)
+            out.push_u64_be(value)
+        },
+        .Macaddr8(value) => {
+            out.push_byte(18)
+            out.push_u64_be(value)
+        },
+        .Bit(bit_len, bytes) => {
+            out.push_byte(19)
+            out.push_u64_be(bit_len)
+            out.push_u32_be(bytes.len().to_u32())
+            for i in 0..bytes.len() {
+                out.push_byte(bytes[i])
+            }
+        },
+        .Varbit(bit_len, bytes) => {
+            out.push_byte(20)
+            out.push_u64_be(bit_len)
+            out.push_u32_be(bytes.len().to_u32())
+            for i in 0..bytes.len() {
+                out.push_byte(bytes[i])
+            }
+        },
+        .Money(cents) => {
+            out.push_byte(21)
+            out.push_u64_be(std.i64.cast_unsigned(cents))
+        },
+        .Xml(text) => {
+            out.push_byte(22)
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        },
+        .TimestampTz(micros) => {
+            out.push_byte(23)
+            out.push_u64_be(std.i64.cast_unsigned(micros))
+        },
+        .Timetz(micros, zone) => {
+            out.push_byte(24)
+            out.push_u64_be(std.i64.cast_unsigned(micros))
+            out.push_u32_be(std.i32.to_u32(zone))
+        },
+        .Jsonpath(text) => {
+            out.push_byte(25)
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        },
+        .Enum(type_oid, ordinal, label) => {
+            out.push_byte(26)
+            out.push_u32_be(type_oid)
+            out.push_u64_be(std.i64.cast_unsigned(ordinal))
+            out.push_u32_be(label.len().to_u32())
+            out.push_str(label)
+        },
+        .Composite(type_oid, fields) => {
+            out.push_byte(27)
+            out.push_u32_be(type_oid)
+            out.push_u32_be(fields.len().to_u32())
+            for i in 0..fields.len() {
+                let encoded = encode_param_value(fields[i])
+                out.push_bytes(encoded)
+            }
+        },
+        .Range(type_oid, flags, lower, upper) => {
+            out.push_byte(28)
+            out.push_u32_be(type_oid)
+            out.push_byte(flags)
+            out.push_u32_be(lower.len().to_u32())
+            for i in 0..lower.len() {
+                let encoded = encode_param_value(lower[i])
+                out.push_bytes(encoded)
+            }
+            out.push_u32_be(upper.len().to_u32())
+            for i in 0..upper.len() {
+                let encoded = encode_param_value(upper[i])
+                out.push_bytes(encoded)
+            }
+        },
+        .Tsvector(text) => {
+            out.push_byte(29)
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        },
+        .Tsquery(text) => {
+            out.push_byte(30)
+            out.push_u32_be(text.len().to_u32())
+            out.push_str(text)
+        },
+        .Point(x, y) => {
+            out.push_byte(31)
+            out.push_u64_be(std.f64.to_bits(x))
+            out.push_u64_be(std.f64.to_bits(y))
+        },
+        .Lseg(x1, y1, x2, y2) => {
+            out.push_byte(32)
+            out.push_u64_be(std.f64.to_bits(x1))
+            out.push_u64_be(std.f64.to_bits(y1))
+            out.push_u64_be(std.f64.to_bits(x2))
+            out.push_u64_be(std.f64.to_bits(y2))
+        },
+        .Line(a, b, c) => {
+            out.push_byte(33)
+            out.push_u64_be(std.f64.to_bits(a))
+            out.push_u64_be(std.f64.to_bits(b))
+            out.push_u64_be(std.f64.to_bits(c))
+        },
+        .Box(hx, hy, lx, ly) => {
+            out.push_byte(34)
+            out.push_u64_be(std.f64.to_bits(hx))
+            out.push_u64_be(std.f64.to_bits(hy))
+            out.push_u64_be(std.f64.to_bits(lx))
+            out.push_u64_be(std.f64.to_bits(ly))
+        },
+        .Path(closed, points) => {
+            out.push_byte(35)
+            if closed {
+                out.push_byte(1)
+            } else {
+                out.push_byte(0)
+            }
+            out.push_u32_be(points.len().to_u32())
+            for i in 0..points.len() {
+                out.push_u64_be(std.f64.to_bits(points[i].x))
+                out.push_u64_be(std.f64.to_bits(points[i].y))
+            }
+        },
+        .Polygon(points) => {
+            out.push_byte(36)
+            out.push_u32_be(points.len().to_u32())
+            for i in 0..points.len() {
+                out.push_u64_be(std.f64.to_bits(points[i].x))
+                out.push_u64_be(std.f64.to_bits(points[i].y))
+            }
+        },
+        .Circle(cx, cy, radius) => {
+            out.push_byte(37)
+            out.push_u64_be(std.f64.to_bits(cx))
+            out.push_u64_be(std.f64.to_bits(cy))
+            out.push_u64_be(std.f64.to_bits(radius))
+        },
+        .Multirange(type_oid, ranges) => {
+            out.push_byte(38)
+            out.push_u32_be(type_oid)
+            out.push_u32_be(ranges.len().to_u32())
+            for i in 0..ranges.len() {
+                let encoded = encode_param_value(ranges[i])
                 out.push_bytes(encoded)
             }
         },
@@ -770,6 +1804,291 @@ fn decode_param_value(payload: [u8], at: u64) -> Option<(Option<Value>, u64)> {
         }
         return .Some((.Some(.BoundedArray(elements, element_oid, lowers)), position))
     }
+    if tag == 15 {
+        if cursor + 16 > payload.len() {
+            return .None
+        }
+        let hi = std.bytes.load_u64_be(payload, cursor)
+        let lo = std.bytes.load_u64_be(payload, cursor + 8)
+        return .Some((.Some(.Uuid(hi, lo)), cursor + 16))
+    }
+    if tag == 16 {
+        if cursor + 7 > payload.len() {
+            return .None
+        }
+        let family = payload[cursor]
+        let bits = payload[cursor + 1]
+        let is_cidr = payload[cursor + 2] != 0
+        let length = std.bytes.load_u32_be(payload, cursor + 3).to_u64()
+        let start = cursor + 7
+        if start + length > payload.len() {
+            return .None
+        }
+        let addr = payload[start..start + length].to_vec()
+        return .Some((.Some(.Inet(family, bits, is_cidr, addr)), start + length))
+    }
+    if tag == 17 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        return .Some((.Some(.Macaddr(std.bytes.load_u64_be(payload, cursor))), cursor + 8))
+    }
+    if tag == 18 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        return .Some((.Some(.Macaddr8(std.bytes.load_u64_be(payload, cursor))), cursor + 8))
+    }
+    if tag == 19 || tag == 20 {
+        if cursor + 12 > payload.len() {
+            return .None
+        }
+        let bit_len = std.bytes.load_u64_be(payload, cursor)
+        let length = std.bytes.load_u32_be(payload, cursor + 8).to_u64()
+        let start = cursor + 12
+        if start + length > payload.len() {
+            return .None
+        }
+        let data = payload[start..start + length].to_vec()
+        if tag == 19 {
+            return .Some((.Some(.Bit(bit_len, data)), start + length))
+        }
+        return .Some((.Some(.Varbit(bit_len, data)), start + length))
+    }
+    if tag == 21 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        let cents = std.u64.cast_signed(std.bytes.load_u64_be(payload, cursor))
+        return .Some((.Some(.Money(cents)), cursor + 8))
+    }
+    if tag == 22 {
+        if cursor + 4 > payload.len() {
+            return .None
+        }
+        let length = std.bytes.load_u32_be(payload, cursor).to_u64()
+        let start = cursor + 4
+        if start + length > payload.len() {
+            return .None
+        }
+        let text = postgres.protocol.own_utf8(payload[start..start + length])?
+        return .Some((.Some(.Xml(text)), start + length))
+    }
+    if tag == 23 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, cursor))
+        return .Some((.Some(.TimestampTz(micros)), cursor + 8))
+    }
+    if tag == 24 {
+        if cursor + 12 > payload.len() {
+            return .None
+        }
+        let micros = std.u64.cast_signed(std.bytes.load_u64_be(payload, cursor))
+        let zone = std.u32.cast_signed(std.bytes.load_u32_be(payload, cursor + 8))
+        return .Some((.Some(.Timetz(micros, zone)), cursor + 12))
+    }
+    if tag == 25 {
+        if cursor + 4 > payload.len() {
+            return .None
+        }
+        let length = std.bytes.load_u32_be(payload, cursor).to_u64()
+        let start = cursor + 4
+        if start + length > payload.len() {
+            return .None
+        }
+        let text = postgres.protocol.own_utf8(payload[start..start + length])?
+        return .Some((.Some(.Jsonpath(text)), start + length))
+    }
+    if tag == 26 {
+        if cursor + 16 > payload.len() {
+            return .None
+        }
+        let type_oid = std.bytes.load_u32_be(payload, cursor)
+        let ordinal = std.u64.cast_signed(std.bytes.load_u64_be(payload, cursor + 4))
+        let length = std.bytes.load_u32_be(payload, cursor + 12).to_u64()
+        let start = cursor + 16
+        if start + length > payload.len() {
+            return .None
+        }
+        let label = postgres.protocol.own_utf8(payload[start..start + length])?
+        return .Some((.Some(.Enum(type_oid, ordinal, label)), start + length))
+    }
+    if tag == 27 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        let type_oid = std.bytes.load_u32_be(payload, cursor)
+        let count = std.bytes.load_u32_be(payload, cursor + 4).to_u64()
+        let position = cursor + 8
+        let fields = Vec.with_capacity<Value>(count)
+        for _ in 0..count {
+            let decoded = decode_param_value(payload, position)?
+            let (value, after) = decoded
+            position = after
+            match value {
+                .Some(element) => fields.push(element),
+                .None => fields.push(Value.Null),
+            }
+        }
+        return .Some((.Some(.Composite(type_oid, fields)), position))
+    }
+    if tag == 28 {
+        if cursor + 9 > payload.len() {
+            return .None
+        }
+        let type_oid = std.bytes.load_u32_be(payload, cursor)
+        let flags = payload[cursor + 4]
+        let lower_count = std.bytes.load_u32_be(payload, cursor + 5).to_u64()
+        let position = cursor + 9
+        let lower = Vec.with_capacity<Value>(lower_count)
+        for _ in 0..lower_count {
+            let decoded = decode_param_value(payload, position)?
+            let (value, after) = decoded
+            position = after
+            match value {
+                .Some(element) => lower.push(element),
+                .None => lower.push(Value.Null),
+            }
+        }
+        if position + 4 > payload.len() {
+            return .None
+        }
+        let upper_count = std.bytes.load_u32_be(payload, position).to_u64()
+        position += 4
+        let upper = Vec.with_capacity<Value>(upper_count)
+        for _ in 0..upper_count {
+            let decoded = decode_param_value(payload, position)?
+            let (value, after) = decoded
+            position = after
+            match value {
+                .Some(element) => upper.push(element),
+                .None => upper.push(Value.Null),
+            }
+        }
+        return .Some((.Some(.Range(type_oid, flags, lower, upper)), position))
+    }
+    if tag == 29 || tag == 30 {
+        if cursor + 4 > payload.len() {
+            return .None
+        }
+        let length = std.bytes.load_u32_be(payload, cursor).to_u64()
+        let start = cursor + 4
+        if start + length > payload.len() {
+            return .None
+        }
+        let text = postgres.protocol.own_utf8(payload[start..start + length])?
+        if tag == 29 {
+            return .Some((.Some(.Tsvector(text)), start + length))
+        }
+        return .Some((.Some(.Tsquery(text)), start + length))
+    }
+    if tag == 31 {
+        if cursor + 16 > payload.len() {
+            return .None
+        }
+        let x = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor))
+        let y = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 8))
+        return .Some((.Some(.Point(x, y)), cursor + 16))
+    }
+    if tag == 32 {
+        if cursor + 32 > payload.len() {
+            return .None
+        }
+        let x1 = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor))
+        let y1 = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 8))
+        let x2 = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 16))
+        let y2 = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 24))
+        return .Some((.Some(.Lseg(x1, y1, x2, y2)), cursor + 32))
+    }
+    if tag == 33 {
+        if cursor + 24 > payload.len() {
+            return .None
+        }
+        let a = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor))
+        let b = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 8))
+        let c = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 16))
+        return .Some((.Some(.Line(a, b, c)), cursor + 24))
+    }
+    if tag == 34 {
+        if cursor + 32 > payload.len() {
+            return .None
+        }
+        let hx = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor))
+        let hy = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 8))
+        let lx = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 16))
+        let ly = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 24))
+        return .Some((.Some(.Box(hx, hy, lx, ly)), cursor + 32))
+    }
+    if tag == 35 {
+        if cursor + 5 > payload.len() {
+            return .None
+        }
+        let closed = payload[cursor] != 0
+        let count = std.bytes.load_u32_be(payload, cursor + 1).to_u64()
+        let position = cursor + 5
+        if position + count * 16 > payload.len() {
+            return .None
+        }
+        let points = Vec.with_capacity<postgres.sql.GeoPoint>(count)
+        let mut_position = position
+        for _ in 0..count {
+            let x = std.f64.from_bits(std.bytes.load_u64_be(payload, mut_position))
+            let y = std.f64.from_bits(std.bytes.load_u64_be(payload, mut_position + 8))
+            points.push(postgres.sql.GeoPoint { x, y })
+            mut_position += 16
+        }
+        return .Some((.Some(.Path(closed, points)), mut_position))
+    }
+    if tag == 36 {
+        if cursor + 4 > payload.len() {
+            return .None
+        }
+        let count = std.bytes.load_u32_be(payload, cursor).to_u64()
+        let position = cursor + 4
+        if position + count * 16 > payload.len() {
+            return .None
+        }
+        let points = Vec.with_capacity<postgres.sql.GeoPoint>(count)
+        let mut_position = position
+        for _ in 0..count {
+            let x = std.f64.from_bits(std.bytes.load_u64_be(payload, mut_position))
+            let y = std.f64.from_bits(std.bytes.load_u64_be(payload, mut_position + 8))
+            points.push(postgres.sql.GeoPoint { x, y })
+            mut_position += 16
+        }
+        return .Some((.Some(.Polygon(points)), mut_position))
+    }
+    if tag == 37 {
+        if cursor + 24 > payload.len() {
+            return .None
+        }
+        let cx = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor))
+        let cy = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 8))
+        let radius = std.f64.from_bits(std.bytes.load_u64_be(payload, cursor + 16))
+        return .Some((.Some(.Circle(cx, cy, radius)), cursor + 24))
+    }
+    if tag == 38 {
+        if cursor + 8 > payload.len() {
+            return .None
+        }
+        let type_oid = std.bytes.load_u32_be(payload, cursor)
+        let count = std.bytes.load_u32_be(payload, cursor + 4).to_u64()
+        let position = cursor + 8
+        let ranges = Vec.with_capacity<Value>(count)
+        let mut_position = position
+        for _ in 0..count {
+            let decoded = decode_param_value(payload, mut_position)?
+            let (value, after) = decoded
+            mut_position = after
+            match value {
+                .Some(element) => ranges.push(element),
+                .None => ranges.push(Value.Null),
+            }
+        }
+        return .Some((.Some(.Multirange(type_oid, ranges)), mut_position))
+    }
     .None
 }
 
@@ -853,9 +2172,36 @@ fn write_checkpoint(dir: str, path: str, base_lsn: u64, statements: [str]) -> ()
     write_file_durable(dir, path, out.view_of())?
 }
 
-fn load_checkpoint(path: str) -> (u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+fn write_checkpoint_state(dir: str, path: str, base_lsn: u64, statements: [str], prepared: [PreparedXact]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(CHECKPOINT_MAGIC)
+    out.push_u64_be(base_lsn)
+    out.push_u32_be(statements.len().to_u32())
+    for statement in statements {
+        out.push_u32_be(statement.len().to_u32())
+        out.push_str(statement)
+    }
+    if prepared.len() > 0 {
+        out.push_bytes(TWO_PHASE_MAGIC)
+        out.push_u32_be(prepared.len().to_u32())
+        for entry in prepared {
+            out.push_u32_be(entry.gid.len().to_u32())
+            out.push_str(entry.gid)
+            out.push_u64_be(std.i64.cast_unsigned(entry.prepared))
+            out.push_u32_be(entry.pending.len().to_u32())
+            for pending in entry.pending {
+                let encoded = encode_record(pending.sql, pending.params)
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+            }
+        }
+    }
+    write_file_durable(dir, path, out.view_of())?
+}
+
+fn load_checkpoint(path: str) -> (u64, Vec<str>, Vec<PreparedXact>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
     if !std.sys.Fs.exists(path)? {
-        return (0, Vec.new<str>())
+        return (0, Vec.new<str>(), Vec.new<PreparedXact>())
     }
     let bytes = std.sys.Fs.read(path)?
     if bytes.len() < 20 || !std.bytes.eq(bytes[0..8], CHECKPOINT_MAGIC) {
@@ -881,24 +2227,296 @@ fn load_checkpoint(path: str) -> (u64, Vec<str>) needs { std.sys.Fs } fails { st
         statements.push(statement)
         at += length
     }
+    let prepared = Vec.new<PreparedXact>()
+    if at < bytes.len() {
+        if at + 8 > bytes.len() || !std.bytes.eq(bytes[at..at + 8], TWO_PHASE_MAGIC) {
+            fail .BadHeader
+        }
+        at += 8
+        if at + 4 > bytes.len() {
+            fail .BadHeader
+        }
+        let prepared_count = std.bytes.load_u32_be(bytes, at).to_u64()
+        at += 4
+        for _ in 0..prepared_count {
+            if at + 4 > bytes.len() {
+                fail .BadHeader
+            }
+            let gid_len = std.bytes.load_u32_be(bytes, at).to_u64()
+            at += 4
+            if at + gid_len + 12 > bytes.len() {
+                fail .BadHeader
+            }
+            let gid = match postgres.protocol.own_utf8(bytes[at..at + gid_len]) {
+                .Some(value) => value,
+                .None => fail .BadHeader,
+            }
+            at += gid_len
+            let prepared_at = std.u64.cast_signed(std.bytes.load_u64_be(bytes, at))
+            at += 8
+            let pending_count = std.bytes.load_u32_be(bytes, at).to_u64()
+            at += 4
+            let pending = Vec.with_capacity<PendingWrite>(pending_count)
+            for _ in 0..pending_count {
+                if at + 4 > bytes.len() {
+                    fail .BadHeader
+                }
+                let encoded_len = std.bytes.load_u32_be(bytes, at).to_u64()
+                at += 4
+                if at + encoded_len > bytes.len() {
+                    fail .BadHeader
+                }
+                let decoded = decode_record(bytes[at..at + encoded_len])
+                let record = match decoded {
+                    .Some(value) => value,
+                    .None => fail .BadHeader,
+                }
+                pending.push(PendingWrite { sql: record.sql, params: record.params })
+                at += encoded_len
+            }
+            prepared.push(PreparedXact {
+                xid: 0
+                gid
+                prepared: prepared_at
+                owner: "postgres"
+                database: "postgres"
+                pending
+            })
+        }
+    }
     if at != bytes.len() {
         fail .BadHeader
     }
+    (base_lsn, statements, prepared)
+}
+
+pub fn PersistentDb.replication_base_statements(db: view PersistentDb) -> (u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, StorageError } {
+    let loaded = load_checkpoint("${db.dir}/checkpoint.pgsnap")?
+    let (base_lsn, statements, prepared) = loaded
+    let _ = prepared
     (base_lsn, statements)
 }
 
-fn dump_statements(db: view Database) -> Vec<str> {
-    let statements = Vec.new<str>()
+fn checkpoint_table_order(db: view Database) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    while order.len() < db.tables.len() {
+        let progress = false
+        for i in 0..db.tables.len() {
+            if order.contains(i) {
+                continue
+            }
+            let ready = true
+            let parents = db.tables[i].parents
+            for pi in 0..parents.len() {
+                match find_table(db.tables, parents[pi]) {
+                    .Some(parent_index) => {
+                        if !order.contains(parent_index) {
+                            ready = false
+                            break
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if ready {
+                order.push(i)
+                progress = true
+            }
+        }
+        if !progress {
+            for i in 0..db.tables.len() {
+                if !order.contains(i) {
+                    order.push(i)
+                }
+            }
+        }
+    }
+    order
+}
+
+fn storage_function_name_for_oid(db: view Database, oid: u64) -> str {
+    if oid == 0 {
+        return "".clone()
+    }
+    if oid == FILE_FDW_HANDLER_OID {
+        return "file_fdw_handler".clone()
+    }
+    if oid == FILE_FDW_VALIDATOR_OID {
+        return "file_fdw_validator".clone()
+    }
+    if oid == POSTGRES_FDW_HANDLER_OID {
+        return "postgres_fdw_handler".clone()
+    }
+    if oid == POSTGRES_FDW_VALIDATOR_OID {
+        return "postgres_fdw_validator".clone()
+    }
+    for i in 0..db.functions.len() {
+        if db.functions[i].oid == oid {
+            return db.functions[i].name.clone()
+        }
+    }
+    "".clone()
+}
+
+fn storage_fdw_name_for_oid(db: view Database, oid: u64) -> str {
+    match find_fdw_index_by_oid(db, oid) {
+        .Some(index) => db.fdws[index].name.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn storage_server_name_for_oid(db: view Database, oid: u64) -> str {
+    match find_server_index_by_oid(db, oid) {
+        .Some(index) => db.foreign_servers[index].name.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn storage_options_clause(opts: [(str, str)]) -> str {
+    if opts.len() == 0 {
+        return "".clone()
+    }
+    let out = " OPTIONS ("
+    for i in 0..opts.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(quote_ident(opts[i].0.clone()))
+        out.push(" ")
+        out.push(cat_quote_literal_text(opts[i].1.clone()))
+    }
+    out.push(")")
+    out
+}
+
+fn storage_language_builtin_handler(lang: view ProceduralLanguage) -> bool {
+    let handler = lang.call_handler_name.clone()
+    if handler == "" || handler == "plpgsql_call_handler" || handler == "plpgsql_inline_handler" || handler == "plpgsql_validator" || handler == "fmgr_internal_validator" || handler == "fmgr_c_validator" || handler == "fmgr_sql_validator" {
+        return true
+    }
+    false
+}
+
+fn storage_create_language_sql(lang: view ProceduralLanguage) -> str {
+    let create_lang = "CREATE "
+    if lang.trusted {
+        create_lang.push("TRUSTED ")
+    }
+    create_lang.push("LANGUAGE ")
+    create_lang.push(quote_ident(lang.name))
+    if lang.call_handler_name != "" {
+        create_lang.push(" HANDLER ")
+        create_lang.push(quote_ident(lang.call_handler_name))
+    }
+    if lang.inline_handler_name != "" {
+        create_lang.push(" INLINE ")
+        create_lang.push(quote_ident(lang.inline_handler_name))
+    }
+    if lang.validator_name != "" {
+        create_lang.push(" VALIDATOR ")
+        create_lang.push(quote_ident(lang.validator_name))
+    }
+    create_lang.push(";")
+    create_lang
+}
+
+fn dump_extension_statements(db: view Database, mut statements: Vec<str>) {
+    if find_extension_index(db, "plpgsql") is .None {
+        statements.push("DROP EXTENSION plpgsql;".clone())
+    }
+    for i in 0..db.extensions.len() {
+        let ext = db.extensions[i]
+        if ext.name == "plpgsql" {
+            continue
+        }
+        let create = "CREATE EXTENSION "
+        create.push(quote_ident(ext.name))
+        create.push(" WITH VERSION ")
+        create.push(cat_quote_literal_text(ext.version))
+        create.push(" SCHEMA ")
+        create.push(quote_ident(schema_name_for_oid(db, ext.extnamespace)))
+        create.push(";")
+        statements.push(create)
+    }
+}
+
+fn dump_foreign_statements(db: view Database, mut statements: Vec<str>) {
+    for i in 0..db.fdws.len() {
+        let fdw = db.fdws[i]
+        if fdw.extension != "" {
+            continue
+        }
+        let create = "CREATE FOREIGN DATA WRAPPER "
+        create.push(quote_ident(fdw.name))
+        if fdw.handler != 0 {
+            create.push(" HANDLER ")
+            create.push(quote_ident(storage_function_name_for_oid(db, fdw.handler)))
+        }
+        if fdw.validator != 0 {
+            create.push(" VALIDATOR ")
+            create.push(quote_ident(storage_function_name_for_oid(db, fdw.validator)))
+        }
+        if fdw.connection != 0 {
+            create.push(" CONNECTION ")
+            create.push(quote_ident(storage_function_name_for_oid(db, fdw.connection)))
+        }
+        create.push(storage_options_clause(fdw.options))
+        create.push(";")
+        statements.push(create)
+    }
+    for i in 0..db.foreign_servers.len() {
+        let server = db.foreign_servers[i]
+        let create = "CREATE SERVER "
+        create.push(quote_ident(server.name))
+        if server.server_type != "" {
+            create.push(" TYPE ")
+            create.push(cat_quote_literal_text(server.server_type))
+        }
+        if server.version != "" {
+            create.push(" VERSION ")
+            create.push(cat_quote_literal_text(server.version))
+        }
+        create.push(" FOREIGN DATA WRAPPER ")
+        create.push(quote_ident(storage_fdw_name_for_oid(db, server.fdw_oid)))
+        create.push(storage_options_clause(server.options))
+        create.push(";")
+        statements.push(create)
+    }
+    for i in 0..db.user_mappings.len() {
+        let mapping = db.user_mappings[i]
+        let create = "CREATE USER MAPPING FOR "
+        if mapping.user_oid == 0 {
+            create.push("PUBLIC")
+        } else {
+            match role_name_by_oid(db, mapping.user_oid) {
+                .Some(name) => create.push(quote_ident(name)),
+                .None => create.push("PUBLIC"),
+            }
+        }
+        create.push(" SERVER ")
+        create.push(quote_ident(storage_server_name_for_oid(db, mapping.server_oid)))
+        create.push(storage_options_clause(mapping.options))
+        create.push(";")
+        statements.push(create)
+    }
     let snapshot = make_snapshot(db, 0)
-    for table in db.tables {
-        let create = "CREATE TABLE "
-        create.push(quote_ident(table.name))
+    for t in 0..db.tables.len() {
+        let table = db.tables[t]
+        if !relation_is_foreign(table) || relation_is_temp(table.name) {
+            continue
+        }
+        let def = match find_foreign_table_index(db, table.name) {
+            .Some(index) => db.foreign_tables[index]
+            .None => continue,
+        }
+        let create = "CREATE FOREIGN TABLE "
+        create.push(quote_relation_name(table.name))
         create.push(" (")
-        for i in 0..table.columns.len() {
-            if i > 0 {
+        for c in 0..table.columns.len() {
+            if c > 0 {
                 create.push(", ")
             }
-            let column = table.columns[i]
+            let column = table.columns[c]
             create.push(quote_ident(column.name))
             create.push(" ")
             create.push(type_name_for(column.type_oid))
@@ -909,7 +2527,313 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(std.text.show(numeric_typmod_scale(column.typmod)))
                 create.push(")")
             }
-            if column.primary_key {
+            if !column.nullable {
+                create.push(" NOT NULL")
+            }
+            if column.default_tokens is .Some(tokens) {
+                create.push(" DEFAULT ")
+                create.push(render_tokens_sql(tokens))
+            } else if column.default_value is .Some(value) {
+                create.push(" DEFAULT ")
+                append_sql_literal(mut create, value)
+            }
+            if c < def.column_options.len() {
+                create.push(storage_options_clause_for_col(def.column_options[c]))
+            }
+        }
+        for check_index in 0..table.checks.len() {
+            let check = table.checks[check_index]
+            create.push(", CONSTRAINT ")
+            create.push(quote_ident(check.name))
+            create.push(" CHECK (")
+            create.push(render_tokens_sql(check.tokens))
+            create.push(")")
+        }
+        create.push(") SERVER ")
+        create.push(quote_ident(storage_server_name_for_oid(db, def.server_oid)))
+        create.push(storage_options_clause(def.options))
+        create.push(";")
+        statements.push(create)
+        let fdw_name = foreign_fdw_name_for_server(db, def.server_oid)
+        if fdw_name == "postgres_fdw" {
+            for row in table.rows {
+                if !row_visible(db, row, snapshot, 0) {
+                    continue
+                }
+                let insert = "INSERT INTO "
+                insert.push(quote_relation_name(table.name))
+                insert.push(" VALUES (")
+                for k in 0..row.values.len() {
+                    if k > 0 {
+                        insert.push(", ")
+                    }
+                    append_sql_literal(mut insert, row.values[k])
+                }
+                insert.push(");")
+                statements.push(insert)
+            }
+        }
+    }
+}
+
+fn storage_options_clause_for_col(opts: [(str, str)]) -> str {
+    if opts.len() == 0 {
+        return "".clone()
+    }
+    let out = " OPTIONS ("
+    for i in 0..opts.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(quote_ident(opts[i].0.clone()))
+        out.push(" ")
+        out.push(cat_quote_literal_text(opts[i].1.clone()))
+    }
+    out.push(")")
+    out
+}
+
+fn comment_dump_statement(comment: view CommentEntry) -> str {
+    let out = "COMMENT ON "
+    let text_sql = ""
+    append_sql_literal(mut text_sql, Value.Text(comment.text.clone()))
+    if comment.kind == COMMENT_COLUMN {
+        out.push("COLUMN ")
+        out.push(quote_relation_name(comment.object_name))
+        out.push(".")
+        out.push(quote_ident(comment.subname))
+    } else if comment.kind == COMMENT_TABLE {
+        out.push("TABLE ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_VIEW {
+        out.push("VIEW ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_MATVIEW {
+        out.push("MATERIALIZED VIEW ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_INDEX {
+        out.push("INDEX ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_SEQUENCE {
+        out.push("SEQUENCE ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_SCHEMA {
+        out.push("SCHEMA ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_DATABASE {
+        out.push("DATABASE ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_ROLE {
+        out.push("ROLE ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_FUNCTION || comment.kind == COMMENT_PROCEDURE {
+        if comment.kind == COMMENT_PROCEDURE {
+            out.push("PROCEDURE ")
+        } else {
+            out.push("FUNCTION ")
+        }
+        out.push(quote_ident(comment.object_name))
+        out.push("(")
+        out.push(comment.subname)
+        out.push(")")
+    } else if comment.kind == COMMENT_TRIGGER {
+        out.push("TRIGGER ")
+        out.push(quote_ident(comment.subname))
+        out.push(" ON ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_CONSTRAINT {
+        out.push("CONSTRAINT ")
+        out.push(quote_ident(comment.subname))
+        out.push(" ON ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_POLICY {
+        out.push("POLICY ")
+        out.push(quote_ident(comment.subname))
+        out.push(" ON ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_RULE {
+        out.push("RULE ")
+        out.push(quote_ident(comment.subname))
+        out.push(" ON ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_TYPE {
+        out.push("TYPE ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_DOMAIN {
+        out.push("DOMAIN ")
+        out.push(quote_relation_name(comment.object_name))
+    } else if comment.kind == COMMENT_EXTENSION {
+        out.push("EXTENSION ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_PUBLICATION {
+        out.push("PUBLICATION ")
+        out.push(quote_ident(comment.object_name))
+    } else if comment.kind == COMMENT_TABLESPACE {
+        out.push("TABLESPACE ")
+        out.push(quote_ident(comment.object_name))
+    } else {
+        return "".clone()
+    }
+    out.push(" IS ")
+    out.push(text_sql)
+    out.push(";")
+    out
+}
+
+fn dump_statements(db: view Database) -> Vec<str> {
+    let statements = dump_role_catalog_statements(db)
+    for statement in move dump_user_type_statements(db) {
+        statements.push(statement)
+    }
+    let snapshot = make_snapshot(db, 0)
+    for schema in db.schemas {
+        let create_schema = "CREATE SCHEMA "
+        create_schema.push(quote_ident(schema.name))
+        create_schema.push(";")
+        statements.push(create_schema)
+    }
+    let fts_statements = fts_dump_statements(db)
+    for fts_stmt in move fts_statements {
+        statements.push(fts_stmt)
+    }
+    for collation in db.collations {
+        let create_collation = "CREATE COLLATION "
+        create_collation.push(quote_relation_name(collation.name))
+        create_collation.push(" (")
+        let provider_name = if collation.provider == 105 { "icu" } else if collation.provider == 98 { "builtin" } else { "libc" }
+        create_collation.push("provider = '")
+        create_collation.push(provider_name)
+        create_collation.push("'")
+        if collation.provider == 105 {
+            create_collation.push(", locale = '")
+            create_collation.push(collation.locale.replace("'", "''"))
+            create_collation.push("'")
+        } else {
+            if collation.collate != "" {
+                create_collation.push(", lc_collate = '")
+                create_collation.push(collation.collate.replace("'", "''"))
+                create_collation.push("'")
+            }
+            if collation.ctype != "" {
+                create_collation.push(", lc_ctype = '")
+                create_collation.push(collation.ctype.replace("'", "''"))
+                create_collation.push("'")
+            }
+        }
+        create_collation.push(", deterministic = ")
+        create_collation.push(if collation.deterministic { "true" } else { "false" })
+        create_collation.push(");")
+        statements.push(create_collation)
+        if collation.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, collation.owner) {
+                .Some(owner_name) => {
+                    let alter_owner = "ALTER COLLATION "
+                    alter_owner.push(quote_relation_name(collation.name))
+                    alter_owner.push(" OWNER TO ")
+                    alter_owner.push(quote_ident(owner_name))
+                    alter_owner.push(";")
+                    statements.push(alter_owner)
+                },
+                .None => (),
+            }
+        }
+    }
+    for s in 0..db.sequences.len() {
+        let sequence = db.sequences[s]
+        if relation_is_temp(sequence.name) {
+            continue
+        }
+        let create_sequence = "CREATE SEQUENCE "
+        create_sequence.push(quote_relation_name(sequence.name))
+        create_sequence.push(" AS ")
+        create_sequence.push(sequence_type_name(sequence.data_type))
+        create_sequence.push(" INCREMENT BY ")
+        create_sequence.push(std.text.show(sequence.increment))
+        create_sequence.push(" MINVALUE ")
+        create_sequence.push(std.text.show(sequence.min_value))
+        create_sequence.push(" MAXVALUE ")
+        create_sequence.push(std.text.show(sequence.max_value))
+        create_sequence.push(" START WITH ")
+        create_sequence.push(std.text.show(sequence.start_value))
+        create_sequence.push(" CACHE ")
+        create_sequence.push(std.text.show(sequence.cache))
+        if sequence.cycle {
+            create_sequence.push(" CYCLE")
+        } else {
+            create_sequence.push(" NO CYCLE")
+        }
+        create_sequence.push(";")
+        statements.push(create_sequence)
+        match find_sequence_state(db, sequence.name) {
+            .Some(state_index) => {
+                let state = db.sequence_states[state_index]
+                if state.is_called || state.last_value != sequence.start_value {
+                    let restore = "SELECT setval('"
+                    restore.push(sequence.name)
+                    restore.push("', ")
+                    restore.push(std.text.show(state.last_value))
+                    restore.push(", ")
+                    restore.push(if state.is_called { "true" } else { "false" })
+                    restore.push(");")
+                    statements.push(restore)
+                }
+            },
+            .None => (),
+        }
+    }
+    let dump_order = checkpoint_table_order(db)
+    for order_pos in 0..dump_order.len() {
+        let table = db.tables[dump_order[order_pos]]
+        if relation_is_temp(table.name) || relation_is_matview(table) || relation_is_foreign(table) {
+            continue
+        }
+        let create = "CREATE TABLE "
+        create.push(quote_relation_name(table.name))
+        create.push(" (")
+        for i in 0..table.columns.len() {
+            if i > 0 {
+                create.push(", ")
+            }
+            let column = table.columns[i]
+            create.push(quote_ident(column.name))
+            create.push(" ")
+            create.push(format_type_name_db(db, column.type_oid, -1))
+            if column.type_oid == 1700 && column.typmod != -1 {
+                create.push("(")
+                create.push(std.text.show(numeric_typmod_precision(column.typmod)))
+                create.push(",")
+                create.push(std.text.show(numeric_typmod_scale(column.typmod)))
+                create.push(")")
+            } else if (column.type_oid == 1560 || column.type_oid == 1562) && column.typmod != -1 {
+                create.push("(")
+                create.push(std.text.show(column.typmod))
+                create.push(")")
+            } else if (column.type_oid == 1114 || column.type_oid == 1184 || column.type_oid == 1083 || column.type_oid == 1266) && column.typmod >= 0 {
+                create.push("(")
+                create.push(std.text.show(column.typmod))
+                create.push(")")
+            }
+            if column.collation_oid != 0 && column.collation_oid != 100 {
+                let entries = all_collations(db)
+                for entry in entries {
+                    if entry.oid == column.collation_oid {
+                        let schema = if entry.builtin { "pg_catalog" } else { object_schema(entry.name) }
+                        create.push(" COLLATE ")
+                        create.push(collation_format_qualified(schema, object_basename(entry.name)))
+                    }
+                }
+            }
+            let composite_primary_member = false
+            for composite_index in 0..table.composite_uniques.len() {
+                if table.composite_uniques[composite_index].primary {
+                    for j in 0..table.composite_uniques[composite_index].columns.len() {
+                        if table.composite_uniques[composite_index].columns[j] == i {
+                            composite_primary_member = true
+                        }
+                    }
+                }
+            }
+            if column.primary_key && !composite_primary_member {
                 create.push(" PRIMARY KEY")
             } else {
                 if !column.nullable {
@@ -921,20 +2845,23 @@ fn dump_statements(db: view Database) -> Vec<str> {
             }
             if column.default_value is .Some(default_value) {
                 create.push(" DEFAULT ")
-                append_sql_literal(mut create, default_value)
+                append_sql_literal_db(db, mut create, default_value)
             }
-            if column.check_op is .Some(op) && column.check_value is .Some(limit) {
-                create.push(" CHECK (")
-                create.push(quote_ident(column.name))
-                create.push(" ")
-                create.push(comparison_symbol(op))
-                create.push(" ")
-                append_sql_literal(mut create, limit)
-                create.push(")")
+            if column.identity == 1 {
+                create.push(" GENERATED ALWAYS AS IDENTITY")
+            } else if column.identity == 2 {
+                create.push(" GENERATED BY DEFAULT AS IDENTITY")
+            }
+            if column.generated_tokens is .Some(tokens) {
+                create.push(" GENERATED ALWAYS AS (")
+                create.push(render_tokens_sql(tokens))
+                create.push(") STORED")
             }
             if column.references is .Some(reference) {
+                create.push(" CONSTRAINT ")
+                create.push(quote_ident(reference.name))
                 create.push(" REFERENCES ")
-                create.push(quote_ident(reference.table))
+                create.push(quote_relation_name(reference.table))
                 create.push(" (")
                 create.push(quote_ident(reference.column))
                 create.push(")")
@@ -950,13 +2877,47 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 }
             }
         }
+        for check_index in 0..table.checks.len() {
+            let check = table.checks[check_index]
+            if !check.validated {
+                continue
+            }
+            create.push(", CONSTRAINT ")
+            create.push(quote_ident(check.name))
+            create.push(" CHECK (")
+            create.push(render_tokens_sql(check.tokens))
+            create.push(")")
+        }
+        for exclusion_index in 0..table.exclusion_constraints.len() {
+            let exclusion = table.exclusion_constraints[exclusion_index]
+            if !exclusion.validated {
+                continue
+            }
+            create.push(", CONSTRAINT ")
+            create.push(quote_ident(exclusion.name))
+            create.push(" EXCLUDE USING btree (")
+            for j in 0..exclusion.columns.len() {
+                if j > 0 {
+                    create.push(", ")
+                }
+                create.push(quote_ident(table.columns[exclusion.columns[j]].name))
+                create.push(" WITH =")
+            }
+            create.push(")")
+            if exclusion.has_where {
+                create.push(" WHERE (")
+                create.push(render_tokens_sql(exclusion.where_tokens))
+                create.push(")")
+            }
+        }
         for composite_index in 0..table.composite_uniques.len() {
             let composite = table.composite_uniques[composite_index]
-            create.push(", ")
+            create.push(", CONSTRAINT ")
+            create.push(quote_ident(composite.name))
             if composite.primary {
-                create.push("PRIMARY KEY (")
+                create.push(" PRIMARY KEY (")
             } else {
-                create.push("UNIQUE (")
+                create.push(" UNIQUE (")
             }
             for j in 0..composite.columns.len() {
                 if j > 0 {
@@ -968,7 +2929,12 @@ fn dump_statements(db: view Database) -> Vec<str> {
         }
         for fk_index in 0..table.foreign_keys.len() {
             let fk = table.foreign_keys[fk_index]
-            create.push(", FOREIGN KEY (")
+            if !fk.validated {
+                continue
+            }
+            create.push(", CONSTRAINT ")
+            create.push(quote_ident(fk.name))
+            create.push(" FOREIGN KEY (")
             for j in 0..fk.columns.len() {
                 if j > 0 {
                     create.push(", ")
@@ -976,7 +2942,7 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(quote_ident(table.columns[fk.columns[j]].name))
             }
             create.push(") REFERENCES ")
-            create.push(quote_ident(fk.ref_table))
+            create.push(quote_relation_name(fk.ref_table))
             create.push(" (")
             let parent_name = fk.ref_table
             for j in 0..fk.ref_columns.len() {
@@ -998,20 +2964,258 @@ fn dump_statements(db: view Database) -> Vec<str> {
                 create.push(" ON UPDATE SET NULL")
             }
         }
-        create.push(");")
+        create.push(")")
+        if table.parents.len() > 0 && table.partition_bound is .None {
+            create.push(" INHERITS (")
+            for pi in 0..table.parents.len() {
+                if pi > 0 {
+                    create.push(", ")
+                }
+                create.push(quote_relation_name(table.parents[pi]))
+            }
+            create.push(")")
+        }
+        if table.partition_strategy != 0 {
+            create.push(" PARTITION BY ")
+            if table.partition_strategy == 1 {
+                create.push("RANGE")
+            } else if table.partition_strategy == 2 {
+                create.push("LIST")
+            } else {
+                create.push("HASH")
+            }
+            create.push(" (")
+            for ki in 0..table.partition_columns.len() {
+                if ki > 0 {
+                    create.push(", ")
+                }
+                let col_index = table.partition_columns[ki]
+                if col_index < table.columns.len() {
+                    create.push(quote_ident(table.columns[col_index].name))
+                }
+            }
+            create.push(")")
+        }
+        create.push(";")
         statements.push(create)
+        for ot in 0..db.table_of_types.len() {
+            if db.table_of_types[ot].0 == table.name {
+                let of_stmt = "ALTER TABLE "
+                of_stmt.push(quote_relation_name(table.name))
+                of_stmt.push(" OF ")
+                of_stmt.push(quote_relation_name(db.table_of_types[ot].1))
+                of_stmt.push(";")
+                statements.push(of_stmt)
+            }
+        }
+        let insert_columns = Vec.new<u64>()
+        let has_identity_always = false
+        let identity_columns = Vec.new<u64>()
+        for i in 0..table.columns.len() {
+            if table.columns[i].generated_tokens is .None {
+                insert_columns.push(i)
+            }
+            if table.columns[i].identity == 1 {
+                has_identity_always = true
+            }
+            if table.columns[i].identity != 0 {
+                identity_columns.push(i)
+            }
+        }
         for row in table.rows {
             if !row_visible(db, row, snapshot, 0) {
                 continue
             }
             let insert = "INSERT INTO "
-            insert.push(quote_ident(table.name))
+            insert.push(quote_relation_name(table.name))
+            if insert_columns.len() < table.columns.len() {
+                insert.push(" (")
+                for k in 0..insert_columns.len() {
+                    if k > 0 {
+                        insert.push(", ")
+                    }
+                    insert.push(quote_ident(table.columns[insert_columns[k]].name))
+                }
+                insert.push(")")
+            }
+            if has_identity_always {
+                insert.push(" OVERRIDING SYSTEM VALUE")
+            }
             insert.push(" VALUES (")
-            for i in 0..row.values.len() {
-                if i > 0 {
+            for k in 0..insert_columns.len() {
+                if k > 0 {
                     insert.push(", ")
                 }
-                append_sql_literal(mut insert, row.values[i])
+                append_sql_literal_db(db, mut insert, row.values[insert_columns[k]])
+            }
+            insert.push(");")
+            statements.push(insert)
+        }
+        for identity_index in 0..identity_columns.len() {
+            let column_index = identity_columns[identity_index]
+            let restart = "ALTER TABLE "
+            restart.push(quote_relation_name(table.name))
+            restart.push(" ALTER COLUMN ")
+            restart.push(quote_ident(table.columns[column_index].name))
+            restart.push(" RESTART WITH ")
+            restart.push(std.text.show(table.columns[column_index].identity_next))
+            restart.push(";")
+            statements.push(restart)
+        }
+        for check_index in 0..table.checks.len() {
+            let check = table.checks[check_index]
+            if check.validated {
+                continue
+            }
+            let alter = "ALTER TABLE "
+            alter.push(quote_relation_name(table.name))
+            alter.push(" ADD CONSTRAINT ")
+            alter.push(quote_ident(check.name))
+            alter.push(" CHECK (")
+            alter.push(render_tokens_sql(check.tokens))
+            alter.push(") NOT VALID;")
+            statements.push(alter)
+        }
+        for fk_index in 0..table.foreign_keys.len() {
+            let fk = table.foreign_keys[fk_index]
+            if fk.validated {
+                continue
+            }
+            let alter = "ALTER TABLE "
+            alter.push(quote_relation_name(table.name))
+            alter.push(" ADD CONSTRAINT ")
+            alter.push(quote_ident(fk.name))
+            alter.push(" FOREIGN KEY (")
+            for j in 0..fk.columns.len() {
+                if j > 0 {
+                    alter.push(", ")
+                }
+                alter.push(quote_ident(table.columns[fk.columns[j]].name))
+            }
+            alter.push(") REFERENCES ")
+            alter.push(quote_ident(fk.ref_table))
+            alter.push(" (")
+            for j in 0..fk.ref_columns.len() {
+                if j > 0 {
+                    alter.push(", ")
+                }
+                alter.push(quote_ident(find_parent_column_name(db, fk.ref_table, fk.ref_columns[j])))
+            }
+            alter.push(")")
+            if fk.on_delete == 1 {
+                alter.push(" ON DELETE CASCADE")
+            } else if fk.on_delete == 2 {
+                alter.push(" ON DELETE SET NULL")
+            }
+            if fk.on_update == 1 {
+                alter.push(" ON UPDATE CASCADE")
+            } else if fk.on_update == 2 {
+                alter.push(" ON UPDATE SET NULL")
+            }
+            alter.push(" NOT VALID;")
+            statements.push(alter)
+        }
+        for exclusion_index in 0..table.exclusion_constraints.len() {
+            let exclusion = table.exclusion_constraints[exclusion_index]
+            if exclusion.validated {
+                continue
+            }
+            let alter = "ALTER TABLE "
+            alter.push(quote_relation_name(table.name))
+            alter.push(" ADD CONSTRAINT ")
+            alter.push(quote_ident(exclusion.name))
+            alter.push(" EXCLUDE USING btree (")
+            for j in 0..exclusion.columns.len() {
+                if j > 0 {
+                    alter.push(", ")
+                }
+                alter.push(quote_ident(table.columns[exclusion.columns[j]].name))
+                alter.push(" WITH =")
+            }
+            alter.push(")")
+            if exclusion.has_where {
+                alter.push(" WHERE (")
+                alter.push(render_tokens_sql(exclusion.where_tokens))
+                alter.push(")")
+            }
+            alter.push(" NOT VALID;")
+            statements.push(alter)
+        }
+        for index in table.indexes {
+            if index.implicit {
+                continue
+            }
+            let create_index = "CREATE "
+            if index.unique {
+                create_index.push("UNIQUE ")
+            }
+            create_index.push("INDEX ")
+            create_index.push(quote_ident(index.name))
+            create_index.push(" ON ")
+            create_index.push(quote_relation_name(table.name))
+            if index.method != "btree" {
+                create_index.push(" USING ")
+                create_index.push(index.method.clone())
+            }
+            create_index.push(" (")
+            create_index.push(quote_ident(table.columns[index.column].name))
+            create_index.push(")")
+            if index.has_where {
+                create_index.push(" WHERE ")
+                create_index.push(render_tokens_sql(index.where_tokens))
+            }
+            create_index.push(";")
+            statements.push(create_index)
+        }
+        if table.replica_identity == 1 {
+            let identity_stmt = "ALTER TABLE "
+            identity_stmt.push(quote_ident(table.name))
+            identity_stmt.push(" REPLICA IDENTITY NOTHING;")
+            statements.push(identity_stmt)
+        } else if table.replica_identity == 2 {
+            let identity_stmt = "ALTER TABLE "
+            identity_stmt.push(quote_ident(table.name))
+            identity_stmt.push(" REPLICA IDENTITY FULL;")
+            statements.push(identity_stmt)
+        } else if table.replica_identity == 3 {
+            let identity_stmt = "ALTER TABLE "
+            identity_stmt.push(quote_ident(table.name))
+            identity_stmt.push(" REPLICA IDENTITY USING INDEX ")
+            identity_stmt.push(quote_ident(table.replica_identity_index))
+            identity_stmt.push(";")
+            statements.push(identity_stmt)
+        }
+    }
+    for t in 0..db.tables.len() {
+        let table = db.tables[t]
+        if !relation_is_matview(table) || relation_is_temp(table.name) {
+            continue
+        }
+        let create_mv = "CREATE MATERIALIZED VIEW "
+        create_mv.push(quote_relation_name(table.name))
+        create_mv.push(" (")
+        for i in 0..table.columns.len() {
+            if i > 0 {
+                create_mv.push(", ")
+            }
+            create_mv.push(quote_ident(table.columns[i].name))
+        }
+        create_mv.push(") AS ")
+        create_mv.push(render_tokens_sql(table.matview_tokens))
+        create_mv.push(" WITH NO DATA;")
+        statements.push(create_mv)
+        for row in table.rows {
+            if !row_visible(db, row, snapshot, 0) {
+                continue
+            }
+            let insert = "INSERT INTO "
+            insert.push(quote_relation_name(table.name))
+            insert.push(" VALUES (")
+            for k in 0..row.values.len() {
+                if k > 0 {
+                    insert.push(", ")
+                }
+                append_sql_literal(mut insert, row.values[k])
             }
             insert.push(");")
             statements.push(insert)
@@ -1027,21 +3231,296 @@ fn dump_statements(db: view Database) -> Vec<str> {
             create_index.push("INDEX ")
             create_index.push(quote_ident(index.name))
             create_index.push(" ON ")
-            create_index.push(quote_ident(table.name))
+            create_index.push(quote_relation_name(table.name))
+            if index.method != "btree" {
+                create_index.push(" USING ")
+                create_index.push(index.method.clone())
+            }
             create_index.push(" (")
             create_index.push(quote_ident(table.columns[index.column].name))
-            create_index.push(");")
+            create_index.push(")")
+            if index.has_where {
+                create_index.push(" WHERE ")
+                create_index.push(render_tokens_sql(index.where_tokens))
+            }
+            create_index.push(";")
             statements.push(create_index)
         }
     }
+    for t in 0..db.tables.len() {
+        let table = db.tables[t]
+        if relation_is_temp(table.name) || table.partition_bound is .None || table.parents.len() == 0 {
+            continue
+        }
+        let bound = match table.partition_bound {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let parent_name = table.parents[0].clone()
+        let parent_index = match find_table(db.tables, parent_name) {
+            .Some(index) => index,
+            .None => continue,
+        }
+        let attach = "ALTER TABLE "
+        attach.push(quote_relation_name(parent_name))
+        attach.push(" ATTACH PARTITION ")
+        attach.push(quote_relation_name(table.name))
+        attach.push(" ")
+        attach.push(partition_bound_sql(bound, db.tables[parent_index].partition_columns, db.tables[parent_index].columns))
+        attach.push(";")
+        statements.push(attach)
+    }
     for view in db.views {
-        statements.push(view.sql.clone())
+        if relation_is_temp(view.name) {
+            continue
+        }
+        let create_view = "CREATE VIEW "
+        create_view.push(quote_relation_name(view.name))
+        if view.columns.len() > 0 {
+            create_view.push(" (")
+            for i in 0..view.columns.len() {
+                if i > 0 {
+                    create_view.push(", ")
+                }
+                create_view.push(quote_ident(view.columns[i]))
+            }
+            create_view.push(")")
+        }
+        let mut_options = ""
+        if view.security_barrier_set {
+            if view.security_barrier {
+                mut_options.push("security_barrier=true")
+            } else {
+                mut_options.push("security_barrier=false")
+            }
+        }
+        if view.security_invoker_set {
+            if mut_options.len() > 0 {
+                mut_options.push(", ")
+            }
+            if view.security_invoker {
+                mut_options.push("security_invoker=true")
+            } else {
+                mut_options.push("security_invoker=false")
+            }
+        }
+        if view.check_option == 1 || view.check_option == 2 {
+            if mut_options.len() > 0 {
+                mut_options.push(", ")
+            }
+            if view.check_option == 1 {
+                mut_options.push("check_option=local")
+            } else {
+                mut_options.push("check_option=cascaded")
+            }
+        }
+        if mut_options.len() > 0 {
+            create_view.push(" WITH (")
+            create_view.push(mut_options)
+            create_view.push(")")
+        }
+        create_view.push(" AS ")
+        create_view.push(render_tokens_sql(view.tokens))
+        create_view.push(";")
+        statements.push(create_view)
+        for d in 0..view.column_defaults.len() {
+            let entry = view.column_defaults[d]
+            let alter_default = "ALTER VIEW "
+            alter_default.push(quote_relation_name(view.name))
+            alter_default.push(" ALTER COLUMN ")
+            alter_default.push(quote_ident(entry.0))
+            alter_default.push(" SET DEFAULT ")
+            append_sql_literal(mut alter_default, entry.1)
+            alter_default.push(";")
+            statements.push(alter_default)
+        }
+    }
+    for rule in db.rules {
+        let statement = rule.definition_sql.trim().clone()
+        if !statement.ends_with(";") {
+            statement.push(";")
+        }
+        statements.push(statement)
+        if rule.enabled != 0 {
+            let enable_stmt = "ALTER TABLE "
+            enable_stmt.push(quote_relation_name(rule.table))
+            if rule.enabled == 1 {
+                enable_stmt.push(" DISABLE RULE ")
+            } else if rule.enabled == 2 {
+                enable_stmt.push(" ENABLE REPLICA RULE ")
+            } else {
+                enable_stmt.push(" ENABLE ALWAYS RULE ")
+            }
+            enable_stmt.push(quote_ident(rule.name))
+            enable_stmt.push(";")
+            statements.push(enable_stmt)
+        }
+    }
+    for comment in db.comments {
+        if comment_rule_identity(db, comment.kind, comment.object_name.clone(), comment.subname.clone()) is .None {
+            continue
+        }
+        let statement = comment_dump_statement(comment)
+        if statement.len() > 0 {
+            statements.push(statement)
+        }
+    }
+    for lang in db.languages {
+        if lang.builtin || lang.extension != "" || !storage_language_builtin_handler(lang) {
+            continue
+        }
+        statements.push(storage_create_language_sql(lang))
+    }
+    for func in db.functions {
+        if func.language == "c" || func.create_sql == "" {
+            continue
+        }
+        if func.language != "sql" && func.language != "plpgsql" && language_execution_kind(db, func.language) != 2 {
+            continue
+        }
+        let statement = func.create_sql.trim().clone()
+        if !statement.ends_with(";") {
+            statement.push(";")
+        }
+        statements.push(statement)
+    }
+    for lang in db.languages {
+        if lang.builtin || lang.extension != "" || storage_language_builtin_handler(lang) {
+            continue
+        }
+        statements.push(storage_create_language_sql(lang))
+    }
+    for func in db.functions {
+        if func.language == "c" || func.create_sql == "" {
+            continue
+        }
+        if func.language == "sql" || func.language == "plpgsql" || language_execution_kind(db, func.language) == 2 {
+            continue
+        }
+        let statement = func.create_sql.trim().clone()
+        if !statement.ends_with(";") {
+            statement.push(";")
+        }
+        statements.push(statement)
+    }
+    for conversion in db.conversions {
+        let create_conversion = "CREATE "
+        if conversion.is_default {
+            create_conversion.push("DEFAULT ")
+        }
+        create_conversion.push("CONVERSION ")
+        create_conversion.push(quote_relation_name(conversion.name))
+        create_conversion.push(" FOR '")
+        create_conversion.push(encoding_name_for_code(conversion.for_encoding))
+        create_conversion.push("' TO '")
+        create_conversion.push(encoding_name_for_code(conversion.to_encoding))
+        create_conversion.push("' FROM ")
+        create_conversion.push(conversion.proc_name)
+        create_conversion.push(";")
+        statements.push(create_conversion)
+    }
+    for aggregate in db.aggregates {
+        let create_agg = "CREATE AGGREGATE "
+        create_agg.push(quote_relation_name(aggregate.name))
+        create_agg.push(" (")
+        for i in 0..aggregate.arg_oids.len() {
+            if i > 0 {
+                create_agg.push(", ")
+            }
+            create_agg.push(type_name_for(aggregate.arg_oids[i]))
+        }
+        if aggregate.ordered_arg_oids.len() > 0 {
+            if aggregate.arg_oids.len() > 0 {
+                create_agg.push(" ")
+            }
+            create_agg.push("ORDER BY ")
+            for i in 0..aggregate.ordered_arg_oids.len() {
+                if i > 0 {
+                    create_agg.push(", ")
+                }
+                create_agg.push(type_name_for(aggregate.ordered_arg_oids[i]))
+            }
+        }
+        create_agg.push(") (SFUNC = ")
+        create_agg.push(aggregate.sfunc)
+        create_agg.push(", STYPE = ")
+        create_agg.push(type_name_for(aggregate.state_type))
+        if aggregate.finalfunc != "" {
+            create_agg.push(", FINALFUNC = ")
+            create_agg.push(aggregate.finalfunc)
+        }
+        if aggregate.combinefunc != "" {
+            create_agg.push(", COMBINEFUNC = ")
+            create_agg.push(aggregate.combinefunc)
+        }
+        if aggregate.serialfunc != "" {
+            create_agg.push(", SERIALFUNC = ")
+            create_agg.push(aggregate.serialfunc)
+        }
+        if aggregate.deserialfunc != "" {
+            create_agg.push(", DESERIALFUNC = ")
+            create_agg.push(aggregate.deserialfunc)
+        }
+        match aggregate.initcond {
+            .Some(text) => {
+                create_agg.push(", INITCOND = '")
+                create_agg.push(text.replace("'", "''"))
+                create_agg.push("'")
+            },
+            .None => (),
+        }
+        if aggregate.hypothetical {
+            create_agg.push(", HYPOTHETICAL")
+        }
+        create_agg.push(");")
+        statements.push(create_agg)
+        if aggregate.owner != ROLE_BOOTSTRAP_OID {
+            match role_name_by_oid(db, aggregate.owner) {
+                .Some(owner_name) => {
+                    let alter_owner = "ALTER AGGREGATE "
+                    alter_owner.push(quote_relation_name(aggregate.name))
+                    alter_owner.push(" (")
+                    for i in 0..aggregate.arg_oids.len() {
+                        if i > 0 {
+                            alter_owner.push(", ")
+                        }
+                        alter_owner.push(type_name_for(aggregate.arg_oids[i]))
+                    }
+                    alter_owner.push(") OWNER TO ")
+                    alter_owner.push(quote_ident(owner_name))
+                    alter_owner.push(";")
+                    statements.push(alter_owner)
+                },
+                .None => (),
+            }
+        }
+    }
+    for trigger in db.triggers {
+        let statement = trigger.create_sql.trim().clone()
+        if !statement.ends_with(";") {
+            statement.push(";")
+        }
+        statements.push(statement)
+        if trigger.enabled != 0 {
+            let enable_stmt = "ALTER TABLE "
+            enable_stmt.push(quote_relation_name(trigger.table))
+            if trigger.enabled == 1 {
+                enable_stmt.push(" DISABLE TRIGGER ")
+            } else if trigger.enabled == 2 {
+                enable_stmt.push(" ENABLE REPLICA TRIGGER ")
+            } else {
+                enable_stmt.push(" ENABLE ALWAYS TRIGGER ")
+            }
+            enable_stmt.push(quote_ident(trigger.name))
+            enable_stmt.push(";")
+            statements.push(enable_stmt)
+        }
     }
     for publication in db.publications {
         let create_publication = "CREATE PUBLICATION "
         create_publication.push(quote_ident(publication.name))
         if publication.all_tables {
-            create_publication.push(" FOR ALL TABLES;")
+            create_publication.push(" FOR ALL TABLES")
         } else {
             create_publication.push(" FOR TABLE ")
             for i in 0..publication.tables.len() {
@@ -1066,9 +3545,47 @@ fn dump_statements(db: view Database) -> Vec<str> {
                     create_publication.push(")")
                 }
             }
-            create_publication.push(";")
         }
+        if publication.publish_generated_columns == 1 {
+            create_publication.push(" WITH (publish_generated_columns = stored)")
+        }
+        create_publication.push(";")
         statements.push(create_publication)
+    }
+    dump_extension_statements(db, mut statements)
+    dump_foreign_statements(db, mut statements)
+    let security = dump_security_statements(db)
+    for i in 0..security.len() {
+        statements.push(security[i].clone())
+    }
+    for comment in db.comments {
+        if comment_rule_identity(db, comment.kind, comment.object_name.clone(), comment.subname.clone()) is .None {
+            continue
+        }
+        let stmt = comment_dump_statement(comment)
+        if stmt.len() > 0 {
+            statements.push(stmt)
+        }
+    }
+    for statistic in db.statistics {
+        let stmt = "CREATE STATISTICS "
+        stmt.push(quote_ident(statistic.name))
+        if statistic.kinds != "" {
+            stmt.push(" (")
+            stmt.push(statistic.kinds)
+            stmt.push(")")
+        }
+        stmt.push(" ON ")
+        for i in 0..statistic.columns.len() {
+            if i > 0 {
+                stmt.push(", ")
+            }
+            stmt.push(quote_ident(statistic.columns[i]))
+        }
+        stmt.push(" FROM ")
+        stmt.push(quote_ident(statistic.table_name))
+        stmt.push(";")
+        statements.push(stmt)
     }
     statements
 }
@@ -1090,6 +3607,39 @@ fn quote_ident(name: str) -> str {
     out
 }
 
+fn quote_relation_name(name: str) -> str {
+    let schema = object_schema(name)
+    let base = object_basename(name)
+    if schema == "public" {
+        return quote_ident(base)
+    }
+    let out = quote_ident(schema)
+    out.push(".")
+    out.push(quote_ident(base))
+    out
+}
+
+fn format_checkpoint_float(number: f64) -> str {
+    if !std.f64.is_nan(number) {
+        return format_float(number)
+    }
+    let bits = std.f64.to_bits(number)
+    let out = ""
+    if (bits & 0x8000_0000_0000_0000) != 0 {
+        out.push("-")
+    }
+    out.push("NaN(0x")
+    let hex = "0123456789abcdef"
+    let payload = bits & 0x0007_ffff_ffff_ffff
+    for i in 0..13 {
+        let shift = (12 - i) * 4
+        let nibble = (payload >> shift) & 0xf
+        out.push(hex[nibble..nibble + 1])
+    }
+    out.push(")")
+    out
+}
+
 fn append_sql_literal(mut out: str, value: view Value) {
     match value {
         .Null => out.push("NULL"),
@@ -1102,8 +3652,8 @@ fn append_sql_literal(mut out: str, value: view Value) {
         },
         .Int(number) => out.push(std.text.show(number)),
         // A bare -0 replays as integer zero. Parse every float through the
-        // float8 input routine so signed zero and infinities survive a restart.
-        .Float(number) => out.push("'${format_float(number)}'::double precision"),
+        // float8 input routine so signed zero, infinities and NaN payload bits survive a restart.
+        .Float(number) => out.push("'${format_checkpoint_float(number)}'::double precision"),
         .Text(text) => {
             let escaped = text.replace("'", "''")
             out.push("'")
@@ -1153,15 +3703,157 @@ fn append_sql_literal(mut out: str, value: view Value) {
             out.push("'")
         },
         .Array(elements, _) => {
-            let text = format_array(elements)
+            let text = format_array_contents(elements, true)
             let escaped = text.replace("'", "''")
             out.push("'")
             out.push(escaped)
             out.push("'")
         },
         .BoundedArray(elements, _, lowers) => {
-            let text = format_bounded_array(elements, lowers)
+            let text = format_array_with_bounds(elements, lowers, true)
             let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Uuid(hi, lo) => {
+            out.push("UUID '")
+            out.push(format_uuid(hi, lo))
+            out.push("'")
+        },
+        .Inet(family, bits, is_cidr, addr) => {
+            if is_cidr {
+                out.push("CIDR '")
+            } else {
+                out.push("INET '")
+            }
+            out.push(format_inet(family, bits, is_cidr, addr))
+            out.push("'")
+        },
+        .Macaddr(value) => {
+            out.push("MACADDR '")
+            out.push(format_macaddr(value))
+            out.push("'")
+        },
+        .Macaddr8(value) => {
+            out.push("MACADDR8 '")
+            out.push(format_macaddr8(value))
+            out.push("'")
+        },
+        .Bit(bit_len, bytes) => {
+            out.push("BIT '")
+            out.push(format_bits(bit_len, bytes))
+            out.push("'")
+        },
+        .Varbit(bit_len, bytes) => {
+            out.push("VARBIT '")
+            out.push(format_bits(bit_len, bytes))
+            out.push("'")
+        },
+        .Money(cents) => {
+            out.push("MONEY '")
+            out.push(format_money(cents))
+            out.push("'")
+        },
+        .Xml(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("XML '")
+            out.push(escaped)
+            out.push("'")
+        },
+        .TimestampTz(micros) => {
+            out.push("TIMESTAMPTZ '")
+            out.push(format_timestamptz(micros))
+            out.push("'")
+        },
+        .Timetz(micros, zone) => {
+            out.push("TIMETZ '")
+            out.push(format_timetz(micros, zone))
+            out.push("'")
+        },
+        .Jsonpath(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("JSONPATH '")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Enum(_, _, label) => {
+            let escaped = label.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Composite(_, fields) => {
+            let text = format_composite(fields)
+            let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Range(_, flags, lower, upper) => {
+            let text = format_range(flags, lower, upper)
+            let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Tsvector(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("TSVECTOR '")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Tsquery(text) => {
+            let escaped = text.replace("'", "''")
+            out.push("TSQUERY '")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Multirange(_, ranges) => {
+            let text = format_multirange(ranges)
+            let escaped = text.replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Point(x, y) => {
+            let escaped = format_geo_point(x, y).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Lseg(x1, y1, x2, y2) => {
+            let escaped = format_geo_lseg(x1, y1, x2, y2).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Line(a, b, c) => {
+            let escaped = format_geo_line(a, b, c).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Box(hx, hy, lx, ly) => {
+            let escaped = format_geo_box(hx, hy, lx, ly).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Path(closed, points) => {
+            let escaped = format_geo_path(closed, points).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Polygon(points) => {
+            let escaped = format_geo_polygon(points).replace("'", "''")
+            out.push("'")
+            out.push(escaped)
+            out.push("'")
+        },
+        .Circle(cx, cy, radius) => {
+            let escaped = format_geo_circle(cx, cy, radius).replace("'", "''")
             out.push("'")
             out.push(escaped)
             out.push("'")
@@ -1214,8 +3906,80 @@ fn type_name_for(type_oid: u32) -> str {
         "numeric"
     } else if type_oid == 3802 {
         "jsonb"
+    } else if type_oid == 3614 {
+        "tsvector"
+    } else if type_oid == 3615 {
+        "tsquery"
+    } else if type_oid == 3734 {
+        "regconfig"
     } else if type_oid == 1186 {
         "interval"
+    } else if type_oid == 2950 {
+        "uuid"
+    } else if type_oid == 869 {
+        "inet"
+    } else if type_oid == 650 {
+        "cidr"
+    } else if type_oid == 829 {
+        "macaddr"
+    } else if type_oid == 774 {
+        "macaddr8"
+    } else if type_oid == 1560 {
+        "bit"
+    } else if type_oid == 1562 {
+        "varbit"
+    } else if type_oid == 790 {
+        "money"
+    } else if type_oid == 142 {
+        "xml"
+    } else if type_oid == 1184 {
+        "timestamptz"
+    } else if type_oid == 1266 {
+        "timetz"
+    } else if type_oid == 4072 {
+        "jsonpath"
+    } else if type_oid == 3904 {
+        "int4range"
+    } else if type_oid == 3906 {
+        "numrange"
+    } else if type_oid == 3908 {
+        "tsrange"
+    } else if type_oid == 3910 {
+        "tstzrange"
+    } else if type_oid == 3912 {
+        "daterange"
+    } else if type_oid == 3926 {
+        "int8range"
+    } else if type_oid == HSTORE_TYPE_OID {
+        "hstore"
+    } else if type_oid == CITEXT_TYPE_OID {
+        "citext"
+    } else if type_oid == 4451 {
+        "int4multirange"
+    } else if type_oid == 4532 {
+        "nummultirange"
+    } else if type_oid == 4533 {
+        "tsmultirange"
+    } else if type_oid == 4534 {
+        "tstzmultirange"
+    } else if type_oid == 4535 {
+        "datemultirange"
+    } else if type_oid == 4536 {
+        "int8multirange"
+    } else if type_oid == 600 {
+        "point"
+    } else if type_oid == 601 {
+        "lseg"
+    } else if type_oid == 602 {
+        "path"
+    } else if type_oid == 603 {
+        "box"
+    } else if type_oid == 604 {
+        "polygon"
+    } else if type_oid == 628 {
+        "line"
+    } else if type_oid == 718 {
+        "circle"
     } else {
         "text"
     }
@@ -1232,6 +3996,9 @@ fn keyword_from_sql(sql: str) -> str fails { SqlError } {
         }
     }
     let start = at
+    if at < sql.len() && sql.byte(at) == 40 {
+        return "select"
+    }
     while at < sql.len() {
         let byte = sql.byte(at)
         if (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 {

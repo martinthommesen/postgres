@@ -1,0 +1,17 @@
+CREATE ROLE pr_rls LOGIN;
+CREATE TABLE prls(owner text, v int) PARTITION BY RANGE(v);
+CREATE TABLE prls1 PARTITION OF prls FOR VALUES FROM (1) TO (10);
+CREATE TABLE prls2 PARTITION OF prls FOR VALUES FROM (10) TO (20);
+INSERT INTO prls VALUES ('pr_rls', 2), ('postgres', 3), ('pr_rls', 12), ('postgres', 13);
+GRANT SELECT, INSERT, UPDATE, DELETE ON prls TO pr_rls;
+GRANT SELECT, INSERT, UPDATE, DELETE ON prls1 TO pr_rls;
+GRANT SELECT, INSERT, UPDATE, DELETE ON prls2 TO pr_rls;
+ALTER TABLE prls ENABLE ROW LEVEL SECURITY;
+CREATE POLICY prls_own ON prls FOR ALL TO pr_rls USING (owner = current_user) WITH CHECK (owner = current_user);
+SET ROLE pr_rls;
+SELECT v, owner FROM prls ORDER BY v;
+INSERT INTO prls VALUES ('pr_rls', 4);
+UPDATE prls SET v = v + 10 WHERE v = 2;
+DELETE FROM prls WHERE v = 12;
+RESET ROLE;
+SELECT v, owner FROM prls ORDER BY v;

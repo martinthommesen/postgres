@@ -162,3 +162,551 @@ test "MVCC delete hides the row from concurrent readers until commit" {
     assert(value_text(reader_after.rows[0][0]) == .Some("2"))
     abort_transaction(mut db, reader)?
 }
+
+test "SELECT FOR UPDATE honors NOWAIT SKIP LOCKED and releases on commit" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'one'), (2, 'two')", mvcc_no_params())?
+    let holder = begin_transaction(mut db)
+    let locked = mvcc_rows(execute_in_transaction(mut db, holder, "SELECT id FROM t WHERE id = 1 FOR UPDATE", mvcc_no_params())?)
+    assert(locked.rows.len() == 1)
+
+    let waiter = begin_transaction(mut db)
+    let nowait = try execute_in_transaction(mut db, waiter, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(nowait is .Err(.Runtime { code: "55P03", .. }))
+    let skipped = mvcc_rows(execute_in_transaction(mut db, waiter, "SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED", mvcc_no_params())?)
+    assert(skipped.rows.len() == 1)
+    assert(value_text(skipped.rows[0][0]) == .Some("2"))
+
+    commit_transaction(mut db, holder)?
+    let after = mvcc_rows(execute_in_transaction(mut db, waiter, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())?)
+    assert(after.rows.len() == 1)
+    abort_transaction(mut db, waiter)?
+}
+
+test "row lock modes use PostgreSQL conflict matrix" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1)", mvcc_no_params())?
+    let key_holder = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, key_holder, "SELECT id FROM t WHERE id = 1 FOR KEY SHARE", mvcc_no_params())?
+    let other = begin_transaction(mut db)
+    let no_key = mvcc_rows(execute_in_transaction(mut db, other, "SELECT id FROM t WHERE id = 1 FOR NO KEY UPDATE NOWAIT", mvcc_no_params())?)
+    assert(no_key.rows.len() == 1)
+    let share = mvcc_rows(execute_in_transaction(mut db, other, "SELECT id FROM t WHERE id = 1 FOR SHARE NOWAIT", mvcc_no_params())?)
+    assert(share.rows.len() == 1)
+    let update = try execute_in_transaction(mut db, other, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(update is .Err(.Runtime { code: "55P03", .. }))
+    abort_transaction(mut db, other)?
+    abort_transaction(mut db, key_holder)?
+}
+
+test "deadlock detection aborts a cycle with 40P01" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1), (2)", mvcc_no_params())?
+    let first = begin_transaction(mut db)
+    let second = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, first, "SELECT id FROM t WHERE id = 1 FOR UPDATE", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, second, "SELECT id FROM t WHERE id = 2 FOR UPDATE", mvcc_no_params())?
+    let wait_first = try execute_in_transaction(mut db, first, "SELECT id FROM t WHERE id = 2 FOR UPDATE", mvcc_no_params())
+    assert(wait_first is .Err(.Runtime { code: "BLOOD_LOCK_WAIT", .. }))
+    let deadlock = try execute_in_transaction(mut db, second, "SELECT id FROM t WHERE id = 1 FOR UPDATE", mvcc_no_params())
+    assert(deadlock is .Err(.Runtime { code: "40P01", .. }))
+    abort_transaction(mut db, first)?
+    abort_transaction(mut db, second)?
+}
+
+test "REPEATABLE READ keeps the transaction snapshot across commits" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int, label text)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 'old')", mvcc_no_params())?
+    let reader = begin_transaction_with_isolation(mut db, ISOLATION_REPEATABLE_READ)
+    let first = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT label FROM t WHERE id = 1", mvcc_no_params())?)
+    assert(value_text(first.rows[0][0]) == .Some("old"))
+    let writer = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, writer, "UPDATE t SET label = 'new' WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, writer)?
+    let second = mvcc_rows(execute_in_transaction(mut db, reader, "SELECT label FROM t WHERE id = 1", mvcc_no_params())?)
+    assert(value_text(second.rows[0][0]) == .Some("old"))
+    abort_transaction(mut db, reader)?
+}
+
+test "SERIALIZABLE detects write skew with 40001" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE a (v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE b (v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO a VALUES (1)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO b VALUES (1)", mvcc_no_params())?
+    let first = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let second = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, first, "SELECT v FROM a", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, second, "SELECT v FROM b", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, first, "UPDATE b SET v = 2", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, second, "UPDATE a SET v = 2", mvcc_no_params())?
+    assert(db.tx_has_writes[first.xid] && db.tx_has_writes[second.xid])
+    assert(db.tx_read_tables[first.xid].len() >= 1 && db.tx_write_tables[first.xid].len() == 1)
+    assert(db.tx_read_tables[second.xid].len() >= 1 && db.tx_write_tables[second.xid].len() == 1)
+    commit_transaction(mut db, first)?
+    assert(db.tx_serial_conflict[second.xid])
+    let failed = try commit_transaction(mut db, second)
+    assert(failed is .Err(.Runtime { code: "40001", .. }))
+}
+
+test "savepoints roll back and release row changes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SAVEPOINT s1", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (2)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SAVEPOINT s2", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (3)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "ROLLBACK TO SAVEPOINT s1", mvcc_no_params())?
+    let after_rollback = mvcc_rows(execute_statement(mut db, "SELECT id FROM t ORDER BY id", mvcc_no_params())?)
+    assert(after_rollback.rows.len() == 1)
+    assert(value_text(after_rollback.rows[0][0]) == .Some("1"))
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (4)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "RELEASE SAVEPOINT s1", mvcc_no_params())?
+    let _ = execute_statement(mut db, "COMMIT", mvcc_no_params())?
+    let final = mvcc_rows(execute_statement(mut db, "SELECT id FROM t ORDER BY id", mvcc_no_params())?)
+    assert(final.rows.len() == 2)
+    assert(value_text(final.rows[0][0]) == .Some("1"))
+    assert(value_text(final.rows[1][0]) == .Some("4"))
+}
+
+test "REPEATABLE READ rejects updates to rows changed after its snapshot" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 1), (2, 2)", mvcc_no_params())?
+    let reader = begin_transaction_with_isolation(mut db, ISOLATION_REPEATABLE_READ)
+    let _ = execute_in_transaction(mut db, reader, "SELECT v FROM t ORDER BY id", mvcc_no_params())?
+    let writer = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, writer, "UPDATE t SET v = 20 WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, writer)?
+    let unchanged = execute_in_transaction(mut db, reader, "UPDATE t SET v = 3 WHERE id = 2", mvcc_no_params())?
+    assert(mvcc_command(move unchanged) == "UPDATE 1")
+    let conflict = try execute_in_transaction(mut db, reader, "UPDATE t SET v = 30 WHERE id = 1", mvcc_no_params())
+    assert(conflict is .Err(.Runtime { code: "40001", .. }))
+    abort_transaction(mut db, reader)?
+}
+
+test "UPDATE conflicts with another transaction holding FOR SHARE" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10)", mvcc_no_params())?
+    let reader = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, reader, "SELECT v FROM t WHERE id = 1 FOR SHARE", mvcc_no_params())?
+    let writer = begin_transaction(mut db)
+    let waiting = try execute_in_transaction(mut db, writer, "UPDATE t SET v = 11 WHERE id = 1", mvcc_no_params())
+    assert(waiting is .Err(.Runtime { code: "BLOOD_LOCK_WAIT", .. }))
+    commit_transaction(mut db, reader)?
+    let updated = execute_in_transaction(mut db, writer, "UPDATE t SET v = 11 WHERE id = 1", mvcc_no_params())?
+    assert(mvcc_command(move updated) == "UPDATE 1")
+    commit_transaction(mut db, writer)?
+    let rows = mvcc_rows(execute_statement(mut db, "SELECT v FROM t WHERE id = 1", mvcc_no_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("11"))
+}
+
+test "savepoints roll back pending WAL writes across reopen" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE sp_t (id int PRIMARY KEY)", mvcc_no_params())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO sp_t VALUES (1)", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO sp_t VALUES (2)", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO SAVEPOINT s", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "RELEASE SAVEPOINT s", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "COMMIT", mvcc_no_params())?
+        let reopened = PersistentDb.open(dir)?
+        let rows = mvcc_rows(reopened.execute("SELECT id FROM sp_t ORDER BY id", mvcc_no_params())?)
+        assert(rows.rows.len() == 1)
+        assert(value_text(rows.rows[0][0]) == .Some("1"))
+    }
+}
+
+test "LOCK TABLE enforces modes and NOWAIT inside transactions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int)", mvcc_no_params())?
+    let outside = try execute_statement(mut db, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE", mvcc_no_params())
+    assert(outside is .Err(.Runtime { code: "25P01", .. }))
+    let first = begin_transaction(mut db)
+    let locked = execute_in_transaction(mut db, first, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE", mvcc_no_params())?
+    assert(mvcc_command(move locked) == "LOCK TABLE")
+    let second = begin_transaction(mut db)
+    let nowait = try execute_in_transaction(mut db, second, "LOCK TABLE t IN ACCESS SHARE MODE NOWAIT", mvcc_no_params())
+    assert(nowait is .Err(.Runtime { code: "55P03", .. }))
+    abort_transaction(mut db, first)?
+    let after = execute_in_transaction(mut db, second, "LOCK TABLE t IN ACCESS SHARE MODE NOWAIT", mvcc_no_params())?
+    assert(mvcc_command(move after) == "LOCK TABLE")
+    abort_transaction(mut db, second)?
+}
+
+test "savepoint recovery after a statement error keeps earlier changes" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE sp_err (id int PRIMARY KEY)", mvcc_no_params())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO sp_err VALUES (1)", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s", mvcc_no_params())?
+        let _ = pdb.execute_session(mut dbs, "INSERT INTO sp_err VALUES (2)", mvcc_no_params())?
+        let failed = try pdb.execute_session(mut dbs, "SELECT * FROM missing_sp_table", mvcc_no_params())
+        assert(failed is .Err(.Runtime { code: "42P01", .. }))
+        assert(dbs.failed)
+        let blocked = try pdb.execute_session(mut dbs, "SELECT * FROM sp_err", mvcc_no_params())
+        assert(blocked is .Err(.Runtime { code: "25P02", .. }))
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO SAVEPOINT s", mvcc_no_params())?
+        assert(!dbs.failed)
+        let rows = mvcc_rows(pdb.execute_session(mut dbs, "SELECT id FROM sp_err ORDER BY id", mvcc_no_params())?)
+        assert(rows.rows.len() == 1 && value_text(rows.rows[0][0]) == .Some("1"))
+        let _ = pdb.execute_session(mut dbs, "COMMIT", mvcc_no_params())?
+    }
+}
+
+test "advisory locks are reentrant shared-aware and transaction-scoped where requested" {
+    let db = Database.new()
+    let acquired = mvcc_rows(execute_statement(mut db, "SELECT pg_try_advisory_lock(7)", mvcc_no_params())?)
+    assert(acquired.rows[0][0] is .Bool(true))
+    let reentrant = mvcc_rows(execute_statement(mut db, "SELECT pg_try_advisory_lock(7)", mvcc_no_params())?)
+    assert(reentrant.rows[0][0] is .Bool(true))
+    let released = mvcc_rows(execute_statement(mut db, "SELECT pg_advisory_unlock(7)", mvcc_no_params())?)
+    assert(released.rows[0][0] is .Bool(true))
+    let still_held = mvcc_rows(execute_statement(mut db, "SELECT pg_advisory_unlock(7)", mvcc_no_params())?)
+    assert(still_held.rows[0][0] is .Bool(true))
+    let free = mvcc_rows(execute_statement(mut db, "SELECT pg_try_advisory_lock(7)", mvcc_no_params())?)
+    assert(free.rows[0][0] is .Bool(true))
+    let cleared = mvcc_rows(execute_statement(mut db, "SELECT pg_advisory_unlock_all()", mvcc_no_params())?)
+    assert(cleared.rows[0][0] is .Text(""))
+
+    let first = begin_transaction(mut db)
+    let second = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, first, "SELECT pg_advisory_xact_lock(9)", mvcc_no_params())?
+    let blocked = mvcc_rows(execute_in_transaction(mut db, second, "SELECT pg_try_advisory_lock(9)", mvcc_no_params())?)
+    assert(blocked.rows[0][0] is .Bool(false))
+    commit_transaction(mut db, first)?
+    let after = mvcc_rows(execute_in_transaction(mut db, second, "SELECT pg_try_advisory_lock(9)", mvcc_no_params())?)
+    assert(after.rows[0][0] is .Bool(true))
+    abort_transaction(mut db, second)?
+}
+
+test "embedded transactions recover to savepoints after errors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SAVEPOINT s", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (2)", mvcc_no_params())?
+    let failed = try execute_statement(mut db, "SELECT * FROM missing_embedded_table", mvcc_no_params())
+    assert(failed is .Err(.Runtime { code: "42P01", .. }))
+    assert(db.failed_transaction)
+    let blocked = try execute_statement(mut db, "SELECT * FROM t", mvcc_no_params())
+    assert(blocked is .Err(.Runtime { code: "25P02", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK TO SAVEPOINT s", mvcc_no_params())?
+    assert(!db.failed_transaction)
+    let rows = mvcc_rows(execute_statement(mut db, "SELECT id FROM t ORDER BY id", mvcc_no_params())?)
+    assert(rows.rows.len() == 1 && value_text(rows.rows[0][0]) == .Some("1"))
+    let _ = execute_statement(mut db, "COMMIT", mvcc_no_params())?
+}
+
+test "rolling back to a savepoint releases row locks acquired after it" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1)", mvcc_no_params())?
+    let holder = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, holder, "SAVEPOINT s", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, holder, "SELECT id FROM t WHERE id = 1 FOR UPDATE", mvcc_no_params())?
+    let other = begin_transaction(mut db)
+    let blocked = try execute_in_transaction(mut db, other, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(blocked is .Err(.Runtime { code: "55P03", .. }))
+    let _ = execute_in_transaction(mut db, holder, "ROLLBACK TO SAVEPOINT s", mvcc_no_params())?
+    let free = execute_in_transaction(mut db, other, "SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())?
+    assert(mvcc_rows(move free).rows.len() == 1)
+    abort_transaction(mut db, holder)?
+    abort_transaction(mut db, other)?
+}
+
+test "locking clauses enforce PostgreSQL restriction SQLSTATEs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE a (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE b (id int PRIMARY KEY, a_id int, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO a VALUES (1, 10), (2, 20)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO b VALUES (10, 1, 100), (20, 2, 200)", mvcc_no_params())?
+
+    let aggregate = try execute_statement(mut db, "SELECT count(*) FROM a FOR UPDATE", mvcc_no_params())
+    assert(aggregate is .Err(.Runtime { code: "0A000", .. }))
+    let distinct = try execute_statement(mut db, "SELECT DISTINCT v FROM a FOR NO KEY UPDATE", mvcc_no_params())
+    assert(distinct is .Err(.Runtime { code: "0A000", .. }))
+    let grouped = try execute_statement(mut db, "SELECT v FROM a GROUP BY v FOR SHARE", mvcc_no_params())
+    assert(grouped is .Err(.Runtime { code: "0A000", .. }))
+    let windowed = try execute_statement(mut db, "SELECT row_number() OVER () FROM a FOR UPDATE", mvcc_no_params())
+    assert(windowed is .Err(.Runtime { code: "0A000", .. }))
+    let unioned = try execute_statement(mut db, "SELECT id FROM a UNION SELECT id FROM b FOR UPDATE", mvcc_no_params())
+    assert(unioned is .Err(.Runtime { code: "0A000", .. }))
+    let derived_aggregate = try execute_statement(mut db, "SELECT * FROM (SELECT count(*) AS c FROM a) s FOR UPDATE", mvcc_no_params())
+    assert(derived_aggregate is .Err(.Runtime { code: "0A000", .. }))
+    let outer_all = try execute_statement(mut db, "SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = b.a_id FOR UPDATE", mvcc_no_params())
+    assert(outer_all is .Err(.Runtime { code: "0A000", .. }))
+    let outer_nullable = try execute_statement(mut db, "SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = b.a_id FOR SHARE OF b", mvcc_no_params())
+    assert(outer_nullable is .Err(.Runtime { code: "0A000", .. }))
+    let outer_ok = execute_statement(mut db, "SELECT a.id, b.id FROM a LEFT JOIN b ON a.id = b.a_id FOR UPDATE OF a", mvcc_no_params())?
+    assert(mvcc_rows(move outer_ok).rows.len() == 2)
+    let missing_of = try execute_statement(mut db, "SELECT a.id FROM a JOIN b ON a.id = b.a_id FOR UPDATE OF nope", mvcc_no_params())
+    assert(missing_of is .Err(.Runtime { code: "42P01", .. }))
+    let function_of = try execute_statement(mut db, "SELECT * FROM generate_series(1, 2) g FOR UPDATE OF g", mvcc_no_params())
+    assert(function_of is .Err(.Runtime { code: "0A000", .. }))
+    let function_all = execute_statement(mut db, "SELECT * FROM generate_series(1, 2) g FOR UPDATE", mvcc_no_params())?
+    assert(mvcc_rows(move function_all).rows.len() == 2)
+    let cte_of = try execute_statement(mut db, "WITH c AS (SELECT * FROM a) SELECT * FROM c FOR UPDATE OF c", mvcc_no_params())
+    assert(cte_of is .Err(.Runtime { code: "0A000", .. }))
+    let cte_ok = execute_statement(mut db, "WITH c AS (SELECT * FROM a) SELECT * FROM c FOR UPDATE", mvcc_no_params())?
+    assert(mvcc_rows(move cte_ok).rows.len() == 2)
+}
+
+test "join and derived locking clauses lock each targeted table row" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE a (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE b (id int PRIMARY KEY, a_id int, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO a VALUES (1, 10), (2, 20)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO b VALUES (10, 1, 100), (20, 2, 200)", mvcc_no_params())?
+
+    let holder = begin_transaction(mut db)
+    let joined = mvcc_rows(execute_in_transaction(mut db, holder, "SELECT a.id, b.id FROM a JOIN b ON a.id = b.a_id ORDER BY a.id FOR UPDATE", mvcc_no_params())?)
+    assert(joined.rows.len() == 2)
+    let waiter = begin_transaction(mut db)
+    let a_blocked = try execute_in_transaction(mut db, waiter, "SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(a_blocked is .Err(.Runtime { code: "55P03", .. }))
+    let b_blocked = try execute_in_transaction(mut db, waiter, "SELECT id FROM b WHERE id = 10 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(b_blocked is .Err(.Runtime { code: "55P03", .. }))
+    commit_transaction(mut db, holder)?
+
+    let a_holder = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, a_holder, "SELECT a.id FROM a JOIN b ON a.id = b.a_id WHERE a.id = 1 FOR UPDATE OF a", mvcc_no_params())?
+    let free_b = execute_in_transaction(mut db, waiter, "SELECT id FROM b WHERE id = 10 FOR UPDATE NOWAIT", mvcc_no_params())?
+    assert(mvcc_rows(move free_b).rows.len() == 1)
+    let blocked_a = try execute_in_transaction(mut db, waiter, "SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(blocked_a is .Err(.Runtime { code: "55P03", .. }))
+    abort_transaction(mut db, a_holder)?
+    abort_transaction(mut db, waiter)?
+
+    let derived_holder = begin_transaction(mut db)
+    let derived = mvcc_rows(execute_in_transaction(mut db, derived_holder, "SELECT * FROM (SELECT * FROM a) s FOR UPDATE", mvcc_no_params())?)
+    assert(derived.rows.len() == 2)
+    let derived_waiter = begin_transaction(mut db)
+    let derived_blocked = try execute_in_transaction(mut db, derived_waiter, "SELECT id FROM a WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+    assert(derived_blocked is .Err(.Runtime { code: "55P03", .. }))
+    abort_transaction(mut db, derived_holder)?
+    abort_transaction(mut db, derived_waiter)?
+
+    let skip_holder = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, skip_holder, "SELECT id FROM a WHERE id = 1 FOR UPDATE", mvcc_no_params())?
+    let skip_waiter = begin_transaction(mut db)
+    let skipped = mvcc_rows(execute_in_transaction(mut db, skip_waiter, "SELECT a.id, b.id FROM a JOIN b ON a.id = b.a_id ORDER BY a.id FOR UPDATE OF a SKIP LOCKED", mvcc_no_params())?)
+    assert(skipped.rows.len() == 1)
+    assert(value_text(skipped.rows[0][0]) == .Some("2"))
+    abort_transaction(mut db, skip_holder)?
+    abort_transaction(mut db, skip_waiter)?
+}
+
+test "transaction isolation and read-only statements are honored" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10)", mvcc_no_params())?
+
+    let _ = execute_statement(mut db, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", mvcc_no_params())?
+    let iso = mvcc_rows(execute_statement(mut db, "SHOW transaction_isolation", mvcc_no_params())?)
+    assert(value_text(iso.rows[0][0]) == .Some("serializable"))
+    let ro = mvcc_rows(execute_statement(mut db, "SHOW transaction_read_only", mvcc_no_params())?)
+    assert(value_text(ro.rows[0][0]) == .Some("on"))
+    let blocked = try execute_statement(mut db, "INSERT INTO t VALUES (2, 20)", mvcc_no_params())
+    assert(blocked is .Err(.Runtime { code: "25006", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", mvcc_no_params())?
+    let set_iso = mvcc_rows(execute_statement(mut db, "SHOW transaction_isolation", mvcc_no_params())?)
+    assert(value_text(set_iso.rows[0][0]) == .Some("repeatable read"))
+    let _ = execute_statement(mut db, "SET TRANSACTION READ ONLY", mvcc_no_params())?
+    let set_ro = mvcc_rows(execute_statement(mut db, "SHOW transaction_read_only", mvcc_no_params())?)
+    assert(value_text(set_ro.rows[0][0]) == .Some("on"))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SELECT v FROM t WHERE id = 1", mvcc_no_params())?
+    let late = try execute_statement(mut db, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", mvcc_no_params())
+    assert(late is .Err(.Runtime { code: "25001", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+
+    let _ = execute_statement(mut db, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", mvcc_no_params())?
+    let unchanged = mvcc_rows(execute_statement(mut db, "SHOW transaction_isolation", mvcc_no_params())?)
+    assert(value_text(unchanged.rows[0][0]) == .Some("read committed"))
+
+    let _ = execute_statement(mut db, "SET default_transaction_isolation TO 'repeatable read'", mvcc_no_params())?
+    let default_iso = mvcc_rows(execute_statement(mut db, "SHOW default_transaction_isolation", mvcc_no_params())?)
+    assert(value_text(default_iso.rows[0][0]) == .Some("repeatable read"))
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let begun = mvcc_rows(execute_statement(mut db, "SHOW transaction_isolation", mvcc_no_params())?)
+    assert(value_text(begun.rows[0][0]) == .Some("repeatable read"))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SET default_transaction_isolation = 'read committed'", mvcc_no_params())?
+
+    let _ = execute_statement(mut db, "SET default_transaction_read_only = on", mvcc_no_params())?
+    let default_ro = mvcc_rows(execute_statement(mut db, "SHOW default_transaction_read_only", mvcc_no_params())?)
+    assert(value_text(default_ro.rows[0][0]) == .Some("on"))
+    let _ = execute_statement(mut db, "BEGIN", mvcc_no_params())?
+    let begun_ro = mvcc_rows(execute_statement(mut db, "SHOW transaction_read_only", mvcc_no_params())?)
+    assert(value_text(begun_ro.rows[0][0]) == .Some("on"))
+    let lock_ro = try execute_statement(mut db, "SELECT id FROM t WHERE id = 1 FOR UPDATE", mvcc_no_params())
+    assert(lock_ro is .Err(.Runtime { code: "25006", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SET default_transaction_read_only = off", mvcc_no_params())?
+    let _ = execute_statement(mut db, "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", mvcc_no_params())?
+    let session_ro = mvcc_rows(execute_statement(mut db, "SHOW transaction_read_only", mvcc_no_params())?)
+    assert(value_text(session_ro.rows[0][0]) == .Some("on"))
+    let _ = execute_statement(mut db, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", mvcc_no_params())?
+}
+
+test "SERIALIZABLE predicate tracking detects phantoms and permits disjoint rows" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE t (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE u (v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO t VALUES (1, 10), (2, 20)", mvcc_no_params())?
+
+    let first = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let second = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, first, "SELECT v FROM t WHERE id = 1", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, second, "SELECT v FROM t WHERE id = 2", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, first, "UPDATE t SET v = 11 WHERE id = 1", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, second, "UPDATE t SET v = 21 WHERE id = 2", mvcc_no_params())?
+    commit_transaction(mut db, first)?
+    commit_transaction(mut db, second)?
+
+    let range_writer = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let phantom = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, range_writer, "SELECT id FROM t WHERE id >= 1 AND id <= 5", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, phantom, "SELECT v FROM u", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, range_writer, "INSERT INTO u VALUES (7)", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, phantom, "INSERT INTO t VALUES (3, 30)", mvcc_no_params())?
+    commit_transaction(mut db, range_writer)?
+    let serialization_failure = try commit_transaction(mut db, phantom)
+    assert(serialization_failure is .Err(.Runtime { code: "40001", .. }))
+
+    let retry = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, retry, "SELECT v FROM t WHERE id = 3", mvcc_no_params())?
+    commit_transaction(mut db, retry)?
+
+    let outside_writer = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let outside = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, outside_writer, "SELECT id FROM t WHERE id >= 1 AND id <= 5", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, outside, "SELECT v FROM u", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, outside_writer, "INSERT INTO u VALUES (8)", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, outside, "INSERT INTO t VALUES (99, 990)", mvcc_no_params())?
+    commit_transaction(mut db, outside_writer)?
+    commit_transaction(mut db, outside)?
+}
+
+test "SERIALIZABLE conflicts span joins subqueries aggregates and INSERT SELECT" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE a (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE b (id int PRIMARY KEY, a_id int, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE c (id int PRIMARY KEY, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO a VALUES (1, 10)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO b VALUES (1, 1, 100)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO c VALUES (1, 1000)", mvcc_no_params())?
+
+    let joiner = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let other = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, joiner, "SELECT a.id, b.id FROM a JOIN b ON a.id = b.a_id", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, other, "SELECT v FROM c", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, joiner, "INSERT INTO c VALUES (2, 2000)", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, other, "UPDATE a SET v = 11 WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, joiner)?
+    let join_conflict = try commit_transaction(mut db, other)
+    assert(join_conflict is .Err(.Runtime { code: "40001", .. }))
+
+    let aggregate_reader = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let aggregate_writer = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, aggregate_reader, "SELECT count(*) FROM a", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, aggregate_writer, "SELECT v FROM c", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, aggregate_reader, "UPDATE c SET v = 1001 WHERE id = 1", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, aggregate_writer, "UPDATE a SET v = 11 WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, aggregate_reader)?
+    let aggregate_conflict = try commit_transaction(mut db, aggregate_writer)
+    assert(aggregate_conflict is .Err(.Runtime { code: "40001", .. }))
+
+    let subquery_reader = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let subquery_writer = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, subquery_reader, "SELECT v FROM a WHERE id IN (SELECT a_id FROM b)", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, subquery_writer, "SELECT v FROM c", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, subquery_reader, "UPDATE c SET v = 1002 WHERE id = 1", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, subquery_writer, "UPDATE b SET v = 101 WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, subquery_reader)?
+    let subquery_conflict = try commit_transaction(mut db, subquery_writer)
+    assert(subquery_conflict is .Err(.Runtime { code: "40001", .. }))
+
+    let _ = execute_statement(mut db, "CREATE TABLE s1 (id int, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE s2 (id int, v int)", mvcc_no_params())?
+    let _ = execute_statement(mut db, "INSERT INTO s1 VALUES (1, 10)", mvcc_no_params())?
+    let inserter = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let reader = begin_transaction_with_isolation(mut db, ISOLATION_SERIALIZABLE)
+    let _ = execute_in_transaction(mut db, inserter, "INSERT INTO s2 SELECT id, v FROM s1", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, reader, "SELECT v FROM s2", mvcc_no_params())?
+    let _ = execute_in_transaction(mut db, reader, "UPDATE s1 SET v = 11 WHERE id = 1", mvcc_no_params())?
+    commit_transaction(mut db, inserter)?
+    let insert_select_conflict = try commit_transaction(mut db, reader)
+    assert(insert_select_conflict is .Err(.Runtime { code: "40001", .. }))
+}
+
+test "prepared transactions retain locks until commit or rollback prepared" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE pt (id int PRIMARY KEY, v int)", mvcc_no_params())?
+        let _ = pdb.execute("INSERT INTO pt VALUES (1, 10)", mvcc_no_params())?
+        let holder = DbSession.new()
+        let waiter = DbSession.new()
+        let _ = pdb.execute_session(mut holder, "BEGIN", mvcc_no_params())?
+        let _ = pdb.execute_session(mut holder, "INSERT INTO pt VALUES (2, 20)", mvcc_no_params())?
+        let _ = pdb.execute_session(mut holder, "SELECT id FROM pt WHERE id = 1 FOR UPDATE", mvcc_no_params())?
+        let prepared = pdb.execute_session(mut holder, "PREPARE TRANSACTION 'g1'", mvcc_no_params())?
+        assert(mvcc_command(move prepared) == "PREPARE TRANSACTION")
+        assert(holder.tx is .None)
+
+        let _ = pdb.execute_session(mut waiter, "BEGIN", mvcc_no_params())?
+        let blocked = try pdb.execute_session(mut waiter, "SELECT id FROM pt WHERE id = 1 FOR UPDATE NOWAIT", mvcc_no_params())
+        assert(blocked is .Err(.Runtime { code: "55P03", .. }))
+        let _ = pdb.execute_session(mut waiter, "ROLLBACK", mvcc_no_params())?
+
+        let committed = pdb.execute_session(mut waiter, "COMMIT PREPARED 'g1'", mvcc_no_params())?
+        assert(mvcc_command(move committed) == "COMMIT PREPARED")
+        let missing = try pdb.execute_session(mut waiter, "COMMIT PREPARED 'g1'", mvcc_no_params())
+        assert(missing is .Err(.Runtime { code: "42704", .. }))
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = mvcc_rows(reopened.execute("SELECT id FROM pt ORDER BY id", mvcc_no_params())?)
+        assert(rows.rows.len() == 2)
+
+        let _ = pdb.execute_session(mut holder, "BEGIN", mvcc_no_params())?
+        let _ = pdb.execute_session(mut holder, "INSERT INTO pt VALUES (3, 30)", mvcc_no_params())?
+        let _ = pdb.execute_session(mut holder, "SELECT id FROM pt WHERE id = 2 FOR UPDATE", mvcc_no_params())?
+        let _ = pdb.execute_session(mut holder, "PREPARE TRANSACTION 'g2'", mvcc_no_params())?
+        let rolled = pdb.execute_session(mut waiter, "ROLLBACK PREPARED 'g2'", mvcc_no_params())?
+        assert(mvcc_command(move rolled) == "ROLLBACK PREPARED")
+        let _ = pdb.execute_session(mut waiter, "BEGIN", mvcc_no_params())?
+        let free = pdb.execute_session(mut waiter, "SELECT id FROM pt WHERE id = 2 FOR UPDATE NOWAIT", mvcc_no_params())?
+        assert(mvcc_rows(move free).rows.len() == 1)
+        let _ = pdb.execute_session(mut waiter, "ROLLBACK", mvcc_no_params())?
+        let after = PersistentDb.open(dir)?
+        let final_rows = mvcc_rows(after.execute("SELECT id FROM pt ORDER BY id", mvcc_no_params())?)
+        assert(final_rows.rows.len() == 2)
+    }
+}

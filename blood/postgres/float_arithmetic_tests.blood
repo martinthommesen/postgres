@@ -1,0 +1,108 @@
+namespace postgres.sql
+
+fn fa_empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn fa_require_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn fa_float_bits(value: view Value) -> u64 {
+    match value {
+        .Float(number) => std.f64.to_bits(number),
+        _ => {
+            assert(false)
+            0
+        },
+    }
+}
+
+test "float8 arithmetic handles NaN, infinities, and zero division like PostgreSQL" {
+    let values = eval_select("SELECT 'NaN'::double precision / 0.0, 'NaN'::double precision / '-0'::double precision, 'NaN'::double precision * 0.0, 'NaN'::double precision + 1.0, 'NaN'::double precision / 'NaN'::double precision, 'Infinity'::double precision + 1.0, '-Infinity'::double precision - 1.0, 'Infinity'::double precision * 2.0, 'Infinity'::double precision / 2.0, 'Infinity'::double precision + '-Infinity'::double precision, 'Infinity'::double precision - 'Infinity'::double precision, 'Infinity'::double precision / 'Infinity'::double precision, 'Infinity'::double precision * 0.0, 1.0 / 'Infinity'::double precision, 0.0 / 'Infinity'::double precision")?
+    let expected: [str; 15] = ["NaN", "NaN", "NaN", "NaN", "NaN", "Infinity", "-Infinity", "Infinity", "Infinity", "NaN", "NaN", "NaN", "NaN", "0", "0"]
+    for i in 0..expected.len() {
+        assert(value_text(values[i].value) == .Some(expected[i].clone()))
+        assert(value_type_oid(values[i].value) == 701)
+    }
+    assert((try eval_select("SELECT 1.0 / 0.0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT 0.0 / 0.0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT 'Infinity'::double precision / 0.0")) is .Err(.DivisionByZero))
+    assert((try eval_select("SELECT 'Infinity'::double precision / '-0'::double precision")) is .Err(.DivisionByZero))
+    let signed = eval_select("SELECT '-0'::double precision + '-0'::double precision, '-0'::double precision + 0.0, '-0'::double precision * 1.0")?
+    assert(fa_float_bits(signed[0].value) == 0x8000_0000_0000_0000)
+    assert(fa_float_bits(signed[1].value) == 0)
+    assert(fa_float_bits(signed[2].value) == 0x8000_0000_0000_0000)
+}
+
+test "float8 finite arithmetic reports overflow and underflow as SQLSTATE 22003" {
+    assert((try eval_select("SELECT 1e308::double precision + 1e308::double precision")) is .Err(.Runtime { code: "22003", message: "value out of range: overflow" }))
+    assert((try eval_select("SELECT 1e308::double precision - -1e308::double precision")) is .Err(.Runtime { code: "22003", message: "value out of range: overflow" }))
+    assert((try eval_select("SELECT 1e308::double precision * 10.0")) is .Err(.Runtime { code: "22003", message: "value out of range: overflow" }))
+    assert((try eval_select("SELECT 1e308::double precision / 1e-10::double precision")) is .Err(.Runtime { code: "22003", message: "value out of range: overflow" }))
+    assert((try eval_select("SELECT 1e-300::double precision * 1e-300::double precision")) is .Err(.Runtime { code: "22003", message: "value out of range: underflow" }))
+    assert((try eval_select("SELECT 1e-300::double precision / 1e308::double precision")) is .Err(.Runtime { code: "22003", message: "value out of range: underflow" }))
+    let safe = eval_select("SELECT 0.0::double precision * 1e-300::double precision, 1e-300::double precision * 0.0, 0.0::double precision / 1e308::double precision, 1.0::double precision / 'Infinity'::double precision, 1e-300::double precision - 1e-300::double precision")?
+    for i in 0..safe.len() {
+        assert(value_text(safe[i].value) == .Some("0"))
+    }
+    let infinities = eval_select("SELECT 'Infinity'::double precision + 'Infinity'::double precision, 'Infinity'::double precision * 2.0, 'Infinity'::double precision / 2.0")?
+    for i in 0..infinities.len() {
+        assert(value_text(infinities[i].value) == .Some("Infinity"))
+    }
+}
+
+test "float8 sum and avg preserve signed zero and special values" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE fa_values (grp text, v double precision)", fa_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO fa_values VALUES ('negzero', '-0'), ('negzero2', '-0'), ('negzero2', '-0'), ('overflow', 1e308), ('overflow', 1e308), ('cancel', 1e308), ('cancel', -1e308), ('infs', 'Infinity'), ('infs', '-Infinity'), ('inf', 'Infinity'), ('inf', 1e308), ('inf_after', 1e308), ('inf_after', 'Infinity'), ('nan', 'NaN'), ('nan', 1.0), ('nan_only', 'NaN'), ('empty', NULL)", fa_empty_params())?
+
+    let negzero = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'negzero'", fa_empty_params())?)
+    assert(fa_float_bits(negzero.rows[0][0]) == 0x8000_0000_0000_0000)
+    assert(value_text(negzero.rows[0][0]) == .Some("-0"))
+    assert(fa_float_bits(negzero.rows[0][1]) == 0)
+    assert(value_text(negzero.rows[0][1]) == .Some("0"))
+    assert(negzero.columns[0].type_oid == 701 && negzero.columns[1].type_oid == 701)
+
+    let negzero2 = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'negzero2'", fa_empty_params())?)
+    assert(fa_float_bits(negzero2.rows[0][0]) == 0x8000_0000_0000_0000)
+    assert(fa_float_bits(negzero2.rows[0][1]) == 0)
+
+    let sum_overflow = try execute_statement(mut db, "SELECT sum(v) FROM fa_values WHERE grp = 'overflow'", fa_empty_params())
+    assert(sum_overflow is .Err(.Runtime { code: "22003", .. }))
+    let avg_overflow = try execute_statement(mut db, "SELECT avg(v) FROM fa_values WHERE grp = 'overflow'", fa_empty_params())
+    assert(avg_overflow is .Err(.Runtime { code: "22003", .. }))
+
+    let cancel_sum = fa_require_rows(execute_statement(mut db, "SELECT sum(v) FROM fa_values WHERE grp = 'cancel'", fa_empty_params())?)
+    assert(value_text(cancel_sum.rows[0][0]) == .Some("0"))
+    let cancel_avg = try execute_statement(mut db, "SELECT avg(v) FROM fa_values WHERE grp = 'cancel'", fa_empty_params())
+    assert(cancel_avg is .Err(.Runtime { code: "22003", .. }))
+
+    let infs = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'infs'", fa_empty_params())?)
+    assert(value_text(infs.rows[0][0]) == .Some("NaN"))
+    assert(value_text(infs.rows[0][1]) == .Some("NaN"))
+
+    let inf = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'inf'", fa_empty_params())?)
+    assert(value_text(inf.rows[0][0]) == .Some("Infinity"))
+    assert(value_text(inf.rows[0][1]) == .Some("Infinity"))
+    let inf_after = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'inf_after'", fa_empty_params())?)
+    assert(value_text(inf_after.rows[0][0]) == .Some("Infinity"))
+    assert(value_text(inf_after.rows[0][1]) == .Some("Infinity"))
+
+    let nan = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'nan'", fa_empty_params())?)
+    assert(value_text(nan.rows[0][0]) == .Some("NaN"))
+    assert(value_text(nan.rows[0][1]) == .Some("NaN"))
+    let nan_only = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'nan_only'", fa_empty_params())?)
+    assert(value_text(nan_only.rows[0][0]) == .Some("NaN"))
+    assert(value_text(nan_only.rows[0][1]) == .Some("NaN"))
+
+    let empty = fa_require_rows(execute_statement(mut db, "SELECT sum(v), avg(v) FROM fa_values WHERE grp = 'empty'", fa_empty_params())?)
+    assert(empty.rows[0][0] is .Null)
+    assert(empty.rows[0][1] is .Null)
+}

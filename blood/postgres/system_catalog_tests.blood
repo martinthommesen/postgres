@@ -1,0 +1,337 @@
+namespace postgres.sql
+
+fn sc_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn sc_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn sc_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn sc_setup() -> Database fails { SqlError } {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE sc_parent (id int PRIMARY KEY)", sc_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE sc_demo (id int PRIMARY KEY, name text NOT NULL DEFAULT 'x', ref int REFERENCES sc_parent(id), amount numeric(10,2) CHECK (amount > 0))", sc_params())?
+    let _ = execute_statement(mut db, "CREATE INDEX sc_demo_name_idx ON sc_demo(name)", sc_params())?
+    let _ = execute_statement(mut db, "CREATE VIEW sc_demo_view AS SELECT id, name FROM sc_demo", sc_params())?
+    db
+}
+
+fn sc_row_texts(rows: [Vec<Value>], column: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for row in rows {
+        out.push(value_text(row[column]) ?? "")
+    }
+    out
+}
+
+test "pg_catalog exposes tables, columns, constraints, and views" {
+    let db = sc_setup()?
+    let tables = sc_rows(execute_statement(mut db, "SELECT relname, relkind FROM pg_class WHERE relname = 'sc_demo'", sc_params())?)
+    assert(tables.rows.len() == 1)
+    assert(value_text(tables.rows[0][0]) == .Some("sc_demo"))
+    assert(value_text(tables.rows[0][1]) == .Some("r"))
+
+    let qualified = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'sc_demo_view'", sc_params())?)
+    assert(qualified.rows.len() == 1)
+    assert(value_text(qualified.rows[0][0]) == .Some("sc_demo_view"))
+
+    let attrs = sc_rows(execute_statement(mut db, "SELECT attname, attnum FROM pg_attribute WHERE attnum > 0 ORDER BY attname", sc_params())?)
+    assert(attrs.rows.len() > 4)
+
+    let constraints = sc_rows(execute_statement(mut db, "SELECT conname, contype FROM pg_constraint ORDER BY conname", sc_params())?)
+    assert(constraints.rows.len() >= 4)
+    let names = sc_row_texts(constraints.rows, 0)
+    assert(names.contains("sc_demo_id_key"))
+    assert(names.contains("sc_demo_ref_fkey"))
+    assert(names.contains("sc_demo_amount_check"))
+    assert(names.contains("sc_parent_id_key"))
+
+    let index_rows = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_class WHERE relkind = 'i' ORDER BY relname", sc_params())?)
+    assert(index_rows.rows.len() == 3)
+    assert(value_text(index_rows.rows[0][0]) == .Some("sc_demo_id_key"))
+    assert(value_text(index_rows.rows[1][0]) == .Some("sc_demo_name_idx"))
+    assert(value_text(index_rows.rows[2][0]) == .Some("sc_parent_id_key"))
+
+    let defaults = sc_rows(execute_statement(mut db, "SELECT adbin FROM pg_attrdef", sc_params())?)
+    assert(defaults.rows.len() == 1)
+    assert(value_text(defaults.rows[0][0]) == .Some("'x'::text"))
+
+    let namespace_rows = sc_rows(execute_statement(mut db, "SELECT nspname FROM pg_namespace WHERE nspname = 'public'", sc_params())?)
+    assert(namespace_rows.rows.len() == 1)
+}
+
+test "information_schema lists public tables, columns, constraints, and views" {
+    let db = sc_setup()?
+    let tables = sc_rows(execute_statement(mut db, "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name", sc_params())?)
+    assert(tables.rows.len() == 3)
+    assert(value_text(tables.rows[0][0]) == .Some("sc_demo"))
+    assert(value_text(tables.rows[0][1]) == .Some("BASE TABLE"))
+    assert(value_text(tables.rows[1][0]) == .Some("sc_demo_view"))
+    assert(value_text(tables.rows[1][1]) == .Some("VIEW"))
+    assert(value_text(tables.rows[2][0]) == .Some("sc_parent"))
+
+    let columns = sc_rows(execute_statement(mut db, "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'sc_demo' ORDER BY ordinal_position", sc_params())?)
+    assert(columns.rows.len() == 4)
+    assert(value_text(columns.rows[0][0]) == .Some("id"))
+    assert(value_text(columns.rows[0][1]) == .Some("integer"))
+    assert(value_text(columns.rows[0][2]) == .Some("NO"))
+    assert(value_text(columns.rows[3][1]) == .Some("numeric"))
+
+    let constraints = sc_rows(execute_statement(mut db, "SELECT constraint_name, constraint_type FROM information_schema.table_constraints ORDER BY constraint_name", sc_params())?)
+    assert(constraints.rows.len() >= 4)
+    let constraint_names = sc_row_texts(constraints.rows, 0)
+    assert(constraint_names.contains("sc_demo_ref_fkey"))
+
+    let keys = sc_rows(execute_statement(mut db, "SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'sc_demo_id_key'", sc_params())?)
+    assert(keys.rows.len() == 1)
+    assert(value_text(keys.rows[0][0]) == .Some("id"))
+
+    let referential = sc_rows(execute_statement(mut db, "SELECT constraint_name, unique_constraint_name FROM information_schema.referential_constraints", sc_params())?)
+    assert(referential.rows.len() == 1)
+    assert(value_text(referential.rows[0][0]) == .Some("sc_demo_ref_fkey"))
+    assert(value_text(referential.rows[0][1]) == .Some("sc_parent_id_key"))
+
+    let checks = sc_rows(execute_statement(mut db, "SELECT constraint_name, check_clause FROM information_schema.check_constraints", sc_params())?)
+    assert(checks.rows.len() == 1)
+    assert(value_text(checks.rows[0][0]) == .Some("sc_demo_amount_check"))
+
+    let views = sc_rows(execute_statement(mut db, "SELECT table_name, view_definition FROM information_schema.views WHERE table_schema = 'public'", sc_params())?)
+    assert(views.rows.len() == 1)
+    assert(value_text(views.rows[0][0]) == .Some("sc_demo_view"))
+    assert((value_text(views.rows[0][1]) ?? "").contains("SELECT"))
+
+    let schemas = sc_rows(execute_statement(mut db, "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name", sc_params())?)
+    assert(schemas.rows.len() == 3)
+    assert(value_text(schemas.rows[2][0]) == .Some("public"))
+
+    let routines = sc_rows(execute_statement(mut db, "SELECT routine_name FROM information_schema.routines WHERE routine_name = 'version'", sc_params())?)
+    assert(routines.rows.len() == 1)
+    let empty_sequences = sc_rows(execute_statement(mut db, "SELECT sequence_name FROM information_schema.sequences", sc_params())?)
+    assert(empty_sequences.rows.len() == 0)
+    let empty_triggers = sc_rows(execute_statement(mut db, "SELECT trigger_name FROM information_schema.triggers", sc_params())?)
+    assert(empty_triggers.rows.len() == 0)
+    let empty_domains = sc_rows(execute_statement(mut db, "SELECT domain_name FROM information_schema.domains", sc_params())?)
+    assert(empty_domains.rows.len() == 0)
+}
+
+test "catalog built-in functions match PostgreSQL conventions" {
+    let values = eval_select("SELECT current_database(), current_schema(), version(), pg_backend_pid(), current_user, session_user, user, pg_size_pretty(10485760), pg_size_pretty(1024), pg_encoding_to_char(6), format_type(23, -1), format_type(1043, 14), format_type(1700, 655366)")?
+    assert(value_text(values[0].value) == .Some("postgres"))
+    assert(value_text(values[1].value) == .Some("public"))
+    assert((value_text(values[2].value) ?? "").starts_with("PostgreSQL "))
+    assert(value_text(values[3].value) == .Some("1"))
+    assert(value_text(values[4].value) == .Some("postgres"))
+    assert(value_text(values[5].value) == .Some("postgres"))
+    assert(value_text(values[6].value) == .Some("postgres"))
+    assert(value_text(values[7].value) == .Some("10 MB"))
+    assert(value_text(values[8].value) == .Some("1024 bytes"))
+    assert(value_text(values[9].value) == .Some("UTF8"))
+    assert(value_text(values[10].value) == .Some("integer"))
+    assert(value_text(values[11].value) == .Some("character varying(10)"))
+    assert(value_text(values[12].value) == .Some("numeric(10,2)"))
+
+    let schemas = eval_select("SELECT current_schemas(true), current_schemas(false), pg_get_userbyid(10), pg_get_userbyid(6171), pg_table_is_visible(1), has_table_privilege('sc_demo', 'SELECT'), pg_has_role('postgres', 'USAGE')")?
+    assert(value_text(schemas[0].value) == .Some("{pg_catalog,public}"))
+    assert(value_text(schemas[1].value) == .Some("{public}"))
+    assert(value_text(schemas[2].value) == .Some("postgres"))
+    assert(value_text(schemas[3].value) == .Some("pg_database_owner"))
+    assert(value_text(schemas[4].value) == .Some("t"))
+    assert(value_text(schemas[5].value) == .Some("t"))
+    assert(value_text(schemas[6].value) == .Some("t"))
+
+    let more = eval_select("SELECT pg_encoding_to_char(0), pg_encoding_to_char(8), pg_size_pretty((-1024)::bigint), pg_size_pretty(1048576), pg_tablespace_location(1663), current_setting('server_version'), pg_get_function_arguments(9011), pg_get_function_result(9011), obj_description(1259), col_description(1259, 1), shobj_description(1262, 'pg_database')")?
+    assert(value_text(more[0].value) == .Some("SQL_ASCII"))
+    assert(value_text(more[1].value) == .Some("LATIN1"))
+    assert(value_text(more[2].value) == .Some("-1024 bytes"))
+    assert(value_text(more[3].value) == .Some("1024 kB"))
+    assert(value_text(more[4].value) == .Some(""))
+    assert(value_text(more[5].value) == .Some("20devel"))
+    assert(value_text(more[6].value) == .Some("oid, integer"))
+    assert(value_text(more[7].value) == .Some("text"))
+    assert(value_text(more[8].value) == .Some("system catalog"))
+    assert(more[9].value is .Null)
+    assert(more[10].value is .Null)
+}
+
+test "catalog functions resolve live metadata" {
+    let db = sc_setup()?
+    let viewdef = sc_rows(execute_statement(mut db, "SELECT pg_get_viewdef('sc_demo_view')", sc_params())?)
+    assert((value_text(viewdef.rows[0][0]) ?? "").contains("SELECT"))
+    let indexdef = sc_rows(execute_statement(mut db, "SELECT pg_get_indexdef('sc_demo_name_idx')", sc_params())?)
+    assert(value_text(indexdef.rows[0][0]) == .Some("CREATE INDEX sc_demo_name_idx ON public.sc_demo USING btree (name)"))
+    let constraintdef = sc_rows(execute_statement(mut db, "SELECT pg_get_constraintdef('sc_demo_ref_fkey')", sc_params())?)
+    assert(value_text(constraintdef.rows[0][0]) == .Some("FOREIGN KEY (ref) REFERENCES sc_parent(id)"))
+    let owner = sc_rows(execute_statement(mut db, "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'sc_demo'", sc_params())?)
+    assert(value_text(owner.rows[0][0]) == .Some("postgres"))
+    let sized = sc_rows(execute_statement(mut db, "SELECT pg_database_size('postgres'), pg_relation_size('sc_demo'), pg_tablespace_size(1663), pg_size_pretty(pg_database_size('postgres'))", sc_params())?)
+    assert(value_text(sized.rows[0][1]) == .Some("8192"))
+    assert(value_text(sized.rows[0][2]) != .Some(""))
+    let qualified = sc_rows(execute_statement(mut db, "SELECT pg_catalog.version(), pg_catalog.current_database()", sc_params())?)
+    assert((value_text(qualified.rows[0][0]) ?? "").starts_with("PostgreSQL "))
+    assert(value_text(qualified.rows[0][1]) == .Some("postgres"))
+}
+
+test "virtual catalogs support joins, aggregates, aliases, and ordering" {
+    let db = sc_setup()?
+    let count = sc_rows(execute_statement(mut db, "SELECT count(*) FROM pg_class", sc_params())?)
+    assert(count.rows.len() == 1)
+    let total = value_text(count.rows[0][0]) ?? "0"
+    assert(total != "0")
+    let joined = sc_rows(execute_statement(mut db, "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'sc_demo'", sc_params())?)
+    assert(joined.rows.len() == 1)
+    assert(value_text(joined.rows[0][0]) == .Some("public"))
+    assert(value_text(joined.rows[0][1]) == .Some("sc_demo"))
+    let aliased = sc_rows(execute_statement(mut db, "SELECT c.relname FROM pg_catalog.pg_class c WHERE c.relname = 'sc_demo'", sc_params())?)
+    assert(aliased.rows.len() == 1)
+    assert(value_text(aliased.rows[0][0]) == .Some("sc_demo"))
+    let ordered = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_class WHERE relkind = 'r' ORDER BY relname LIMIT 2", sc_params())?)
+    assert(ordered.rows.len() == 2)
+}
+
+test "virtual catalogs are read-only" {
+    let db = sc_setup()?
+    let insert_failed = try execute_statement(mut db, "INSERT INTO pg_class VALUES (1)", sc_params())
+    assert(insert_failed is .Err(.Runtime { code: "42501", .. }))
+    let update_failed = try execute_statement(mut db, "UPDATE pg_class SET relname = 'x'", sc_params())
+    assert(update_failed is .Err(.Runtime { code: "42501", .. }))
+    let delete_failed = try execute_statement(mut db, "DELETE FROM pg_class", sc_params())
+    assert(delete_failed is .Err(.Runtime { code: "42501", .. }))
+    let drop_failed = try execute_statement(mut db, "DROP TABLE pg_class", sc_params())
+    assert(drop_failed is .Err(.Runtime { code: "42501", .. }))
+    let alter_failed = try execute_statement(mut db, "ALTER TABLE pg_class ADD COLUMN z int", sc_params())
+    assert(alter_failed is .Err(.Runtime { code: "42501", .. }))
+    let truncate_failed = try execute_statement(mut db, "TRUNCATE pg_class", sc_params())
+    assert(truncate_failed is .Err(.Runtime { code: "42501", .. }))
+    let create_failed = try execute_statement(mut db, "CREATE TABLE pg_class (x int)", sc_params())
+    assert(create_failed is .Err(.Runtime { code: "42501", .. }))
+    let info_failed = try execute_statement(mut db, "DELETE FROM information_schema.tables", sc_params())
+    assert(info_failed is .Err(.Runtime { code: "42501", .. }))
+    let still_there = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_class WHERE relname = 'sc_demo'", sc_params())?)
+    assert(still_there.rows.len() == 1)
+}
+
+test "virtual catalogs follow transaction snapshots" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "BEGIN", sc_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE sc_tx_table (id int)", sc_params())?
+    let inside = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_class WHERE relname = 'sc_tx_table'", sc_params())?)
+    assert(inside.rows.len() == 1)
+    let inside_cols = sc_rows(execute_statement(mut db, "SELECT column_name FROM information_schema.columns WHERE table_name = 'sc_tx_table'", sc_params())?)
+    assert(inside_cols.rows.len() == 1)
+    let _ = execute_statement(mut db, "ROLLBACK", sc_params())?
+    let after = sc_rows(execute_statement(mut db, "SELECT relname FROM pg_class WHERE relname = 'sc_tx_table'", sc_params())?)
+    assert(after.rows.len() == 0)
+}
+
+test "catalog visibility is isolated between sessions until commit" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let writer = DbSession.new()
+        let reader = DbSession.new()
+        let _ = pdb.execute_session(mut writer, "BEGIN", sc_params())?
+        let _ = pdb.execute_session(mut writer, "CREATE TABLE sc_isolated (id int)", sc_params())?
+        let own = sc_rows(pdb.execute_session(mut writer, "SELECT relname FROM pg_class WHERE relname = 'sc_isolated'", sc_params())?)
+        assert(own.rows.len() == 1)
+        let unseen = sc_rows(pdb.execute_session(mut reader, "SELECT relname FROM pg_class WHERE relname = 'sc_isolated'", sc_params())?)
+        assert(unseen.rows.len() == 0)
+        let _ = pdb.execute_session(mut writer, "COMMIT", sc_params())?
+        let seen = sc_rows(pdb.execute_session(mut reader, "SELECT relname FROM pg_class WHERE relname = 'sc_isolated'", sc_params())?)
+        assert(seen.rows.len() == 1)
+        let _ = pdb.execute_session(mut writer, "BEGIN", sc_params())?
+        let _ = pdb.execute_session(mut writer, "DROP TABLE sc_isolated", sc_params())?
+        let still_seen = sc_rows(pdb.execute_session(mut reader, "SELECT relname FROM pg_class WHERE relname = 'sc_isolated'", sc_params())?)
+        assert(still_seen.rows.len() == 1)
+        let _ = pdb.execute_session(mut writer, "ROLLBACK", sc_params())?
+        let still_seen_after_rollback = sc_rows(pdb.execute_session(mut reader, "SELECT relname FROM pg_class WHERE relname = 'sc_isolated'", sc_params())?)
+        assert(still_seen_after_rollback.rows.len() == 1)
+    }
+}
+
+test "virtual catalogs are not written to WAL or checkpoints" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let _ = pdb.execute("CREATE TABLE sc_durable (id int PRIMARY KEY, name text)", sc_params())?
+        let _ = pdb.execute("INSERT INTO sc_durable VALUES (1, 'one')", sc_params())?
+        let catalog = sc_rows(pdb.execute("SELECT relname FROM pg_class WHERE relname = 'sc_durable'", sc_params())?)
+        assert(catalog.rows.len() == 1)
+        let columns = sc_rows(pdb.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'sc_durable' ORDER BY ordinal_position", sc_params())?)
+        assert(columns.rows.len() == 2)
+        assert(pdb.db.tables.len() == 1)
+        let dumped = dump_statements(pdb.db)
+        for statement in dumped {
+            assert(!statement.contains("pg_class"))
+            assert(!statement.contains("information_schema"))
+        }
+        let _ = pdb.checkpoint()?
+        let reopened = PersistentDb.open(temp.path())?
+        let after = sc_rows(reopened.execute("SELECT relname FROM pg_class WHERE relname = 'sc_durable'", sc_params())?)
+        assert(after.rows.len() == 1)
+        let rows = sc_rows(reopened.execute("SELECT name FROM sc_durable", sc_params())?)
+        assert(rows.rows.len() == 1)
+        assert(value_text(rows.rows[0][0]) == .Some("one"))
+        let dumped_after = dump_statements(reopened.db)
+        for statement in dumped_after {
+            assert(!statement.contains("pg_class"))
+        }
+    }
+}
+
+test "psql catalog queries are recognized and answered" {
+    let db = sc_setup()?
+    let list_sql = "SELECT n.nspname as \"Schema\", c.relname as \"Name\", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' END as \"Type\", pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','') AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 1,2"
+    assert(is_psql_catalog_query(list_sql))
+    let snapshot = make_snapshot(db, 0)
+    let listed = psql_catalog_result(db, list_sql, 0, snapshot)?
+    assert(listed.columns.len() == 4)
+    assert(listed.columns[0].name == "Schema")
+    let listed_names = sc_row_texts(listed.rows, 1)
+    assert(listed_names.contains("sc_demo"))
+    assert(!listed_names.contains("pg_class"))
+
+    let describe_sql = "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname OPERATOR(pg_catalog.~) '^(sc_demo)$' COLLATE pg_catalog.default AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3"
+    assert(is_psql_catalog_query(describe_sql))
+    let described = psql_catalog_result(db, describe_sql, 0, snapshot)?
+    assert(described.rows.len() == 1)
+    let oid_text = value_text(described.rows[0][0]) ?? "0"
+    let general_sql = "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, '', c.relpersistence, c.relreplident, am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = '${oid_text}'"
+    assert(is_psql_catalog_query(general_sql))
+    let general = psql_catalog_result(db, general_sql, 0, snapshot)?
+    assert(general.rows.len() == 1)
+    assert(value_text(general.rows[0][1]) == .Some("r"))
+    assert(value_text(general.rows[0][2]) == .Some("t"))
+
+    let schemas_sql = "SELECT n.nspname AS \"Name\", pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\" FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1"
+    let schemas = psql_catalog_result(db, schemas_sql, 0, snapshot)?
+    assert(schemas.rows.len() == 1)
+    assert(value_text(schemas.rows[0][0]) == .Some("public"))
+    let roles_sql = "SELECT r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, r.rolconnlimit, r.rolvaliduntil, r.rolreplication, r.rolbypassrls FROM pg_catalog.pg_roles r WHERE r.rolname !~ '^pg_' ORDER BY 1"
+    let roles = psql_catalog_result(db, roles_sql, 0, snapshot)?
+    assert(roles.rows.len() == 1)
+    assert(value_text(roles.rows[0][0]) == .Some("postgres"))
+    let databases_sql = "SELECT d.datname as \"Name\", pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\", pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\" FROM pg_catalog.pg_database d ORDER BY 1"
+    let databases = psql_catalog_result(db, databases_sql, 0, snapshot)?
+    assert(databases.rows.len() == 1)
+    assert(value_text(databases.rows[0][0]) == .Some("postgres"))
+    assert(value_text(databases.rows[0][2]) == .Some("UTF8"))
+}

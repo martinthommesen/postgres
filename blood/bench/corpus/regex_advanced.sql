@@ -1,0 +1,34 @@
+CREATE TABLE diff_rx_adv (id integer PRIMARY KEY, name text);
+INSERT INTO diff_rx_adv VALUES
+  (1, 'abc123'), (2, 'ABC'), (3, 'foo bar'), (4, 'foobar'),
+  (5, 'aaa'), (6, 'ab'), (7, 'cat'), (8, 'dog'), (9, NULL);
+SELECT id FROM diff_rx_adv WHERE name ~ '[[:alpha:]]+[[:digit:]]+' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ '^[[:alpha:]]{3}$' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ 'a{2,4}' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ 'a{3}' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~* '^abc$' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ '(cat|dog)' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ 'c(?:at|ow)' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ '\ybar\y' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ '\mfoo' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ 'bar\M' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name !~ '[0-9]' ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE regexp_like(name, '^[[:alpha:]]+$') ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE regexp_like(name, '^abc$', 'i') ORDER BY id;
+SELECT regexp_like('abc123', '[[:alpha:]]+[[:digit:]]+'), regexp_like('abc', '^[[:alpha:]]{3}$'), regexp_like('aaa', 'a{2,4}'), regexp_like('ab', 'a{3}');
+SELECT regexp_like('abc', 'a(?:b|c)c'), regexp_like('foo bar', '\ybar\y'), regexp_like('foobar', '\ybar\y'), regexp_like('foo bar', '\mbar'), regexp_like('foo bar', 'bar\M');
+SELECT 'abc' ~ 'b', 'ABC' ~* 'abc', 'abc' !~ 'z', 'abc' !~* 'b';
+SELECT regexp_replace('abc123def456', '[0-9]+', '#');
+SELECT regexp_replace('abc123def456', '[0-9]+', '#', 'g');
+SELECT regexp_replace('abc123', '([a-z]+)([0-9]+)', '\2-\1');
+SELECT regexp_replace('abc123', '([a-z]+)([0-9]+)', '\2-\1', 'g');
+SELECT regexp_replace('foo bar', '(\w+) (\w+)', '\2 \1');
+SELECT regexp_match('foobarbequebar', '(bar)(beque)');
+SELECT regexp_match('foobarbequebar', 'bar');
+SELECT regexp_match('foobar', '(xyz)');
+SELECT regexp_split_to_array('the quick brown fox', '\s+');
+SELECT regexp_split_to_array('a1b22c', '[0-9]+');
+SELECT regexp_count('the quick brown fox', '\s+');
+SELECT regexp_substr('the quick brown fox', '\w+', 1, 2);
+SELECT id, regexp_replace(name, '[0-9]+', '#', 'g') FROM diff_rx_adv ORDER BY id;
+SELECT id FROM diff_rx_adv WHERE name ~ '\d+' ORDER BY id;

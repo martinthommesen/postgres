@@ -21,13 +21,17 @@ fn group_types_test_column(name: str, oid: u32) -> ColumnDef {
         type_oid: oid
         type_size: type_size_for_oid(oid)
         typmod: -1
+        collation_oid: 0
         nullable: true
         unique: false
         primary_key: false
         default_value: .None
-        check_op: .None
-        check_value: .None
+        default_tokens: .None
         references: .None
+        identity: 0
+        identity_next: 1
+        generated_tokens: .None
+        system: false
     }
 }
 
@@ -51,6 +55,10 @@ fn group_types_test_source(move rows: Vec<Vec<Value>>) -> JoinSourceData {
         extra_table: ""
         extra_alias: ""
         extra_columns: empty_extra_columns()
+        sources: Vec.new<SourceBinding>()
+        using_pairs: Vec.new<UsingPair>()
+        star_order: Vec.new<u64>()
+        db: .None
     }
 }
 
@@ -76,7 +84,7 @@ fn group_types_test_filled_source() -> JoinSourceData {
 fn group_types_test_oid(sql: str, source: view JoinSourceData, keys: [u64], params: [Option<Value>]) -> u32 fails { SqlError } {
     let tokens = lex(sql)?
     let calls = Vec.new<AggregateCall>()
-    let expr = bind_group_expression(tokens, 0, tokens.len() - 1, source, keys, params, mut calls)?
+    let expr = bind_group_expression(tokens, 0, tokens.len() - 1, source, keys, Vec.new<(u64, u64)>(), params, mut calls)?
     group_expression_oid(expr, keys, calls, source, params)?
 }
 

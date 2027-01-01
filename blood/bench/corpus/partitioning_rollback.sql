@@ -1,0 +1,14 @@
+CREATE TABLE p_rb (a int, b text) PARTITION BY RANGE (a);
+CREATE TABLE p_rb1 PARTITION OF p_rb FOR VALUES FROM (1) TO (10);
+CREATE TABLE p_rb2 PARTITION OF p_rb FOR VALUES FROM (10) TO (20);
+INSERT INTO p_rb VALUES (2, 'two');
+BEGIN;
+UPDATE p_rb SET a = 12 WHERE a = 2;
+SELECT tableoid::regclass, a, b FROM p_rb ORDER BY a;
+ROLLBACK;
+SELECT tableoid::regclass, a, b FROM p_rb ORDER BY a;
+BEGIN;
+CREATE TABLE p_rb_new (a int);
+INSERT INTO p_rb_new VALUES (1);
+ROLLBACK;
+SELECT count(*) FROM pg_class WHERE relname = 'p_rb_new';

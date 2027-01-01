@@ -26,9 +26,7 @@ pub fn SimpleBatch.new(sql: str) -> SimpleBatch fails { postgres.sql.SqlError } 
 // A Query arriving without Sync continues the open implicit block. The batch
 // now owns its commit/rollback, including while waiting for COPY input.
 pub fn ExtendedSession.simple_query(mut session: ExtendedSession, sql: str) -> SimpleBatch fails { postgres.sql.SqlError } {
-    if find_statement(session.statements, "") is .Some(index) {
-        let _ = std.Vec.try_remove(mut session.statements, index)
-    }
+    session.drop_unnamed()
     let batch = SimpleBatch.new(sql)?
     batch.implicit = session.implicit
     session.implicit = false
@@ -53,11 +51,11 @@ fn SimpleBatch.next(mut batch: SimpleBatch, idle: bool) -> Option<BatchStep> {
     .Some(BatchStep { sql, internal: false })
 }
 
-fn SimpleBatch.accept(mut batch: SimpleBatch, sql: str, move result: postgres.sql.StatementResult) -> () fails { ProtocolError } {
+fn SimpleBatch.accept(mut batch: SimpleBatch, sql: str, move result: postgres.sql.StatementResult, fmt: postgres.sql.ValueFormat) -> () fails { ProtocolError } {
     if result is .Command(tag) && (tag == "BEGIN" || tag == "COMMIT" || tag == "ROLLBACK") {
         batch.implicit = false
     }
-    append_result_frames(mut batch.frames, sql, move result)?
+    append_result_frames(mut batch.frames, sql, move result, fmt)?
 }
 
 fn SimpleBatch.finish(mut batch: SimpleBatch, status: u8) -> () fails { ProtocolError } {
@@ -69,7 +67,7 @@ fn SimpleBatch.finish(mut batch: SimpleBatch, status: u8) -> () fails { Protocol
 
 fn SimpleBatch.abort(mut batch: SimpleBatch, mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession) {
     pdb.fail_session(mut dbs)
-    if batch.implicit { dbs = postgres.sql.DbSession.new() }
+    if batch.implicit { postgres.sql.session_abort_transaction(mut dbs) }
     batch.stopped = true
 }
 
@@ -126,7 +124,10 @@ pub fn SimpleBatch.run_in_session(mut batch: SimpleBatch, mut session: ExtendedS
                 break
             },
         }
-        if !step.internal { batch.accept(step.sql, move result)? }
+        if !step.internal {
+            let fmt = postgres.sql.value_format_for_db(pdb.db)
+            batch.accept(step.sql, move result, fmt)?
+        }
     }
     if dbs.tx is .None || dbs.failed || dbs.tx != previous_tx { session.portals.clear() }
     batch.finish(session_tx_status(dbs))?

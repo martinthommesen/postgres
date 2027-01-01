@@ -1,0 +1,18 @@
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["all"]');
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["string"]');
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["numeric"]');
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["boolean"]');
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["key"]');
+SELECT json_to_tsvector('simple', '{"a": "quick brown", "b": ["lazy dog", 1, true, null]}', '["key", "numeric", "boolean"]');
+SELECT jsonb_to_tsvector('english', '{"a": "The quick brown foxes", "b": ["lazy dogs", 42, true, null]}', '["all"]');
+SELECT to_tsvector('simple', '{"a": "quick brown", "b": 1}'::json);
+SELECT to_tsvector('simple', '{"a": "quick brown", "b": 1}'::jsonb);
+SELECT to_tsvector('english', '["The quick brown foxes", "lazy dogs", 42, true]'::jsonb);
+SELECT to_tsvector('simple', '"quick brown"'::json);
+SELECT to_tsvector('simple', '"quick brown"'::jsonb);
+SELECT json_to_tsvector('english', '{"a": "the", "b": "fox"}', '["string"]');
+SELECT json_to_tsvector('english', '{"a": "the", "b": "fox"}', '["all"]');
+SELECT json_to_tsvector('english', '{"a": "the quick", "b": "fox"}', '["string"]');
+SELECT json_to_tsvector('simple', '{"a": "", "b": "fox"}', '["all"]');
+SELECT json_to_tsvector('english', '{"longkey": "The quick", "z": "fox"}', '["all"]');
+SELECT jsonb_to_tsvector('english', '{"longkey": "The quick", "z": "fox"}', '["all"]');

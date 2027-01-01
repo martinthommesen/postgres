@@ -1,0 +1,142 @@
+namespace postgres.sql
+
+fn agg_slice_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn agg_slice_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn agg_slice_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "built-in string json variance regression and ordered-set aggregates" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE agg_s (id int, i int, b bigint, f float8, n numeric, t text)", agg_slice_params())?
+    let _ = execute_statement(mut db, "INSERT INTO agg_s VALUES (1,1,10,1.5,1.5,'x'),(2,2,20,2.5,2.5,'y'),(3,NULL,NULL,NULL,NULL,NULL),(4,4,-4,-1.25,-1.25,'x'),(5,5,NULL,0.0,0.0,'z'),(6,NULL,NULL,NULL,NULL,NULL)", agg_slice_params())?
+    let strings = agg_slice_rows(execute_statement(mut db, "SELECT string_agg(t, ',' ORDER BY id), string_agg(t, ',' ORDER BY id DESC), string_agg(DISTINCT t, '|' ORDER BY t), string_agg(t, NULL ORDER BY id) FROM agg_s", agg_slice_params())?)
+    assert(agg_slice_text(strings, 0, 0) == "x,y,x,z")
+    assert(agg_slice_text(strings, 0, 1) == "z,x,y,x")
+    assert(agg_slice_text(strings, 0, 2) == "x|y|z")
+    assert(agg_slice_text(strings, 0, 3) == "xyxz")
+    let empty_string = agg_slice_rows(execute_statement(mut db, "SELECT string_agg(t, ',') FROM agg_s WHERE false", agg_slice_params())?)
+    assert(empty_string.rows[0][0] is .Null)
+    let objects = agg_slice_rows(execute_statement(mut db, "SELECT json_object_agg(t, i ORDER BY id), jsonb_object_agg(t, i ORDER BY id) FROM agg_s WHERE t IS NOT NULL", agg_slice_params())?)
+    assert(agg_slice_text(objects, 0, 0) == "{ \"x\" : 1, \"y\" : 2, \"x\" : 4, \"z\" : 5 }")
+    assert(agg_slice_text(objects, 0, 1) == "{\"x\": 4, \"y\": 2, \"z\": 5}")
+    let empty_obj = agg_slice_rows(execute_statement(mut db, "SELECT json_object_agg(t, i) FROM agg_s WHERE false", agg_slice_params())?)
+    assert(empty_obj.rows[0][0] is .Null)
+    let stats = agg_slice_rows(execute_statement(mut db, "SELECT variance(i), var_pop(i), var_samp(i), stddev(i), stddev_pop(i), stddev_samp(i), variance(f), var_pop(f), variance(b), stddev(b), variance(n), stddev(n) FROM agg_s", agg_slice_params())?)
+    assert(agg_slice_text(stats, 0, 0) == "3.3333333333333333")
+    assert(agg_slice_text(stats, 0, 1) == "2.5000000000000000")
+    assert(agg_slice_text(stats, 0, 2) == "3.3333333333333333")
+    assert(agg_slice_text(stats, 0, 3) == "1.8257418583505537")
+    assert(agg_slice_text(stats, 0, 4) == "1.5811388300841897")
+    assert(agg_slice_text(stats, 0, 5) == "1.8257418583505537")
+    assert(agg_slice_text(stats, 0, 6) == "2.7239583333333335")
+    assert(agg_slice_text(stats, 0, 7) == "2.04296875")
+    assert(agg_slice_text(stats, 0, 8) == "145.3333333333333333")
+    assert(agg_slice_text(stats, 0, 9) == "12.0554275466834163")
+    assert(agg_slice_text(stats, 0, 10) == "2.7239583333333333")
+    assert(agg_slice_text(stats, 0, 11) == "1.6504418600281966")
+    let regression = agg_slice_rows(execute_statement(mut db, "SELECT corr(i, b), covar_pop(i, b), covar_samp(i, b), regr_count(i, b), regr_avgx(i,b), regr_avgy(i,b), regr_intercept(i,b), regr_r2(i,b), regr_slope(i,b), regr_sxx(i,b), regr_sxy(i,b), regr_syy(i,b) FROM agg_s", agg_slice_params())?)
+    assert(agg_slice_text(regression, 0, 0) == "-0.7240486142559965")
+    assert(agg_slice_text(regression, 0, 1) == "-8.888888888888888")
+    assert(agg_slice_text(regression, 0, 2) == "-13.333333333333332")
+    assert(agg_slice_text(regression, 0, 3) == "3")
+    assert(agg_slice_text(regression, 0, 4) == "8.666666666666666")
+    assert(agg_slice_text(regression, 0, 5) == "2.3333333333333335")
+    assert(agg_slice_text(regression, 0, 6) == "3.1284403669724767")
+    assert(agg_slice_text(regression, 0, 7) == "0.5242463958060288")
+    assert(agg_slice_text(regression, 0, 8) == "-0.09174311926605505")
+    assert(agg_slice_text(regression, 0, 9) == "290.66666666666663")
+    assert(agg_slice_text(regression, 0, 10) == "-26.666666666666664")
+    assert(agg_slice_text(regression, 0, 11) == "4.666666666666666")
+    let ordered = agg_slice_rows(execute_statement(mut db, "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), percentile_disc(0.5) WITHIN GROUP (ORDER BY i), mode() WITHIN GROUP (ORDER BY t) FROM agg_s", agg_slice_params())?)
+    assert(agg_slice_text(ordered, 0, 0) == "3")
+    assert(agg_slice_text(ordered, 0, 1) == "2")
+    assert(agg_slice_text(ordered, 0, 2) == "x")
+    let ordered_array = agg_slice_rows(execute_statement(mut db, "SELECT percentile_cont(ARRAY[0.25,0.75]) WITHIN GROUP (ORDER BY i), percentile_disc(ARRAY[0.25,0.75]) WITHIN GROUP (ORDER BY i) FROM agg_s", agg_slice_params())?)
+    assert(agg_slice_text(ordered_array, 0, 0) == "{1.75,4.25}")
+    assert(agg_slice_text(ordered_array, 0, 1) == "{1,4}")
+    let empty_ordered = agg_slice_rows(execute_statement(mut db, "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY i), mode() WITHIN GROUP (ORDER BY t) FROM agg_s WHERE false", agg_slice_params())?)
+    assert(empty_ordered.rows[0][0] is .Null)
+    assert(empty_ordered.rows[0][1] is .Null)
+}
+
+test "custom aggregate DDL evaluation overloading catalogs and rollback" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE FUNCTION agg_add_i(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE FUNCTION agg_add_pos(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1 + $2'", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE FUNCTION agg_add_b(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS 'SELECT a + b'", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE FUNCTION agg_fin(a int) RETURNS text LANGUAGE sql AS 'SELECT ''sum='' || a::text'", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE AGGREGATE agg_sum(int) (SFUNC = agg_add_i, STYPE = int, FINALFUNC = agg_fin, INITCOND = '0', COMBINEFUNC = agg_add_i, SERIALFUNC = agg_add_i, DESERIALFUNC = agg_add_i)", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE AGGREGATE agg_sum(bigint) (SFUNC = agg_add_b, STYPE = bigint, INITCOND = '0')", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE AGGREGATE agg_pos(int) (SFUNC = agg_add_pos, STYPE = int, INITCOND = '0')", agg_slice_params())?
+    let evaluated = agg_slice_rows(execute_statement(mut db, "SELECT agg_sum(x::int), agg_sum(x::bigint), agg_pos(x::int) FROM (VALUES (1),(2),(3)) v(x)", agg_slice_params())?)
+    assert(agg_slice_text(evaluated, 0, 0) == "sum=6")
+    assert(agg_slice_text(evaluated, 0, 1) == "6")
+    assert(agg_slice_text(evaluated, 0, 2) == "6")
+    let filtered = agg_slice_rows(execute_statement(mut db, "SELECT agg_sum(x::int) FILTER (WHERE x > 1) FROM (VALUES (1),(2),(3)) v(x)", agg_slice_params())?)
+    assert(agg_slice_text(filtered, 0, 0) == "sum=5")
+    let empty = agg_slice_rows(execute_statement(mut db, "SELECT agg_sum(x::int) FROM (VALUES (1)) v(x) WHERE false", agg_slice_params())?)
+    assert(agg_slice_text(empty, 0, 0) == "sum=0")
+    let proc_rows = agg_slice_rows(execute_statement(mut db, "SELECT proname, prokind, pronargs, prorettype FROM pg_proc WHERE proname IN ('agg_sum', 'agg_pos') ORDER BY proname, prorettype DESC", agg_slice_params())?)
+    assert(proc_rows.rows.len() == 3)
+    assert(agg_slice_text(proc_rows, 0, 0) == "agg_pos")
+    assert(agg_slice_text(proc_rows, 0, 1) == "a")
+    assert(agg_slice_text(proc_rows, 0, 2) == "1")
+    assert(agg_slice_text(proc_rows, 0, 3) == "23")
+    assert(agg_slice_text(proc_rows, 1, 0) == "agg_sum")
+    assert(agg_slice_text(proc_rows, 1, 2) == "1")
+    assert(agg_slice_text(proc_rows, 1, 3) == "25")
+    let catalog = agg_slice_rows(execute_statement(mut db, "SELECT aggkind, aggnumdirectargs, aggtransfn, aggfinalfn, aggcombinefn, aggserialfn, aggdeserialfn, aggtranstype, agginitval FROM pg_aggregate WHERE aggfnoid > 60000 ORDER BY aggfnoid", agg_slice_params())?)
+    assert(catalog.rows.len() == 3)
+    assert(agg_slice_text(catalog, 0, 0) == "n")
+    assert(agg_slice_text(catalog, 0, 2) == "agg_add_i")
+    assert(agg_slice_text(catalog, 0, 3) == "agg_fin")
+    assert(agg_slice_text(catalog, 0, 4) == "agg_add_i")
+    assert(agg_slice_text(catalog, 0, 5) == "agg_add_i")
+    assert(agg_slice_text(catalog, 0, 6) == "agg_add_i")
+    assert(agg_slice_text(catalog, 0, 7) == "23")
+    assert(agg_slice_text(catalog, 0, 8) == "0")
+    let duplicate = try execute_statement(mut db, "CREATE AGGREGATE agg_pos(int) (SFUNC = agg_add_pos, STYPE = int)", agg_slice_params())
+    assert(duplicate is .Err(.Runtime { code: "42723", .. }))
+    let bad_type = try execute_statement(mut db, "CREATE AGGREGATE agg_bad(nope) (SFUNC = agg_add_i, STYPE = int)", agg_slice_params())
+    assert(bad_type is .Err(.Runtime { code: "42704", .. }))
+    let _ = execute_statement(mut db, "CREATE OR REPLACE AGGREGATE agg_pos(int) (SFUNC = agg_add_pos, STYPE = int, INITCOND = '1')", agg_slice_params())?
+    let _ = execute_statement(mut db, "ALTER AGGREGATE agg_pos(int) RENAME TO agg_renamed", agg_slice_params())?
+    let renamed = agg_slice_rows(execute_statement(mut db, "SELECT proname FROM pg_proc WHERE proname IN ('agg_pos', 'agg_renamed') ORDER BY proname", agg_slice_params())?)
+    assert(renamed.rows.len() == 1 && agg_slice_text(renamed, 0, 0) == "agg_renamed")
+    let _ = execute_statement(mut db, "DROP AGGREGATE agg_renamed(int)", agg_slice_params())?
+    let missing = try execute_statement(mut db, "DROP AGGREGATE agg_renamed(int)", agg_slice_params())
+    assert(missing is .Err(.Runtime { code: "42883", .. }))
+    let _ = execute_statement(mut db, "DROP AGGREGATE IF EXISTS agg_renamed(int)", agg_slice_params())?
+
+    let _ = execute_statement(mut db, "BEGIN", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE AGGREGATE agg_tx(int) (SFUNC = agg_add_i, STYPE = int)", agg_slice_params())?
+    let in_tx = agg_slice_rows(execute_statement(mut db, "SELECT count(*) FROM pg_aggregate WHERE aggfnoid > 60000", agg_slice_params())?)
+    assert(agg_slice_text(in_tx, 0, 0) == "3")
+    let _ = execute_statement(mut db, "ROLLBACK", agg_slice_params())?
+    let after = agg_slice_rows(execute_statement(mut db, "SELECT count(*) FROM pg_aggregate WHERE aggfnoid > 60000", agg_slice_params())?)
+    assert(agg_slice_text(after, 0, 0) == "2")
+}
+
+test "ordered-set custom aggregate DDL and catalog kind" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE FUNCTION agg_os_add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'", agg_slice_params())?
+    let _ = execute_statement(mut db, "CREATE AGGREGATE agg_os(int ORDER BY int) (SFUNC = agg_os_add, STYPE = int, INITCOND = '0')", agg_slice_params())?
+    let row = agg_slice_rows(execute_statement(mut db, "SELECT aggkind, aggnumdirectargs, aggtranstype FROM pg_aggregate WHERE aggfnoid > 60000", agg_slice_params())?)
+    assert(row.rows.len() == 1)
+    assert(agg_slice_text(row, 0, 0) == "o")
+    assert(agg_slice_text(row, 0, 1) == "1")
+    assert(agg_slice_text(row, 0, 2) == "23")
+}

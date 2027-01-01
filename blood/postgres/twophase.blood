@@ -1,0 +1,257 @@
+namespace postgres.sql
+
+pub fn parse_prepared_gid(tokens: [Token], at: u64, keyword: str) -> str fails { SqlError } {
+    let gid = if at < tokens.len() {
+        match tokens[at].kind {
+            .String(text) => text.clone(),
+            _ => {
+                fail .Syntax { message: "syntax error in ${keyword}", position: tokens[at].start }
+            },
+        }
+    } else {
+        fail .Syntax { message: "syntax error in ${keyword}", position: 0 }
+    }
+    let after = at + 1
+    if after < tokens.len() && tokens[after].kind == .Symbol(59) {
+        finish_statement(tokens, after + 1)?
+    } else {
+        finish_statement(tokens, after)?
+    }
+    gid
+}
+
+pub fn find_prepared_xact(db: view Database, gid: str) -> Option<u64> {
+    for i in 0..db.prepared_xacts.len() {
+        if db.prepared_xacts[i].gid == gid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn validate_prepared_gid(gid: str) -> () fails { SqlError } {
+    if gid.len() >= 200 {
+        let message = "transaction identifier \"${gid}\" is too long"
+        fail .Runtime { code: "22023", message }
+    }
+}
+
+fn register_prepared_xid(mut db: Database, xid: u64, gid: str, prepared: i64, move pending: Vec<PendingWrite>) -> () fails { SqlError } {
+    validate_prepared_gid(gid)?
+    if find_prepared_xact(db, gid) is .Some(_) {
+        let message = "transaction identifier \"${gid}\" is already in use"
+        fail .Runtime { code: "42710", message }
+    }
+    if db.prepared_xacts.len() >= db.max_prepared_transactions {
+        fail .Runtime { code: "53200", message: "maximum number of prepared transactions reached" }
+    }
+    db.prepared_xacts.push(PreparedXact {
+        xid
+        gid: gid.clone()
+        prepared
+        owner: "postgres"
+        database: "postgres"
+        pending
+    })
+    db.current_xid = 0
+    db.in_transaction = false
+    db.failed_transaction = false
+}
+
+pub fn database_register_prepared(mut db: Database, xid: u64, gid: str, prepared: i64, move pending: Vec<PendingWrite>) -> () fails { SqlError } {
+    if xid == 0 || xid >= db.next_xid || db.tx_status[xid] != TX_ACTIVE {
+        fail .Runtime { code: "25P01", message: "PREPARE TRANSACTION can only be used in transaction blocks" }
+    }
+    register_prepared_xid(mut db, xid, gid, prepared, move pending)?
+}
+
+fn execute_database_prepare_transaction(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let gid = parse_prepared_gid(tokens, 2, "PREPARE TRANSACTION")?
+    if !db.in_transaction || db.current_xid == 0 {
+        return .Command("ROLLBACK")
+    }
+    database_register_prepared(mut db, db.current_xid, gid, 0, Vec.new<PendingWrite>())?
+    .Command("PREPARE TRANSACTION")
+}
+
+fn execute_database_finish_prepared(mut db: Database, tokens: [Token], is_commit: bool) -> StatementResult fails { SqlError } {
+    let label = if is_commit { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }
+    if db.in_transaction {
+        fail .Runtime { code: "25001", message: "${label} cannot run inside a transaction block" }
+    }
+    let gid = parse_prepared_gid(tokens, 2, label)?
+    let index = match find_prepared_xact(db, gid) {
+        .Some(value) => value,
+        .None => {
+            let message = "prepared transaction with identifier \"${gid}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let entry = std.Vec.try_remove(mut db.prepared_xacts, index)
+    let xid = match move entry {
+        .Some(value) => value.xid,
+        .None => 0,
+    }
+    if is_commit {
+        commit_xid(mut db, xid)
+    } else {
+        abort_xid(mut db, xid)
+    }
+    .Command(label)
+}
+
+pub fn database_finish_prepared(mut db: Database, gid: str, is_commit: bool) -> () fails { SqlError } {
+    let index = match find_prepared_xact(db, gid) {
+        .Some(value) => value,
+        .None => {
+            let message = "prepared transaction with identifier \"${gid}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let entry = std.Vec.try_remove(mut db.prepared_xacts, index)
+    let xid = match move entry {
+        .Some(value) => value.xid,
+        .None => 0,
+    }
+    if is_commit {
+        commit_xid(mut db, xid)
+    } else {
+        abort_xid(mut db, xid)
+    }
+}
+
+pub fn database_prepared_count(db: view Database) -> u64 {
+    db.prepared_xacts.len()
+}
+
+pub fn database_has_pending_notifications(db: view Database, xid: u64) -> bool {
+    for event in db.pending_notifications {
+        if event.xid == xid {
+            return true
+        }
+    }
+    false
+}
+
+pub fn prepared_gid_sql_literal(gid: str) -> str {
+    let out = "'"
+    for i in 0..gid.len() {
+        if gid.byte(i) == 39 {
+            out.push("''")
+        } else {
+            out.push(gid[i..i + 1])
+        }
+    }
+    out.push("'")
+    out
+}
+
+pub fn sql_is_prepare_transaction(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    tokens.len() >= 2 && tokens[0].kind == .Ident("prepare") && tokens[1].kind == .Ident("transaction")
+}
+
+pub fn sql_is_commit_prepared(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    tokens.len() >= 2 && tokens[0].kind == .Ident("commit") && tokens[1].kind == .Ident("prepared")
+}
+
+pub fn sql_is_rollback_prepared(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    tokens.len() >= 2 && tokens[0].kind == .Ident("rollback") && tokens[1].kind == .Ident("prepared")
+}
+
+pub fn sql_is_commit_or_rollback_plain(sql: str) -> bool {
+    let tokens = lex(sql) catch {
+        postgres.sql.SqlError.Syntax { .. } | postgres.sql.SqlError.InvalidNumber { .. } | postgres.sql.SqlError.Unsupported { .. } | postgres.sql.SqlError.DivisionByZero | postgres.sql.SqlError.NumericOverflow | postgres.sql.SqlError.MissingParameter { .. } | postgres.sql.SqlError.Runtime { .. } => return false,
+    }
+    if tokens.len() == 0 {
+        return false
+    }
+    let first = match tokens[0].kind {
+        .Ident(name) => name.clone(),
+        _ => return false,
+    }
+    if first == "commit" || first == "end" || first == "rollback" || first == "abort" {
+        if tokens.len() >= 2 && tokens[1].kind == .Ident("prepared") {
+            return false
+        }
+        if first == "rollback" && tokens.len() >= 2 && tokens[1].kind == .Ident("to") {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+pub fn execute_prepare_transaction(mut db: PersistentDb, mut session: DbSession, tx: Transaction, sql: str) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
+    let tokens = lex(sql)?
+    let gid = parse_prepared_gid(tokens, 2, "PREPARE TRANSACTION")?
+    if gid.len() >= 200 {
+        let message = "transaction identifier \"${gid}\" is too long"
+        fail .Runtime { code: "22023", message }
+    }
+    if db.db.max_prepared_transactions == 0 {
+        fail .Runtime { code: "55000", message: "prepared transactions are disabled" }
+    }
+    if find_prepared_xact(db.db, gid) is .Some(_) {
+        let message = "transaction identifier \"${gid}\" is already in use"
+        fail .Runtime { code: "42710", message }
+    }
+    if db.db.prepared_xacts.len() >= db.db.max_prepared_transactions {
+        fail .Runtime { code: "53200", message: "maximum number of prepared transactions reached" }
+    }
+    notify_before_prepare(db, session, tx.xid)?
+    cursors_before_prepare(session, tx.xid)?
+    for i in 0..db.db.advisory_locks.len() {
+        let xact_lock = db.db.advisory_locks[i]
+        if xact_lock.xact && xact_lock.xid == tx.xid {
+            for j in 0..db.db.advisory_locks.len() {
+                let session_lock = db.db.advisory_locks[j]
+                if !session_lock.xact && session_lock.owner == db.db.advisory_owner && session_lock.key1 == xact_lock.key1 && session_lock.key2 == xact_lock.key2 {
+                    fail .Runtime { code: "0A000", message: "cannot PREPARE while holding both session-level and transaction-level locks on the same object" }
+                }
+            }
+        }
+    }
+    validate_serializable_commit(mut db.db, tx.xid)?
+    validate_catalog_commit(db.db, tx.xid)?
+    db.wal.append_prepare(gid, session.pending) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+    }
+    let pending = std.mem.take(mut session.pending)
+    database_register_prepared(mut db.db, tx.xid, gid, 0, move pending)?
+    session_clear_pending(mut session)
+    session.tx = .None
+    session.failed = false
+    cursors_after_prepare(mut session)
+    .Command("PREPARE TRANSACTION")
+}
+
+pub fn execute_prepare_outside_transaction(sql: str) -> StatementResult fails { SqlError } {
+    let tokens = lex(sql)?
+    let _ = parse_prepared_gid(tokens, 2, "PREPARE TRANSACTION")?
+    .Command("ROLLBACK")
+}
+
+pub fn execute_finish_prepared_session(mut db: PersistentDb, mut session: DbSession, sql: str, is_commit: bool) -> StatementResult needs { std.sys.Fs } fails { SqlError } {
+    let _ = session
+    let tokens = lex(sql)?
+    let label = if is_commit { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }
+    let gid = parse_prepared_gid(tokens, 2, label)?
+    if find_prepared_xact(db.db, gid) is .None {
+        let message = "prepared transaction with identifier \"${gid}\" does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    db.wal.append_prepared_finish(gid, is_commit) catch {
+        std.sys.IoError { .. } => fail .Runtime { code: "58030", message: "could not write WAL" },
+    }
+    database_finish_prepared(mut db.db, gid, is_commit)?
+    .Command(label)
+}

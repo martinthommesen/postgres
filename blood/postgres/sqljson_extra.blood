@@ -1,0 +1,818 @@
+namespace postgres.sql
+
+const SJ_BEHAVIOR_UNSPEC: u8 = 0
+const SJ_BEHAVIOR_ERROR: u8 = 1
+const SJ_BEHAVIOR_NULL: u8 = 2
+const SJ_BEHAVIOR_TRUE: u8 = 3
+const SJ_BEHAVIOR_FALSE: u8 = 4
+const SJ_BEHAVIOR_UNKNOWN: u8 = 5
+const SJ_BEHAVIOR_EMPTY_ARRAY: u8 = 6
+const SJ_BEHAVIOR_EMPTY_OBJECT: u8 = 7
+const SJ_BEHAVIOR_DEFAULT: u8 = 8
+
+struct JsonFuncSpec {
+    pub returning_oid: u32
+    pub format_json: bool
+    pub wrapper: u8
+    pub quotes: u8
+    pub on_empty_kind: u8
+    pub on_empty_default: Value
+    pub on_error_kind: u8
+    pub on_error_default: Value
+    pub passing_names: Vec<str>
+    pub passing_values: Vec<Value>
+}
+
+fn sj_spec_new(returning_oid: u32) -> JsonFuncSpec {
+    JsonFuncSpec {
+        returning_oid
+        format_json: false
+        wrapper: 0
+        quotes: 0
+        on_empty_kind: SJ_BEHAVIOR_UNSPEC
+        on_empty_default: Value.Null
+        on_error_kind: SJ_BEHAVIOR_UNSPEC
+        on_error_default: Value.Null
+        passing_names: Vec.new<str>()
+        passing_values: Vec.new<Value>()
+    }
+}
+
+fn sj_returning_oid(name: str) -> u32 {
+    if name == "int" || name == "integer" || name == "int4" {
+        23
+    } else if name == "bigint" || name == "int8" {
+        20
+    } else if name == "smallint" || name == "int2" {
+        21
+    } else if name == "numeric" || name == "decimal" {
+        1700
+    } else if name == "real" || name == "float4" {
+        700
+    } else if name == "double precision" || name == "float8" || name == "float" {
+        701
+    } else if name == "boolean" || name == "bool" {
+        16
+    } else if name == "text" || name == "varchar" || name == "character varying" {
+        25
+    } else if name == "json" {
+        114
+    } else if name == "jsonb" {
+        3802
+    } else if name == "date" {
+        1082
+    } else if name == "timestamp" {
+        1114
+    } else if name == "time" {
+        1083
+    } else if name == "interval" {
+        1186
+    } else if name == "bytea" {
+        17
+    } else if name == "jsonpath" {
+        4072
+    } else {
+        0
+    }
+}
+
+fn sj_build_vars(spec: view JsonFuncSpec) -> Value {
+    if spec.passing_names.len() == 0 {
+        return Value.Null
+    }
+    let raw = "{"
+    for i in 0..spec.passing_names.len() {
+        if i > 0 {
+            raw.push(", ")
+        }
+        raw.push(jp_quote_string(spec.passing_names[i]))
+        raw.push(": ")
+        raw.push(jsonb_serialize_value(spec.passing_values[i]))
+    }
+    raw.push("}")
+    match parse_jsonb_text(raw) {
+        .Some(canonical) => Value.Jsonb(canonical),
+        .None => Value.Null,
+    }
+}
+
+fn sj_document_text(value: view Value) -> Option<str> {
+    match value {
+        .Jsonb(text) => .Some(text.clone()),
+        .Json(text) => .Some(text.clone()),
+        .Text(text) => match parse_jsonb_text(text) {
+            .Some(canonical) => .Some(canonical),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn sj_json_scalar_value(node_text: str) -> Option<Value> {
+    let trimmed = json_trim_range(node_text, 0, node_text.len())
+    if trimmed.1 <= trimmed.0 {
+        return .None
+    }
+    let first = node_text.byte(trimmed.0)
+    if first == 34 {
+        let decoded = jp_decode_string_text(node_text)?
+        return .Some(Value.Text(decoded))
+    }
+    if first == 110 {
+        return .Some(Value.Null)
+    }
+    if first == 116 {
+        return .Some(Value.Bool(true))
+    }
+    if first == 102 {
+        return .Some(Value.Bool(false))
+    }
+    if first == 45 || (first >= 48 && first <= 57) {
+        let raw = jsonb_substring(node_text, trimmed.0, trimmed.1)
+        return match canonicalize_numeric_text(raw) {
+            .Some(canonical) => .Some(Value.Numeric(canonical)),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+fn sj_convert_scalar(value: view Value, oid: u32) -> Option<Value> {
+    if value is .Null {
+        return .Some(Value.Null)
+    }
+    if oid == 114 || oid == 3802 {
+        let raw = jsonb_serialize_value(value)
+        if oid == 114 {
+            return .Some(Value.Json(raw))
+        }
+        return match parse_jsonb_text(raw) {
+            .Some(canonical) => .Some(Value.Jsonb(canonical)),
+            .None => .None,
+        }
+    }
+    let rep = match value {
+        .Text(text) => text.clone(),
+        .Numeric(text) => text.clone(),
+        .Int(number) => std.text.show(number),
+        .Float(number) => format_float(number),
+        .Bool(flag) => if flag { "t".clone() } else { "f".clone() },
+        _ => return .None,
+    }
+    if oid == 25 {
+        return .Some(Value.Text(rep))
+    }
+    if oid == 16 {
+        return match parse_boolean_text(rep) {
+            .Some(flag) => .Some(Value.Bool(flag)),
+            .None => .None,
+        }
+    }
+    if oid == 23 || oid == 20 || oid == 21 {
+        let number = std.num.parse_i64(rep) catch {
+            _ => return .None,
+        }
+        if oid == 23 && (number < -2147483648 || number > 2147483647) {
+            return .None
+        }
+        if oid == 21 && (number < -32768 || number > 32767) {
+            return .None
+        }
+        return .Some(Value.Int(number))
+    }
+    if oid == 700 || oid == 701 {
+        let number = std.num.parse_f64(rep) catch {
+            _ => return .None,
+        }
+        return .Some(Value.Float(number))
+    }
+    if oid == 1700 {
+        return match canonicalize_numeric_text(rep) {
+            .Some(canonical) => .Some(Value.Numeric(canonical)),
+            .None => .None,
+        }
+    }
+    let coerced = coerce_value(Value.Text(rep), oid) catch {
+        _ => return .None,
+    }
+    .Some(coerced)
+}
+
+fn sj_default_value(default_value: view Value, oid: u32) -> Value {
+    if default_value is .Null {
+        return Value.Null
+    }
+    coerce_value(clone_value(default_value), oid) catch {
+        _ => clone_value(default_value),
+    }
+}
+
+fn sj_behavior_result(kind: u8, default_value: view Value, oid: u32, message: str) -> Value fails { SqlError } {
+    if kind == SJ_BEHAVIOR_ERROR {
+        fail .Runtime { code: "22023", message: message.clone() }
+    }
+    if kind == SJ_BEHAVIOR_TRUE {
+        return Value.Bool(true)
+    }
+    if kind == SJ_BEHAVIOR_FALSE {
+        return Value.Bool(false)
+    }
+    if kind == SJ_BEHAVIOR_UNKNOWN || kind == SJ_BEHAVIOR_NULL || kind == SJ_BEHAVIOR_UNSPEC {
+        return Value.Null
+    }
+    if kind == SJ_BEHAVIOR_EMPTY_ARRAY || kind == SJ_BEHAVIOR_EMPTY_OBJECT {
+        let raw = if kind == SJ_BEHAVIOR_EMPTY_ARRAY { "[]" } else { "{}" }
+        if oid == 25 {
+            return Value.Text(raw)
+        }
+        if oid == 114 {
+            return Value.Json(raw)
+        }
+        if oid == 3802 {
+            return Value.Jsonb(raw)
+        }
+        return Value.Null
+    }
+    if kind == SJ_BEHAVIOR_DEFAULT {
+        return sj_default_value(default_value, oid)
+    }
+    Value.Null
+}
+
+fn json_value_apply(document_value: view Value, path: str, spec: view JsonFuncSpec) -> Value fails { SqlError } {
+    let oid = if spec.returning_oid == 0 { 25 } else { spec.returning_oid }
+    let document = match sj_document_text(document_value) {
+        .Some(text) => text,
+        .None => return Value.Null,
+    }
+    let vars = sj_build_vars(spec)
+    let scope = jp_scope_new(document, vars)
+    let state = jp_state_new(2)
+    let nodes = jp_query_nodes(document, path, scope, mut state)
+    let mut_failed = state.errors.len() > 0
+    let mut_empty = false
+    let mut_error_message = "JSON path expression in JSON_VALUE must return single scalar item"
+    let mut_result: Option<Value> = .None
+    if !mut_failed {
+        match nodes {
+            .None => mut_empty = true,
+            .Some(list) => {
+                if list.len() == 0 {
+                    mut_empty = true
+                } else if list.len() > 1 {
+                    mut_failed = true
+                } else {
+                    let node = list[0]
+                    match sj_json_scalar_value(node) {
+                        .Some(scalar) => match sj_convert_scalar(scalar, oid) {
+                            .Some(converted) => mut_result = .Some(converted),
+                            .None => mut_failed = true,
+                        },
+                        .None => mut_failed = true,
+                    }
+                }
+            },
+        }
+    }
+    if mut_failed {
+        let kind = if spec.on_error_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_NULL } else { spec.on_error_kind }
+        return sj_behavior_result(kind, spec.on_error_default, oid, mut_error_message)?
+    }
+    if mut_empty {
+        let kind = if spec.on_empty_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_NULL } else { spec.on_empty_kind }
+        return sj_behavior_result(kind, spec.on_empty_default, oid, "no SQL/JSON item found for specified path")?
+    }
+    match mut_result {
+        .Some(value) => value,
+        .None => Value.Null,
+    }
+}
+
+fn sj_convert_query_result(result_json: str, oid: u32, quotes: u8) -> Option<Value> {
+    let target = if oid == 0 { 3802 } else { oid }
+    if target == 25 {
+        if quotes == 2 && result_json.len() > 0 && result_json.byte(0) == 34 {
+            let decoded = jp_decode_string_text(result_json)?
+            return .Some(Value.Text(decoded))
+        }
+        return .Some(Value.Text(result_json.clone()))
+    }
+    if target == 114 {
+        return .Some(Value.Json(result_json.clone()))
+    }
+    if target == 3802 {
+        return match parse_jsonb_text(result_json) {
+            .Some(canonical) => .Some(Value.Jsonb(canonical)),
+            .None => .None,
+        }
+    }
+    match sj_json_scalar_value(result_json) {
+        .Some(scalar) => sj_convert_scalar(scalar, target),
+        .None => .None,
+    }
+}
+
+fn json_query_apply(document_value: view Value, path: str, spec: view JsonFuncSpec) -> Value fails { SqlError } {
+    let oid = if spec.returning_oid == 0 { 3802 } else { spec.returning_oid }
+    let document = match sj_document_text(document_value) {
+        .Some(text) => text,
+        .None => return Value.Null,
+    }
+    let vars = sj_build_vars(spec)
+    let scope = jp_scope_new(document, vars)
+    let state = jp_state_new(2)
+    let nodes = jp_query_nodes(document, path, scope, mut state)
+    let mut_failed = state.errors.len() > 0
+    let mut_empty = false
+    let mut_result_json = ""
+    if !mut_failed {
+        match nodes {
+            .None => mut_empty = true,
+            .Some(list) => {
+                if list.len() == 0 {
+                    mut_empty = true
+                } else if spec.wrapper == 1 {
+                    let raw = "["
+                    for i in 0..list.len() {
+                        if i > 0 {
+                            raw.push(", ")
+                        }
+                        raw.push(list[i])
+                    }
+                    raw.push("]")
+                    match parse_jsonb_text(raw) {
+                        .Some(canonical) => mut_result_json = canonical,
+                        .None => mut_failed = true,
+                    }
+                } else if spec.wrapper == 2 {
+                    if list.len() == 1 {
+                        mut_result_json = list[0].clone()
+                    } else {
+                        let raw = "["
+                        for i in 0..list.len() {
+                            if i > 0 {
+                                raw.push(", ")
+                            }
+                            raw.push(list[i])
+                        }
+                        raw.push("]")
+                        match parse_jsonb_text(raw) {
+                            .Some(canonical) => mut_result_json = canonical,
+                            .None => mut_failed = true,
+                        }
+                    }
+                } else if list.len() > 1 {
+                    mut_failed = true
+                } else {
+                    mut_result_json = list[0].clone()
+                }
+            },
+        }
+    }
+    if mut_failed {
+        let kind = if spec.on_error_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_NULL } else { spec.on_error_kind }
+        return sj_behavior_result(kind, spec.on_error_default, oid, "JSON path expression in JSON_QUERY must return single item")?
+    }
+    if mut_empty {
+        let kind = if spec.on_empty_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_NULL } else { spec.on_empty_kind }
+        return sj_behavior_result(kind, spec.on_empty_default, oid, "no SQL/JSON item found for specified path")?
+    }
+    match sj_convert_query_result(mut_result_json, oid, spec.quotes) {
+        .Some(value) => value,
+        .None => {
+            let kind = if spec.on_error_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_NULL } else { spec.on_error_kind }
+            return sj_behavior_result(kind, spec.on_error_default, oid, "JSON path expression in JSON_QUERY must return single item")?
+        },
+    }
+}
+
+fn json_exists_apply(document_value: view Value, path: str, spec: view JsonFuncSpec) -> Value fails { SqlError } {
+    let document = match sj_document_text(document_value) {
+        .Some(text) => text,
+        .None => return Value.Bool(false),
+    }
+    let vars = sj_build_vars(spec)
+    let scope = jp_scope_new(document, vars)
+    let state = jp_state_new(2)
+    let found = jp_path_exists(document, path, scope, mut state)
+    if state.errors.len() > 0 {
+        let kind = if spec.on_error_kind == SJ_BEHAVIOR_UNSPEC { SJ_BEHAVIOR_FALSE } else { spec.on_error_kind }
+        return sj_behavior_result(kind, Value.Null, 16, "jsonpath error")?
+    }
+    Value.Bool(found)
+}
+
+fn sj_parse_type_oid(tokens: [Token], at: u64) -> (u32, u64) fails { SqlError } {
+    let (first_name, after_first) = read_name(tokens, at)?
+    let mut_name = first_name
+    let mut_cursor = after_first
+    if mut_name == "double" && tokens[mut_cursor].kind == .Ident("precision") {
+        mut_name = "double precision"
+        mut_cursor += 1
+    } else if mut_name == "character" && tokens[mut_cursor].kind == .Ident("varying") {
+        mut_name = "character varying"
+        mut_cursor += 1
+    }
+    let oid = sj_returning_oid(mut_name)
+    if oid == 0 {
+        let message = "type \"${mut_name}\" does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    if tokens[mut_cursor].kind == .Symbol(40) {
+        let mut_depth: u64 = 0
+        loop {
+            if tokens[mut_cursor].kind == .End {
+                fail .Syntax { message: "unterminated type modifier", position: tokens[at].start }
+            }
+            if tokens[mut_cursor].kind == .Symbol(40) {
+                mut_depth += 1
+            } else if tokens[mut_cursor].kind == .Symbol(41) {
+                mut_depth -= 1
+                if mut_depth == 0 {
+                    mut_cursor += 1
+                    break
+                }
+            }
+            mut_cursor += 1
+        }
+    }
+    (oid, mut_cursor)
+}
+
+fn sj_parse_behavior_tokens(db: Database, tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value], correlated: bool) -> (u8, Value, u64) fails { SqlError } {
+    let cursor = at
+    let word = match tokens[cursor].kind {
+        .Ident(name) => name.clone(),
+        _ => "",
+    }
+    let kind: u8 = if word == "error" {
+        SJ_BEHAVIOR_ERROR
+    } else if word == "null" {
+        SJ_BEHAVIOR_NULL
+    } else if word == "true" {
+        SJ_BEHAVIOR_TRUE
+    } else if word == "false" {
+        SJ_BEHAVIOR_FALSE
+    } else if word == "unknown" {
+        SJ_BEHAVIOR_UNKNOWN
+    } else if word == "empty" {
+        SJ_BEHAVIOR_EMPTY_ARRAY
+    } else if word == "default" {
+        SJ_BEHAVIOR_DEFAULT
+    } else {
+        fail .Syntax { message: "expected SQL/JSON behavior", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let default_value: Value = Value.Null
+    if kind == SJ_BEHAVIOR_DEFAULT {
+        let evaluated = if correlated {
+            eval_correlated_expr(db, tokens, cursor, params, source, row)?
+        } else {
+            parse_expr(db, tokens, cursor, params)?
+        }
+        default_value = evaluated.0
+        cursor = evaluated.1
+    } else if kind == SJ_BEHAVIOR_EMPTY_ARRAY {
+        if tokens[cursor].kind == .Ident("array") {
+            cursor += 1
+        } else if tokens[cursor].kind == .Ident("object") {
+            kind = SJ_BEHAVIOR_EMPTY_OBJECT
+            cursor += 1
+        }
+    }
+    if tokens[cursor].kind != .Ident("on") {
+        fail .Syntax { message: "expected ON after SQL/JSON behavior", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let target = match tokens[cursor].kind {
+        .Ident(name) => name.clone(),
+        _ => fail .Syntax { message: "expected EMPTY or ERROR", position: tokens[cursor].start },
+    }
+    if target == "empty" {
+        return (kind, default_value, cursor + 1)
+    }
+    if target == "error" {
+        return (kind | 0x80, default_value, cursor + 1)
+    }
+    fail .Syntax { message: "expected EMPTY or ERROR", position: tokens[cursor].start }
+}
+
+fn sj_parse_function(db: Database, function_name: str, tokens: [Token], start: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value], correlated: bool) -> (Value, u64) fails { SqlError } {
+    let cursor = start
+    let doc_eval = if correlated {
+        eval_correlated_expr(db, tokens, cursor, params, source, row)?
+    } else {
+        parse_expr(db, tokens, cursor, params)?
+    }
+    let doc_value = doc_eval.0
+    cursor = doc_eval.1
+    let default_oid: u32 = if function_name == "json_query" { 3802 } else if function_name == "json_exists" { 16 } else { 25 }
+    let spec = sj_spec_new(default_oid)
+    if tokens[cursor].kind == .Ident("format") {
+        cursor += 1
+        if tokens[cursor].kind != .Ident("json") {
+            fail .Syntax { message: "expected JSON after FORMAT", position: tokens[cursor].start }
+        }
+        cursor += 1
+        spec.format_json = true
+        if tokens[cursor].kind == .Ident("encoding") {
+            cursor += 2
+        }
+    }
+    if tokens[cursor].kind != .Symbol(44) {
+        fail .Syntax { message: "expected comma in SQL/JSON function", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let path_eval = if correlated {
+        eval_correlated_expr(db, tokens, cursor, params, source, row)?
+    } else {
+        parse_expr(db, tokens, cursor, params)?
+    }
+    let path_value = path_eval.0
+    cursor = path_eval.1
+    let path_text = match path_value {
+        .Text(text) => text.clone(),
+        .Null => "",
+        _ => {
+            let message = "path expression must be of type jsonpath or text"
+            fail .Runtime { code: "42804", message }
+        },
+    }
+    loop {
+        let word = match tokens[cursor].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        if word == "passing" {
+            cursor += 1
+            loop {
+                let val_eval = if correlated {
+                    eval_correlated_expr(db, tokens, cursor, params, source, row)?
+                } else {
+                    parse_expr(db, tokens, cursor, params)?
+                }
+                let var_value = val_eval.0
+                cursor = val_eval.1
+                if tokens[cursor].kind != .Ident("as") {
+                    fail .Syntax { message: "expected AS in PASSING clause", position: tokens[cursor].start }
+                }
+                let (var_name, after_name) = read_name(tokens, cursor + 1)?
+                spec.passing_names.push(var_name)
+                spec.passing_values.push(var_value)
+                cursor = after_name
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if word == "returning" {
+            let parsed_type = sj_parse_type_oid(tokens, cursor + 1)?
+            let oid = parsed_type.0
+            cursor = parsed_type.1
+            spec.returning_oid = oid
+            if tokens[cursor].kind == .Ident("format") {
+                if function_name == "json_value" {
+                    fail .Runtime { code: "42601", message: "cannot specify FORMAT JSON in RETURNING clause of JSON_VALUE()" }
+                }
+                cursor += 1
+                if tokens[cursor].kind != .Ident("json") {
+                    fail .Syntax { message: "expected JSON after FORMAT", position: tokens[cursor].start }
+                }
+                cursor += 1
+                if tokens[cursor].kind == .Ident("encoding") {
+                    cursor += 2
+                }
+            }
+            continue
+        }
+        if word == "with" || word == "without" {
+            let with_word = word == "with"
+            cursor += 1
+            let mut_conditional = false
+            if tokens[cursor].kind == .Ident("conditional") {
+                mut_conditional = true
+                cursor += 1
+            } else if tokens[cursor].kind == .Ident("unconditional") {
+                cursor += 1
+            }
+            if tokens[cursor].kind == .Ident("array") {
+                cursor += 1
+            }
+            if tokens[cursor].kind != .Ident("wrapper") {
+                fail .Syntax { message: "expected WRAPPER", position: tokens[cursor].start }
+            }
+            cursor += 1
+            if with_word {
+                spec.wrapper = if mut_conditional { 2 } else { 1 }
+            } else {
+                spec.wrapper = 3
+            }
+            continue
+        }
+        if word == "keep" || word == "omit" {
+            let keep = word == "keep"
+            cursor += 1
+            if tokens[cursor].kind != .Ident("quotes") {
+                fail .Syntax { message: "expected QUOTES", position: tokens[cursor].start }
+            }
+            cursor += 1
+            if tokens[cursor].kind == .Ident("on") {
+                cursor += 1
+                if tokens[cursor].kind == .Ident("scalar") {
+                    cursor += 1
+                }
+                if tokens[cursor].kind == .Ident("string") {
+                    cursor += 1
+                }
+            }
+            spec.quotes = if keep { 1 } else { 2 }
+            continue
+        }
+        if word == "error" || word == "null" || word == "true" || word == "false" || word == "unknown" || word == "empty" || word == "default" {
+            let parsed_behavior = sj_parse_behavior_tokens(db, tokens, cursor, params, source, row, correlated)?
+            let kind = parsed_behavior.0
+            let default_value = parsed_behavior.1
+            cursor = parsed_behavior.2
+            if kind >= 0x80 {
+                spec.on_error_kind = kind - 0x80
+                spec.on_error_default = default_value
+            } else {
+                spec.on_empty_kind = kind
+                spec.on_empty_default = default_value
+            }
+            continue
+        }
+        break
+    }
+    if tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after SQL/JSON function", position: tokens[cursor].start }
+    }
+    cursor += 1
+    if function_name == "json_value" {
+        return (json_value_apply(doc_value, path_text, spec)?, cursor)
+    }
+    if function_name == "json_query" {
+        return (json_query_apply(doc_value, path_text, spec)?, cursor)
+    }
+    (json_exists_apply(doc_value, path_text, spec)?, cursor)
+}
+
+fn json_text_has_duplicate_key(text: str, start: u64, end: u64) -> bool {
+    let trimmed = json_trim_range(text, start, end)
+    if trimmed.1 <= trimmed.0 {
+        return false
+    }
+    let first = text.byte(trimmed.0)
+    if first == 123 {
+        let members = jsonb_collect_object_members(text, trimmed.0, trimmed.1)
+        match members {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    for j in i + 1..list.len() {
+                        if list[i].key == list[j].key {
+                            return true
+                        }
+                    }
+                    if json_text_has_duplicate_key(text, list[i].value_start, list[i].value_end) {
+                        return true
+                    }
+                }
+            },
+            .None => (),
+        }
+    } else if first == 91 {
+        let elements = jsonb_collect_array_elements(text, trimmed.0, trimmed.1)
+        match elements {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    if json_text_has_duplicate_key(text, list[i].0, list[i].1) {
+                        return true
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn json_object_check_unique(entries: view Vec<(str, Value)>) -> Option<str> {
+    for i in 0..entries.len() {
+        for j in i + 1..entries.len() {
+            if entries[i].0 == entries[j].0 {
+                return .Some(entries[i].0.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn json_array_query_value(inner_tokens: Vec<Token>, params: [Option<Value>], return_jsonb: bool) -> Value fails { SqlError } {
+    let local_db = Database.new()
+    let snapshot = Snapshot { xmax: 1, active: Vec.new<u64>() }
+    let result = execute_subquery_tokens(mut local_db, inner_tokens, params, 0, snapshot)?
+    let rows = match result {
+        .Rows(rs) => rs,
+        .Command(_) => return Value.Null,
+    }
+    if rows.columns.len() > 1 {
+        let message = "subquery must return only one column"
+        fail .Runtime { code: "42601", message }
+    }
+    let elements = Vec.new<Value>()
+    for r in 0..rows.rows.len() {
+        if rows.rows[r].len() > 0 {
+            elements.push(clone_value(rows.rows[r][0]))
+        } else {
+            elements.push(Value.Null)
+        }
+    }
+    json_array_result(elements, false, return_jsonb)
+}
+
+fn sj_parse_json_constructor(db: Database, function_name: str, tokens: [Token], start: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value], correlated: bool) -> (Value, u64) fails { SqlError } {
+    let cursor = start
+    let eval = if correlated {
+        eval_correlated_expr(db, tokens, cursor, params, source, row)?
+    } else {
+        parse_expr(db, tokens, cursor, params)?
+    }
+    let value = eval.0
+    cursor = eval.1
+    if function_name == "json_scalar" {
+        if tokens[cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected ) after JSON_SCALAR", position: tokens[cursor].start }
+        }
+        if value is .Null {
+            return (Value.Null, cursor + 1)
+        }
+        if value is .Array(_, _) || value is .BoundedArray(_, _, _) {
+            let message = "cannot use array as JSON_SCALAR argument"
+            fail .Runtime { code: "22023", message }
+        }
+        return (Value.Json(jsonb_serialize_value(value)), cursor + 1)
+    }
+    if function_name == "json" {
+        let unique = false
+        if tokens[cursor].kind == .Ident("with") && tokens[cursor + 1].kind == .Ident("unique") {
+            unique = true
+            cursor += 2
+            if tokens[cursor].kind == .Ident("keys") {
+                cursor += 1
+            }
+        }
+        if tokens[cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected ) after JSON", position: tokens[cursor].start }
+        }
+        let text = match value {
+            .Text(text) => text.clone(),
+            .Json(text) => text.clone(),
+            .Jsonb(text) => text.clone(),
+            .Null => return (Value.Null, cursor + 1),
+            _ => {
+                let message = "cannot cast type to json"
+                fail .Runtime { code: "42846", message }
+            },
+        }
+        if !validate_json_text(text) {
+            let message = "invalid input syntax for type json"
+            fail .Runtime { code: "22P02", message }
+        }
+        if unique && json_text_has_duplicate_key(text, 0, text.len()) {
+            let message = "duplicate JSON object key value"
+            fail .Runtime { code: "22030", message }
+        }
+        return (Value.Json(text), cursor + 1)
+    }
+    // JSON_SERIALIZE
+    let return_oid: u32 = 25
+    if tokens[cursor].kind == .Ident("returning") {
+        let parsed_type = sj_parse_type_oid(tokens, cursor + 1)?
+        return_oid = parsed_type.0
+        cursor = parsed_type.1
+    }
+    if tokens[cursor].kind != .Symbol(41) {
+        fail .Syntax { message: "expected ) after JSON_SERIALIZE", position: tokens[cursor].start }
+    }
+    let text = match value {
+        .Json(text) => text.clone(),
+        .Jsonb(text) => text.clone(),
+        .Text(text) => text.clone(),
+        .Null => return (Value.Null, cursor + 1),
+        _ => jsonb_serialize_value(value),
+    }
+    if return_oid == 17 {
+        let out = Vec.with_capacity<u8>(text.len())
+        for i in 0..text.len() {
+            out.push(text.byte(i))
+        }
+        return (Value.Bytea(out), cursor + 1)
+    }
+    let converted = coerce_value(Value.Text(text), return_oid) catch {
+        _ => Value.Null,
+    }
+    (converted, cursor + 1)
+}

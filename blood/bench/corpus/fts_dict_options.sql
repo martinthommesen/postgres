@@ -1,0 +1,11 @@
+CREATE TEXT SEARCH DICTIONARY fts_ns_dict (TEMPLATE = snowball, Language = english);
+CREATE TEXT SEARCH CONFIGURATION fts_ns_cfg (PARSER = default);
+ALTER TEXT SEARCH CONFIGURATION fts_ns_cfg ADD MAPPING FOR asciiword WITH fts_ns_dict;
+SELECT to_tsvector('fts_ns_cfg', 'The Running Dogs');
+ALTER TEXT SEARCH DICTIONARY fts_ns_dict (StopWords = english);
+SELECT to_tsvector('fts_ns_cfg', 'The Running Dogs');
+SELECT dictinitoption FROM pg_ts_dict WHERE dictname = 'fts_ns_dict';
+ALTER TEXT SEARCH DICTIONARY fts_ns_dict (StopWords = '');
+SELECT to_tsvector('fts_ns_cfg', 'The Running Dogs');
+DROP TEXT SEARCH CONFIGURATION fts_ns_cfg;
+DROP TEXT SEARCH DICTIONARY fts_ns_dict;

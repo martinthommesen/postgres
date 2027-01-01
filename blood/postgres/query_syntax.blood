@@ -1,0 +1,297 @@
+namespace postgres.sql
+
+pub struct SelectPrefix {
+    pub distinct: bool
+    pub has_on: bool
+    pub on_exprs: Vec<(u64, u64)>
+    pub next: u64
+}
+
+pub fn parse_select_prefix(tokens: [Token]) -> SelectPrefix fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind == .Ident("all") {
+        return SelectPrefix { distinct: false, has_on: false, on_exprs: Vec.new<(u64, u64)>(), next: at + 1 }
+    }
+    if tokens[at].kind != .Ident("distinct") {
+        return SelectPrefix { distinct: false, has_on: false, on_exprs: Vec.new<(u64, u64)>(), next: at }
+    }
+    let after: u64 = at + 1
+    if tokens[after].kind == .Ident("on") {
+        if tokens[after + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after DISTINCT ON", position: tokens[after + 1].start }
+        }
+        let close = find_matching_paren(tokens, after + 1)?
+        let exprs = split_token_ranges(tokens, after + 2, close)?
+        if exprs.len() == 0 {
+            fail .Syntax { message: "syntax error at or near \")\"", position: tokens[close].start }
+        }
+        return SelectPrefix { distinct: true, has_on: true, on_exprs: exprs, next: close + 1 }
+    }
+    return SelectPrefix { distinct: true, has_on: false, on_exprs: Vec.new<(u64, u64)>(), next: after }
+}
+
+pub fn split_token_ranges(tokens: [Token], start: u64, end: u64) -> Vec<(u64, u64)> fails { SqlError } {
+    let ranges = Vec.new<(u64, u64)>()
+    if start >= end {
+        return ranges
+    }
+    let depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let mut_start = start
+    for i in start..end {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Symbol(91) => bracket_depth += 1,
+            .Symbol(93) => if bracket_depth > 0 { bracket_depth -= 1 },
+            .Symbol(44) => if depth == 0 && bracket_depth == 0 {
+                if i == mut_start {
+                    fail .Syntax { message: "expected expression", position: tokens[i].start }
+                }
+                ranges.push((mut_start, i))
+                mut_start = i + 1
+            },
+            _ => (),
+        }
+    }
+    if mut_start >= end {
+        fail .Syntax { message: "expected expression", position: tokens[end - 1].start }
+    }
+    ranges.push((mut_start, end))
+    ranges
+}
+
+fn simple_ident_token_name(token: view Token) -> Option<str> {
+    match token.kind {
+        .Ident(name) => .Some(name.clone()),
+        .QuotedIdent(name) => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+pub fn canonical_distinct_expr_range(tokens: [Token], start: u64, end: u64, select_ranges: [(u64, u64)], aliases: [str]) -> (u64, u64) fails { SqlError } {
+    let trimmed = pt_trim_parens(tokens, start, end)?
+    if trimmed.1 == trimmed.0 + 1 {
+        if simple_ident_token_name(tokens[trimmed.0]) is .Some(name) {
+            let matches: u64 = 0
+            let match_index: u64 = 0
+            for i in 0..aliases.len() {
+                if aliases[i] == name {
+                    matches += 1
+                    match_index = i
+                }
+            }
+            if matches == 1 && match_index < select_ranges.len() {
+                return pt_trim_parens(tokens, select_ranges[match_index].0, select_ranges[match_index].1)?
+            }
+        }
+    }
+    trimmed
+}
+
+pub fn validate_distinct_on_order(tokens: [Token], on_exprs: [(u64, u64)], select_ranges: [(u64, u64)], aliases: [str], order_ranges: [(u64, u64)]) -> () fails { SqlError } {
+    if on_exprs.len() == 0 || order_ranges.len() == 0 {
+        return
+    }
+    if order_ranges.len() < on_exprs.len() {
+        fail .Runtime { code: "42P10", message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" }
+    }
+    let order_canon = Vec.with_capacity<(u64, u64)>(on_exprs.len())
+    for j in 0..on_exprs.len() {
+        let raw = order_ranges[j]
+        let trimmed = pt_trim_parens(tokens, raw.0, raw.1)?
+        let resolved = false
+        let signed_position = signed_int_position(tokens, trimmed.0, trimmed.1)
+        if signed_position is .Some(position) {
+            if position >= 1 && position.to_u64() <= select_ranges.len() {
+                let chosen = pt_trim_parens(tokens, select_ranges[(position - 1).to_u64()].0, select_ranges[(position - 1).to_u64()].1)?
+                order_canon.push(chosen)
+                resolved = true
+            }
+        } else if trimmed.1 == trimmed.0 + 1 && tokens[trimmed.0].kind is .Int(position) {
+            if position >= 1 && position.to_u64() <= select_ranges.len() {
+                let chosen = pt_trim_parens(tokens, select_ranges[(position - 1).to_u64()].0, select_ranges[(position - 1).to_u64()].1)?
+                order_canon.push(chosen)
+                resolved = true
+            }
+        }
+        if !resolved {
+            order_canon.push(canonical_distinct_expr_range(tokens, raw.0, raw.1, select_ranges, aliases)?)
+        }
+    }
+    for i in 0..on_exprs.len() {
+        let on_range = canonical_distinct_expr_range(tokens, on_exprs[i].0, on_exprs[i].1, select_ranges, aliases)?
+        let found = for j in 0..order_canon.len() {
+            let ord = order_canon[j]
+            if token_ranges_equal(tokens, on_range.0, on_range.1, ord.0, ord.1) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail .Runtime { code: "42P10", message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" }
+        }
+    }
+}
+
+pub fn evaluate_distinct_on_keys(db: Database, tokens: [Token], on_exprs: [(u64, u64)], params: [Option<Value>], xid: u64, snapshot: Snapshot, source: view JoinSourceData, row: [Value]) -> Vec<Value> fails { SqlError } {
+    let keys = Vec.with_capacity<Value>(on_exprs.len())
+    for range in on_exprs {
+        keys.push(eval_expr_range(db, tokens, range.0, range.1, params, xid, snapshot, source, row)?)
+    }
+    keys
+}
+
+fn distinct_on_key_rows_equal(left: [Value], right: [Value], key_start: u64) -> bool {
+    if left.len() != right.len() || key_start > left.len() {
+        return false
+    }
+    for i in key_start..left.len() {
+        if compare_order(left[i], right[i], false) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn deduplicate_distinct_on_rows(rows: [Vec<Value>], key_start: u64) -> Vec<Vec<Value>> {
+    let unique = Vec.new<Vec<Value>>()
+    for i in 0..rows.len() {
+        let duplicate = for j in 0..unique.len() {
+            if distinct_on_key_rows_equal(rows[i], unique[j], key_start) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !duplicate {
+            unique.push(clone_row_values(rows[i]))
+        }
+    }
+    unique
+}
+
+pub fn truncate_row_columns(rows: [Vec<Value>], width: u64) -> Vec<Vec<Value>> {
+    let out = Vec.with_capacity<Vec<Value>>(rows.len())
+    for i in 0..rows.len() {
+        let row = Vec.with_capacity<Value>(width)
+        for j in 0..width {
+            row.push(clone_value(rows[i][j]))
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn token_starts_query(tokens: [Token], at: u64) -> bool {
+    if at == 0 {
+        return true
+    }
+    match tokens[at - 1].kind {
+        .Symbol(40) | .Symbol(41) => true,
+        .Ident(previous) => {
+            if previous == "union" || previous == "intersect" || previous == "except" {
+                return true
+            }
+            if previous == "all" || previous == "distinct" {
+                if at >= 2 {
+                    match tokens[at - 2].kind {
+                        .Ident(operator) => return operator == "union" || operator == "intersect" || operator == "except",
+                        _ => (),
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn rewrite_table_shorthand(tokens: [Token]) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len() + 8)
+    let mut_at: u64 = 0
+    while mut_at < tokens.len() {
+        let token = tokens[mut_at]
+        if token.kind == .Ident("table") && token_starts_query(tokens, mut_at) {
+            let name_index = mut_at + 1
+            if name_index < tokens.len() && tokens[name_index].kind == .Ident("only") {
+                name_index += 1
+            }
+            if name_index < tokens.len() && (tokens[name_index].kind is .Ident(_) || tokens[name_index].kind is .QuotedIdent(_)) {
+                out.push(Token { kind: .Ident("select"), start: token.start, end: token.end })
+                out.push(Token { kind: .Symbol(42), start: token.start, end: token.end })
+                out.push(Token { kind: .Ident("from"), start: tokens[name_index].start, end: tokens[name_index].start })
+                out.push(clone_token(tokens[name_index]))
+                mut_at = name_index + 1
+                continue
+            }
+        }
+        out.push(clone_token(token))
+        mut_at += 1
+    }
+    out
+}
+
+pub fn validate_distinct_on_order_star(tokens: [Token], on_exprs: [(u64, u64)], columns: [str], order_ranges: [(u64, u64)]) -> () fails { SqlError } {
+    if on_exprs.len() == 0 || order_ranges.len() == 0 {
+        return
+    }
+    if order_ranges.len() < on_exprs.len() {
+        fail .Runtime { code: "42P10", message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" }
+    }
+    let order_names = Vec.new<str>()
+    let order_ranges_resolved = Vec.new<(u64, u64)>()
+    for j in 0..on_exprs.len() {
+        let raw = order_ranges[j]
+        let trimmed = pt_trim_parens(tokens, raw.0, raw.1)?
+        let signed_position = signed_int_position(tokens, trimmed.0, trimmed.1)
+        let mut_resolved = false
+        let position_value: Option<i64> = signed_position
+        if position_value is .None && trimmed.1 == trimmed.0 + 1 {
+            match tokens[trimmed.0].kind {
+                .Int(position) => position_value = .Some(position),
+                _ => (),
+            }
+        }
+        if position_value is .Some(position) {
+            if position >= 1 && position.to_u64() <= columns.len() {
+                order_names.push(columns[(position - 1).to_u64()].clone())
+                order_ranges_resolved.push((0, 0))
+                mut_resolved = true
+            }
+        }
+        if !mut_resolved {
+            order_names.push("")
+            order_ranges_resolved.push(trimmed)
+        }
+    }
+    for i in 0..on_exprs.len() {
+        let on_range = pt_trim_parens(tokens, on_exprs[i].0, on_exprs[i].1)?
+        let on_name = if on_range.1 == on_range.0 + 1 {
+            match simple_ident_token_name(tokens[on_range.0]) {
+                .Some(name) => name,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let found = for j in 0..order_names.len() {
+            if order_names[j] != "" {
+                if on_name != "" && on_name == order_names[j] {
+                    break true
+                }
+            } else {
+                let ord = order_ranges_resolved[j]
+                if token_ranges_equal(tokens, on_range.0, on_range.1, ord.0, ord.1) {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail .Runtime { code: "42P10", message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" }
+        }
+    }
+}

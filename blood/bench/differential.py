@@ -135,7 +135,7 @@ def main():
             return 1
         start = run([
             args.pg_ctl, "-D", str(cdata),
-            "-o", f"-p {pg_port} -h 127.0.0.1 -k {sock_dir}",
+            "-o", f"-p {pg_port} -h 127.0.0.1 -k {sock_dir} -c max_prepared_transactions=10",
             "-l", str(tmp / "pg.log"), "-w", "start",
         ])
         if start.returncode != 0:
@@ -147,6 +147,7 @@ def main():
         env = os.environ.copy()
         env["BLOOD_PG_PORT"] = str(blood_port)
         env["BLOOD_PG_DATA"] = str(blood_data)
+        env["BLOOD_PG_MAX_PREPARED_TRANSACTIONS"] = "10"
         blood_log = open(tmp / "blood.log", "w")
         blood_proc = subprocess.Popen(
             [args.blood_bin], env=env, stdout=blood_log, stderr=subprocess.STDOUT

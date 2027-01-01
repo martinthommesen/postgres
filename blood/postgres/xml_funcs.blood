@@ -1,0 +1,271 @@
+namespace postgres.sql
+
+// XML constructor and serialization helpers for XMLPARSE, XMLSERIALIZE,
+// XMLELEMENT and XMLFOREST.
+
+pub fn xml_escape_content(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 38 {
+            out.push("&amp;")
+        } else if byte == 60 {
+            out.push("&lt;")
+        } else if byte == 62 {
+            out.push("&gt;")
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+pub fn xml_escape_attr(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 38 {
+            out.push("&amp;")
+        } else if byte == 60 {
+            out.push("&lt;")
+        } else if byte == 62 {
+            out.push("&gt;")
+        } else if byte == 34 {
+            out.push("&quot;")
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+fn xml_content_text(value: view Value) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Xml(text) => .Some(text.clone()),
+        _ => match value_text(value) {
+            .Some(text) => .Some(xml_escape_content(text)),
+            .None => .None,
+        },
+    }
+}
+
+fn xml_attribute_text(value: view Value) -> Option<str> {
+    match value {
+        .Null => .None,
+        _ => match value_text(value) {
+            .Some(text) => .Some(xml_escape_attr(text)),
+            .None => .None,
+        },
+    }
+}
+
+pub fn xml_build_element(name: str, attrs: [(str, Value)], contents: [Value]) -> Value {
+    let out = "<"
+    out.push(name)
+    for i in 0..attrs.len() {
+        match xml_attribute_text(attrs[i].1) {
+            .Some(text) => {
+                out.push(" ")
+                out.push(attrs[i].0)
+                out.push("=\"")
+                out.push(text)
+                out.push("\"")
+            },
+            .None => (),
+        }
+    }
+    let body = ""
+    let has_content = false
+    for i in 0..contents.len() {
+        match xml_content_text(contents[i]) {
+            .Some(text) => {
+                body.push(text)
+                has_content = true
+            },
+            .None => (),
+        }
+    }
+    if !has_content {
+        out.push("/>")
+    } else {
+        out.push(">")
+        out.push(body)
+        out.push("</")
+        out.push(name)
+        out.push(">")
+    }
+    .Xml(out)
+}
+
+pub fn xml_build_forest(items: [(str, Value)]) -> Value {
+    let out = ""
+    for i in 0..items.len() {
+        match xml_content_text(items[i].1) {
+            .Some(text) => {
+                out.push("<")
+                out.push(items[i].0)
+                out.push(">")
+                out.push(text)
+                out.push("</")
+                out.push(items[i].0)
+                out.push(">")
+            },
+            .None => (),
+        }
+    }
+    .Xml(out)
+}
+
+fn xml_eval(db: Database, tokens: [Token], at: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value], correlated: bool) -> (Value, u64) fails { SqlError } {
+    if correlated {
+        eval_correlated_expr(db, tokens, at, params, source, row)?
+    } else {
+        parse_expr(db, tokens, at, params)?
+    }
+}
+
+fn xml_read_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .Ident(name) => (name.clone(), at + 1),
+        .QuotedIdent(name) => (name.clone(), at + 1),
+        _ => fail .Syntax { message: "expected XML name", position: tokens[at].start },
+    }
+}
+
+pub fn parse_xml_special(db: Database, name: str, tokens: [Token], start: u64, params: [Option<Value>], source: view JoinSourceData, row: [Value], correlated: bool) -> (Value, u64) fails { SqlError } {
+    if name == "xmlparse" {
+        let mode = match tokens[start].kind {
+            .Ident(word) => word.clone(),
+            .String(word) => word.clone(),
+            _ => fail .Syntax { message: "expected DOCUMENT or CONTENT in XMLPARSE", position: tokens[start].start },
+        }
+        let lowered = std.text.ascii_lower_str(mode)
+        if lowered != "document" && lowered != "content" {
+            fail .Syntax { message: "expected DOCUMENT or CONTENT in XMLPARSE", position: tokens[start].start }
+        }
+        let parsed = xml_eval(db, tokens, start + 1, params, source, row, correlated)?
+        let value = parsed.0
+        let cursor = parsed.1
+        if tokens[cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected ) after XMLPARSE", position: tokens[cursor].start }
+        }
+        if value is .Null {
+            return (Value.Null, cursor + 1)
+        }
+        let text = match value {
+            .Text(text) => text.clone(),
+            .Xml(text) => text.clone(),
+            _ => fail .Runtime { code: "42804", message: "XMLPARSE argument must be text" },
+        }
+        if !validate_xml_text(text) {
+            fail .Runtime { code: "22P02", message: "invalid XML content" }
+        }
+        return (.Xml(text), cursor + 1)
+    }
+    if name == "xmlserialize" {
+        let mode = match tokens[start].kind {
+            .Ident(word) => word.clone(),
+            .String(word) => word.clone(),
+            _ => fail .Syntax { message: "expected DOCUMENT or CONTENT in XMLSERIALIZE", position: tokens[start].start },
+        }
+        let lowered = std.text.ascii_lower_str(mode)
+        if lowered != "document" && lowered != "content" {
+            fail .Syntax { message: "expected DOCUMENT or CONTENT in XMLSERIALIZE", position: tokens[start].start }
+        }
+        let parsed = xml_eval(db, tokens, start + 1, params, source, row, correlated)?
+        let value = parsed.0
+        let mut_cursor = parsed.1
+        if tokens[mut_cursor].kind != .Ident("as") {
+            fail .Syntax { message: "expected AS in XMLSERIALIZE", position: tokens[mut_cursor].start }
+        }
+        let resolved = resolve_type_spec_db(db, tokens, mut_cursor + 1)?
+        let type_oid = resolved.0
+        let typmod = resolved.1
+        mut_cursor = resolved.2
+        if tokens[mut_cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected ) after XMLSERIALIZE", position: tokens[mut_cursor].start }
+        }
+        if value is .Null {
+            return (Value.Null, mut_cursor + 1)
+        }
+        let converted = coerce_cast_value_db(db, value, type_oid, typmod, true)?
+        return (converted, mut_cursor + 1)
+    }
+    if name == "xmlelement" {
+        if tokens[start].kind != .Ident("name") {
+            fail .Syntax { message: "expected NAME in XMLELEMENT", position: tokens[start].start }
+        }
+        let parsed_name = xml_read_name(tokens, start + 1)?
+        let element_name = parsed_name.0
+        let mut_cursor = parsed_name.1
+        let attrs = Vec.new<(str, Value)>()
+        let contents = Vec.new<Value>()
+        while tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            if tokens[mut_cursor].kind == .Ident("xmlattributes") && tokens[mut_cursor + 1].kind == .Symbol(40) {
+                mut_cursor += 2
+                if tokens[mut_cursor].kind == .Symbol(41) {
+                    mut_cursor += 1
+                    continue
+                }
+                loop {
+                    let evaluated = xml_eval(db, tokens, mut_cursor, params, source, row, correlated)?
+                    let value = evaluated.0
+                    mut_cursor = evaluated.1
+                    if tokens[mut_cursor].kind != .Ident("as") {
+                        fail .Syntax { message: "expected AS in XMLATTRIBUTES", position: tokens[mut_cursor].start }
+                    }
+                    let attr_name = xml_read_name(tokens, mut_cursor + 1)?
+                    attrs.push((attr_name.0, value))
+                    mut_cursor = attr_name.1
+                    if tokens[mut_cursor].kind == .Symbol(44) {
+                        mut_cursor += 1
+                        continue
+                    }
+                    if tokens[mut_cursor].kind == .Symbol(41) {
+                        mut_cursor += 1
+                        break
+                    }
+                    fail .Syntax { message: "expected comma or ) in XMLATTRIBUTES", position: tokens[mut_cursor].start }
+                }
+            } else {
+                let evaluated = xml_eval(db, tokens, mut_cursor, params, source, row, correlated)?
+                contents.push(evaluated.0)
+                mut_cursor = evaluated.1
+            }
+        }
+        if tokens[mut_cursor].kind != .Symbol(41) {
+            fail .Syntax { message: "expected ) after XMLELEMENT", position: tokens[mut_cursor].start }
+        }
+        return (xml_build_element(element_name, attrs, contents), mut_cursor + 1)
+    }
+    if name == "xmlforest" {
+        let items = Vec.new<(str, Value)>()
+        let mut_cursor = start
+        if tokens[mut_cursor].kind == .Symbol(41) {
+            return (xml_build_forest(items), mut_cursor + 1)
+        }
+        loop {
+            let evaluated = xml_eval(db, tokens, mut_cursor, params, source, row, correlated)?
+            let value = evaluated.0
+            mut_cursor = evaluated.1
+            if tokens[mut_cursor].kind != .Ident("as") {
+                fail .Syntax { message: "expected AS in XMLFOREST", position: tokens[mut_cursor].start }
+            }
+            let item_name = xml_read_name(tokens, mut_cursor + 1)?
+            items.push((item_name.0, value))
+            mut_cursor = item_name.1
+            if tokens[mut_cursor].kind == .Symbol(44) {
+                mut_cursor += 1
+                continue
+            }
+            if tokens[mut_cursor].kind == .Symbol(41) {
+                break
+            }
+            fail .Syntax { message: "expected comma or ) in XMLFOREST", position: tokens[mut_cursor].start }
+        }
+        return (xml_build_forest(items), mut_cursor + 1)
+    }
+    fail .Unsupported { feature: "special function ${name}", position: tokens[start].start }
+}

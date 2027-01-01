@@ -1,0 +1,2272 @@
+namespace postgres.sql
+
+// Geometric type text I/O, arithmetic, and predicates matching PostgreSQL's
+// geo_ops semantics (including its 1e-6 floating-point comparison tolerance).
+
+pub fn geo_is_space(byte: u8) -> bool {
+    byte == 32 || byte == 9 || byte == 10 || byte == 11 || byte == 12 || byte == 13
+}
+
+pub fn geo_skip_ws(text: str, at: u64, end: u64) -> u64 {
+    let cursor = at
+    while cursor < end && geo_is_space(text.byte(cursor)) {
+        cursor += 1
+    }
+    cursor
+}
+
+fn geo_trim(text: str) -> (u64, u64) {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && geo_is_space(text.byte(start)) {
+        start += 1
+    }
+    while end > start && geo_is_space(text.byte(end - 1)) {
+        end -= 1
+    }
+    (start, end)
+}
+
+fn geo_delimiter(byte: u8) -> bool {
+    geo_is_space(byte) || byte == 44 || byte == 40 || byte == 41 || byte == 91 || byte == 93
+        || byte == 123 || byte == 125 || byte == 60 || byte == 62
+}
+
+pub fn geo_parse_number(text: str, at: u64, end: u64) -> Option<(f64, u64)> {
+    let cursor = geo_skip_ws(text, at, end)
+    let start = cursor
+    while cursor < end && !geo_delimiter(text.byte(cursor)) {
+        cursor += 1
+    }
+    if cursor == start {
+        return .None
+    }
+    let token = text[start..cursor]
+    let value = parse_float8_value(token) catch {
+        _ => return .None,
+    }
+    .Some((value, cursor))
+}
+
+fn parse_geo_point_at(text: str, at: u64, end: u64) -> Option<((f64, f64), u64)> {
+    let cursor = geo_skip_ws(text, at, end)
+    if cursor >= end || text.byte(cursor) != 40 {
+        return .None
+    }
+    let px = geo_parse_number(text, cursor + 1, end)?
+    let after_x = geo_skip_ws(text, px.1, end)
+    if after_x >= end || text.byte(after_x) != 44 {
+        return .None
+    }
+    let py = geo_parse_number(text, after_x + 1, end)?
+    let after_y = geo_skip_ws(text, py.1, end)
+    if after_y >= end || text.byte(after_y) != 41 {
+        return .None
+    }
+    .Some(((px.0, py.0), after_y + 1))
+}
+
+pub fn parse_geo_point_text(text: str) -> Option<(f64, f64)> {
+    let (start, end) = geo_trim(text)
+    let at = start
+    if at < end && text.byte(at) == 40 {
+        let parsed = parse_geo_point_at(text, at, end)?
+        if geo_skip_ws(text, parsed.1, end) != end {
+            return .None
+        }
+        return .Some(parsed.0)
+    }
+    let px = geo_parse_number(text, at, end)?
+    let after_x = geo_skip_ws(text, px.1, end)
+    if after_x >= end || text.byte(after_x) != 44 {
+        return .None
+    }
+    let py = geo_parse_number(text, after_x + 1, end)?
+    if geo_skip_ws(text, py.1, end) != end {
+        return .None
+    }
+    .Some((px.0, py.0))
+}
+
+fn parse_geo_points_span(text: str, start: u64, end: u64) -> Option<Vec<GeoPoint>> {
+    let points = Vec.new<GeoPoint>()
+    let cursor = geo_skip_ws(text, start, end)
+    if cursor >= end {
+        return .Some(points)
+    }
+    loop {
+        let parsed = parse_geo_point_at(text, cursor, end)?
+        points.push(GeoPoint { x: parsed.0.0, y: parsed.0.1 })
+        cursor = geo_skip_ws(text, parsed.1, end)
+        if cursor >= end {
+            break
+        }
+        if text.byte(cursor) != 44 {
+            return .None
+        }
+        cursor += 1
+    }
+    .Some(points)
+}
+
+pub fn parse_geo_lseg_text(text: str) -> Option<(f64, f64, f64, f64)> {
+    let (start, end) = geo_trim(text)
+    if end < start + 2 {
+        return .None
+    }
+    let first = text.byte(start)
+    let last = text.byte(end - 1)
+    if !((first == 91 && last == 93) || (first == 40 && last == 41)) {
+        return .None
+    }
+    let points = parse_geo_points_span(text, start + 1, end - 1)?
+    if points.len() != 2 {
+        return .None
+    }
+    .Some((points[0].x, points[0].y, points[1].x, points[1].y))
+}
+
+pub fn parse_geo_box_text(text: str) -> Option<(f64, f64, f64, f64)> {
+    let (start, end) = geo_trim(text)
+    let values = Vec.new<f64>()
+    let cursor = start
+    while cursor < end {
+        let byte = text.byte(cursor)
+        if geo_is_space(byte) || byte == 40 || byte == 41 || byte == 44 || byte == 91 || byte == 93 {
+            cursor += 1
+            continue
+        }
+        let parsed = geo_parse_number(text, cursor, end)?
+        values.push(parsed.0)
+        cursor = parsed.1
+    }
+    if values.len() != 4 {
+        return .None
+    }
+    let hx = if values[0] >= values[2] { values[0] } else { values[2] }
+    let lx = if values[0] >= values[2] { values[2] } else { values[0] }
+    let hy = if values[1] >= values[3] { values[1] } else { values[3] }
+    let ly = if values[1] >= values[3] { values[3] } else { values[1] }
+    .Some((hx, hy, lx, ly))
+}
+
+pub fn parse_geo_line_text(text: str) -> Option<(f64, f64, f64)> {
+    let (start, end) = geo_trim(text)
+    if end < start + 2 {
+        return .None
+    }
+    let first = text.byte(start)
+    let last = text.byte(end - 1)
+    if !((first == 123 && last == 125) || (first == 40 && last == 41)) {
+        return .None
+    }
+    let inner_start = start + 1
+    let inner_end = end - 1
+    let pa = geo_parse_number(text, inner_start, inner_end)?
+    let after_a = geo_skip_ws(text, pa.1, inner_end)
+    if after_a >= inner_end || text.byte(after_a) != 44 {
+        return .None
+    }
+    let pb = geo_parse_number(text, after_a + 1, inner_end)?
+    let after_b = geo_skip_ws(text, pb.1, inner_end)
+    if after_b >= inner_end || text.byte(after_b) != 44 {
+        return .None
+    }
+    let pc = geo_parse_number(text, after_b + 1, inner_end)?
+    if geo_skip_ws(text, pc.1, inner_end) != inner_end {
+        return .None
+    }
+    .Some((pa.0, pb.0, pc.0))
+}
+
+pub fn parse_geo_path_text(text: str) -> Option<(bool, Vec<GeoPoint>)> {
+    let (start, end) = geo_trim(text)
+    if end < start + 2 {
+        return .None
+    }
+    let first = text.byte(start)
+    let last = text.byte(end - 1)
+    let closed = first == 91
+    if closed {
+        if last != 93 {
+            return .None
+        }
+    } else if first == 40 {
+        if last != 41 {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let points = parse_geo_points_span(text, start + 1, end - 1)?
+    .Some((closed, points))
+}
+
+pub fn parse_geo_polygon_text(text: str) -> Option<Vec<GeoPoint>> {
+    let (start, end) = geo_trim(text)
+    if end < start + 2 || text.byte(start) != 40 || text.byte(end - 1) != 41 {
+        return .None
+    }
+    parse_geo_points_span(text, start + 1, end - 1)
+}
+
+pub fn parse_geo_circle_text(text: str) -> Option<(f64, f64, f64)> {
+    let (start, end) = geo_trim(text)
+    if end <= start {
+        return .None
+    }
+    let first = text.byte(start)
+    if first == 60 {
+        let parsed_point = parse_geo_point_at(text, start + 1, end)?
+        let after_point = geo_skip_ws(text, parsed_point.1, end)
+        if after_point >= end || text.byte(after_point) != 44 {
+            return .None
+        }
+        let parsed_radius = geo_parse_number(text, after_point + 1, end)?
+        let after_radius = geo_skip_ws(text, parsed_radius.1, end)
+        if after_radius >= end || text.byte(after_radius) != 62 {
+            return .None
+        }
+        if geo_skip_ws(text, after_radius + 1, end) != end {
+            return .None
+        }
+        return .Some((parsed_point.0.0, parsed_point.0.1, parsed_radius.0))
+    }
+    if first == 40 && start + 1 < end && text.byte(start + 1) == 40 {
+        let parsed_point = parse_geo_point_at(text, start + 1, end)?
+        let after_point = geo_skip_ws(text, parsed_point.1, end)
+        if after_point >= end || text.byte(after_point) != 44 {
+            return .None
+        }
+        let parsed_radius = geo_parse_number(text, after_point + 1, end)?
+        let after_radius = geo_skip_ws(text, parsed_radius.1, end)
+        if after_radius >= end || text.byte(after_radius) != 41 {
+            return .None
+        }
+        if geo_skip_ws(text, after_radius + 1, end) != end {
+            return .None
+        }
+        return .Some((parsed_point.0.0, parsed_point.0.1, parsed_radius.0))
+    }
+    let parsed_point = parse_geo_point_at(text, start, end)?
+    let after_point = geo_skip_ws(text, parsed_point.1, end)
+    if after_point >= end || text.byte(after_point) != 44 {
+        return .None
+    }
+    let parsed_radius = geo_parse_number(text, after_point + 1, end)?
+    if geo_skip_ws(text, parsed_radius.1, end) != end {
+        return .None
+    }
+    .Some((parsed_point.0.0, parsed_point.0.1, parsed_radius.0))
+}
+
+pub fn format_geo_point(x: f64, y: f64) -> str {
+    let out = "("
+    out.push(format_float(x))
+    out.push(",")
+    out.push(format_float(y))
+    out.push(")")
+    out
+}
+
+pub fn format_geo_point_list(points: [GeoPoint]) -> str {
+    let out = ""
+    for i in 0..points.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(format_geo_point(points[i].x, points[i].y))
+    }
+    out
+}
+
+pub fn format_geo_line(a: f64, b: f64, c: f64) -> str {
+    let out = "{"
+    out.push(format_float(a))
+    out.push(",")
+    out.push(format_float(b))
+    out.push(",")
+    out.push(format_float(c))
+    out.push("}")
+    out
+}
+
+pub fn format_geo_lseg(x1: f64, y1: f64, x2: f64, y2: f64) -> str {
+    let out = "["
+    out.push(format_geo_point(x1, y1))
+    out.push(",")
+    out.push(format_geo_point(x2, y2))
+    out.push("]")
+    out
+}
+
+pub fn format_geo_box(hx: f64, hy: f64, lx: f64, ly: f64) -> str {
+    let out = format_geo_point(hx, hy)
+    out.push(",")
+    out.push(format_geo_point(lx, ly))
+    out
+}
+
+pub fn format_geo_path(closed: bool, points: [GeoPoint]) -> str {
+    let out = ""
+    if closed {
+        out.push("[")
+    } else {
+        out.push("(")
+    }
+    out.push(format_geo_point_list(points))
+    if closed {
+        out.push("]")
+    } else {
+        out.push(")")
+    }
+    out
+}
+
+pub fn format_geo_polygon(points: [GeoPoint]) -> str {
+    let out = "("
+    out.push(format_geo_point_list(points))
+    out.push(")")
+    out
+}
+
+pub fn format_geo_circle(cx: f64, cy: f64, radius: f64) -> str {
+    let out = "<"
+    out.push(format_geo_point(cx, cy))
+    out.push(",")
+    out.push(format_float(radius))
+    out.push(">")
+    out
+}
+
+pub fn geo_abs(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+pub fn geo_fp_eq(left: f64, right: f64) -> bool {
+    left == right || geo_abs(left - right) <= 1.0e-6
+}
+
+pub fn geo_fp_zero(value: f64) -> bool {
+    geo_abs(value) <= 1.0e-6
+}
+
+pub fn geo_fp_gt(left: f64, right: f64) -> bool {
+    left > right + 1.0e-6
+}
+
+pub fn geo_fp_lt(left: f64, right: f64) -> bool {
+    left + 1.0e-6 < right
+}
+
+pub fn geo_fp_ge(left: f64, right: f64) -> bool {
+    left + 1.0e-6 >= right
+}
+
+pub fn geo_fp_le(left: f64, right: f64) -> bool {
+    left <= right + 1.0e-6
+}
+
+pub fn geo_point_dt(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x1 - x2
+    let dy = y1 - y2
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+pub fn geo_point_mul(x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64) {
+    (x1 * x2 - y1 * y2, x1 * y2 + y1 * x2)
+}
+
+pub fn geo_point_div(x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64) {
+    let divisor = x2 * x2 + y2 * y2
+    ((x1 * x2 + y1 * y2) / divisor, (y1 * x2 - x1 * y2) / divisor)
+}
+
+pub fn geo_lseg_center(x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64) {
+    ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+}
+
+pub fn geo_box_center(hx: f64, hy: f64, lx: f64, ly: f64) -> (f64, f64) {
+    ((hx + lx) / 2.0, (hy + ly) / 2.0)
+}
+
+pub fn geo_box_height(hy: f64, ly: f64) -> f64 {
+    hy - ly
+}
+
+pub fn geo_box_width(hx: f64, lx: f64) -> f64 {
+    hx - lx
+}
+
+pub fn geo_box_area(hx: f64, hy: f64, lx: f64, ly: f64) -> f64 {
+    (hx - lx) * (hy - ly)
+}
+
+pub fn geo_circle_area(radius: f64) -> f64 {
+    let pi: f64 = 3.14159265358979323846
+    pi * radius * radius
+}
+
+pub fn geo_circle_polygon(npts: i64, cx: f64, cy: f64, radius: f64) -> Vec<GeoPoint> {
+    let points = Vec.with_capacity<GeoPoint>(npts.to_u64())
+    let pi: f64 = 3.14159265358979323846
+    let step = 2.0 * pi / npts.to_f64()
+    for i in 0..npts.to_u64() {
+        let angle = i.to_f64() * step
+        points.push(GeoPoint {
+            x: cx - radius * geo_cos(angle)
+            y: cy + radius * geo_sin(angle)
+        })
+    }
+    points
+}
+
+pub fn geo_poly_center(points: [GeoPoint]) -> (f64, f64) {
+    let sum_x: f64 = 0.0
+    let sum_y: f64 = 0.0
+    for i in 0..points.len() {
+        sum_x += points[i].x
+        sum_y += points[i].y
+    }
+    let count = points.len().to_f64()
+    (sum_x / count, sum_y / count)
+}
+
+pub fn geo_poly_circle(points: [GeoPoint]) -> (f64, f64, f64) {
+    let center = geo_poly_center(points)
+    let radius_sum: f64 = 0.0
+    for i in 0..points.len() {
+        radius_sum += geo_point_dt(center.0, center.1, points[i].x, points[i].y)
+    }
+    (center.0, center.1, radius_sum / points.len().to_f64())
+}
+
+pub fn geo_polygon_area(points: [GeoPoint]) -> f64 {
+    if points.len() < 2 {
+        return 0.0
+    }
+    let mut_area: f64 = 0.0
+    for i in 0..points.len() {
+        let next = if i + 1 < points.len() { i + 1 } else { 0 }
+        mut_area = mut_area + points[i].x * points[next].y
+        mut_area = mut_area - points[i].y * points[next].x
+    }
+    geo_abs(mut_area) / 2.0
+}
+
+pub fn geo_path_length(open_flag: bool, points: [GeoPoint]) -> f64 {
+    let mut_result: f64 = 0.0
+    for i in 0..points.len() {
+        let iprev: u64 = if i > 0 {
+            i - 1
+        } else {
+            if open_flag {
+                continue
+            }
+            points.len() - 1
+        }
+        mut_result += geo_point_dt(points[iprev].x, points[iprev].y, points[i].x, points[i].y)
+    }
+    mut_result
+}
+
+pub fn geo_box_polygon(hx: f64, hy: f64, lx: f64, ly: f64) -> Vec<GeoPoint> {
+    let points = Vec.with_capacity<GeoPoint>(4)
+    points.push(GeoPoint { x: lx, y: ly })
+    points.push(GeoPoint { x: lx, y: hy })
+    points.push(GeoPoint { x: hx, y: hy })
+    points.push(GeoPoint { x: hx, y: ly })
+    points
+}
+
+pub fn geo_polygon_box(points: [GeoPoint]) -> (f64, f64, f64, f64) {
+    if points.len() == 0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let hx = points[0].x
+    let hy = points[0].y
+    let lx = points[0].x
+    let ly = points[0].y
+    for i in 1..points.len() {
+        if points[i].x > hx { hx = points[i].x }
+        if points[i].y > hy { hy = points[i].y }
+        if points[i].x < lx { lx = points[i].x }
+        if points[i].y < ly { ly = points[i].y }
+    }
+    (hx, hy, lx, ly)
+}
+
+pub fn geo_box_normalize(x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64, f64, f64) {
+    let hx = if x1 >= x2 { x1 } else { x2 }
+    let lx = if x1 >= x2 { x2 } else { x1 }
+    let hy = if y1 >= y2 { y1 } else { y2 }
+    let ly = if y1 >= y2 { y2 } else { y1 }
+    (hx, hy, lx, ly)
+}
+
+pub fn geo_point_on_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let cross = (px - x1) * dy - (py - y1) * dx
+    if !geo_fp_zero(cross) {
+        return false
+    }
+    let dot = (px - x1) * (px - x2) + (py - y1) * (py - y2)
+    dot <= 1.0e-6
+}
+
+pub fn geo_point_on_line(px: f64, py: f64, a: f64, b: f64, c: f64) -> bool {
+    geo_fp_zero(a * px + b * py + c)
+}
+
+pub fn geo_point_in_polygon(px: f64, py: f64, points: [GeoPoint]) -> bool {
+    geo_pg_point_inside(px, py, points) != 0
+}
+
+pub fn geo_polygon_overlap(left: [GeoPoint], right: [GeoPoint]) -> bool {
+    geo_pg_poly_overlap(left, right)
+}
+
+pub fn geo_segments_intersect(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
+    geo_pg_lseg_interpt_lseg(ax, ay, bx, by, cx, cy, dx, dy) is .Some(_)
+}
+
+pub fn geo_segment_intersection(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> Option<(f64, f64)> {
+    geo_pg_lseg_interpt_lseg(ax, ay, bx, by, cx, cy, dx, dy)
+}
+
+pub fn geo_line_intersection(a1: f64, b1: f64, c1: f64, a2: f64, b2: f64, c2: f64) -> Option<(f64, f64)> {
+    geo_line_interpt_line(a1, b1, c1, a2, b2, c2)
+}
+
+pub fn geo_close_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64) {
+    let res = geo_pg_lseg_closept_point(x1, y1, x2, y2, px, py)
+    (res.0, res.1)
+}
+
+pub fn geo_close_point_box(px: f64, py: f64, hx: f64, hy: f64, lx: f64, ly: f64) -> (f64, f64) {
+    let res = geo_pg_box_closept_point(px, py, hx, hy, lx, ly)
+    (res.0, res.1)
+}
+
+pub fn geo_distance_point_box(px: f64, py: f64, hx: f64, hy: f64, lx: f64, ly: f64) -> f64 {
+    geo_pg_box_closept_point(px, py, hx, hy, lx, ly).2
+}
+
+pub fn geo_distance_point_line(px: f64, py: f64, a: f64, b: f64, c: f64) -> f64 {
+    geo_pg_line_closept_point(px, py, a, b, c).2
+}
+
+pub fn geo_distance_point_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    geo_pg_lseg_closept_point(x1, y1, x2, y2, px, py).2
+}
+
+pub fn geo_distance_point_path(px: f64, py: f64, points: [GeoPoint], closed: bool) -> f64 {
+    match geo_pg_dist_ppath(closed, points, px, py) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+}
+
+pub fn geo_distance_point_polygon(px: f64, py: f64, points: [GeoPoint]) -> f64 {
+    geo_pg_dist_ppoly(px, py, points)
+}
+
+pub fn geo_box_distance(hx1: f64, hy1: f64, lx1: f64, ly1: f64, hx2: f64, hy2: f64, lx2: f64, ly2: f64) -> f64 {
+    let c1 = geo_box_center(hx1, hy1, lx1, ly1)
+    let c2 = geo_box_center(hx2, hy2, lx2, ly2)
+    geo_point_dt(c1.0, c1.1, c2.0, c2.1)
+}
+
+pub fn geo_circle_distance(cx1: f64, cy1: f64, r1: f64, cx2: f64, cy2: f64, r2: f64) -> f64 {
+    let d = geo_point_dt(cx1, cy1, cx2, cy2) - (r1 + r2)
+    if d < 0.0 { 0.0 } else { d }
+}
+
+pub fn geo_box_contains_point(hx: f64, hy: f64, lx: f64, ly: f64, px: f64, py: f64) -> bool {
+    geo_fp_ge(px, lx) && geo_fp_le(px, hx) && geo_fp_ge(py, ly) && geo_fp_le(py, hy)
+}
+
+pub fn geo_box_contains_box(hx1: f64, hy1: f64, lx1: f64, ly1: f64, hx2: f64, hy2: f64, lx2: f64, ly2: f64) -> bool {
+    geo_fp_le(lx1, lx2) && geo_fp_ge(hx1, hx2) && geo_fp_le(ly1, ly2) && geo_fp_ge(hy1, hy2)
+}
+
+pub fn geo_box_overlaps(hx1: f64, hy1: f64, lx1: f64, ly1: f64, hx2: f64, hy2: f64, lx2: f64, ly2: f64) -> bool {
+    geo_fp_ge(hx1, lx2) && geo_fp_ge(hx2, lx1) && geo_fp_ge(hy1, ly2) && geo_fp_ge(hy2, ly1)
+}
+
+pub fn geo_box_intersect(hx1: f64, hy1: f64, lx1: f64, ly1: f64, hx2: f64, hy2: f64, lx2: f64, ly2: f64) -> (f64, f64, f64, f64) {
+    let hx = if hx1 < hx2 { hx1 } else { hx2 }
+    let hy = if hy1 < hy2 { hy1 } else { hy2 }
+    let lx = if lx1 > lx2 { lx1 } else { lx2 }
+    let ly = if ly1 > ly2 { ly1 } else { ly2 }
+    (hx, hy, lx, ly)
+}
+
+pub fn geo_circle_contains_point(cx: f64, cy: f64, r: f64, px: f64, py: f64) -> bool {
+    geo_point_dt(cx, cy, px, py) <= r
+}
+
+pub fn geo_circle_contains_circle(cx1: f64, cy1: f64, r1: f64, cx2: f64, cy2: f64, r2: f64) -> bool {
+    geo_fp_le(geo_point_dt(cx1, cy1, cx2, cy2), r1 - r2)
+}
+
+pub fn geo_circle_overlaps(cx1: f64, cy1: f64, r1: f64, cx2: f64, cy2: f64, r2: f64) -> bool {
+    geo_fp_le(geo_point_dt(cx1, cy1, cx2, cy2), r1 + r2)
+}
+
+pub fn geo_polygon_contains_point(points: [GeoPoint], px: f64, py: f64) -> bool {
+    geo_point_in_polygon(px, py, points)
+}
+
+pub fn geo_polygon_contains_polygon(outer: [GeoPoint], inner: [GeoPoint]) -> bool {
+    geo_pg_poly_contain_poly(outer, inner)
+}
+
+pub fn geo_path_contains_point(closed: bool, points: [GeoPoint], px: f64, py: f64) -> bool {
+    geo_pg_on_ppath(closed, points, px, py)
+}
+
+pub fn geo_polygon_same(left: [GeoPoint], right: [GeoPoint]) -> bool {
+    geo_pg_plist_same(left, right)
+}
+
+pub fn geo_line_equal(a1: f64, b1: f64, c1: f64, a2: f64, b2: f64, c2: f64) -> bool {
+    if std.f64.is_nan(a1) || std.f64.is_nan(b1) || std.f64.is_nan(c1) || std.f64.is_nan(a2) || std.f64.is_nan(b2) || std.f64.is_nan(c2) {
+        return a1 == a2 && b1 == b2 && c1 == c2
+    }
+    let ratio: f64 = if !geo_fp_zero(a2) {
+        a1 / a2
+    } else if !geo_fp_zero(b2) {
+        b1 / b2
+    } else if !geo_fp_zero(c2) {
+        c1 / c2
+    } else {
+        1.0
+    }
+    geo_fp_eq(a1, ratio * a2) && geo_fp_eq(b1, ratio * b2) && geo_fp_eq(c1, ratio * c2)
+}
+
+pub fn geo_lseg_length(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    geo_point_dt(x1, y1, x2, y2)
+}
+
+pub fn geo_lseg_equal(x1: f64, y1: f64, x2: f64, y2: f64, ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    geo_point_equal(x1, y1, ax, ay) && geo_point_equal(x2, y2, bx, by)
+}
+
+pub fn geo_point_equal(x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    if std.f64.is_nan(x1) || std.f64.is_nan(y1) || std.f64.is_nan(x2) || std.f64.is_nan(y2) {
+        return x1 == x2 && y1 == y2
+    }
+    geo_fp_eq(x1, x2) && geo_fp_eq(y1, y2)
+}
+
+pub fn geo_box_equal(hx1: f64, hy1: f64, lx1: f64, ly1: f64, hx2: f64, hy2: f64, lx2: f64, ly2: f64) -> bool {
+    geo_point_equal(hx1, hy1, hx2, hy2) && geo_point_equal(lx1, ly1, lx2, ly2)
+}
+
+pub fn geo_circle_equal(cx1: f64, cy1: f64, r1: f64, cx2: f64, cy2: f64, r2: f64) -> bool {
+    let radius_ok = (std.f64.is_nan(r1) && std.f64.is_nan(r2)) || geo_fp_eq(r1, r2)
+    radius_ok && geo_point_equal(cx1, cy1, cx2, cy2)
+}
+
+pub fn geo_path_equal(closed1: bool, points1: [GeoPoint], closed2: bool, points2: [GeoPoint]) -> bool {
+    let _ = closed1
+    let _ = closed2
+    points1.len() == points2.len()
+}
+
+pub fn geo_point_sl(px1: f64, py1: f64, px2: f64, py2: f64) -> f64 {
+    if geo_fp_eq(px1, px2) {
+        return std.f64.INFINITY
+    }
+    if geo_fp_eq(py1, py2) {
+        return 0.0
+    }
+    (py2 - py1) / (px2 - px1)
+}
+
+pub fn geo_point_invsl(px1: f64, py1: f64, px2: f64, py2: f64) -> f64 {
+    if geo_fp_eq(px1, px2) {
+        return 0.0
+    }
+    if geo_fp_eq(py1, py2) {
+        return std.f64.INFINITY
+    }
+    (px1 - px2) / (py2 - py1)
+}
+
+pub fn geo_line_construct_pt(px: f64, py: f64, slope: f64) -> (f64, f64, f64) {
+    if std.f64.is_infinite(slope) {
+        return (-1.0, 0.0, px)
+    }
+    if slope == 0.0 {
+        return (0.0, -1.0, py)
+    }
+    let mut_c = py - slope * px
+    if mut_c == 0.0 {
+        mut_c = 0.0
+    }
+    (slope, -1.0, mut_c)
+}
+
+pub fn geo_line_construct(px1: f64, py1: f64, px2: f64, py2: f64) -> (f64, f64, f64) {
+    geo_line_construct_pt(px1, py1, geo_point_sl(px1, py1, px2, py2))
+}
+
+pub fn geo_line_invsl(a: f64, b: f64) -> f64 {
+    if geo_fp_zero(a) {
+        return std.f64.INFINITY
+    }
+    if geo_fp_zero(b) {
+        return 0.0
+    }
+    b / a
+}
+
+pub fn geo_line_interpt_line(a1: f64, b1: f64, c1: f64, a2: f64, b2: f64, c2: f64) -> Option<(f64, f64)> {
+    let mut_x: f64 = 0.0
+    let mut_y: f64 = 0.0
+    if !geo_fp_zero(b1) {
+        if geo_fp_eq(a2, a1 * (b2 / b1)) {
+            return .None
+        }
+        mut_x = (b1 * c2 - b2 * c1) / (a1 * b2 - a2 * b1)
+        mut_y = -(a1 * mut_x + c1) / b1
+    } else if !geo_fp_zero(b2) {
+        if geo_fp_eq(a1, a2 * (b1 / b2)) {
+            return .None
+        }
+        mut_x = (b2 * c1 - b1 * c2) / (a2 * b1 - a1 * b2)
+        mut_y = -(a2 * mut_x + c2) / b2
+    } else {
+        return .None
+    }
+    if mut_x == 0.0 {
+        mut_x = 0.0
+    }
+    if mut_y == 0.0 {
+        mut_y = 0.0
+    }
+    .Some((mut_x, mut_y))
+}
+
+pub fn scalar_geometry_function(function_code: u16, left: view Value, args: [Value]) -> Value fails { SqlError } {
+    if left is .Null {
+        return Value.Null
+    }
+    if function_code == 256 {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        let x = match scalar_f64_arg(left) { .Some(v) => v, .None => return Value.Null }
+        let y = match scalar_f64_arg(args[0]) { .Some(v) => v, .None => return Value.Null }
+        return .Point(x, y)
+    }
+    if function_code == 257 {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Point(x1, y1), .Point(x2, y2)) => {
+                let line = geo_line_construct(x1, y1, x2, y2)
+                .Line(line.0, line.1, line.2)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 258 {
+        if args.len() == 0 {
+            return match left {
+                .Box(hx, hy, lx, ly) => .Lseg(hx, hy, lx, ly),
+                _ => Value.Null,
+            }
+        }
+        if args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Point(x1, y1), .Point(x2, y2)) => .Lseg(x1, y1, x2, y2),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 259 {
+        if args.len() == 0 {
+            return match left {
+                .Point(x, y) => .Box(x, y, x, y),
+                .Circle(cx, cy, radius) => {
+                    let d = radius / std.f64.sqrt(2.0)
+                    .Box(cx + d, cy + d, cx - d, cy - d)
+                },
+                .Polygon(points) => {
+                    let bounds = geo_polygon_box(points)
+                    .Box(bounds.0, bounds.1, bounds.2, bounds.3)
+                },
+                _ => Value.Null,
+            }
+        }
+        if args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Point(x1, y1), .Point(x2, y2)) => {
+                let box = geo_box_normalize(x1, y1, x2, y2)
+                .Box(box.0, box.1, box.2, box.3)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 260 {
+        return match left {
+            .Polygon(points) => {
+                let out = Vec.with_capacity<GeoPoint>(points.len())
+                for i in 0..points.len() {
+                    out.push(GeoPoint { x: points[i].x, y: points[i].y })
+                }
+                .Path(false, out)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 261 {
+        if args.len() == 0 {
+            return match left {
+                .Box(hx, hy, lx, ly) => .Polygon(geo_box_polygon(hx, hy, lx, ly)),
+                .Path(_, points) => {
+                    let out = Vec.with_capacity<GeoPoint>(points.len())
+                    for i in 0..points.len() {
+                        out.push(GeoPoint { x: points[i].x, y: points[i].y })
+                    }
+                    .Polygon(out)
+                },
+                .Circle(cx, cy, radius) => .Polygon(geo_circle_polygon(12, cx, cy, radius)),
+                _ => Value.Null,
+            }
+        }
+        if args[0] is .Null {
+            return Value.Null
+        }
+        let count = match scalar_i64_arg(left) { .Some(v) => v, .None => return Value.Null }
+        if count < 2 {
+            fail .Runtime { code: "22023", message: "must request at least 2 points" }
+        }
+        return match args[0] {
+            .Circle(cx, cy, radius) => .Polygon(geo_circle_polygon(count, cx, cy, radius)),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 262 {
+        if args.len() == 0 {
+            return match left {
+                .Box(hx, hy, lx, ly) => {
+                    let center = geo_box_center(hx, hy, lx, ly)
+                    let radius = geo_point_dt(hx, hy, lx, ly) / 2.0
+                    .Circle(center.0, center.1, radius)
+                },
+                .Polygon(points) => {
+                    let circle = geo_poly_circle(points)
+                    .Circle(circle.0, circle.1, circle.2)
+                },
+                _ => Value.Null,
+            }
+        }
+        if args[0] is .Null {
+            return Value.Null
+        }
+        return match left {
+            .Point(x, y) => {
+                let radius = match scalar_f64_arg(args[0]) { .Some(v) => v, .None => return Value.Null }
+                .Circle(x, y, radius)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 263 {
+        return match left {
+            .Box(hx, hy, lx, ly) => {
+                let center = geo_box_center(hx, hy, lx, ly)
+                .Point(center.0, center.1)
+            },
+            .Circle(cx, cy, _) => .Point(cx, cy),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 264 {
+        return match left {
+            .Box(hx, hy, lx, ly) => .Float(geo_box_area(hx, hy, lx, ly)),
+            .Path(closed, points) => {
+                if closed {
+                    Value.Null
+                } else {
+                    .Float(geo_polygon_area(points))
+                }
+            },
+            .Circle(_, _, radius) => .Float(geo_circle_area(radius)),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 265 {
+        return match left {
+            .Circle(_, _, radius) => .Float(2.0 * radius),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 266 {
+        return match left {
+            .Box(_, hy, _, ly) => .Float(hy - ly),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 267 {
+        return match left {
+            .Box(hx, _, lx, _) => .Float(hx - lx),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 268 {
+        return match left {
+            .Path(closed, _) => .Bool(!closed),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 269 {
+        return match left {
+            .Path(closed, _) => .Bool(closed),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 270 {
+        return match left {
+            .Path(_, points) => .Int(points.len().to_i64()),
+            .Polygon(points) => .Int(points.len().to_i64()),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 271 {
+        return match left {
+            .Path(_, points) => {
+                let out = Vec.with_capacity<GeoPoint>(points.len())
+                for i in 0..points.len() {
+                    out.push(GeoPoint { x: points[i].x, y: points[i].y })
+                }
+                .Path(false, out)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 272 {
+        return match left {
+            .Path(_, points) => {
+                let out = Vec.with_capacity<GeoPoint>(points.len())
+                for i in 0..points.len() {
+                    out.push(GeoPoint { x: points[i].x, y: points[i].y })
+                }
+                .Path(true, out)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 273 {
+        return match left {
+            .Circle(_, _, radius) => .Float(radius),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 274 {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Point(x1, y1), .Point(x2, y2)) => .Float(geo_point_sl(x1, y1, x2, y2)),
+            _ => Value.Null,
+        }
+    }
+    if function_code == 275 {
+        return match left {
+            .Polygon(points) => {
+                let center = geo_poly_center(points)
+                .Point(center.0, center.1)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 276 {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Box(hx1, hy1, lx1, ly1), .Box(hx2, hy2, lx2, ly2)) => {
+                let hx = if hx1 > hx2 { hx1 } else { hx2 }
+                let hy = if hy1 > hy2 { hy1 } else { hy2 }
+                let lx = if lx1 < lx2 { lx1 } else { lx2 }
+                let ly = if ly1 < ly2 { ly1 } else { ly2 }
+                .Box(hx, hy, lx, ly)
+            },
+            _ => Value.Null,
+        }
+    }
+    if function_code == 277 {
+        if args.len() < 1 || args[0] is .Null {
+            return Value.Null
+        }
+        return match (left, args[0]) {
+            (.Box(hx1, hy1, lx1, ly1), .Box(hx2, hy2, lx2, ly2)) => {
+                if !geo_box_overlaps(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2) {
+                    Value.Null
+                } else {
+                    let box = geo_box_intersect(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)
+                    .Box(box.0, box.1, box.2, box.3)
+                }
+            },
+            _ => Value.Null,
+        }
+    }
+    Value.Null
+}
+
+pub fn is_geometry_value(value: view Value) -> bool {
+    value is .Point(_, _) || value is .Lseg(_, _, _, _) || value is .Line(_, _, _) || value is .Box(_, _, _, _)
+        || value is .Path(_, _) || value is .Polygon(_) || value is .Circle(_, _, _)
+}
+
+pub fn apply_geometry_arithmetic(left: view Value, op: u8, right: view Value) -> Option<Value> {
+    match (left, right) {
+        (.Point(x1, y1), .Point(x2, y2)) => {
+            if op == 43 { .Some(.Point(x1 + x2, y1 + y2)) }
+            else if op == 45 { .Some(.Point(x1 - x2, y1 - y2)) }
+            else if op == 42 { let p = geo_point_mul(x1, y1, x2, y2); .Some(.Point(p.0, p.1)) }
+            else if op == 47 { let p = geo_point_div(x1, y1, x2, y2); .Some(.Point(p.0, p.1)) }
+            else { .None }
+        },
+        (.Box(hx, hy, lx, ly), .Point(px, py)) => {
+            if op == 43 {
+                let high = geo_point_mul(hx, hy, px, py)
+                let low = geo_point_mul(lx, ly, px, py)
+                .Some(.Box(hx + px, hy + py, lx + px, ly + py))
+            } else if op == 45 {
+                .Some(.Box(hx - px, hy - py, lx - px, ly - py))
+            } else if op == 42 {
+                let high = geo_point_mul(hx, hy, px, py)
+                let low = geo_point_mul(lx, ly, px, py)
+                let box = geo_box_normalize(high.0, high.1, low.0, low.1)
+                .Some(.Box(box.0, box.1, box.2, box.3))
+            } else if op == 47 {
+                let high = geo_point_div(hx, hy, px, py)
+                let low = geo_point_div(lx, ly, px, py)
+                let box = geo_box_normalize(high.0, high.1, low.0, low.1)
+                .Some(.Box(box.0, box.1, box.2, box.3))
+            } else { .None }
+        },
+        (.Path(closed, points), .Point(px, py)) => {
+            let out = Vec.with_capacity<GeoPoint>(points.len())
+            for i in 0..points.len() {
+                let x = points[i].x
+                let y = points[i].y
+                if op == 43 {
+                    out.push(GeoPoint { x: x + px, y: y + py })
+                } else if op == 45 {
+                    out.push(GeoPoint { x: x - px, y: y - py })
+                } else if op == 42 {
+                    let p = geo_point_mul(x, y, px, py)
+                    out.push(GeoPoint { x: p.0, y: p.1 })
+                } else if op == 47 {
+                    let p = geo_point_div(x, y, px, py)
+                    out.push(GeoPoint { x: p.0, y: p.1 })
+                } else {
+                    return .None
+                }
+            }
+            .Some(.Path(closed, out))
+        },
+        (.Path(closed1, points1), .Path(closed2, points2)) => {
+            if op == 43 && closed1 && closed2 {
+                let out = Vec.with_capacity<GeoPoint>(points1.len() + points2.len())
+                for i in 0..points1.len() {
+                    out.push(GeoPoint { x: points1[i].x, y: points1[i].y })
+                }
+                for i in 0..points2.len() {
+                    out.push(GeoPoint { x: points2[i].x, y: points2[i].y })
+                }
+                .Some(.Path(true, out))
+            } else if op == 43 {
+                .Some(.Null)
+            } else {
+                .None
+            }
+        },
+        (.Circle(cx, cy, radius), .Point(px, py)) => {
+            if op == 43 {
+                .Some(.Circle(cx + px, cy + py, radius))
+            } else if op == 45 {
+                .Some(.Circle(cx - px, cy - py, radius))
+            } else if op == 42 {
+                let center = geo_point_mul(cx, cy, px, py)
+                let factor = std.f64.sqrt(px * px + py * py)
+                .Some(.Circle(center.0, center.1, radius * factor))
+            } else if op == 47 {
+                let center = geo_point_div(cx, cy, px, py)
+                let factor = std.f64.sqrt(px * px + py * py)
+                .Some(.Circle(center.0, center.1, radius / factor))
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn apply_geometry_binary_operator(left: view Value, op: u8, right: view Value) -> Option<Value> {
+    match (left, right) {
+        (.Point(x1, y1), .Point(x2, y2)) => {
+            if op == 15 {
+                return .Some(.Float(geo_point_dt(x1, y1, x2, y2)))
+            }
+            if op == 19 {
+                return .Some(.Bool(geo_point_equal(x1, y1, x2, y2)))
+            }
+            if op == 4 || op == 14 {
+                return .Some(.Bool(geo_fp_lt(x1, x2)))
+            }
+            if op == 5 || op == 22 {
+                return .Some(.Bool(geo_fp_lt(x2, x1)))
+            }
+            if op == 16 {
+                return .Some(.Bool(geo_fp_lt(y1, y2)))
+            }
+            if op == 17 {
+                return .Some(.Bool(geo_fp_lt(y2, y1)))
+            }
+            .None
+        },
+        (.Point(px, py), .Lseg(x1, y1, x2, y2)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_lseg_closept_point(x1, y1, x2, y2, px, py).2))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_pg_lseg_contain(x1, y1, x2, y2, px, py)))
+            }
+            if op == 13 {
+                let close = geo_pg_lseg_closept_point(x1, y1, x2, y2, px, py)
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Lseg(x1, y1, x2, y2), .Point(px, py)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_lseg_closept_point(x1, y1, x2, y2, px, py).2))
+            }
+            .None
+        },
+        (.Point(px, py), .Line(a, b, c)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_line_closept_point(px, py, a, b, c).2))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_point_on_line(px, py, a, b, c)))
+            }
+            if op == 13 {
+                let close = geo_pg_line_closept_point(px, py, a, b, c)
+                if std.f64.is_nan(close.2) {
+                    return .Some(.Null)
+                }
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Point(px, py), .Box(hx, hy, lx, ly)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_box_closept_point(px, py, hx, hy, lx, ly).2))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_box_contains_point(hx, hy, lx, ly, px, py)))
+            }
+            if op == 13 {
+                let close = geo_pg_box_closept_point(px, py, hx, hy, lx, ly)
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Point(px, py), .Path(closed, points)) => {
+            if op == 15 {
+                return match geo_pg_dist_ppath(closed, points, px, py) {
+                    .Some(value) => .Some(.Float(value)),
+                    .None => .Some(.Null),
+                }
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_pg_on_ppath(closed, points, px, py)))
+            }
+            .None
+        },
+        (.Point(px, py), .Polygon(points)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_dist_ppoly(px, py, points)))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_pg_point_inside(px, py, points) != 0))
+            }
+            .None
+        },
+        (.Point(px, py), .Circle(cx, cy, radius)) => {
+            if op == 15 {
+                let d = geo_point_dt(px, py, cx, cy) - radius
+                if d < 0.0 {
+                    return .Some(.Float(0.0))
+                }
+                return .Some(.Float(d))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_circle_contains_point(cx, cy, radius, px, py)))
+            }
+            if op == 13 {
+                let dx = px - cx
+                let dy = py - cy
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                if dist == 0.0 {
+                    return .Some(.Point(cx + radius, cy))
+                }
+                return .Some(.Point(cx + dx * radius / dist, cy + dy * radius / dist))
+            }
+            .None
+        },
+        (.Lseg(ax, ay, bx, by), .Lseg(cx, cy, dx, dy)) => {
+            if op == 3 {
+                return match geo_pg_lseg_interpt_lseg(ax, ay, bx, by, cx, cy, dx, dy) {
+                    .Some(point) => .Some(.Point(point.0, point.1)),
+                    .None => .Some(.Null),
+                }
+            }
+            if op == 15 {
+                return .Some(.Float(geo_pg_lseg_closept_lseg(ax, ay, bx, by, cx, cy, dx, dy).2))
+            }
+            if op == 25 {
+                return .Some(.Bool(geo_pg_lseg_interpt_lseg(ax, ay, bx, by, cx, cy, dx, dy) is .Some(_)))
+            }
+            if op == 13 {
+                if geo_point_sl(ax, ay, bx, by) == geo_point_sl(cx, cy, dx, dy) {
+                    return .Some(.Null)
+                }
+                let close = geo_pg_lseg_closept_lseg(cx, cy, dx, dy, ax, ay, bx, by)
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Lseg(x1, y1, x2, y2), .Box(hx, hy, lx, ly)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_box_closept_lseg(hx, hy, lx, ly, x1, y1, x2, y2).2))
+            }
+            if op == 10 {
+                let in1 = geo_box_contains_point(hx, hy, lx, ly, x1, y1)
+                let in2 = geo_box_contains_point(hx, hy, lx, ly, x2, y2)
+                return .Some(.Bool(in1 && in2))
+            }
+            if op == 25 {
+                return .Some(.Bool(geo_pg_box_interpt_lseg(hx, hy, lx, ly, x1, y1, x2, y2).0))
+            }
+            if op == 13 {
+                let close = geo_pg_box_closept_lseg(hx, hy, lx, ly, x1, y1, x2, y2)
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Lseg(x1, y1, x2, y2), .Line(a, b, c)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_lseg_closept_line(x1, y1, x2, y2, a, b, c).2))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_point_on_line(x1, y1, a, b, c) && geo_point_on_line(x2, y2, a, b, c)))
+            }
+            if op == 25 {
+                return .Some(.Bool(geo_pg_lseg_interpt_line(x1, y1, x2, y2, a, b, c) is .Some(_)))
+            }
+            if op == 13 {
+                let close = geo_pg_lseg_closept_line(x1, y1, x2, y2, a, b, c)
+                return .Some(.Point(close.0, close.1))
+            }
+            .None
+        },
+        (.Line(a1, b1, c1), .Line(a2, b2, c2)) => {
+            if op == 3 {
+                return match geo_line_interpt_line(a1, b1, c1, a2, b2, c2) {
+                    .Some(point) => .Some(.Point(point.0, point.1)),
+                    .None => .Some(.Null),
+                }
+            }
+            if op == 15 {
+                if geo_line_interpt_line(a1, b1, c1, a2, b2, c2) is .Some(_) {
+                    return .Some(.Float(0.0))
+                }
+                let ratio: f64 = if !geo_fp_zero(a1) && !std.f64.is_nan(a1) && !geo_fp_zero(a2) && !std.f64.is_nan(a2) {
+                    a1 / a2
+                } else if !geo_fp_zero(b1) && !std.f64.is_nan(b1) && !geo_fp_zero(b2) && !std.f64.is_nan(b2) {
+                    b1 / b2
+                } else {
+                    1.0
+                }
+                return .Some(.Float(geo_abs(c1 - ratio * c2) / std.f64.hypot(a1, b1)))
+            }
+            if op == 25 {
+                return .Some(.Bool(geo_line_interpt_line(a1, b1, c1, a2, b2, c2) is .Some(_)))
+            }
+            .None
+        },
+        (.Box(hx1, hy1, lx1, ly1), .Box(hx2, hy2, lx2, ly2)) => {
+            if op == 3 {
+                if !geo_box_overlaps(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2) {
+                    return .Some(.Null)
+                }
+                let box = geo_box_intersect(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)
+                return .Some(.Box(box.0, box.1, box.2, box.3))
+            }
+            if op == 15 {
+                return .Some(.Float(geo_box_distance(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)))
+            }
+            if op == 6 || op == 25 {
+                return .Some(.Bool(geo_box_overlaps(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)))
+            }
+            if op == 9 {
+                return .Some(.Bool(geo_box_contains_box(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_box_contains_box(hx2, hy2, lx2, ly2, hx1, hy1, lx1, ly1)))
+            }
+            if op == 4 {
+                return .Some(.Bool(geo_fp_lt(hx1, lx2)))
+            }
+            if op == 5 {
+                return .Some(.Bool(geo_fp_lt(hx2, lx1)))
+            }
+            if op == 11 {
+                return .Some(.Bool(geo_fp_le(hx1, hx2)))
+            }
+            if op == 12 {
+                return .Some(.Bool(geo_fp_ge(lx1, lx2)))
+            }
+            if op == 14 {
+                return .Some(.Bool(geo_fp_lt(hy1, ly2)))
+            }
+            if op == 22 {
+                return .Some(.Bool(geo_fp_lt(hy2, ly1)))
+            }
+            if op == 24 {
+                return .Some(.Bool(geo_fp_le(hy1, hy2)))
+            }
+            if op == 23 {
+                return .Some(.Bool(geo_fp_ge(ly1, ly2)))
+            }
+            if op == 16 {
+                return .Some(.Bool(geo_fp_le(hy1, ly2)))
+            }
+            if op == 17 {
+                return .Some(.Bool(geo_fp_ge(ly1, hy2)))
+            }
+            if op == 19 {
+                return .Some(.Bool(geo_box_equal(hx1, hy1, lx1, ly1, hx2, hy2, lx2, ly2)))
+            }
+            .None
+        },
+        (.Box(hx, hy, lx, ly), .Point(px, py)) => {
+            if op == 9 {
+                return .Some(.Bool(geo_box_contains_point(hx, hy, lx, ly, px, py)))
+            }
+            if op == 15 {
+                return .Some(.Float(geo_distance_point_box(px, py, hx, hy, lx, ly)))
+            }
+            .None
+        },
+        (.Path(closed1, points1), .Path(closed2, points2)) => {
+            if op == 15 {
+                return match geo_pg_path_distance(closed1, points1, closed2, points2) {
+                    .Some(value) => .Some(.Float(value)),
+                    .None => .Some(.Null),
+                }
+            }
+            if op == 25 {
+                return .Some(.Bool(geo_pg_path_inter(closed1, points1, closed2, points2)))
+            }
+            .None
+        },
+        (.Path(closed, points), .Point(px, py)) => {
+            if op == 9 {
+                return .Some(.Bool(geo_pg_on_ppath(closed, points, px, py)))
+            }
+            if op == 15 {
+                return match geo_pg_dist_ppath(closed, points, px, py) {
+                    .Some(value) => .Some(.Float(value)),
+                    .None => .Some(.Null),
+                }
+            }
+            .None
+        },
+        (.Polygon(points1), .Polygon(points2)) => {
+            if op == 6 {
+                return .Some(.Bool(geo_pg_poly_overlap(points1, points2)))
+            }
+            if op == 9 {
+                return .Some(.Bool(geo_pg_poly_contain_poly(points1, points2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_pg_poly_contain_poly(points2, points1)))
+            }
+            if op == 19 {
+                return .Some(.Bool(geo_pg_plist_same(points1, points2)))
+            }
+            if op == 15 {
+                return match geo_pg_poly_distance(points1, points2) {
+                    .Some(value) => .Some(.Float(value)),
+                    .None => .Some(.Null),
+                }
+            }
+            let b1 = geo_polygon_box(points1)
+            let b2 = geo_polygon_box(points2)
+            if op == 4 {
+                return .Some(.Bool(b1.0 < b2.2))
+            }
+            if op == 5 {
+                return .Some(.Bool(b1.2 > b2.0))
+            }
+            if op == 11 {
+                return .Some(.Bool(b1.0 <= b2.0))
+            }
+            if op == 12 {
+                return .Some(.Bool(b1.2 >= b2.2))
+            }
+            if op == 14 {
+                return .Some(.Bool(b1.1 < b2.3))
+            }
+            if op == 22 {
+                return .Some(.Bool(b1.3 > b2.1))
+            }
+            if op == 24 {
+                return .Some(.Bool(b1.1 <= b2.1))
+            }
+            if op == 23 {
+                return .Some(.Bool(b1.3 >= b2.3))
+            }
+            if op == 16 {
+                return .Some(.Bool(b1.1 <= b2.3))
+            }
+            if op == 17 {
+                return .Some(.Bool(b1.3 >= b2.1))
+            }
+            .None
+        },
+        (.Polygon(points), .Point(px, py)) => {
+            if op == 9 {
+                return .Some(.Bool(geo_pg_point_inside(px, py, points) != 0))
+            }
+            if op == 15 {
+                return .Some(.Float(geo_pg_dist_ppoly(px, py, points)))
+            }
+            .None
+        },
+        (.Polygon(points), .Circle(cx, cy, radius)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_dist_cpoly(points, cx, cy, radius)))
+            }
+            .None
+        },
+        (.Circle(cx, cy, radius), .Polygon(points)) => {
+            if op == 15 {
+                return .Some(.Float(geo_pg_dist_cpoly(points, cx, cy, radius)))
+            }
+            .None
+        },
+        (.Circle(cx1, cy1, r1), .Circle(cx2, cy2, r2)) => {
+            if op == 6 {
+                return .Some(.Bool(geo_circle_overlaps(cx1, cy1, r1, cx2, cy2, r2)))
+            }
+            if op == 9 {
+                return .Some(.Bool(geo_circle_contains_circle(cx1, cy1, r1, cx2, cy2, r2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(geo_circle_contains_circle(cx2, cy2, r2, cx1, cy1, r1)))
+            }
+            if op == 15 {
+                return .Some(.Float(geo_circle_distance(cx1, cy1, r1, cx2, cy2, r2)))
+            }
+            if op == 19 {
+                return .Some(.Bool(geo_circle_equal(cx1, cy1, r1, cx2, cy2, r2)))
+            }
+            if op == 4 {
+                return .Some(.Bool(geo_fp_lt(cx1 + r1, cx2 - r2)))
+            }
+            if op == 5 {
+                return .Some(.Bool(geo_fp_lt(cx2 + r2, cx1 - r1)))
+            }
+            if op == 11 {
+                return .Some(.Bool(geo_fp_le(cx1 + r1, cx2 + r2)))
+            }
+            if op == 12 {
+                return .Some(.Bool(geo_fp_ge(cx1 - r1, cx2 - r2)))
+            }
+            if op == 14 {
+                return .Some(.Bool(geo_fp_lt(cy1 + r1, cy2 - r2)))
+            }
+            if op == 22 {
+                return .Some(.Bool(geo_fp_lt(cy2 + r2, cy1 - r1)))
+            }
+            if op == 24 {
+                return .Some(.Bool(geo_fp_le(cy1 + r1, cy2 + r2)))
+            }
+            if op == 23 {
+                return .Some(.Bool(geo_fp_ge(cy1 - r1, cy2 - r2)))
+            }
+            if op == 16 {
+                return .Some(.Bool(geo_fp_le(cy1 + r1, cy2 - r2)))
+            }
+            if op == 17 {
+                return .Some(.Bool(geo_fp_ge(cy1 - r1, cy2 + r2)))
+            }
+            .None
+        },
+        (.Circle(cx, cy, radius), .Point(px, py)) => {
+            if op == 9 {
+                return .Some(.Bool(geo_circle_contains_point(cx, cy, radius, px, py)))
+            }
+            if op == 15 {
+                let d = geo_point_dt(px, py, cx, cy) - radius
+                if d < 0.0 {
+                    return .Some(.Float(0.0))
+                }
+                return .Some(.Float(d))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn geo_path_distance(closed1: bool, points1: [GeoPoint], closed2: bool, points2: [GeoPoint]) -> f64 {
+    match geo_pg_path_distance(closed1, points1, closed2, points2) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+}
+
+pub fn geo_paths_intersect(closed1: bool, points1: [GeoPoint], closed2: bool, points2: [GeoPoint]) -> bool {
+    geo_pg_path_inter(closed1, points1, closed2, points2)
+}
+
+pub fn geo_polygon_distance(points1: [GeoPoint], points2: [GeoPoint]) -> f64 {
+    match geo_pg_poly_distance(points1, points2) {
+        .Some(value) => value,
+        .None => 0.0,
+    }
+}
+
+pub fn geo_distance_polygon_circle(points: [GeoPoint], cx: f64, cy: f64, radius: f64) -> f64 {
+    geo_pg_dist_cpoly(points, cx, cy, radius)
+}
+
+
+// Double-double arithmetic gives correctly rounded sin/cos matching the C
+// library used by PostgreSQL, which Blood's std.f64 trig differs from by an ulp.
+fn geo_dd_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let bb = s - a
+    let err = (a - (s - bb)) + (b - bb)
+    (s, err)
+}
+
+fn geo_dd_quick_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let err = b - (s - a)
+    (s, err)
+}
+
+fn geo_dd_two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let err = std.f64.fma(a, b, -p)
+    (p, err)
+}
+
+fn geo_dd_add(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let s = geo_dd_two_sum(ah, bh)
+    let e = s.1 + al + bl
+    geo_dd_quick_two_sum(s.0, e)
+}
+
+fn geo_dd_mul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
+    let p = geo_dd_two_prod(ah, bh)
+    let e = p.1 + (ah * bl + al * bh)
+    geo_dd_quick_two_sum(p.0, e)
+}
+
+fn geo_inv_fact_dd(n: i64) -> (f64, f64) {
+    if n == 0 || n == 1 {
+        (1.0, 0.0)
+    } else if n == 2 {
+        (0.5, 0.0)
+    } else if n == 3 {
+        (0.16666666666666666, 9.25185853854297e-18)
+    } else if n == 4 {
+        (0.041666666666666664, 2.3129646346357427e-18)
+    } else if n == 5 {
+        (0.008333333333333333, 1.1564823173178714e-19)
+    } else if n == 6 {
+        (0.001388888888888889, -5.300543954373577e-20)
+    } else if n == 7 {
+        (0.0001984126984126984, 1.7209558293420705e-22)
+    } else if n == 8 {
+        (2.48015873015873e-05, 2.1511947866775882e-23)
+    } else if n == 9 {
+        (2.7557319223985893e-06, -1.858393274046472e-22)
+    } else if n == 10 {
+        (2.755731922398589e-07, 2.3767714622250297e-23)
+    } else if n == 11 {
+        (2.505210838544172e-08, -1.448814070935912e-24)
+    } else if n == 12 {
+        (2.08767569878681e-09, -1.20734505911326e-25)
+    } else if n == 13 {
+        (1.6059043836821613e-10, 1.2585294588752098e-26)
+    } else if n == 14 {
+        (1.1470745597729725e-11, 2.0655512752830745e-28)
+    } else if n == 15 {
+        (7.647163731819816e-13, 7.03872877733453e-30)
+    } else if n == 16 {
+        (4.779477332387385e-14, 4.399205485834081e-31)
+    } else if n == 17 {
+        (2.8114572543455206e-15, 1.6508842730861433e-31)
+    } else if n == 18 {
+        (1.5619206968586225e-16, 1.1910679660273754e-32)
+    } else if n == 19 {
+        (8.22063524662433e-18, 2.2141894119604265e-34)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+pub fn geo_sin_cos(x: f64) -> (f64, f64) {
+    let half_pi_hi: f64 = 1.5707963267948966
+    let half_pi_lo: f64 = 6.123233995736766e-17
+    let k = std.f64.round(x / half_pi_hi).to_i64()
+    let kf = k.to_f64()
+    let product = geo_dd_two_prod(kf, half_pi_hi)
+    let product_lo = product.1 + kf * half_pi_lo
+    let product_norm = geo_dd_quick_two_sum(product.0, product_lo)
+    let r = geo_dd_add(x, 0.0, -product_norm.0, -product_norm.1)
+    let r2 = geo_dd_mul(r.0, r.1, r.0, r.1)
+
+    // sin(r) = r * sum (-1)^j r^(2j)/(2j+1)! through j=9
+    let c9 = geo_inv_fact_dd(19)
+    let mut_sin_hi = -c9.0
+    let mut_sin_lo = -c9.1
+    for step in 0..9 {
+        let j: i64 = 8 - step.to_i64()
+        let m = geo_dd_mul(mut_sin_hi, mut_sin_lo, r2.0, r2.1)
+        let c = geo_inv_fact_dd(2 * j + 1)
+        let ch = if j % 2 == 0 { c.0 } else { -c.0 }
+        let cl = if j % 2 == 0 { c.1 } else { -c.1 }
+        let sum = geo_dd_add(ch, cl, m.0, m.1)
+        mut_sin_hi = sum.0
+        mut_sin_lo = sum.1
+    }
+    let sin_dd = geo_dd_mul(r.0, r.1, mut_sin_hi, mut_sin_lo)
+
+    // cos(r) = sum (-1)^j r^(2j)/(2j)! through j=9
+    let d9 = geo_inv_fact_dd(18)
+    let mut_cos_hi = -d9.0
+    let mut_cos_lo = -d9.1
+    for step in 0..9 {
+        let j: i64 = 8 - step.to_i64()
+        let m = geo_dd_mul(mut_cos_hi, mut_cos_lo, r2.0, r2.1)
+        let c = geo_inv_fact_dd(2 * j)
+        let ch = if j % 2 == 0 { c.0 } else { -c.0 }
+        let cl = if j % 2 == 0 { c.1 } else { -c.1 }
+        let sum = geo_dd_add(ch, cl, m.0, m.1)
+        mut_cos_hi = sum.0
+        mut_cos_lo = sum.1
+    }
+
+    let sin_r = sin_dd.0 + sin_dd.1
+    let cos_r = mut_cos_hi + mut_cos_lo
+    let quadrant = k % 4
+    if quadrant == 0 {
+        (sin_r, cos_r)
+    } else if quadrant == 1 {
+        (cos_r, -sin_r)
+    } else if quadrant == 2 {
+        (-sin_r, -cos_r)
+    } else {
+        (-cos_r, sin_r)
+    }
+}
+
+pub fn geo_sin(x: f64) -> f64 {
+    geo_sin_cos(x).0
+}
+
+pub fn geo_cos(x: f64) -> f64 {
+    geo_sin_cos(x).1
+}
+
+// Exact ports of PostgreSQL geo_ops.c internal helpers so floating-point
+// results and fuzzy comparisons match the C implementation bit for bit.
+
+pub fn geo_pg_line_closept_point(px: f64, py: f64, a: f64, b: f64, c: f64) -> (f64, f64, f64) {
+    let slope = geo_line_invsl(a, b)
+    let tmp = geo_line_construct_pt(px, py, slope)
+    match geo_line_interpt_line(tmp.0, tmp.1, tmp.2, a, b, c) {
+        .Some(closept) => {
+            let dist = geo_point_dt(closept.0, closept.1, px, py)
+            (closept.0, closept.1, dist)
+        },
+        .None => (px, py, std.f64.NAN),
+    }
+}
+
+pub fn geo_pg_lseg_contain(x1: f64, y1: f64, x2: f64, y2: f64, px: f64, py: f64) -> bool {
+    geo_fp_eq(geo_point_dt(px, py, x1, y1) + geo_point_dt(px, py, x2, y2), geo_point_dt(x1, y1, x2, y2))
+}
+
+pub fn geo_pg_lseg_interpt_line(x1: f64, y1: f64, x2: f64, y2: f64, a: f64, b: f64, c: f64) -> Option<(f64, f64)> {
+    let tmp = geo_line_construct_pt(x1, y1, geo_point_sl(x1, y1, x2, y2))
+    match geo_line_interpt_line(tmp.0, tmp.1, tmp.2, a, b, c) {
+        .Some(interpt) => {
+            if !geo_pg_lseg_contain(x1, y1, x2, y2, interpt.0, interpt.1) {
+                return .None
+            }
+            if geo_point_equal(x1, y1, interpt.0, interpt.1) {
+                return .Some((x1, y1))
+            }
+            if geo_point_equal(x2, y2, interpt.0, interpt.1) {
+                return .Some((x2, y2))
+            }
+            .Some(interpt)
+        },
+        .None => .None,
+    }
+}
+
+pub fn geo_pg_lseg_interpt_lseg(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> Option<(f64, f64)> {
+    let tmp = geo_line_construct_pt(cx, cy, geo_point_sl(cx, cy, dx, dy))
+    match geo_pg_lseg_interpt_line(ax, ay, bx, by, tmp.0, tmp.1, tmp.2) {
+        .Some(interpt) => {
+            if !geo_pg_lseg_contain(cx, cy, dx, dy, interpt.0, interpt.1) {
+                return .None
+            }
+            .Some(interpt)
+        },
+        .None => .None,
+    }
+}
+
+pub fn geo_pg_lseg_closept_line(x1: f64, y1: f64, x2: f64, y2: f64, a: f64, b: f64, c: f64) -> (f64, f64, f64) {
+    match geo_pg_lseg_interpt_line(x1, y1, x2, y2, a, b, c) {
+        .Some(interpt) => return (interpt.0, interpt.1, 0.0),
+        .None => (),
+    }
+    let d1 = geo_pg_line_closept_point(x1, y1, a, b, c)
+    let d2 = geo_pg_line_closept_point(x2, y2, a, b, c)
+    if d1.2 < d2.2 {
+        (x1, y1, d1.2)
+    } else {
+        (x2, y2, d2.2)
+    }
+}
+
+pub fn geo_pg_lseg_closept_point(x1: f64, y1: f64, x2: f64, y2: f64, px: f64, py: f64) -> (f64, f64, f64) {
+    let tmp = geo_line_construct_pt(px, py, geo_point_invsl(x1, y1, x2, y2))
+    let res = geo_pg_lseg_closept_line(x1, y1, x2, y2, tmp.0, tmp.1, tmp.2)
+    let dist = geo_point_dt(res.0, res.1, px, py)
+    (res.0, res.1, dist)
+}
+
+pub fn geo_pg_lseg_closept_lseg(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> (f64, f64, f64) {
+    match geo_pg_lseg_interpt_lseg(ax, ay, bx, by, cx, cy, dx, dy) {
+        .Some(interpt) => return (interpt.0, interpt.1, 0.0),
+        .None => (),
+    }
+    let d = geo_pg_lseg_closept_point(ax, ay, bx, by, cx, cy)
+    let mut_x = d.0
+    let mut_y = d.1
+    let mut_dist = d.2
+    let d2 = geo_pg_lseg_closept_point(ax, ay, bx, by, dx, dy)
+    if d2.2 < mut_dist {
+        mut_dist = d2.2
+        mut_x = d2.0
+        mut_y = d2.1
+    }
+    let d3 = geo_pg_lseg_closept_point(cx, cy, dx, dy, ax, ay)
+    if d3.2 < mut_dist {
+        mut_dist = d3.2
+        mut_x = ax
+        mut_y = ay
+    }
+    let d4 = geo_pg_lseg_closept_point(cx, cy, dx, dy, bx, by)
+    if d4.2 < mut_dist {
+        mut_dist = d4.2
+        mut_x = bx
+        mut_y = by
+    }
+    (mut_x, mut_y, mut_dist)
+}
+
+pub fn geo_pg_box_interpt_lseg(hx: f64, hy: f64, lx: f64, ly: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> (bool, f64, f64) {
+    let lbox_hx = if x1 >= x2 { x1 } else { x2 }
+    let lbox_lx = if x1 >= x2 { x2 } else { x1 }
+    let lbox_hy = if y1 >= y2 { y1 } else { y2 }
+    let lbox_ly = if y1 >= y2 { y2 } else { y1 }
+    if !geo_box_overlaps(lbox_hx, lbox_hy, lbox_lx, lbox_ly, hx, hy, lx, ly) {
+        return (false, 0.0, 0.0)
+    }
+    let center = geo_box_center(hx, hy, lx, ly)
+    let closept = geo_pg_lseg_closept_point(x1, y1, x2, y2, center.0, center.1)
+    if geo_box_contains_point(hx, hy, lx, ly, x1, y1) || geo_box_contains_point(hx, hy, lx, ly, x2, y2) {
+        return (true, closept.0, closept.1)
+    }
+    if geo_pg_lseg_interpt_lseg(lx, ly, lx, hy, x1, y1, x2, y2) is .Some(_) {
+        return (true, closept.0, closept.1)
+    }
+    if geo_pg_lseg_interpt_lseg(hx, hy, lx, hy, x1, y1, x2, y2) is .Some(_) {
+        return (true, closept.0, closept.1)
+    }
+    if geo_pg_lseg_interpt_lseg(lx, ly, hx, ly, x1, y1, x2, y2) is .Some(_) {
+        return (true, closept.0, closept.1)
+    }
+    if geo_pg_lseg_interpt_lseg(hx, hy, hx, ly, x1, y1, x2, y2) is .Some(_) {
+        return (true, closept.0, closept.1)
+    }
+    (false, 0.0, 0.0)
+}
+
+pub fn geo_pg_box_closept_point(px: f64, py: f64, hx: f64, hy: f64, lx: f64, ly: f64) -> (f64, f64, f64) {
+    if geo_box_contains_point(hx, hy, lx, ly, px, py) {
+        return (px, py, 0.0)
+    }
+    let d1 = geo_pg_lseg_closept_point(lx, ly, lx, hy, px, py)
+    let mut_dist = d1.2
+    let mut_x = d1.0
+    let mut_y = d1.1
+    let d2 = geo_pg_lseg_closept_point(hx, hy, lx, hy, px, py)
+    if d2.2 < mut_dist {
+        mut_dist = d2.2
+        mut_x = d2.0
+        mut_y = d2.1
+    }
+    let d3 = geo_pg_lseg_closept_point(lx, ly, hx, ly, px, py)
+    if d3.2 < mut_dist {
+        mut_dist = d3.2
+        mut_x = d3.0
+        mut_y = d3.1
+    }
+    let d4 = geo_pg_lseg_closept_point(hx, hy, hx, ly, px, py)
+    if d4.2 < mut_dist {
+        mut_dist = d4.2
+        mut_x = d4.0
+        mut_y = d4.1
+    }
+    (mut_x, mut_y, mut_dist)
+}
+
+pub fn geo_pg_box_closept_lseg(hx: f64, hy: f64, lx: f64, ly: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> (f64, f64, f64) {
+    let hit = geo_pg_box_interpt_lseg(hx, hy, lx, ly, x1, y1, x2, y2)
+    if hit.0 {
+        return (hit.1, hit.2, 0.0)
+    }
+    let d1 = geo_pg_lseg_closept_lseg(lx, ly, lx, hy, x1, y1, x2, y2)
+    let mut_dist = d1.2
+    let mut_x = d1.0
+    let mut_y = d1.1
+    let d2 = geo_pg_lseg_closept_lseg(hx, hy, lx, hy, x1, y1, x2, y2)
+    if d2.2 < mut_dist {
+        mut_dist = d2.2
+        mut_x = d2.0
+        mut_y = d2.1
+    }
+    let d3 = geo_pg_lseg_closept_lseg(lx, ly, hx, ly, x1, y1, x2, y2)
+    if d3.2 < mut_dist {
+        mut_dist = d3.2
+        mut_x = d3.0
+        mut_y = d3.1
+    }
+    let d4 = geo_pg_lseg_closept_lseg(hx, hy, hx, ly, x1, y1, x2, y2)
+    if d4.2 < mut_dist {
+        mut_dist = d4.2
+        mut_x = d4.0
+        mut_y = d4.1
+    }
+    (mut_x, mut_y, mut_dist)
+}
+
+fn geo_pg_lseg_crossing(x: f64, y: f64, prev_x: f64, prev_y: f64) -> i64 {
+    if geo_fp_zero(y) {
+        if geo_fp_zero(x) {
+            return 1000000
+        }
+        if geo_fp_gt(x, 0.0) {
+            if geo_fp_zero(prev_y) {
+                if geo_fp_gt(prev_x, 0.0) { return 0 }
+                return 1000000
+            }
+            if geo_fp_lt(prev_y, 0.0) { return 1 }
+            return -1
+        }
+        if geo_fp_zero(prev_y) {
+            if geo_fp_lt(prev_x, 0.0) { return 0 }
+            return 1000000
+        }
+        return 0
+    }
+    let y_sign: i64 = if geo_fp_gt(y, 0.0) { 1 } else { -1 }
+    if geo_fp_zero(prev_y) {
+        if geo_fp_lt(prev_x, 0.0) { return 0 }
+        return y_sign
+    }
+    if (y_sign < 0 && geo_fp_lt(prev_y, 0.0)) || (y_sign > 0 && geo_fp_gt(prev_y, 0.0)) {
+        return 0
+    }
+    if geo_fp_ge(x, 0.0) && geo_fp_gt(prev_x, 0.0) {
+        return 2 * y_sign
+    }
+    if geo_fp_lt(x, 0.0) && geo_fp_le(prev_x, 0.0) {
+        return 0
+    }
+    let z = (x - prev_x) * y - (y - prev_y) * x
+    if geo_fp_zero(z) {
+        return 1000000
+    }
+    if (y_sign < 0 && geo_fp_lt(z, 0.0)) || (y_sign > 0 && geo_fp_gt(z, 0.0)) {
+        return 0
+    }
+    2 * y_sign
+}
+
+pub fn geo_pg_point_inside(px: f64, py: f64, points: [GeoPoint]) -> i64 {
+    if points.len() == 0 {
+        return 0
+    }
+    let x0 = points[0].x - px
+    let y0 = points[0].y - py
+    let mut_prev_x = x0
+    let mut_prev_y = y0
+    let mut_total: i64 = 0
+    for i in 1..points.len() {
+        let x = points[i].x - px
+        let y = points[i].y - py
+        let cross = geo_pg_lseg_crossing(x, y, mut_prev_x, mut_prev_y)
+        if cross == 1000000 {
+            return 2
+        }
+        mut_total += cross
+        mut_prev_x = x
+        mut_prev_y = y
+    }
+    let cross = geo_pg_lseg_crossing(x0, y0, mut_prev_x, mut_prev_y)
+    if cross == 1000000 {
+        return 2
+    }
+    mut_total += cross
+    if mut_total != 0 {
+        return 1
+    }
+    0
+}
+
+pub fn geo_pg_on_ppath(open_flag: bool, points: [GeoPoint], px: f64, py: f64) -> bool {
+    if points.len() == 0 {
+        return false
+    }
+    if open_flag {
+        let n = points.len() - 1
+        let mut_a = geo_point_dt(px, py, points[0].x, points[0].y)
+        for i in 0..n {
+            let b = geo_point_dt(px, py, points[i + 1].x, points[i + 1].y)
+            if geo_fp_eq(mut_a + b, geo_point_dt(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y)) {
+                return true
+            }
+            mut_a = b
+        }
+        return false
+    }
+    geo_pg_point_inside(px, py, points) != 0
+}
+
+pub fn geo_pg_dist_ppath(open_flag: bool, points: [GeoPoint], px: f64, py: f64) -> Option<f64> {
+    let mut_result: f64 = 0.0
+    let mut_have = false
+    for i in 0..points.len() {
+        let iprev: u64 = if i > 0 {
+            i - 1
+        } else {
+            if open_flag {
+                continue
+            }
+            points.len() - 1
+        }
+        let d = geo_pg_lseg_closept_point(points[iprev].x, points[iprev].y, points[i].x, points[i].y, px, py)
+        if !mut_have || d.2 < mut_result {
+            mut_result = d.2
+            mut_have = true
+        }
+    }
+    if !mut_have {
+        return .None
+    }
+    .Some(mut_result)
+}
+
+pub fn geo_pg_path_distance(open1: bool, points1: [GeoPoint], open2: bool, points2: [GeoPoint]) -> Option<f64> {
+    let mut_result: f64 = 0.0
+    let mut_have = false
+    for i in 0..points1.len() {
+        let iprev: u64 = if i > 0 {
+            i - 1
+        } else {
+            if open1 {
+                continue
+            }
+            points1.len() - 1
+        }
+        for j in 0..points2.len() {
+            let jprev: u64 = if j > 0 {
+                j - 1
+            } else {
+                if open2 {
+                    continue
+                }
+                points2.len() - 1
+            }
+            let d = geo_pg_lseg_closept_lseg(points1[iprev].x, points1[iprev].y, points1[i].x, points1[i].y, points2[jprev].x, points2[jprev].y, points2[j].x, points2[j].y)
+            if !mut_have || d.2 < mut_result {
+                mut_result = d.2
+                mut_have = true
+            }
+        }
+    }
+    if !mut_have {
+        return .None
+    }
+    .Some(mut_result)
+}
+
+pub fn geo_pg_path_inter(open1: bool, points1: [GeoPoint], open2: bool, points2: [GeoPoint]) -> bool {
+    if points1.len() == 0 || points2.len() == 0 {
+        return false
+    }
+    let b1 = geo_polygon_box(points1)
+    let b2 = geo_polygon_box(points2)
+    if !geo_box_overlaps(b1.0, b1.1, b1.2, b1.3, b2.0, b2.1, b2.2, b2.3) {
+        return false
+    }
+    for i in 0..points1.len() {
+        let iprev: u64 = if i > 0 {
+            i - 1
+        } else {
+            if open1 {
+                continue
+            }
+            points1.len() - 1
+        }
+        for j in 0..points2.len() {
+            let jprev: u64 = if j > 0 {
+                j - 1
+            } else {
+                if open2 {
+                    continue
+                }
+                points2.len() - 1
+            }
+            if geo_pg_lseg_interpt_lseg(points1[iprev].x, points1[iprev].y, points1[i].x, points1[i].y, points2[jprev].x, points2[jprev].y, points2[j].x, points2[j].y) is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn geo_pg_dist_ppoly(px: f64, py: f64, points: [GeoPoint]) -> f64 {
+    if points.len() == 0 {
+        return 0.0
+    }
+    if geo_pg_point_inside(px, py, points) != 0 {
+        return 0.0
+    }
+    let last = points.len() - 1
+    let mut_result = geo_pg_lseg_closept_point(points[0].x, points[0].y, points[last].x, points[last].y, px, py).2
+    for i in 0..last {
+        let d = geo_pg_lseg_closept_point(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y, px, py).2
+        if d < mut_result {
+            mut_result = d
+        }
+    }
+    mut_result
+}
+
+pub fn geo_pg_poly_overlap(points1: [GeoPoint], points2: [GeoPoint]) -> bool {
+    if points1.len() == 0 || points2.len() == 0 {
+        return false
+    }
+    let b1 = geo_polygon_box(points1)
+    let b2 = geo_polygon_box(points2)
+    if !geo_box_overlaps(b1.0, b1.1, b1.2, b1.3, b2.0, b2.1, b2.2, b2.3) {
+        return false
+    }
+    for i in 0..points1.len() {
+        let iprev = if i == 0 { points1.len() - 1 } else { i - 1 }
+        for j in 0..points2.len() {
+            let jprev = if j == 0 { points2.len() - 1 } else { j - 1 }
+            if geo_pg_lseg_interpt_lseg(points1[iprev].x, points1[iprev].y, points1[i].x, points1[i].y, points2[jprev].x, points2[jprev].y, points2[j].x, points2[j].y) is .Some(_) {
+                return true
+            }
+        }
+    }
+    geo_pg_point_inside(points1[0].x, points1[0].y, points2) != 0 || geo_pg_point_inside(points2[0].x, points2[0].y, points1) != 0
+}
+
+fn geo_pg_touched_lseg_inside_poly(ax: f64, ay: f64, bx: f64, by: f64, sx1: f64, sy1: f64, sx2: f64, sy2: f64, poly: [GeoPoint], start: u64) -> bool {
+    if geo_point_equal(ax, ay, sx1, sy1) {
+        if geo_pg_lseg_contain(ax, ay, bx, by, sx2, sy2) {
+            return geo_pg_lseg_inside_poly(bx, by, sx2, sy2, poly, start)
+        }
+    } else if geo_point_equal(ax, ay, sx2, sy2) {
+        if geo_pg_lseg_contain(ax, ay, bx, by, sx1, sy1) {
+            return geo_pg_lseg_inside_poly(bx, by, sx1, sy1, poly, start)
+        }
+    } else if geo_pg_lseg_contain(ax, ay, bx, by, sx1, sy1) {
+        return geo_pg_lseg_inside_poly(bx, by, sx1, sy1, poly, start)
+    } else if geo_pg_lseg_contain(ax, ay, bx, by, sx2, sy2) {
+        return geo_pg_lseg_inside_poly(bx, by, sx2, sy2, poly, start)
+    }
+    true
+}
+
+pub fn geo_pg_lseg_inside_poly(ax: f64, ay: f64, bx: f64, by: f64, poly: [GeoPoint], start: u64) -> bool {
+    let npts = poly.len()
+    if npts == 0 {
+        return false
+    }
+    let mut_sx1 = if start == 0 { poly[npts - 1].x } else { poly[start - 1].x }
+    let mut_sy1 = if start == 0 { poly[npts - 1].y } else { poly[start - 1].y }
+    let mut_res = true
+    let mut_intersection = false
+    for i in start..npts {
+        let sx2 = poly[i].x
+        let sy2 = poly[i].y
+        if geo_pg_lseg_contain(mut_sx1, mut_sy1, sx2, sy2, ax, ay) {
+            if geo_pg_lseg_contain(mut_sx1, mut_sy1, sx2, sy2, bx, by) {
+                return true
+            }
+            mut_res = geo_pg_touched_lseg_inside_poly(ax, ay, bx, by, mut_sx1, mut_sy1, sx2, sy2, poly, i + 1)
+        } else if geo_pg_lseg_contain(mut_sx1, mut_sy1, sx2, sy2, bx, by) {
+            mut_res = geo_pg_touched_lseg_inside_poly(bx, by, ax, ay, mut_sx1, mut_sy1, sx2, sy2, poly, i + 1)
+        } else {
+            match geo_pg_lseg_interpt_lseg(ax, ay, bx, by, mut_sx1, mut_sy1, sx2, sy2) {
+                .Some(interpt) => {
+                    mut_intersection = true
+                    mut_res = geo_pg_lseg_inside_poly(ax, ay, interpt.0, interpt.1, poly, i + 1)
+                    if mut_res {
+                        mut_res = geo_pg_lseg_inside_poly(bx, by, interpt.0, interpt.1, poly, i + 1)
+                    }
+                },
+                .None => (),
+            }
+        }
+        if !mut_res {
+            break
+        }
+        mut_sx1 = sx2
+        mut_sy1 = sy2
+    }
+    if mut_res && !mut_intersection {
+        let mx = (ax + bx) / 2.0
+        let my = (ay + by) / 2.0
+        mut_res = geo_pg_point_inside(mx, my, poly) != 0
+    }
+    mut_res
+}
+
+pub fn geo_pg_poly_contain_poly(contains: [GeoPoint], contained: [GeoPoint]) -> bool {
+    if contains.len() == 0 || contained.len() == 0 {
+        return false
+    }
+    let b1 = geo_polygon_box(contains)
+    let b2 = geo_polygon_box(contained)
+    if !geo_box_contains_box(b1.0, b1.1, b1.2, b1.3, b2.0, b2.1, b2.2, b2.3) {
+        return false
+    }
+    let mut_sx = contained[contained.len() - 1].x
+    let mut_sy = contained[contained.len() - 1].y
+    for i in 0..contained.len() {
+        if !geo_pg_lseg_inside_poly(mut_sx, mut_sy, contained[i].x, contained[i].y, contains, 0) {
+            return false
+        }
+        mut_sx = contained[i].x
+        mut_sy = contained[i].y
+    }
+    true
+}
+
+pub fn geo_pg_plist_same(p1: [GeoPoint], p2: [GeoPoint]) -> bool {
+    let npts = p1.len()
+    if npts != p2.len() || npts == 0 {
+        return false
+    }
+    for i in 0..npts {
+        if geo_point_equal(p2[i].x, p2[i].y, p1[0].x, p1[0].y) {
+            let mut_forward = true
+            let mut_j = i + 1
+            for ii in 1..npts {
+                if mut_j >= npts {
+                    mut_j = 0
+                }
+                if !geo_point_equal(p2[mut_j].x, p2[mut_j].y, p1[ii].x, p1[ii].y) {
+                    mut_forward = false
+                    break
+                }
+                mut_j += 1
+            }
+            if mut_forward {
+                return true
+            }
+            let mut_backward = true
+            let mut_bj: i64 = i.to_i64() - 1
+            for ii in 1..npts {
+                if mut_bj < 0 {
+                    mut_bj = (npts - 1).to_i64()
+                }
+                let jj = mut_bj.to_u64()
+                if !geo_point_equal(p2[jj].x, p2[jj].y, p1[ii].x, p1[ii].y) {
+                    mut_backward = false
+                    break
+                }
+                mut_bj -= 1
+            }
+            if mut_backward {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn geo_pg_poly_distance(points1: [GeoPoint], points2: [GeoPoint]) -> Option<f64> {
+    if geo_pg_poly_overlap(points1, points2) {
+        return .Some(0.0)
+    }
+    if points1.len() == 0 || points2.len() == 0 {
+        return .None
+    }
+    let mut_result: f64 = 0.0
+    let mut_have = false
+    for i in 0..points1.len() {
+        let iprev = if i == 0 { points1.len() - 1 } else { i - 1 }
+        for j in 0..points2.len() {
+            let jprev = if j == 0 { points2.len() - 1 } else { j - 1 }
+            let d = geo_pg_lseg_closept_lseg(points1[iprev].x, points1[iprev].y, points1[i].x, points1[i].y, points2[jprev].x, points2[jprev].y, points2[j].x, points2[j].y)
+            if !mut_have || d.2 < mut_result {
+                mut_result = d.2
+                mut_have = true
+            }
+        }
+    }
+    if !mut_have {
+        return .None
+    }
+    .Some(mut_result)
+}
+
+pub fn geo_pg_dist_cpoly(points: [GeoPoint], cx: f64, cy: f64, radius: f64) -> f64 {
+    let d = geo_pg_dist_ppoly(cx, cy, points) - radius
+    if d < 0.0 { 0.0 } else { d }
+}

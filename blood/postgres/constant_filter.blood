@@ -9,11 +9,11 @@ struct ConstantSelectClauses {
 }
 
 fn constant_clause_keyword(name: str) -> bool {
-    name == "where" || name == "order" || name == "limit" || name == "offset"
+    name == "where" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "window"
 }
 
 fn constant_where_boundary(name: str) -> bool {
-    name == "where" || name == "order" || name == "limit" || name == "offset" || name == "group" || name == "having" || name == "union" || name == "intersect" || name == "except" || name == "for" || name == "returning"
+    constant_clause_keyword(name) || name == "group" || name == "having" || name == "union" || name == "intersect" || name == "except" || name == "for" || name == "returning"
 }
 
 fn follows_as_alias(tokens: [Token], at: u64) -> bool {
@@ -95,11 +95,11 @@ fn constant_select_body_tokens(tokens: [Token], end: u64) -> Vec<Token> {
     body
 }
 
-fn eval_constant_select_result(tokens: [Token], params: [Option<Value>]) -> ResultSet fails { SqlError } {
+fn eval_constant_select_result(db: Database, tokens: [Token], params: [Option<Value>]) -> ResultSet fails { SqlError } {
     let clauses = find_constant_select_clauses(tokens)
     let evaluated = match clauses {
-        .Some(found) => eval_select_set_tokens(constant_select_body_tokens(tokens, found.body_end), params)?,
-        .None => eval_select_set_tokens(tokens, params)?,
+        .Some(found) => eval_select_set_tokens_db(db, constant_select_body_tokens(tokens, found.body_end), params)?,
+        .None => eval_select_set_tokens_db(db, tokens, params)?,
     }
     let info = Vec.with_capacity<ResultColumnInfo>(evaluated.columns.len())
     for column in evaluated.columns {
@@ -118,8 +118,9 @@ fn eval_constant_select_result(tokens: [Token], params: [Option<Value>]) -> Resu
                     fail .Syntax { message: "expected expression in WHERE", position: tokens[where_start].start }
                 }
                 let source = empty_group_source()
+                source.db = source_db(db)
                 let row = Vec.new<Value>()
-                let (keep, after) = eval_row_predicate_or(tokens, where_start, params, source, row)?
+                let (keep, after) = eval_row_predicate_or(db, tokens, where_start, params, source, row)?
                 if after != found.where_end {
                     fail .Syntax { message: "unexpected token in WHERE", position: tokens[after].start }
                 }
@@ -132,7 +133,7 @@ fn eval_constant_select_result(tokens: [Token], params: [Option<Value>]) -> Resu
         .None => ResultSet { columns: info, rows },
     }
     match clauses {
-        .Some(found) => apply_set_trailing_clause(tokens, found.trailing_start, params, move result)?,
+        .Some(found) => apply_set_trailing_clause(db, tokens, found.trailing_start, params, move result)?,
         .None => result,
     }
 }

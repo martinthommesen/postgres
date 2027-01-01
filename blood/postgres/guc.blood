@@ -1,0 +1,1514 @@
+namespace postgres.sql
+
+pub struct GucDef {
+    pub name: str
+    pub reset_val: str
+    pub boot_val: str
+    pub unit: str
+    pub category: str
+    pub short_desc: str
+    pub extra_desc: str
+    pub context: str
+    pub vartype: str
+    pub min_val: str
+    pub max_val: str
+    pub enumvals: str
+    pub source: str
+}
+
+pub struct GucSetting {
+    pub name: str
+    pub value: str
+    pub local: bool
+    pub saved: Option<str>
+}
+
+fn guc_def(name: str, reset_val: str, boot_val: str, unit: str, category: str, short_desc: str, context: str, vartype: str) -> GucDef {
+    GucDef {
+        name: name.clone()
+        reset_val: reset_val.clone()
+        boot_val: boot_val.clone()
+        unit: unit.clone()
+        category: category.clone()
+        short_desc: short_desc.clone()
+        extra_desc: ""
+        context: context.clone()
+        vartype: vartype.clone()
+        min_val: ""
+        max_val: ""
+        enumvals: ""
+        source: "default"
+    }
+}
+
+fn guc_bool_def(name: str, default_value: str, category: str, short_desc: str) -> GucDef {
+    guc_def(name, default_value, default_value, "", category, short_desc, "user", "bool")
+}
+
+fn guc_int_def(name: str, default_value: str, min_value: str, max_value: str, category: str, short_desc: str) -> GucDef {
+    let def = guc_def(name, default_value, default_value, "", category, short_desc, "user", "integer")
+    def.min_val = min_value.clone()
+    def.max_val = max_value.clone()
+    def
+}
+
+fn guc_real_def(name: str, default_value: str, min_value: str, max_value: str, category: str, short_desc: str) -> GucDef {
+    let def = guc_def(name, default_value, default_value, "", category, short_desc, "user", "real")
+    def.min_val = min_value.clone()
+    def.max_val = max_value.clone()
+    def
+}
+
+fn guc_string_def(name: str, default_value: str, category: str, short_desc: str) -> GucDef {
+    guc_def(name, default_value, default_value, "", category, short_desc, "user", "string")
+}
+
+fn guc_defs() -> Vec<GucDef> {
+    let out = Vec.new<GucDef>()
+    let locale_cat = "Client Connection Defaults / Locale and Formatting"
+    let stmt_cat = "Client Connection Defaults / Statement Behavior"
+    let memory_cat = "Resource Usage / Memory"
+    let preset_cat = "Preset Options"
+    out.push(guc_def("application_name", "", "", "", "Reporting and Logging / What to Log", "Sets the application name to be reported in statistics and logs.", "user", "string"))
+    out.push(guc_def("block_size", "8192", "8192", "", preset_cat, "Shows the size of a disk block.", "internal", "integer"))
+    out.push(guc_def("bytea_output", "hex", "hex", "", stmt_cat, "Sets the output format for bytea.", "user", "enum"))
+    out.push(guc_def("check_function_bodies", "on", "on", "", stmt_cat, "Check routine bodies during CREATE FUNCTION and CREATE PROCEDURE.", "user", "bool"))
+    out.push(guc_def("client_encoding", "UTF8", "SQL_ASCII", "", locale_cat, "Sets the client's character set encoding.", "user", "string"))
+    out.push(guc_def("client_min_messages", "notice", "notice", "", stmt_cat, "Sets the message levels that are sent to the client.", "user", "enum"))
+    out.push(guc_def("data_checksums", "on", "off", "", preset_cat, "Shows whether data checksums are turned on for this cluster.", "internal", "enum"))
+    out.push(guc_def("DateStyle", "ISO, MDY", "ISO, MDY", "", locale_cat, "Sets the display format for date and time values.", "user", "string"))
+    out.push(guc_def("default_tablespace", "", "", "", stmt_cat, "Sets the default tablespace to create tables and indexes in.", "user", "string"))
+    out.push(guc_def("default_text_search_config", "pg_catalog.english", "pg_catalog.simple", "", locale_cat, "Sets default text search configuration.", "user", "string"))
+    out.push(guc_def("default_transaction_isolation", "read committed", "read committed", "", stmt_cat, "Sets the transaction isolation level of each new transaction.", "user", "enum"))
+    out.push(guc_def("default_transaction_read_only", "off", "off", "", stmt_cat, "Sets the default read-only status of new transactions.", "user", "bool"))
+    out.push(guc_def("effective_cache_size", "524288", "524288", "8kB", "Query Tuning / Planner Cost Constants", "Sets the planner's assumption about the total size of the data caches.", "user", "integer"))
+    out.push(guc_def("extra_float_digits", "1", "1", "", locale_cat, "Sets the number of digits displayed for floating-point values.", "user", "integer"))
+    out.push(guc_def("idle_in_transaction_session_timeout", "0", "0", "ms", stmt_cat, "Sets the maximum allowed idle time between any queries in a transaction.", "user", "integer"))
+    out.push(guc_def("integer_datetimes", "on", "on", "", preset_cat, "Datetimes are integer based.", "internal", "bool"))
+    out.push(guc_def("IntervalStyle", "postgres", "postgres", "", locale_cat, "Sets the display format for interval values.", "user", "enum"))
+    out.push(guc_def("is_superuser", "on", "on", "", preset_cat, "Shows whether the current user is a superuser.", "internal", "bool"))
+    out.push(guc_def("lc_collate", "C", "C", "", preset_cat, "Shows the collation order locale.", "internal", "string"))
+    out.push(guc_def("lc_ctype", "C", "C", "", preset_cat, "Shows the character classification and case conversion locale.", "internal", "string"))
+    out.push(guc_def("lock_timeout", "0", "0", "ms", stmt_cat, "Sets the maximum allowed duration of any wait for a lock.", "user", "integer"))
+    out.push(guc_def("log_statement", "none", "none", "", "Reporting and Logging / What to Log", "Sets the type of statements logged.", "superuser", "enum"))
+    out.push(guc_def("maintenance_work_mem", "65536", "65536", "kB", memory_cat, "Sets the maximum memory to be used for maintenance operations.", "user", "integer"))
+    out.push(guc_def("max_connections", "100", "100", "", "Connections and Authentication / Connection Settings", "Sets the maximum number of concurrent connections.", "postmaster", "integer"))
+    out.push(guc_def("quote_all_identifiers", "off", "off", "", "Version and Platform Compatibility / Previous PostgreSQL Versions", "When generating SQL code, add quoting to all identifiers.", "user", "bool"))
+    out.push(guc_def("random_page_cost", "4", "4", "", "Query Tuning / Planner Cost Constants", "Sets the planner's estimate of the cost of a nonsequentially fetched disk page.", "user", "real"))
+    out.push(guc_def("row_security", "on", "on", "", stmt_cat, "Enable row security.", "user", "bool"))
+    out.push(guc_def("search_path", "\"$$user\", public", "\"$$user\", public", "", stmt_cat, "Sets the schema search order for names that are not schema-qualified.", "user", "string"))
+    out.push(guc_def("seq_page_cost", "1", "1", "", "Query Tuning / Planner Cost Constants", "Sets the planner's estimate of the cost of a sequentially fetched disk page.", "user", "real"))
+    out.push(guc_def("server_encoding", "UTF8", "SQL_ASCII", "", preset_cat, "Shows the server (database) character set encoding.", "internal", "string"))
+    out.push(guc_def("server_version", "20devel", "20devel", "", preset_cat, "Shows the server version.", "internal", "string"))
+    out.push(guc_def("server_version_num", "200000", "200000", "", preset_cat, "Shows the server version as a number.", "internal", "integer"))
+    out.push(guc_def("shared_buffers", "16384", "16384", "8kB", memory_cat, "Sets the number of shared memory buffers used by the server.", "postmaster", "integer"))
+    out.push(guc_def("standard_conforming_strings", "on", "on", "", "Version and Platform Compatibility / Previous PostgreSQL Versions", "Causes '...' strings to treat backslashes literally.", "user", "bool"))
+    out.push(guc_def("statement_timeout", "0", "0", "ms", stmt_cat, "Sets the maximum allowed duration of any statement.", "user", "integer"))
+    out.push(guc_def("synchronous_commit", "on", "on", "", "Write-Ahead Log / Settings", "Sets the current transaction's synchronization level.", "user", "enum"))
+    out.push(guc_def("TimeZone", "UTC", "GMT", "", locale_cat, "Sets the time zone for displaying and interpreting time stamps.", "user", "string"))
+    out.push(guc_def("timezone_abbreviations", "Default", "Default", "", locale_cat, "Selects a file of time zone abbreviations.", "user", "string"))
+    out.push(guc_def("transaction_isolation", "read committed", "read committed", "", stmt_cat, "Sets the current transaction's isolation level.", "user", "enum"))
+    out.push(guc_def("transaction_read_only", "off", "off", "", stmt_cat, "Sets the current transaction's read-only status.", "user", "bool"))
+    out.push(guc_def("work_mem", "4096", "4096", "kB", memory_cat, "Sets the maximum memory to be used for query workspaces.", "user", "integer"))
+    out.push(guc_def("xmloption", "content", "content", "", stmt_cat, "Sets whether XML data in implicit parsing and serialization operations is to be considered as documents or content fragments.", "user", "enum"))
+    let planner_cat = "Query Tuning / Planner Method Configuration"
+    let cost_cat = "Query Tuning / Planner Cost Constants"
+    let gen_cat = "Query Tuning / Other Planner Options"
+    let res_cat = "Resource Usage / Memory"
+    let conn_cat = "Client Connection Defaults / Statement Behavior"
+    let preset_cat = "Preset Options"
+    let log_cat = "Reporting and Logging / What to Log"
+    out.push(guc_bool_def("enable_seqscan", "on", planner_cat, "Enables the planner's use of sequential-scan plans."))
+    out.push(guc_bool_def("enable_indexscan", "on", planner_cat, "Enables the planner's use of index-scan plans."))
+    out.push(guc_bool_def("enable_indexonlyscan", "on", planner_cat, "Enables the planner's use of index-only-scan plans."))
+    out.push(guc_bool_def("enable_bitmapscan", "on", planner_cat, "Enables the planner's use of bitmap-scan plans."))
+    out.push(guc_bool_def("enable_tidscan", "on", planner_cat, "Enables the planner's use of TID scan plans."))
+    out.push(guc_bool_def("enable_hashagg", "on", planner_cat, "Enables the planner's use of hashed aggregation plans."))
+    out.push(guc_bool_def("enable_sort", "on", planner_cat, "Enables the planner's use of explicit sort steps."))
+    out.push(guc_bool_def("enable_hashjoin", "on", planner_cat, "Enables the planner's use of hash join plans."))
+    out.push(guc_bool_def("enable_mergejoin", "on", planner_cat, "Enables the planner's use of merge join plans."))
+    out.push(guc_bool_def("enable_nestloop", "on", planner_cat, "Enables the planner's use of nested-loop join plans."))
+    out.push(guc_bool_def("enable_material", "on", planner_cat, "Enables the planner's use of materialization."))
+    out.push(guc_bool_def("enable_memoize", "on", planner_cat, "Enables the planner's use of memoize plans."))
+    out.push(guc_bool_def("enable_incremental_sort", "on", planner_cat, "Enables the planner's use of incremental sort steps."))
+    out.push(guc_bool_def("enable_gathermerge", "on", planner_cat, "Enables the planner's use of gather merge plans."))
+    out.push(guc_bool_def("enable_parallel_append", "on", planner_cat, "Enables the planner's use of parallel append plans."))
+    out.push(guc_bool_def("enable_parallel_hash", "on", planner_cat, "Enables the planner's use of parallel hash plans."))
+    out.push(guc_bool_def("enable_partition_pruning", "on", planner_cat, "Enables plan-time and execution-time partition pruning."))
+    out.push(guc_bool_def("enable_partitionwise_join", "off", planner_cat, "Enables partitionwise join."))
+    out.push(guc_bool_def("enable_partitionwise_aggregate", "off", planner_cat, "Enables partitionwise aggregation."))
+    out.push(guc_bool_def("enable_async_append", "on", planner_cat, "Enables the planner's use of async append plans."))
+    out.push(guc_bool_def("enable_group_by_reordering", "on", planner_cat, "Enables reordering of GROUP BY keys."))
+    out.push(guc_bool_def("enable_distinct_reordering", "on", planner_cat, "Enables reordering of DISTINCT keys."))
+    out.push(guc_bool_def("enable_self_join_elimination", "on", planner_cat, "Enables removal of self-joins."))
+    out.push(guc_bool_def("enable_ordered_set_aggregates", "on", planner_cat, "Enables reordering of ordered-set aggregate inputs."))
+    out.push(guc_real_def("cpu_tuple_cost", "0.01", "0", "1e100", cost_cat, "Sets the planner's estimate of the cost of processing each tuple."))
+    out.push(guc_real_def("cpu_index_tuple_cost", "0.005", "0", "1e100", cost_cat, "Sets the planner's estimate of the cost of processing each index entry."))
+    out.push(guc_real_def("cpu_operator_cost", "0.0025", "0", "1e100", cost_cat, "Sets the planner's estimate of the cost of processing each operator or function call."))
+    out.push(guc_real_def("parallel_setup_cost", "1000", "0", "1e100", cost_cat, "Sets the planner's estimate of the cost of starting up worker processes for parallel query."))
+    out.push(guc_real_def("parallel_tuple_cost", "0.1", "0", "1e100", cost_cat, "Sets the planner's estimate of the cost of passing each tuple from a worker to the leader."))
+    out.push(guc_int_def("default_statistics_target", "100", "1", "10000", gen_cat, "Sets the default statistics target."))
+    out.push(guc_int_def("join_collapse_limit", "8", "1", "2147483647", gen_cat, "Sets the FROM-list size beyond which JOIN constructs are not flattened."))
+    out.push(guc_int_def("from_collapse_limit", "8", "1", "2147483647", gen_cat, "Sets the FROM-list size beyond which subqueries are not collapsed."))
+    out.push(guc_bool_def("geqo", "on", gen_cat, "Enables genetic query optimization."))
+    out.push(guc_int_def("geqo_threshold", "12", "2", "2147483647", gen_cat, "Sets the threshold of FROM items beyond which GEQO is used."))
+    out.push(guc_bool_def("jit", "off", gen_cat, "Allow JIT compilation."))
+    out.push(guc_int_def("max_parallel_workers_per_gather", "2", "0", "1024", res_cat, "Sets the maximum number of parallel processes per executor node."))
+    out.push(guc_def("temp_buffers", "1024", "1024", "8kB", res_cat, "Sets the maximum number of temporary buffers used by each session.", "user", "integer"))
+    out.push(guc_def("min_parallel_table_scan_size", "8192", "8192", "kB", res_cat, "Sets the minimum amount of table data for a parallel scan.", "user", "integer"))
+    out.push(guc_def("min_parallel_index_scan_size", "512", "512", "kB", res_cat, "Sets the minimum amount of index data for a parallel scan.", "user", "integer"))
+    out.push(guc_real_def("cursor_tuple_fraction", "0.1", "0", "1", gen_cat, "Sets the planner's estimate of the fraction of a cursor's rows that will be retrieved."))
+    out.push(guc_string_def("plan_cache_mode", "auto", gen_cat, "Controls the planner's selection of custom or generic plan."))
+    out.push(guc_real_def("jit_above_cost", "100000", "-1", "1e100", gen_cat, "Perform JIT compilation if query is more expensive."))
+    out.push(guc_real_def("jit_inline_above_cost", "500000", "-1", "1e100", gen_cat, "Perform JIT inlining if query is more expensive."))
+    out.push(guc_real_def("jit_optimize_above_cost", "500000", "-1", "1e100", gen_cat, "Optimize JIT-compiled functions if query is more expensive."))
+    out.push(guc_int_def("geqo_effort", "5", "1", "10", gen_cat, "Sets the GEQO effort."))
+    out.push(guc_int_def("geqo_pool_size", "0", "0", "2147483647", gen_cat, "Sets the GEQO pool size."))
+    out.push(guc_int_def("geqo_generations", "0", "0", "2147483647", gen_cat, "Sets the GEQO number of generations."))
+    out.push(guc_real_def("geqo_selection_bias", "2", "1.5", "2", gen_cat, "Sets the GEQO selection bias."))
+    out.push(guc_int_def("geqo_seed", "0", "0", "1", gen_cat, "Sets the GEQO seed."))
+    out.push(guc_bool_def("parallel_leader_participation", "on", res_cat, "Controls whether the leader process participates in parallel queries."))
+    out.push(guc_int_def("max_parallel_workers", "8", "0", "1024", res_cat, "Sets the maximum number of parallel workers."))
+    out.push(guc_int_def("max_parallel_maintenance_workers", "2", "0", "1024", res_cat, "Sets the maximum number of parallel processes per maintenance operation."))
+    out.push(guc_int_def("max_worker_processes", "8", "0", "1024", res_cat, "Sets the maximum number of background processes."))
+    out.push(guc_int_def("max_prepared_transactions", "64", "0", "262143", res_cat, "Sets the maximum number of simultaneously prepared transactions."))
+    out.push(guc_bool_def("fsync", "on", "Write-Ahead Log / Settings", "Forces synchronization of updates to disk."))
+    out.push(guc_bool_def("full_page_writes", "on", "Write-Ahead Log / Settings", "Writes full pages to WAL when first modified after a checkpoint."))
+    out.push(guc_string_def("wal_level", "replica", "Write-Ahead Log / Settings", "Sets the level of information written to the WAL."))
+    out.push(guc_string_def("constraint_exclusion", "partition", gen_cat, "Enables the planner to use constraints to optimize queries."))
+    let count = out.len()
+    for i in 0..count {
+        let n = out[i].name.clone()
+        if n == "client_min_messages" {
+            out[i].enumvals = "debug5,debug4,debug3,debug2,debug1,log,notice,warning,error"
+        } else if n == "log_statement" {
+            out[i].enumvals = "none,ddl,mod,all"
+        } else if n == "IntervalStyle" {
+            out[i].enumvals = "postgres,postgres_verbose,sql_standard,iso_8601"
+        } else if n == "bytea_output" {
+            out[i].enumvals = "hex,escape"
+        } else if n == "synchronous_commit" {
+            out[i].enumvals = "local,remote_write,remote_apply,on,off"
+        } else if n == "xmloption" {
+            out[i].enumvals = "content,document"
+        } else if n == "DateStyle" {
+            out[i].extra_desc = "Also controls interpretation of ambiguous date inputs."
+        } else if n == "statement_timeout" {
+            out[i].extra_desc = "0 disables the timeout."
+            out[i].min_val = "0"
+            out[i].max_val = "2147483647"
+        } else if n == "lock_timeout" {
+            out[i].extra_desc = "0 disables the timeout."
+            out[i].min_val = "0"
+            out[i].max_val = "2147483647"
+        } else if n == "idle_in_transaction_session_timeout" {
+            out[i].min_val = "0"
+            out[i].max_val = "2147483647"
+        } else if n == "work_mem" {
+            out[i].extra_desc = "This much memory can be used by each internal sort operation and hash table before switching to temporary disk files."
+            out[i].min_val = "64"
+            out[i].max_val = "2147483647"
+        } else if n == "maintenance_work_mem" {
+            out[i].min_val = "1024"
+            out[i].max_val = "2147483647"
+        } else if n == "effective_cache_size" {
+            out[i].min_val = "1"
+            out[i].max_val = "2147483647"
+        } else if n == "TimeZone" {
+            out[i].source = "default"
+        } else if n == "server_encoding" || n == "client_encoding" {
+            out[i].source = "default"
+        } else if n == "DateStyle" || n == "default_text_search_config" {
+            out[i].source = "configuration file"
+        } else if n == "max_connections" || n == "shared_buffers" {
+            out[i].source = "configuration file"
+        } else if n == "extra_float_digits" {
+            out[i].min_val = "-15"
+            out[i].max_val = "3"
+        }
+    }
+    out
+}
+
+pub fn guc_find_def(name: str) -> Option<GucDef> {
+    let lowered = std.text.ascii_lower_str(name)
+    let defs = guc_defs()
+    for def in move defs {
+        if std.text.ascii_lower_str(def.name) == lowered {
+            return .Some(def)
+        }
+    }
+    .None
+}
+
+fn guc_state_index(db: view Database) -> u64 {
+    session_index(db)
+}
+
+fn guc_lookup_override(entries: [ (str, str) ], lowered: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..entries.len() {
+        if std.text.ascii_lower_str(entries[i].0) == lowered {
+            found = .Some(entries[i].1.clone())
+        }
+    }
+    found
+}
+
+fn guc_put_override(mut entries: Vec<(str, str)>, name: str, value: str) {
+    let lowered = std.text.ascii_lower_str(name)
+    for i in 0..entries.len() {
+        if std.text.ascii_lower_str(entries[i].0) == lowered {
+            entries[i].1 = value.clone()
+            return
+        }
+    }
+    entries.push((name.clone(), value.clone()))
+}
+
+fn guc_remove_override(mut entries: Vec<(str, str)>, lowered: str) {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if std.text.ascii_lower_str(entries[i].0) == lowered {
+            let _ = std.Vec.try_remove(mut entries, i)
+        }
+    }
+}
+
+pub fn guc_raw_value(db: view Database, name: str) -> Option<str> {
+    let lowered = std.text.ascii_lower_str(name)
+    if lowered == "search_path" {
+        return .Some(current_search_path(db))
+    }
+    if lowered == "transaction_isolation" {
+        if db.in_transaction && db.current_xid > 0 && db.current_xid < db.next_xid {
+            return .Some(isolation_level_name(isolation_of(db, db.current_xid)))
+        }
+        return .Some(isolation_level_name(db.default_isolation))
+    }
+    if lowered == "transaction_read_only" {
+        if db.in_transaction && db.current_xid > 0 && db.current_xid < db.tx_read_only.len() {
+            return .Some(if db.tx_read_only[db.current_xid] { "on" } else { "off" })
+        }
+        return .Some(if db.default_read_only { "on" } else { "off" })
+    }
+    if lowered == "default_transaction_isolation" {
+        return .Some(isolation_level_name(db.default_isolation))
+    }
+    if lowered == "default_transaction_read_only" {
+        return .Some(if db.default_read_only { "on" } else { "off" })
+    }
+    let def = match guc_find_def(name) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if lowered == "max_prepared_transactions" {
+        return .Some(std.text.show(db.max_prepared_transactions))
+    }
+    let index = guc_state_index(db)
+    if index < db.session_states.len() {
+        match guc_lookup_override(db.session_states[index].guc_local_values, lowered) {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+        match guc_lookup_override(db.session_states[index].guc_values, lowered) {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    .Some(def.reset_val)
+}
+
+fn guc_parse_i64_unit(text: str) -> Option<(i64, str)> {
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let mut_end: u64 = 0
+    let negative = trimmed.byte(0) == 45
+    if negative || trimmed.byte(0) == 43 {
+        mut_end = 1
+    }
+    let digits_start = mut_end
+    while mut_end < trimmed.len() && trimmed.byte(mut_end) >= 48 && trimmed.byte(mut_end) <= 57 {
+        mut_end += 1
+    }
+    if mut_end == digits_start {
+        return .None
+    }
+    let number_text = trimmed[0..mut_end].clone()
+    let value = std.num.parse_i64(number_text) catch {
+        _ => return .None,
+    }
+    let suffix = std.text.trim(trimmed[mut_end..trimmed.len()].clone())
+    .Some((value, std.text.ascii_lower_str(suffix)))
+}
+
+fn guc_memory_multiplier(unit: str) -> Option<i64> {
+    if unit == "b" {
+        .Some(1)
+    } else if unit == "kb" {
+        .Some(1024)
+    } else if unit == "mb" {
+        .Some(1024 * 1024)
+    } else if unit == "gb" {
+        .Some(1024 * 1024 * 1024)
+    } else if unit == "tb" {
+        .Some(1024 * 1024 * 1024 * 1024)
+    } else {
+        .None
+    }
+}
+
+fn guc_time_multiplier(unit: str) -> Option<i64> {
+    if unit == "ms" {
+        .Some(1)
+    } else if unit == "s" {
+        .Some(1000)
+    } else if unit == "min" {
+        .Some(60 * 1000)
+    } else if unit == "h" {
+        .Some(60 * 60 * 1000)
+    } else if unit == "d" {
+        .Some(24 * 60 * 60 * 1000)
+    } else {
+        .None
+    }
+}
+
+fn guc_is_memory_unit(unit: str) -> bool {
+    unit == "kB" || unit == "8kB" || unit == "MB" || unit == "GB"
+}
+
+fn guc_is_time_unit(unit: str) -> bool {
+    unit == "ms" || unit == "s" || unit == "min" || unit == "h" || unit == "d"
+}
+
+fn guc_parse_integer_setting(def: view GucDef, text: str) -> Option<str> {
+    let trimmed = std.text.trim(text)
+    let parsed = match guc_parse_i64_unit(trimmed) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let value = parsed.0
+    let suffix = parsed.1
+    let mut_raw = value
+    if suffix != "" {
+        if guc_is_memory_unit(def.unit) {
+            let input_bytes = match guc_memory_multiplier(suffix) {
+                .Some(mult) => value * mult,
+                .None => return .None,
+            }
+            if def.unit == "8kB" {
+                if input_bytes % 8192 != 0 {
+                    return .None
+                }
+                mut_raw = input_bytes / 8192
+            } else {
+                mut_raw = input_bytes / 1024
+            }
+        } else if guc_is_time_unit(def.unit) {
+            let input_ms = match guc_time_multiplier(suffix) {
+                .Some(mult) => value * mult,
+                .None => return .None,
+            }
+            mut_raw = input_ms
+        } else {
+            return .None
+        }
+    }
+    if def.min_val != "" {
+        if guc_parse_i64_unit(def.min_val) is .Some(min_text) {
+            if mut_raw < min_text.0 {
+                return .None
+            }
+        }
+    }
+    if def.max_val != "" {
+        if guc_parse_i64_unit(def.max_val) is .Some(max_text) {
+            if mut_raw > max_text.0 {
+                return .None
+            }
+        }
+    }
+    .Some(std.text.show(mut_raw))
+}
+
+fn guc_format_memory(raw: i64, unit: str) -> str {
+    let bytes_kb = if unit == "8kB" { raw * 8 } else { raw }
+    let magnitude = if bytes_kb < 0 { -bytes_kb } else { bytes_kb }
+    let out = ""
+    if bytes_kb < 0 {
+        out.push("-")
+    }
+    if magnitude >= 1024 * 1024 * 1024 && magnitude % (1024 * 1024 * 1024) == 0 {
+        out.push(std.text.show(magnitude / (1024 * 1024 * 1024)))
+        out.push("TB")
+    } else if magnitude >= 1024 * 1024 && magnitude % (1024 * 1024) == 0 {
+        out.push(std.text.show(magnitude / (1024 * 1024)))
+        out.push("GB")
+    } else if magnitude >= 1024 && magnitude % 1024 == 0 {
+        out.push(std.text.show(magnitude / 1024))
+        out.push("MB")
+    } else {
+        out.push(std.text.show(magnitude))
+        out.push("kB")
+    }
+    out
+}
+
+fn guc_format_time(raw: i64) -> str {
+    if raw == 0 {
+        return "0".clone()
+    }
+    let magnitude = if raw < 0 { -raw } else { raw }
+    let out = ""
+    if raw < 0 {
+        out.push("-")
+    }
+    if magnitude >= 24 * 3600 * 1000 && magnitude % (24 * 3600 * 1000) == 0 {
+        out.push(std.text.show(magnitude / (24 * 3600 * 1000)))
+        out.push("d")
+    } else if magnitude >= 3600 * 1000 && magnitude % (3600 * 1000) == 0 {
+        out.push(std.text.show(magnitude / (3600 * 1000)))
+        out.push("h")
+    } else if magnitude >= 60 * 1000 && magnitude % (60 * 1000) == 0 {
+        out.push(std.text.show(magnitude / (60 * 1000)))
+        out.push("min")
+    } else if magnitude >= 1000 && magnitude % 1000 == 0 {
+        out.push(std.text.show(magnitude / 1000))
+        out.push("s")
+    } else {
+        out.push(std.text.show(magnitude))
+        out.push("ms")
+    }
+    out
+}
+
+pub fn guc_display_value(raw: str, def: view GucDef) -> str {
+    if def.vartype != "integer" || def.unit == "" {
+        return raw.clone()
+    }
+    let parsed = match guc_parse_i64_unit(raw) {
+        .Some(value) => value.0,
+        .None => return raw.clone(),
+    }
+    if guc_is_memory_unit(def.unit) {
+        return guc_format_memory(parsed, def.unit)
+    }
+    if guc_is_time_unit(def.unit) {
+        return guc_format_time(parsed)
+    }
+    raw.clone()
+}
+
+pub fn guc_show_value(db: view Database, name: str) -> Option<str> {
+    let def = guc_find_def(name)?
+    if std.text.ascii_lower_str(name) == "max_prepared_transactions" {
+        return .Some(std.text.show(db.max_prepared_transactions))
+    }
+    let raw = guc_raw_value(db, name)?
+    .Some(guc_display_value(raw, def))
+}
+
+fn guc_valid_datestyle(current: str, text: str) -> Option<str> {
+    let parts = text.split(",")
+    let mut_style = ""
+    let mut_order = ""
+    for part in parts {
+        let token = std.text.ascii_lower_str(std.text.trim(part.clone()))
+        if token == "" {
+            continue
+        }
+        if token == "iso" || token == "postgres" || token == "sql" || token == "german" {
+            mut_style = token
+        } else if token == "dmy" || token == "mdy" || token == "ymd" {
+            mut_order = token
+        } else {
+            return .None
+        }
+    }
+    if mut_style == "" && mut_order == "" {
+        return .None
+    }
+    let current_parts = current.split(",")
+    let cur_style = "ISO"
+    let cur_order = "MDY"
+    let count: u64 = 0
+    for part in current_parts {
+        let token = std.text.ascii_lower_str(std.text.trim(part.clone()))
+        if count == 0 && token != "" {
+            cur_style = token
+        } else if token != "" {
+            cur_order = token
+        }
+        count += 1
+    }
+    if mut_style == "" {
+        mut_style = cur_style
+    }
+    if mut_order == "" {
+        mut_order = cur_order
+    }
+    let style_text = if mut_style == "iso" { "ISO" } else if mut_style == "postgres" { "Postgres" } else if mut_style == "sql" { "SQL" } else { "German" }
+    let order_text = if mut_order == "dmy" { "DMY" } else if mut_order == "mdy" { "MDY" } else { "YMD" }
+    let out = ""
+    out.push(style_text)
+    out.push(", ")
+    out.push(order_text)
+    .Some(out)
+}
+
+fn guc_validate_and_normalize(def: view GucDef, current: str, text: str) -> Option<str> {
+    let lowered_name = std.text.ascii_lower_str(def.name)
+    if def.vartype == "bool" {
+        let lowered = std.text.ascii_lower_str(std.text.trim(text))
+        if lowered == "on" || lowered == "true" || lowered == "yes" || lowered == "1" || lowered == "t" {
+            return .Some("on")
+        }
+        if lowered == "off" || lowered == "false" || lowered == "no" || lowered == "0" || lowered == "f" {
+            return .Some("off")
+        }
+        return .None
+    }
+    if def.vartype == "integer" {
+        return guc_parse_integer_setting(def, text)
+    }
+    if def.vartype == "real" {
+        let parsed = std.num.parse_f64(std.text.trim(text)) catch {
+            _ => return .None,
+        }
+        return .Some(std.text.show(parsed))
+    }
+    if def.vartype == "enum" {
+        let lowered = std.text.ascii_lower_str(std.text.trim(text))
+        let members = def.enumvals.split(",")
+        for member in members {
+            if std.text.ascii_lower_str(member.clone()) == lowered {
+                return .Some(member.clone())
+            }
+        }
+        return .None
+    }
+    if lowered_name == "datestyle" {
+        return guc_valid_datestyle(current, text)
+    }
+    if lowered_name == "client_encoding" {
+        return canonical_encoding_name(text)
+    }
+    if lowered_name == "timezone" {
+        let trimmed = std.text.trim(text)
+        if trimmed.is_empty() {
+            return .None
+        }
+        return .Some(trimmed)
+    }
+    .Some(text.clone())
+}
+
+fn guc_validate_context(db: view Database, def: view GucDef) -> () fails { SqlError } {
+    if def.context == "internal" {
+        let message = "parameter \"${def.name}\" cannot be changed"
+        fail .Runtime { code: "55P02", message }
+    }
+    if def.context == "postmaster" {
+        let message = "parameter \"${def.name}\" cannot be changed without restarting the server"
+        fail .Runtime { code: "55P02", message }
+    }
+    if def.context == "superuser" {
+        if !role_is_superuser(db, current_user_oid(db)) {
+            let message = "permission denied to set parameter \"${def.name}\""
+            fail .Runtime { code: "42501", message }
+        }
+    }
+}
+
+pub fn guc_apply_value(mut db: Database, name: str, text: str, local: bool) -> str fails { SqlError } {
+    let def = match guc_find_def(name) {
+        .Some(value) => value,
+        .None => {
+            let message = "unrecognized configuration parameter \"${name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let lowered = std.text.ascii_lower_str(def.name)
+    let session_idx = ensure_session_state(mut db, db.session_key)
+    let in_tx = db.in_transaction || db.session_states[session_idx].guc_tx_snapshot is .Some(_)
+    if lowered == "search_path" {
+        let path = text
+        if local && !in_tx {
+            return current_search_path(db)
+        }
+        if local && db.session_states[session_idx].local_search_path is .None {
+            db.session_states[session_idx].local_search_path = .Some(db.session_states[session_idx].search_path.clone())
+        }
+        set_current_search_path(mut db, path)
+        return current_search_path(db)
+    }
+    guc_validate_context(db, def)?
+    let current = guc_raw_value(db, def.name) ?? ""
+    let normalized = match guc_validate_and_normalize(def, current, text) {
+        .Some(value) => value,
+        .None => {
+            let message = "invalid value for parameter \"${def.name}\": \"${text}\""
+            fail .Runtime { code: "22023", message }
+        },
+    }
+    if lowered == "transaction_isolation" || lowered == "default_transaction_isolation" {
+        let level = match parse_isolation_value_text(normalized) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "22023", message: "invalid value for parameter \"${def.name}\": \"${text}\"" },
+        }
+        if lowered == "default_transaction_isolation" {
+            db.default_isolation = level
+        } else if db.in_transaction {
+            let tx = Transaction { xid: db.current_xid }
+            set_transaction_isolation(mut db, tx, level)?
+        } else {
+            db.default_isolation = level
+        }
+        return normalized
+    }
+    if lowered == "transaction_read_only" || lowered == "default_transaction_read_only" {
+        let flag = normalized == "on"
+        if lowered == "default_transaction_read_only" {
+            db.default_read_only = flag
+        } else if db.in_transaction {
+            let tx = Transaction { xid: db.current_xid }
+            set_transaction_read_only(mut db, tx, flag)?
+        } else {
+            db.default_read_only = flag
+        }
+        return normalized
+    }
+    if local && !in_tx {
+        return guc_display_value(normalized, def)
+    }
+    let index = session_idx
+    if local {
+        guc_put_override(mut db.session_states[index].guc_local_values, def.name.clone(), normalized.clone())
+    } else {
+        guc_put_override(mut db.session_states[index].guc_values, def.name.clone(), normalized.clone())
+    }
+    guc_display_value(normalized, def)
+}
+
+pub fn guc_reset_value(mut db: Database, name: str, local: bool) -> () fails { SqlError } {
+    let def = match guc_find_def(name) {
+        .Some(value) => value,
+        .None => {
+            let message = "unrecognized configuration parameter \"${name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let lowered = std.text.ascii_lower_str(def.name)
+    if lowered == "search_path" {
+        set_current_search_path(mut db, default_search_path())
+        return
+    }
+    guc_validate_context(db, def)?
+    let index = ensure_session_state(mut db, db.session_key)
+    let in_tx = db.in_transaction || db.session_states[index].guc_tx_snapshot is .Some(_)
+    if local && !in_tx {
+        return
+    }
+    if local {
+        guc_remove_override(mut db.session_states[index].guc_local_values, lowered)
+        return
+    }
+    guc_remove_override(mut db.session_states[index].guc_values, lowered)
+    if lowered == "default_transaction_isolation" {
+        db.default_isolation = ISOLATION_READ_COMMITTED
+    } else if lowered == "default_transaction_read_only" {
+        db.default_read_only = false
+    }
+}
+
+pub fn guc_initialize_session(mut db: Database, application_name: str, client_encoding: str) {
+    let index = ensure_session_state(mut db, db.session_key)
+    if !application_name.is_empty() {
+        guc_put_override(mut db.session_states[index].guc_values, "application_name", application_name)
+    }
+    if !client_encoding.is_empty() {
+        match canonical_encoding_name(client_encoding) {
+            .Some(name) => guc_put_override(mut db.session_states[index].guc_values, "client_encoding", name),
+            .None => (),
+        }
+    }
+}
+
+pub fn guc_reset_all(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    db.session_states[index].guc_values = Vec.new<(str, str)>()
+    db.session_states[index].guc_local_values = Vec.new<(str, str)>()
+    db.default_isolation = ISOLATION_READ_COMMITTED
+    db.default_read_only = false
+    set_current_search_path(mut db, default_search_path())
+}
+
+pub fn begin_guc_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    db.session_states[index].guc_tx_snapshot = .Some(db.session_states[index].guc_values.clone())
+    db.session_states[index].guc_local_values = Vec.new<(str, str)>()
+}
+
+pub fn commit_guc_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    db.session_states[index].guc_local_values = Vec.new<(str, str)>()
+    db.session_states[index].guc_tx_snapshot = .None
+}
+
+pub fn rollback_guc_tx(mut db: Database) {
+    let index = ensure_session_state(mut db, db.session_key)
+    let saved_values = db.session_states[index].guc_tx_snapshot.clone()
+    match saved_values {
+        .Some(saved) => db.session_states[index].guc_values = saved,
+        .None => (),
+    }
+    db.session_states[index].guc_local_values = Vec.new<(str, str)>()
+    db.session_states[index].guc_tx_snapshot = .None
+}
+
+fn guc_read_value_tokens(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let out = ""
+    let cursor = at
+    let count: u64 = 0
+    while cursor < tokens.len() && tokens[cursor].kind != .End && tokens[cursor].kind != .Symbol(59) {
+        if tokens[cursor].kind == .Symbol(44) {
+            if count > 0 {
+                out.push(", ")
+            }
+            cursor += 1
+            count += 1
+            continue
+        }
+        if count > 0 && !out.ends_with(" ") && !out.ends_with(",") {
+            out.push(" ")
+        }
+        match tokens[cursor].kind {
+            .String(text) => out.push(text.clone()),
+            .Ident(word) => out.push(word.clone()),
+            .QuotedIdent(word) => out.push(word.clone()),
+            .Int(number) => out.push(std.text.show(number)),
+            .Float(number) => out.push(std.text.show(number)),
+            .Symbol(45) => out.push("-"),
+            .Symbol(46) => out.push("."),
+            _ => fail .Syntax { message: "expected parameter value", position: tokens[cursor].start },
+        }
+        cursor += 1
+        count += 1
+    }
+    (out, cursor)
+}
+
+pub fn try_show_guc(db: view Database, tokens: [Token]) -> Option<StatementResult> fails { SqlError } {
+    if tokens.len() < 2 || tokens[0].kind != .Ident("show") {
+        return .None
+    }
+    if tokens[1].kind == .Ident("all") {
+        finish_statement(tokens, 2)?
+        let columns = Vec.new<ResultColumnInfo>()
+        columns.push(ResultColumnInfo { name: "name".clone(), type_oid: 25, type_size: -1, type_modifier: -1 })
+        columns.push(ResultColumnInfo { name: "setting".clone(), type_oid: 25, type_size: -1, type_modifier: -1 })
+        columns.push(ResultColumnInfo { name: "description".clone(), type_oid: 25, type_size: -1, type_modifier: -1 })
+        let defs = guc_defs()
+        let names = Vec.new<str>()
+        for def in defs {
+            names.push(def.name.clone())
+        }
+        // Stable alphabetical order like PostgreSQL.
+        let count = names.len()
+        for i in 1..count {
+            let j = i
+            while j > 0 && names[j - 1] > names[j] {
+                let tmp = names[j - 1].clone()
+                names[j - 1] = names[j].clone()
+                names[j] = tmp
+                j -= 1
+            }
+        }
+        let rows = Vec.new<Vec<Value>>()
+        for i in 0..names.len() {
+            let name = names[i].clone()
+            let def = guc_find_def(name.clone())?
+            let setting = guc_show_value(db, name.clone()) ?? ""
+            let row = Vec.new<Value>()
+            row.push(.Text(name))
+            row.push(.Text(setting))
+            row.push(.Text(def.short_desc.clone()))
+            rows.push(row)
+        }
+        return .Some(.Rows(ResultSet { columns, rows }))
+    }
+    if tokens[1].kind == .Ident("transaction") && tokens[2].kind == .Ident("isolation") && tokens[3].kind == .Ident("level") {
+        return .None
+    }
+    if tokens[1].kind == .Ident("time") && tokens[2].kind == .Ident("zone") {
+        finish_statement(tokens, 3)?
+        let def = guc_find_def("TimeZone".clone())?
+        let display = guc_show_value(db, "TimeZone".clone()) ?? ""
+        return .Some(text_show_result("TimeZone".clone(), display))
+    }
+    if tokens[1].kind == .Ident("session") && tokens[2].kind == .Ident("authorization") {
+        finish_statement(tokens, 3)?
+        return .Some(text_show_result("session_authorization", "postgres"))
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    if name == "search_path" {
+        return .None
+    }
+    finish_statement(tokens, 2)?
+    let def = match guc_find_def(name) {
+        .Some(value) => value,
+        .None => {
+            let message = "unrecognized configuration parameter \"${name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let display = guc_show_value(db, def.name.clone()) ?? ""
+    .Some(text_show_result(def.name.clone(), display))
+}
+
+pub fn try_set_guc(mut db: Database, tx: Option<Transaction>, tokens: [Token]) -> Option<StatementResult> fails { SqlError } {
+    if tokens.len() == 0 || tokens[0].kind != .Ident("set") {
+        return .None
+    }
+    if tokens[1].kind == .Ident("transaction") || tokens[1].kind == .Ident("role") || (tokens[1].kind == .Ident("session") && tokens[2].kind == .Ident("authorization")) || tokens[1].kind == .Ident("session") && tokens[2].kind == .Ident("characteristics") {
+        return .None
+    }
+    if tokens[1].kind == .Ident("local") && tokens[2].kind == .Ident("role") {
+        return .None
+    }
+    let cursor: u64 = 1
+    let scope_local = false
+    if tokens[cursor].kind == .Ident("local") {
+        scope_local = true
+        cursor += 1
+    } else if tokens[cursor].kind == .Ident("session") && tokens[cursor + 1].kind != .Ident("authorization") && tokens[cursor + 1].kind != .Ident("characteristics") {
+        cursor += 1
+    }
+    if tokens[cursor].kind == .Ident("schema") {
+        return .None
+    }
+    if tokens[cursor].kind == .Ident("names") {
+        cursor += 1
+        if tokens[cursor].kind == .Ident("to") || tokens[cursor].kind == .Symbol(61) {
+            cursor += 1
+        }
+        let parsed = parse_setting_value_text(tokens, cursor)?
+        finish_statement(tokens, parsed.1)?
+        guc_apply_value(mut db, "client_encoding", parsed.0, scope_local)?
+        return .Some(.Command("SET"))
+    }
+    if tokens[cursor].kind == .Ident("time") && tokens[cursor + 1].kind == .Ident("zone") {
+        cursor += 2
+        if tokens[cursor].kind == .Ident("local") || tokens[cursor].kind == .Ident("default") {
+            if tokens[cursor].kind == .Ident("local") {
+                let index = ensure_session_state(mut db, db.session_key)
+                if db.in_transaction && db.session_states[index].guc_local_values.len() >= 0 {
+                    guc_reset_value(mut db, "TimeZone", true)?
+                }
+            } else {
+                guc_reset_value(mut db, "TimeZone", scope_local)?
+            }
+            finish_statement(tokens, cursor + 1)?
+            return .Some(.Command("SET"))
+        }
+        let parsed = parse_setting_value_text(tokens, cursor)?
+        finish_statement(tokens, parsed.1)?
+        guc_apply_value(mut db, "TimeZone", parsed.0, scope_local)?
+        return .Some(.Command("SET"))
+    }
+    let name = match tokens[cursor].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    if name == "search_path" {
+        return .None
+    }
+    if guc_find_def(name) is .None {
+        if name == "default_transaction_isolation" || name == "transaction_isolation" || name == "default_transaction_read_only" || name == "transaction_read_only" {
+            return .None
+        }
+        let message = "unrecognized configuration parameter \"${name}\""
+        fail .Runtime { code: "42704", message }
+    }
+    cursor += 1
+    if tokens[cursor].kind == .Ident("to") || tokens[cursor].kind == .Symbol(61) {
+        cursor += 1
+    } else {
+        fail .Syntax { message: "expected TO or =", position: tokens[cursor].start }
+    }
+    if tokens[cursor].kind == .Ident("default") && (tokens[cursor + 1].kind == .End || tokens[cursor + 1].kind == .Symbol(59)) {
+        finish_statement(tokens, cursor + 1)?
+        guc_reset_value(mut db, name, scope_local)?
+        return .Some(.Command("SET"))
+    }
+    let parsed = guc_read_value_tokens(tokens, cursor)?
+    finish_statement(tokens, parsed.1)?
+    guc_apply_value(mut db, name, parsed.0, scope_local)?
+    .Some(.Command("SET"))
+}
+
+pub fn try_reset_guc(mut db: Database, tokens: [Token], in_tx: bool) -> Option<StatementResult> fails { SqlError } {
+    if tokens.len() < 2 || tokens[0].kind != .Ident("reset") {
+        return .None
+    }
+    if tokens[1].kind == .Ident("role") || (tokens[1].kind == .Ident("session") && tokens[2].kind == .Ident("authorization")) {
+        return .None
+    }
+    if tokens[1].kind == .Ident("all") {
+        finish_statement(tokens, 2)?
+        guc_reset_all(mut db)
+        return .Some(.Command("RESET"))
+    }
+    let name = match tokens[1].kind {
+        .Ident(value) => value.clone(),
+        .QuotedIdent(value) => value.clone(),
+        _ => return .None,
+    }
+    if name == "search_path" {
+        return .None
+    }
+    finish_statement(tokens, 2)?
+    guc_reset_value(mut db, name, false)?
+    .Some(.Command("RESET"))
+}
+
+pub fn guc_set_config(mut db: Database, name: str, value: str, local: bool) -> Value fails { SqlError } {
+    let applied = guc_apply_value(mut db, name, value, local)?
+    .Text(applied)
+}
+
+pub fn guc_current_setting(db: view Database, name: str, missing_ok: bool) -> Value fails { SqlError } {
+    match guc_find_def(name) {
+        .Some(def) => .Text(guc_show_value(db, def.name.clone()) ?? ""),
+        .None => {
+            if missing_ok {
+                return Value.Null
+            }
+            let message = "unrecognized configuration parameter \"${name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+pub fn rewrite_set_config_calls(mut db: Database, tokens: [Token], params: [Option<Value>]) -> Vec<Token> fails { SqlError } {
+    let has_call = for i in 0..tokens.len() {
+        if tokens[i].kind is .Ident(name) && name == "set_config" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_call {
+        let unchanged = Vec.with_capacity<Token>(tokens.len())
+        for i in 0..tokens.len() {
+            unchanged.push(clone_token(tokens[i]))
+        }
+        return unchanged
+    }
+    let out = Vec.with_capacity<Token>(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        let matched = tokens[i].kind is .Ident(name) && name == "set_config" && i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol(40)
+        if !matched {
+            out.push(clone_token(tokens[i]))
+            i += 1
+            continue
+        }
+        let close = find_matching_paren(tokens, i + 1)?
+        let args = Vec.new<Value>()
+        let cursor = i + 2
+        if cursor < close {
+            let position = cursor
+            loop {
+                let evaluated = eval_expression(tokens, position, params)?
+                let (value, next) = evaluated
+                args.push(value)
+                position = next
+                if position < close && tokens[position].kind == .Symbol(44) {
+                    position += 1
+                    continue
+                }
+                break
+            }
+            if position != close {
+                fail .Syntax { message: "invalid set_config arguments", position: tokens[position].start }
+            }
+        }
+        if args.len() != 3 {
+            fail .Runtime { code: "42883", message: "function set_config(name, value, is_local) does not exist" }
+        }
+        let setting_name = match args[0] {
+            .Text(text) => text.clone(),
+            .Null => {
+                out.push(clone_token(tokens[i]))
+                i = close + 1
+                continue
+            },
+            _ => fail .Runtime { code: "42804", message: "argument 1 of set_config must be type text" },
+        }
+        let setting_value = match args[1] {
+            .Text(text) => text.clone(),
+            .Null => {
+                out.push(clone_token(tokens[i]))
+                i = close + 1
+                continue
+            },
+            _ => fail .Runtime { code: "42804", message: "argument 2 of set_config must be type text" },
+        }
+        let is_local = match args[2] {
+            .Bool(flag) => flag,
+            _ => fail .Runtime { code: "42804", message: "argument 3 of set_config must be type boolean" },
+        }
+        let applied = guc_apply_value(mut db, setting_name, setting_value, is_local)?
+        out.push(Token { kind: .String(applied), start: tokens[i].start, end: tokens[close].end })
+        i = close + 1
+    }
+    out
+}
+
+pub struct ValueFormat {
+    pub date_style: str
+    pub interval_style: str
+    pub bytea_output: str
+}
+
+pub fn default_value_format() -> ValueFormat {
+    ValueFormat { date_style: "ISO, MDY".clone(), interval_style: "postgres".clone(), bytea_output: "hex".clone() }
+}
+
+pub fn value_format_for_db(db: view Database) -> ValueFormat {
+    let datestyle = guc_raw_value(db, "DateStyle".clone()) ?? "ISO, MDY".clone()
+    let intervalstyle = guc_raw_value(db, "IntervalStyle".clone()) ?? "postgres".clone()
+    let bytea_output = guc_raw_value(db, "bytea_output".clone()) ?? "hex".clone()
+    ValueFormat { date_style: datestyle, interval_style: intervalstyle, bytea_output }
+}
+
+fn value_format_date_style(style_text: str) -> (str, str) {
+    let style = "iso"
+    let order = "mdy"
+    let count: u64 = 0
+    for part in style_text.split(",") {
+        let token = std.text.ascii_lower_str(std.text.trim(part.clone()))
+        if token.is_empty() {
+            continue
+        }
+        if token == "iso" || token == "sql" || token == "postgres" || token == "german" {
+            style = token
+        } else if token == "dmy" || token == "mdy" || token == "ymd" {
+            order = token
+        }
+        count += 1
+    }
+    let _ = count
+    (style, order)
+}
+
+fn value_format_pad(mut out: str, value: i64, width: u64) {
+    let raw = std.text.show(value)
+    if raw.len() < width {
+        for _ in 0..width - raw.len() {
+            out.push("0")
+        }
+    }
+    out.push(raw)
+}
+
+pub fn value_format_date(days: i64, fmt: view ValueFormat) -> str {
+    let (style, order) = value_format_date_style(fmt.date_style.clone())
+    let (year, month, day) = date_year_month_day(days)
+    let out = ""
+    if style == "sql" {
+        if order == "dmy" {
+            value_format_pad(mut out, day, 2)
+            out.push("/")
+            value_format_pad(mut out, month, 2)
+            out.push("/")
+            value_format_pad(mut out, year, 4)
+        } else if order == "ymd" {
+            value_format_pad(mut out, year, 4)
+            out.push("/")
+            value_format_pad(mut out, month, 2)
+            out.push("/")
+            value_format_pad(mut out, day, 2)
+        } else {
+            value_format_pad(mut out, month, 2)
+            out.push("/")
+            value_format_pad(mut out, day, 2)
+            out.push("/")
+            value_format_pad(mut out, year, 4)
+        }
+    } else if style == "german" {
+        value_format_pad(mut out, day, 2)
+        out.push(".")
+        value_format_pad(mut out, month, 2)
+        out.push(".")
+        value_format_pad(mut out, year, 4)
+    } else if style == "postgres" {
+        if order == "dmy" {
+            value_format_pad(mut out, day, 2)
+            out.push("-")
+            value_format_pad(mut out, month, 2)
+            out.push("-")
+            value_format_pad(mut out, year, 4)
+        } else {
+            value_format_pad(mut out, month, 2)
+            out.push("-")
+            value_format_pad(mut out, day, 2)
+            out.push("-")
+            value_format_pad(mut out, year, 4)
+        }
+    } else {
+        value_format_pad(mut out, year, 4)
+        out.push("-")
+        value_format_pad(mut out, month, 2)
+        out.push("-")
+        value_format_pad(mut out, day, 2)
+    }
+    out
+}
+
+pub fn value_format_timestamp(micros: i64, fmt: view ValueFormat) -> str {
+    let day_micros: i64 = 86_400_000_000
+    let q = micros / day_micros
+    let r = micros % day_micros
+    let days = if r != 0 && micros < 0 { q - 1 } else { q }
+    let rem = micros - days * day_micros
+    let total_seconds = rem / 1_000_000
+    let fraction = rem % 1_000_000
+    let hour = total_seconds / 3600
+    let minute = (total_seconds % 3600) / 60
+    let second = total_seconds % 60
+    let out = value_format_date(days, fmt)
+    out.push(" ")
+    value_format_pad(mut out, hour, 2)
+    out.push(":")
+    value_format_pad(mut out, minute, 2)
+    out.push(":")
+    value_format_pad(mut out, second, 2)
+    if fraction != 0 {
+        let digits = ""
+        value_format_pad(mut digits, fraction, 6)
+        let end = digits.len()
+        while end > 0 && digits.byte(end - 1) == 48 {
+            end -= 1
+        }
+        out.push(".")
+        out.push(digits[0..end])
+    }
+    out
+}
+
+fn value_format_interval_iso(months: i64, days: i64, micros: i64) -> str {
+    let out = "P"
+    let years = months / 12
+    let remaining_months = months % 12
+    let negative = months < 0 || days < 0 || micros < 0
+    if negative {
+        out = "-P"
+    }
+    let abs_years = if years < 0 { -years } else { years }
+    let abs_months = if remaining_months < 0 { -remaining_months } else { remaining_months }
+    let abs_days = if days < 0 { -days } else { days }
+    let abs_micros = if micros < 0 { -micros } else { micros }
+    if abs_years != 0 {
+        out.push(std.text.show(abs_years))
+        out.push("Y")
+    }
+    if abs_months != 0 {
+        out.push(std.text.show(abs_months))
+        out.push("M")
+    }
+    if abs_days != 0 {
+        out.push(std.text.show(abs_days))
+        out.push("D")
+    }
+    if abs_micros != 0 || (abs_years == 0 && abs_months == 0 && abs_days == 0) {
+        out.push("T")
+        let total_seconds = abs_micros / 1_000_000
+        let fraction = abs_micros % 1_000_000
+        let hours = total_seconds / 3600
+        let minutes = (total_seconds % 3600) / 60
+        let seconds = total_seconds % 60
+        if hours != 0 {
+            out.push(std.text.show(hours))
+            out.push("H")
+        }
+        if minutes != 0 {
+            out.push(std.text.show(minutes))
+            out.push("M")
+        }
+        if seconds != 0 || fraction != 0 || (hours == 0 && minutes == 0) {
+            out.push(std.text.show(seconds))
+            if fraction != 0 {
+                let digits = ""
+                value_format_pad(mut digits, fraction, 6)
+                let end = digits.len()
+                while end > 0 && digits.byte(end - 1) == 48 {
+                    end -= 1
+                }
+                out.push(".")
+                out.push(digits[0..end])
+            }
+            out.push("S")
+        }
+    }
+    out
+}
+
+fn value_format_interval_sql(months: i64, days: i64, micros: i64) -> str {
+    let out = ""
+    let years = months / 12
+    let remaining_months = months % 12
+    let any_negative = months < 0 || days < 0 || micros < 0
+    if months != 0 {
+        if years > 0 || (years == 0 && remaining_months > 0) {
+            out.push("+")
+        } else if years < 0 || remaining_months < 0 {
+            out.push("-")
+        }
+        let abs_years = if years < 0 { -years } else { years }
+        let abs_months = if remaining_months < 0 { -remaining_months } else { remaining_months }
+        out.push(std.text.show(abs_years))
+        out.push("-")
+        out.push(std.text.show(abs_months))
+    }
+    if days != 0 {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        if days >= 0 {
+            out.push("+")
+        } else {
+            out.push("-")
+        }
+        let abs_days = if days < 0 { -days } else { days }
+        out.push(std.text.show(abs_days))
+    }
+    if micros != 0 || (months == 0 && days == 0) {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        let abs_micros = if micros < 0 { -micros } else { micros }
+        if micros >= 0 {
+            out.push("+")
+        } else {
+            out.push("-")
+        }
+        let total_seconds = abs_micros / 1_000_000
+        let fraction = abs_micros % 1_000_000
+        let hours = total_seconds / 3600
+        let minutes = (total_seconds % 3600) / 60
+        let seconds = total_seconds % 60
+        out.push(std.text.show(hours))
+        out.push(":")
+        value_format_pad(mut out, minutes, 2)
+        out.push(":")
+        value_format_pad(mut out, seconds, 2)
+        if fraction != 0 {
+            let digits = ""
+            value_format_pad(mut digits, fraction, 6)
+            let end = digits.len()
+            while end > 0 && digits.byte(end - 1) == 48 {
+                end -= 1
+            }
+            out.push(".")
+            out.push(digits[0..end])
+        }
+    }
+    let _ = any_negative
+    out
+}
+
+pub fn value_format_interval(months: i64, days: i64, micros: i64, fmt: view ValueFormat) -> str {
+    let style = std.text.ascii_lower_str(fmt.interval_style.clone())
+    if style == "iso_8601" {
+        return value_format_interval_iso(months, days, micros)
+    }
+    if style == "sql_standard" {
+        return value_format_interval_sql(months, days, micros)
+    }
+    format_interval(months, days, micros)
+}
+
+pub fn value_text_with_format(value: view Value, fmt: view ValueFormat) -> Option<str> {
+    match value {
+        .Date(days) => .Some(value_format_date(days, fmt)),
+        .Timestamp(micros) => .Some(value_format_timestamp(micros, fmt)),
+        .Interval(months, days, micros) => .Some(value_format_interval(months, days, micros, fmt)),
+        .Bytea(data) => {
+            let output = std.text.ascii_lower_str(fmt.bytea_output.clone())
+            if output == "escape" {
+                .Some(encoding_escape_encode(data))
+            } else {
+                .Some(format_bytea(data))
+            }
+        },
+        _ => value_text(value),
+    }
+}
+
+pub fn guc_parse_bool_text(raw: str) -> Option<bool> {
+    let lowered = std.text.ascii_lower_str(std.text.trim(raw))
+    if lowered == "on" || lowered == "true" || lowered == "yes" || lowered == "1" || lowered == "t" {
+        return .Some(true)
+    }
+    if lowered == "off" || lowered == "false" || lowered == "no" || lowered == "0" || lowered == "f" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn guc_known(name: str) -> bool {
+    guc_find_def(name) is .Some(_)
+}
+
+pub fn guc_default(name: str) -> Option<str> {
+    match guc_find_def(name) {
+        .Some(def) => .Some(guc_display_value(def.reset_val.clone(), def)),
+        .None => .None,
+    }
+}
+
+pub fn guc_lookup(db: view Database, name: str) -> Option<str> {
+    if name == "max_prepared_transactions" {
+        return .Some(std.text.show(db.max_prepared_transactions))
+    }
+    guc_show_value(db, name)
+}
+
+pub fn guc_value(db: view Database, name: str, fallback: str) -> str {
+    match guc_lookup(db, name) {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+pub fn guc_bool(db: view Database, name: str, fallback: bool) -> bool {
+    match guc_lookup(db, name) {
+        .Some(value) => match guc_parse_bool_text(value) {
+            .Some(flag) => flag,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn guc_f64(db: view Database, name: str, fallback: f64) -> f64 {
+    match guc_lookup(db, name) {
+        .Some(value) => std.num.parse_f64(std.text.trim(value)) catch {
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn guc_memory_kb(db: view Database, name: str, fallback: i64) -> i64 {
+    let def = match guc_find_def(name) {
+        .Some(value) => value,
+        .None => return fallback,
+    }
+    let raw = match guc_raw_value(db, name) {
+        .Some(value) => value,
+        .None => return fallback,
+    }
+    let parsed = match guc_parse_i64_unit(raw) {
+        .Some(value) => value.0,
+        .None => return fallback,
+    }
+    if def.unit == "8kB" {
+        parsed * 8
+    } else if def.unit == "kB" {
+        parsed
+    } else if def.unit == "MB" {
+        parsed * 1024
+    } else if def.unit == "GB" {
+        parsed * 1024 * 1024
+    } else {
+        parsed
+    }
+}
+
+pub fn guc_effective_cache_blocks(db: view Database) -> f64 {
+    let kb = guc_memory_kb(db, "effective_cache_size", 4194304)
+    let blocks = kb / 8
+    if blocks < 1 { 1.0 } else { blocks.to_f64() }
+}
+
+pub fn guc_apply_setting(mut db: Database, name: str, value: str, local: bool) -> () fails { SqlError } {
+    let _ = guc_apply_value(mut db, name, value, local)?
+}
+
+pub fn guc_apply_default(mut db: Database, name: str) -> () fails { SqlError } {
+    guc_reset_value(mut db, name, false)?
+}
+
+pub fn guc_end_transaction(mut db: Database) {
+    db.gucs = Vec.new<GucSetting>()
+}
+
+pub fn guc_execute_set_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    match try_set_guc(mut db, .None, tokens)? {
+        .Some(result) => result,
+        .None => fail .Syntax { message: "unsupported SET command", position: tokens[0].start },
+    }
+}
+
+pub fn guc_execute_reset_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    match try_reset_guc(mut db, tokens, db.in_transaction)? {
+        .Some(result) => result,
+        .None => .Command("RESET"),
+    }
+}
+
+pub fn guc_execute_show_command(db: view Database, tokens: [Token], xid: u64) -> StatementResult fails { SqlError } {
+    match try_show_guc(db, tokens)? {
+        .Some(result) => result,
+        .None => {
+            if tokens[1].kind == .Ident("transaction") && tokens[2].kind == .Ident("isolation") && tokens[3].kind == .Ident("level") {
+                let level = if xid != 0 { isolation_of(db, xid) } else { db.default_isolation }
+                return text_show_result("transaction_isolation", isolation_level_name(level))
+            }
+            let name = match tokens[1].kind {
+                .Ident(value) => value.clone(),
+                .QuotedIdent(value) => value.clone(),
+                _ => fail .Syntax { message: "syntax error at or near SHOW", position: tokens[1].start },
+            }
+            let message = "unrecognized configuration parameter \"${name}\""
+            fail .Runtime { code: "42704", message }
+        },
+    }
+}
+
+pub fn guc_execute_discard_command(mut db: Database, tokens: [Token], in_transaction: bool) -> StatementResult fails { SqlError } {
+    let word = ""
+    match tokens[1].kind {
+        .Ident(value) => word = value.clone(),
+        _ => fail .Syntax { message: "syntax error at or near DISCARD", position: tokens[1].start },
+    }
+    if word == "all" {
+        if in_transaction {
+            fail .Runtime { code: "25001", message: "DISCARD ALL cannot run inside a transaction block" }
+        }
+        guc_reset_all(mut db)
+        return .Command("DISCARD ALL")
+    }
+    if word == "plans" {
+        return .Command("DISCARD PLANS")
+    }
+    if word == "sequences" {
+        return .Command("DISCARD SEQUENCES")
+    }
+    if word == "temp" || word == "temporary" {
+        return .Command("DISCARD TEMP")
+    }
+    fail .Syntax { message: "syntax error at or near \"${word}\"", position: tokens[1].start }
+}

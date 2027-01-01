@@ -1,0 +1,979 @@
+namespace postgres.sql
+
+fn encoding_canonical_from_upper(text: str) -> Option<str> {
+    let upper = std.text.ascii_upper_str(std.text.trim(text))
+    let compact = upper.replace("-", "").replace("_", "")
+    if compact == "UTF8" || compact == "UNICODE" {
+        .Some("UTF8")
+    } else if compact == "SQLASCII" {
+        .Some("SQL_ASCII")
+    } else if compact == "LATIN1" || compact == "ISO88591" {
+        .Some("LATIN1")
+    } else if compact == "LATIN2" || compact == "ISO88592" {
+        .Some("LATIN2")
+    } else if compact == "LATIN3" || compact == "ISO88593" {
+        .Some("LATIN3")
+    } else if compact == "LATIN4" || compact == "ISO88594" {
+        .Some("LATIN4")
+    } else if compact == "LATIN5" || compact == "ISO88599" {
+        .Some("LATIN5")
+    } else if compact == "LATIN6" || compact == "ISO885910" {
+        .Some("LATIN6")
+    } else if compact == "LATIN7" || compact == "ISO885913" {
+        .Some("LATIN7")
+    } else if compact == "LATIN8" || compact == "ISO885914" {
+        .Some("LATIN8")
+    } else if compact == "LATIN9" || compact == "ISO885915" {
+        .Some("LATIN9")
+    } else if compact == "LATIN10" || compact == "ISO885916" {
+        .Some("LATIN10")
+    } else if compact == "WIN1250" || compact == "CP1250" {
+        .Some("WIN1250")
+    } else if compact == "WIN1251" || compact == "CP1251" || compact == "WINDOWS1251" {
+        .Some("WIN1251")
+    } else if compact == "WIN1252" || compact == "CP1252" || compact == "WINDOWS1252" {
+        .Some("WIN1252")
+    } else if compact == "WIN1253" || compact == "CP1253" {
+        .Some("WIN1253")
+    } else if compact == "WIN1254" || compact == "CP1254" {
+        .Some("WIN1254")
+    } else if compact == "WIN1255" || compact == "CP1255" {
+        .Some("WIN1255")
+    } else if compact == "WIN1256" || compact == "CP1256" {
+        .Some("WIN1256")
+    } else if compact == "WIN1257" || compact == "CP1257" {
+        .Some("WIN1257")
+    } else if compact == "WIN1258" || compact == "CP1258" {
+        .Some("WIN1258")
+    } else if compact == "WIN866" || compact == "CP866" || compact == "ALT" {
+        .Some("WIN866")
+    } else if compact == "KOI8R" {
+        .Some("KOI8R")
+    } else if compact == "KOI8U" {
+        .Some("KOI8U")
+    } else if compact == "EUCJP" {
+        .Some("EUC_JP")
+    } else if compact == "EUCCN" {
+        .Some("EUC_CN")
+    } else if compact == "EUCKR" {
+        .Some("EUC_KR")
+    } else if compact == "EUCTW" {
+        .Some("EUC_TW")
+    } else if compact == "SJIS" || compact == "SHIFTJIS" {
+        .Some("SJIS")
+    } else if compact == "BIG5" {
+        .Some("BIG5")
+    } else if compact == "GBK" || compact == "GB18030" {
+        .Some("GB18030")
+    } else if compact == "GB2312" || compact == "EUCCN" {
+        .Some("EUC_CN")
+    } else {
+        .None
+    }
+}
+
+pub fn canonical_encoding_name(text: str) -> Option<str> {
+    encoding_canonical_from_upper(text)
+}
+
+pub fn encoding_code_for_name(text: str) -> Option<i64> {
+    let canonical = encoding_canonical_from_upper(text)?
+    if canonical == "SQL_ASCII" {
+        .Some(0)
+    } else if canonical == "EUC_JP" {
+        .Some(1)
+    } else if canonical == "EUC_CN" {
+        .Some(2)
+    } else if canonical == "EUC_KR" {
+        .Some(3)
+    } else if canonical == "EUC_TW" {
+        .Some(4)
+    } else if canonical == "UTF8" {
+        .Some(6)
+    } else if canonical == "LATIN1" {
+        .Some(8)
+    } else if canonical == "LATIN2" {
+        .Some(9)
+    } else if canonical == "LATIN3" {
+        .Some(10)
+    } else if canonical == "LATIN4" {
+        .Some(11)
+    } else if canonical == "LATIN5" {
+        .Some(12)
+    } else if canonical == "LATIN6" {
+        .Some(13)
+    } else if canonical == "LATIN7" {
+        .Some(14)
+    } else if canonical == "LATIN8" {
+        .Some(15)
+    } else if canonical == "LATIN9" {
+        .Some(16)
+    } else if canonical == "LATIN10" {
+        .Some(17)
+    } else if canonical == "WIN866" {
+        .Some(20)
+    } else if canonical == "KOI8R" {
+        .Some(22)
+    } else if canonical == "WIN1251" {
+        .Some(23)
+    } else if canonical == "WIN1252" {
+        .Some(24)
+    } else if canonical == "WIN1253" {
+        .Some(25)
+    } else if canonical == "WIN1254" {
+        .Some(26)
+    } else if canonical == "WIN1255" {
+        .Some(27)
+    } else if canonical == "WIN1256" {
+        .Some(28)
+    } else if canonical == "WIN1250" {
+        .Some(29)
+    } else if canonical == "WIN1257" {
+        .Some(30)
+    } else if canonical == "WIN1258" {
+        .Some(31)
+    } else if canonical == "KOI8U" {
+        .Some(34)
+    } else if canonical == "SJIS" {
+        .Some(35)
+    } else if canonical == "BIG5" {
+        .Some(36)
+    } else if canonical == "GB18030" {
+        .Some(40)
+    } else {
+        .None
+    }
+}
+
+pub fn encoding_name_for_code(code: i64) -> str {
+    if code == 0 {
+        "SQL_ASCII"
+    } else if code == 1 {
+        "EUC_JP"
+    } else if code == 2 {
+        "EUC_CN"
+    } else if code == 3 {
+        "EUC_KR"
+    } else if code == 4 {
+        "EUC_TW"
+    } else if code == 6 {
+        "UTF8"
+    } else if code == 8 {
+        "LATIN1"
+    } else if code == 9 {
+        "LATIN2"
+    } else if code == 10 {
+        "LATIN3"
+    } else if code == 11 {
+        "LATIN4"
+    } else if code == 12 {
+        "LATIN5"
+    } else if code == 13 {
+        "LATIN6"
+    } else if code == 14 {
+        "LATIN7"
+    } else if code == 15 {
+        "LATIN8"
+    } else if code == 16 {
+        "LATIN9"
+    } else if code == 17 {
+        "LATIN10"
+    } else if code == 20 {
+        "WIN866"
+    } else if code == 22 {
+        "KOI8R"
+    } else if code == 23 {
+        "WIN1251"
+    } else if code == 24 {
+        "WIN1252"
+    } else if code == 25 {
+        "WIN1253"
+    } else if code == 26 {
+        "WIN1254"
+    } else if code == 27 {
+        "WIN1255"
+    } else if code == 28 {
+        "WIN1256"
+    } else if code == 29 {
+        "WIN1250"
+    } else if code == 30 {
+        "WIN1257"
+    } else if code == 31 {
+        "WIN1258"
+    } else if code == 34 {
+        "KOI8U"
+    } else if code == 35 {
+        "SJIS"
+    } else if code == 36 {
+        "BIG5"
+    } else if code == 40 {
+        "GB18030"
+    } else {
+        ""
+    }
+}
+
+fn encoding_latin1_to_unicode(byte: u8) -> u32 {
+    if byte < 128 {
+        byte.to_u32()
+    } else if byte == 0xa0 {
+        0xa0
+    } else if byte == 0xa1 {
+        0xa1
+    } else if byte == 0xa2 {
+        0xa2
+    } else if byte == 0xa3 {
+        0xa3
+    } else if byte == 0xa4 {
+        0xa4
+    } else if byte == 0xa5 {
+        0xa5
+    } else if byte == 0xa6 {
+        0xa6
+    } else if byte == 0xa7 {
+        0xa7
+    } else if byte == 0xa8 {
+        0xa8
+    } else if byte == 0xa9 {
+        0xa9
+    } else if byte == 0xaa {
+        0xaa
+    } else if byte == 0xab {
+        0xab
+    } else if byte == 0xac {
+        0xac
+    } else if byte == 0xad {
+        0xad
+    } else if byte == 0xae {
+        0xae
+    } else if byte == 0xaf {
+        0xaf
+    } else if byte == 0xb0 {
+        0xb0
+    } else if byte == 0xb1 {
+        0xb1
+    } else if byte == 0xb2 {
+        0xb2
+    } else if byte == 0xb3 {
+        0xb3
+    } else if byte == 0xb4 {
+        0xb4
+    } else if byte == 0xb5 {
+        0xb5
+    } else if byte == 0xb6 {
+        0xb6
+    } else if byte == 0xb7 {
+        0xb7
+    } else if byte == 0xb8 {
+        0xb8
+    } else if byte == 0xb9 {
+        0xb9
+    } else if byte == 0xba {
+        0xba
+    } else if byte == 0xbb {
+        0xbb
+    } else if byte == 0xbc {
+        0xbc
+    } else if byte == 0xbd {
+        0xbd
+    } else if byte == 0xbe {
+        0xbe
+    } else if byte == 0xbf {
+        0xbf
+    } else {
+        byte.to_u32()
+    }
+}
+
+fn encoding_win1252_to_unicode(byte: u8) -> u32 {
+    if byte == 0x80 {
+        0x20ac
+    } else if byte == 0x82 {
+        0x201a
+    } else if byte == 0x83 {
+        0x0192
+    } else if byte == 0x84 {
+        0x201e
+    } else if byte == 0x85 {
+        0x2026
+    } else if byte == 0x86 {
+        0x2020
+    } else if byte == 0x87 {
+        0x2021
+    } else if byte == 0x88 {
+        0x02c6
+    } else if byte == 0x89 {
+        0x2030
+    } else if byte == 0x8a {
+        0x0160
+    } else if byte == 0x8b {
+        0x2039
+    } else if byte == 0x8c {
+        0x0152
+    } else if byte == 0x8e {
+        0x017d
+    } else if byte == 0x91 {
+        0x2018
+    } else if byte == 0x92 {
+        0x2019
+    } else if byte == 0x93 {
+        0x201c
+    } else if byte == 0x94 {
+        0x201d
+    } else if byte == 0x95 {
+        0x2022
+    } else if byte == 0x96 {
+        0x2013
+    } else if byte == 0x97 {
+        0x2014
+    } else if byte == 0x98 {
+        0x02dc
+    } else if byte == 0x99 {
+        0x2122
+    } else if byte == 0x9a {
+        0x0161
+    } else if byte == 0x9b {
+        0x203a
+    } else if byte == 0x9c {
+        0x0153
+    } else if byte == 0x9e {
+        0x017e
+    } else if byte == 0x9f {
+        0x0178
+    } else {
+        byte.to_u32()
+    }
+}
+
+fn encoding_latin1_from_unicode(cp: u32) -> Option<u8> {
+    if cp < 128 {
+        .Some(cp.to_u8())
+    } else if cp >= 0xa0 && cp <= 0xff {
+        .Some(cp.to_u8())
+    } else {
+        .None
+    }
+}
+
+fn encoding_win1252_from_unicode(cp: u32) -> Option<u8> {
+    if cp == 0x20ac {
+        .Some(0x80)
+    } else if cp == 0x201a {
+        .Some(0x82)
+    } else if cp == 0x0192 {
+        .Some(0x83)
+    } else if cp == 0x201e {
+        .Some(0x84)
+    } else if cp == 0x2026 {
+        .Some(0x85)
+    } else if cp == 0x2020 {
+        .Some(0x86)
+    } else if cp == 0x2021 {
+        .Some(0x87)
+    } else if cp == 0x02c6 {
+        .Some(0x88)
+    } else if cp == 0x2030 {
+        .Some(0x89)
+    } else if cp == 0x0160 {
+        .Some(0x8a)
+    } else if cp == 0x2039 {
+        .Some(0x8b)
+    } else if cp == 0x0152 {
+        .Some(0x8c)
+    } else if cp == 0x017d {
+        .Some(0x8e)
+    } else if cp == 0x2018 {
+        .Some(0x91)
+    } else if cp == 0x2019 {
+        .Some(0x92)
+    } else if cp == 0x201c {
+        .Some(0x93)
+    } else if cp == 0x201d {
+        .Some(0x94)
+    } else if cp == 0x2022 {
+        .Some(0x95)
+    } else if cp == 0x2013 {
+        .Some(0x96)
+    } else if cp == 0x2014 {
+        .Some(0x97)
+    } else if cp == 0x02dc {
+        .Some(0x98)
+    } else if cp == 0x2122 {
+        .Some(0x99)
+    } else if cp == 0x0161 {
+        .Some(0x9a)
+    } else if cp == 0x203a {
+        .Some(0x9b)
+    } else if cp == 0x0153 {
+        .Some(0x9c)
+    } else if cp == 0x017e {
+        .Some(0x9e)
+    } else if cp == 0x0178 {
+        .Some(0x9f)
+    } else {
+        encoding_latin1_from_unicode(cp)
+    }
+}
+
+fn encoding_push_utf8(mut out: str, cp: u32) {
+    if cp < 0x80 {
+        out.push(std.text.from_scalar(cp))
+    } else if cp < 0x800 {
+        let b0 = 0xc0 + (cp >> 6)
+        let b1 = 0x80 + (cp & 0x3f)
+        out.push(std.text.from_scalar(b0))
+        out.push(std.text.from_scalar(b1))
+    } else if cp < 0x10000 {
+        let b0 = 0xe0 + (cp >> 12)
+        let b1 = 0x80 + ((cp >> 6) & 0x3f)
+        let b2 = 0x80 + (cp & 0x3f)
+        out.push(std.text.from_scalar(b0))
+        out.push(std.text.from_scalar(b1))
+        out.push(std.text.from_scalar(b2))
+    } else {
+        let b0 = 0xf0 + (cp >> 18)
+        let b1 = 0x80 + ((cp >> 12) & 0x3f)
+        let b2 = 0x80 + ((cp >> 6) & 0x3f)
+        let b3 = 0x80 + (cp & 0x3f)
+        out.push(std.text.from_scalar(b0))
+        out.push(std.text.from_scalar(b1))
+        out.push(std.text.from_scalar(b2))
+        out.push(std.text.from_scalar(b3))
+    }
+}
+
+fn encoding_next_utf8_scalar(bytes: [u8], at: u64) -> Option<(u32, u64)> {
+    if at >= bytes.len() {
+        return .None
+    }
+    let b0 = bytes[at]
+    if b0 < 128 {
+        return .Some((b0.to_u32(), at + 1))
+    }
+    if b0 >= 0xc2 && b0 < 0xe0 {
+        if at + 1 >= bytes.len() {
+            return .None
+        }
+        let b1 = bytes[at + 1]
+        if b1 < 0x80 || b1 > 0xbf {
+            return .None
+        }
+        return .Some((((b0 - 0xc0).to_u32() << 6) + (b1 - 0x80).to_u32(), at + 2))
+    }
+    if b0 >= 0xe0 && b0 < 0xf0 {
+        if at + 2 >= bytes.len() {
+            return .None
+        }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        if b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf {
+            return .None
+        }
+        return .Some((((b0 - 0xe0).to_u32() << 12) + ((b1 - 0x80).to_u32() << 6) + (b2 - 0x80).to_u32(), at + 3))
+    }
+    if b0 >= 0xf0 && b0 < 0xf5 {
+        if at + 3 >= bytes.len() {
+            return .None
+        }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        if b1 < 0x80 || b1 > 0xbf || b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf {
+            return .None
+        }
+        return .Some((((b0 - 0xf0).to_u32() << 18) + ((b1 - 0x80).to_u32() << 12) + ((b2 - 0x80).to_u32() << 6) + (b3 - 0x80).to_u32(), at + 4))
+    }
+    .None
+}
+
+fn encoding_to_utf8_bytes(bytes: [u8], encoding: str) -> Option<Vec<u8>> fails { SqlError } {
+    if encoding == "UTF8" || encoding == "SQL_ASCII" {
+        let out = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..bytes.len() {
+            out.push(bytes[i])
+        }
+        return .Some(out)
+    }
+    if encoding == "LATIN1" || encoding == "WIN1252" {
+        let out = Vec.new<u8>()
+        for i in 0..bytes.len() {
+            let cp = if encoding == "LATIN1" { encoding_latin1_to_unicode(bytes[i]) } else { encoding_win1252_to_unicode(bytes[i]) }
+            if cp < 0x80 {
+                out.push(cp.to_u8())
+            } else if cp < 0x800 {
+                out.push((0xc0 + (cp >> 6)).to_u8())
+                out.push((0x80 + (cp & 0x3f)).to_u8())
+            } else if cp < 0x10000 {
+                out.push((0xe0 + (cp >> 12)).to_u8())
+                out.push((0x80 + ((cp >> 6) & 0x3f)).to_u8())
+                out.push((0x80 + (cp & 0x3f)).to_u8())
+            } else {
+                out.push((0xf0 + (cp >> 18)).to_u8())
+                out.push((0x80 + ((cp >> 12) & 0x3f)).to_u8())
+                out.push((0x80 + ((cp >> 6) & 0x3f)).to_u8())
+                out.push((0x80 + (cp & 0x3f)).to_u8())
+            }
+        }
+        return .Some(out)
+    }
+    let ascii = for i in 0..bytes.len() {
+        if bytes[i] >= 128 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        let out = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..bytes.len() {
+            out.push(bytes[i])
+        }
+        return .Some(out)
+    }
+    fail .Runtime { code: "0A000", message: "conversion between UTF8 and ${encoding} is not supported" }
+}
+
+fn encoding_from_utf8_bytes(bytes: [u8], encoding: str) -> Option<Vec<u8>> fails { SqlError } {
+    if encoding == "UTF8" || encoding == "SQL_ASCII" {
+        let out = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..bytes.len() {
+            out.push(bytes[i])
+        }
+        return .Some(out)
+    }
+    if encoding == "LATIN1" || encoding == "WIN1252" {
+        let out = Vec.new<u8>()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let parsed = match encoding_next_utf8_scalar(bytes, at) {
+                .Some(value) => value,
+                .None => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding \"UTF8\"" },
+            }
+            let cp = parsed.0
+            let next = parsed.1
+            let mapped = if encoding == "LATIN1" { encoding_latin1_from_unicode(cp) } else { encoding_win1252_from_unicode(cp) }
+            match mapped {
+                .Some(byte) => out.push(byte),
+                .None => {
+                    let message = "character with byte sequence in encoding \"UTF8\" has no equivalent in encoding \"${encoding}\""
+                    fail .Runtime { code: "22P05", message }
+                },
+            }
+            at = next
+        }
+        return .Some(out)
+    }
+    let ascii = for i in 0..bytes.len() {
+        if bytes[i] >= 128 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        let out = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..bytes.len() {
+            out.push(bytes[i])
+        }
+        return .Some(out)
+    }
+    fail .Runtime { code: "0A000", message: "conversion between UTF8 and ${encoding} is not supported" }
+}
+
+fn encoding_bytea_from_vec(data: [u8]) -> Value {
+    let out = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    .Bytea(out)
+}
+
+fn encoding_vec_from_bytea(data: view Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+fn encoding_vec_from_text(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+    out
+}
+
+fn encoding_text_from_vec(data: [u8]) -> str fails { SqlError } {
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        bytes.push_byte(data[i])
+    }
+    bytes.into_str() catch {
+        _ => fail .Runtime { code: "22021", message: "invalid byte sequence for encoding \"UTF8\"" },
+    }
+}
+
+fn encoding_base64_char(value: u8) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    alphabet[value.to_u64()..value.to_u64() + 1].clone()
+}
+
+fn encoding_base64_encode(data: view Vec<u8>) -> str {
+    let out = ""
+    let line_chars: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let b0 = data[at]
+        let has1 = at + 1 < data.len()
+        let has2 = at + 2 < data.len()
+        let b1: u8 = if has1 { data[at + 1] } else { 0 }
+        let b2: u8 = if has2 { data[at + 2] } else { 0 }
+        let v = (b0.to_u32() << 16) + (b1.to_u32() << 8) + b2.to_u32()
+        let c0 = ((v >> 18) & 63).to_u8()
+        let c1 = ((v >> 12) & 63).to_u8()
+        let c2 = ((v >> 6) & 63).to_u8()
+        let c3 = (v & 63).to_u8()
+        let chunks = Vec.new<u8>()
+        chunks.push(c0)
+        chunks.push(c1)
+        if has1 {
+            chunks.push(c2)
+        }
+        if has2 {
+            chunks.push(c3)
+        }
+        for chunk in chunks {
+            out.push(encoding_base64_char(chunk))
+            line_chars += 1
+            if line_chars == 76 {
+                out.push("\n")
+                line_chars = 0
+            }
+        }
+        if !has1 {
+            out.push("=")
+            line_chars += 1
+            if line_chars == 76 {
+                out.push("\n")
+                line_chars = 0
+            }
+        }
+        if !has2 {
+            out.push("=")
+            line_chars += 1
+            if line_chars == 76 {
+                out.push("\n")
+                line_chars = 0
+            }
+        }
+        at += 3
+    }
+    out
+}
+
+fn encoding_base64_value(byte: u8) -> Option<u8> {
+    if byte >= 65 && byte <= 90 {
+        .Some(byte - 65)
+    } else if byte >= 97 && byte <= 122 {
+        .Some(byte - 97 + 26)
+    } else if byte >= 48 && byte <= 57 {
+        .Some(byte - 48 + 52)
+    } else if byte == 43 {
+        .Some(62)
+    } else if byte == 47 {
+        .Some(63)
+    } else {
+        .None
+    }
+}
+
+fn encoding_base64_decode(text: str) -> Vec<u8> fails { SqlError } {
+    let cleaned = Vec.new<u8>()
+    let pad_count: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 11 || byte == 12 {
+            continue
+        }
+        if byte == 61 {
+            pad_count += 1
+            cleaned.push(0)
+            continue
+        }
+        let value = match encoding_base64_value(byte) {
+            .Some(v) => v,
+            .None => fail .Runtime { code: "22023", message: "invalid symbol in base64 data" },
+        }
+        cleaned.push(value)
+    }
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at + 3 < cleaned.len() {
+        let a = cleaned[at]
+        let b = cleaned[at + 1]
+        let c = cleaned[at + 2]
+        let d = cleaned[at + 3]
+        let v = (a.to_u32() << 18) + (b.to_u32() << 12) + (c.to_u32() << 6) + d.to_u32()
+        out.push(((v >> 16) & 255).to_u8())
+        if !(at + 2 >= cleaned.len() - pad_count) {
+            out.push(((v >> 8) & 255).to_u8())
+        }
+        if !(at + 3 >= cleaned.len() - pad_count) {
+            out.push((v & 255).to_u8())
+        }
+        at += 4
+    }
+    out
+}
+
+fn encoding_hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        .Some(byte - 48)
+    } else if byte >= 65 && byte <= 70 {
+        .Some(byte - 55)
+    } else if byte >= 97 && byte <= 102 {
+        .Some(byte - 87)
+    } else {
+        .None
+    }
+}
+
+fn encoding_hex_decode(text: str) -> Vec<u8> fails { SqlError } {
+    let cleaned = Vec.new<u8>()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            continue
+        }
+        cleaned.push(byte)
+    }
+    if cleaned.len() % 2 != 0 {
+        fail .Runtime { code: "22023", message: "invalid hexadecimal data: odd number of digits" }
+    }
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < cleaned.len() {
+        let hi = match encoding_hex_nibble(cleaned[at]) {
+            .Some(v) => v,
+            .None => fail .Runtime { code: "22023", message: "invalid hexadecimal digit" },
+        }
+        let lo = match encoding_hex_nibble(cleaned[at + 1]) {
+            .Some(v) => v,
+            .None => fail .Runtime { code: "22023", message: "invalid hexadecimal digit" },
+        }
+        out.push(hi * 16 + lo)
+        at += 2
+    }
+    out
+}
+
+fn encoding_escape_encode(data: view Vec<u8>) -> str {
+    let out = ""
+    let octal = "01234567"
+    for i in 0..data.len() {
+        let byte = data[i]
+        if byte == 92 {
+            out.push("\\\\")
+        } else if byte >= 32 && byte <= 126 {
+            out.push(std.text.from_scalar(byte.to_u32()))
+        } else {
+            out.push("\\")
+            let d2 = (byte / 64) % 8
+            let d1 = (byte / 8) % 8
+            let d0 = byte % 8
+            out.push(octal[d2.to_u64()..d2.to_u64() + 1])
+            out.push(octal[d1.to_u64()..d1.to_u64() + 1])
+            out.push(octal[d0.to_u64()..d0.to_u64() + 1])
+        }
+    }
+    out
+}
+
+fn encoding_escape_decode(text: str) -> Vec<u8> fails { SqlError } {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == 92 {
+            if at + 1 < text.len() && text.byte(at + 1) == 92 {
+                out.push(92)
+                at += 2
+                continue
+            }
+            if at + 3 < text.len() {
+                let d2 = text.byte(at + 1)
+                let d1 = text.byte(at + 2)
+                let d0 = text.byte(at + 3)
+                if d2 >= 48 && d2 <= 51 && d1 >= 48 && d1 <= 55 && d0 >= 48 && d0 <= 55 {
+                    let value = (d2 - 48).to_u64() * 64 + (d1 - 48).to_u64() * 8 + (d0 - 48).to_u64()
+                    if value <= 255 {
+                        out.push(value.to_u8())
+                        at += 4
+                        continue
+                    }
+                }
+            }
+            fail .Runtime { code: "22P02", message: "invalid input syntax for type bytea" }
+        }
+        out.push(byte)
+        at += 1
+    }
+    out
+}
+
+fn encoding_format_arg(value: view Value) -> Option<str> {
+    match value {
+        .Text(text) => .Some(text.clone()),
+        .Null => .None,
+        _ => .None,
+    }
+}
+
+pub fn scalar_encoding_function_value(left: view Value, function_code: u16, args: [Value]) -> Value fails { SqlError } {
+    if function_code == 158 || function_code == 200 {
+        if args.len() < 2 {
+            fail .Runtime { code: "42883", message: "function convert(bytea, name, name) does not exist" }
+        }
+        let data = match left {
+            .Bytea(bytes) => encoding_vec_from_bytea(bytes),
+            .Text(text) => encoding_vec_from_text(text),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let src_text = match encoding_format_arg(args[0]) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let dest_text = match encoding_format_arg(args[1]) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let src = match canonical_encoding_name(src_text) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "22023", message: "invalid value for parameter \"client_encoding\"" },
+        }
+        let dest = match canonical_encoding_name(dest_text) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "22023", message: "invalid value for parameter \"client_encoding\"" },
+        }
+        if src == dest {
+            return encoding_bytea_from_vec(data)
+        }
+        let utf8 = match encoding_to_utf8_bytes(data, src)? {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        match encoding_from_utf8_bytes(utf8, dest)? {
+            .Some(out) => return encoding_bytea_from_vec(out),
+            .None => return Value.Null,
+        }
+    }
+    if function_code == 159 || function_code == 201 {
+        if args.len() < 1 {
+            fail .Runtime { code: "42883", message: "function convert_from(bytea, name) does not exist" }
+        }
+        let data = match left {
+            .Bytea(bytes) => encoding_vec_from_bytea(bytes),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let src_text = match encoding_format_arg(args[0]) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let src = match canonical_encoding_name(src_text) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "22023", message: "invalid value for parameter \"client_encoding\"" },
+        }
+        let utf8 = match encoding_to_utf8_bytes(data, src)? {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        return .Text(encoding_text_from_vec(utf8)?)
+    }
+    if function_code == 49 || function_code == 202 {
+        if args.len() < 1 {
+            fail .Runtime { code: "42883", message: "function convert_to(text, name) does not exist" }
+        }
+        let text = match left {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let dest_text = match encoding_format_arg(args[0]) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let dest = match canonical_encoding_name(dest_text) {
+            .Some(value) => value,
+            .None => fail .Runtime { code: "22023", message: "invalid value for parameter \"client_encoding\"" },
+        }
+        let bytes = encoding_vec_from_text(text)
+        match encoding_from_utf8_bytes(bytes, dest)? {
+            .Some(out) => return encoding_bytea_from_vec(out),
+            .None => return Value.Null,
+        }
+    }
+    if function_code == 203 {
+        if args.len() < 1 {
+            fail .Runtime { code: "42883", message: "function encode(bytea, text) does not exist" }
+        }
+        let data = match left {
+            .Bytea(bytes) => bytes,
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let format = match encoding_format_arg(args[0]) {
+            .Some(value) => std.text.ascii_lower_str(value),
+            .None => return Value.Null,
+        }
+        if format == "base64" {
+            return .Text(encoding_base64_encode(data))
+        }
+        if format == "hex" {
+            let hex = "0123456789abcdef"
+            let out = ""
+            for i in 0..data.len() {
+                let byte = data[i]
+                let hi = (byte / 16).to_u64()
+                let lo = (byte % 16).to_u64()
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            return .Text(out)
+        }
+        if format == "escape" {
+            return .Text(encoding_escape_encode(data))
+        }
+        fail .Runtime { code: "22023", message: "unrecognized encoding: \"${format}\"" }
+    }
+    if function_code == 204 {
+        if args.len() < 1 {
+            fail .Runtime { code: "42883", message: "function decode(text, text) does not exist" }
+        }
+        let text = match left {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        let format = match encoding_format_arg(args[0]) {
+            .Some(value) => std.text.ascii_lower_str(value),
+            .None => return Value.Null,
+        }
+        if format == "base64" {
+            let out = encoding_base64_decode(text)?
+            return encoding_bytea_from_vec(out)
+        }
+        if format == "hex" {
+            let out = encoding_hex_decode(text)?
+            return encoding_bytea_from_vec(out)
+        }
+        if format == "escape" {
+            let out = encoding_escape_decode(text)?
+            return encoding_bytea_from_vec(out)
+        }
+        fail .Runtime { code: "22023", message: "unrecognized encoding: \"${format}\"" }
+    }
+    Value.Null
+}

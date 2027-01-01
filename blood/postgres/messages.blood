@@ -22,6 +22,7 @@ pub const MSG_EXECUTE: u8 = 69
 pub const MSG_FLUSH: u8 = 72
 pub const MSG_FUNCTION_CALL: u8 = 70
 pub const MSG_NEGOTIATE_PROTOCOL_VERSION: u8 = 118
+pub const MSG_NOTIFICATION_RESPONSE: u8 = 65
 pub const MSG_NO_DATA: u8 = 110
 pub const MSG_NOTICE_RESPONSE: u8 = 78
 pub const MSG_PARAMETER_DESCRIPTION: u8 = 116
@@ -294,6 +295,19 @@ pub fn encode_close_complete() -> Vec<u8> {
 
 pub fn encode_no_data() -> Vec<u8> {
     Vec.new<u8>()
+}
+
+pub fn encode_notification_response(backend_pid: u32, channel: str, payload: str) -> Vec<u8> fails { ProtocolError } {
+    if has_nul(channel) || has_nul(payload) {
+        fail .InvalidMessage
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + channel.len() + payload.len())
+    out.push_u32_be(backend_pid)
+    out.push_str(channel)
+    out.push_byte(0)
+    out.push_str(payload)
+    out.push_byte(0)
+    out.into_vec()
 }
 
 fn encode_auth_code(code: u32) -> Vec<u8> {

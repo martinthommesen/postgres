@@ -1,0 +1,1052 @@
+namespace postgres.sql
+
+fn extra_bytes_from_value(value: view Value) -> Option<Vec<u8>> {
+    match value {
+        .Bytea(data) => .Some(data.clone()),
+        .Text(text) => match parse_bytea_text(text) {
+            .Some(data) => .Some(data),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn extra_encode_value(data: [u8], format: str) -> Value fails { SqlError } {
+    let fmt = std.text.ascii_lower_str(format)
+    if fmt == "hex" {
+        return Value.Text(std.enc.hex_str(data))
+    }
+    if fmt == "base64" {
+        return Value.Text(std.enc.base64_str(data, std.enc.Base64.Standard))
+    }
+    if fmt == "escape" {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        for i in 0..data.len() {
+            let byte = data[i]
+            if byte == 92 {
+                out.push_byte(92)
+                out.push_byte(92)
+            } else if byte >= 32 && byte <= 126 {
+                out.push_byte(byte)
+            } else {
+                out.push_byte(92)
+                out.push_byte(48 + (byte / 64))
+                out.push_byte(48 + ((byte / 8) % 8))
+                out.push_byte(48 + (byte % 8))
+            }
+        }
+        return Value.Text(out.to_str() catch {
+            _ => "",
+        })
+    }
+    let message = "unrecognized encoding: \"${format}\""
+    fail .Runtime { code: "22023", message }
+}
+
+fn extra_decode_value(text: str, format: str) -> Value fails { SqlError } {
+    let fmt = std.text.ascii_lower_str(format)
+    if fmt == "hex" {
+        let data = std.enc.hex_decode_vec(text) catch {
+            _ => return Value.Null,
+        }
+        return Value.Bytea(data)
+    }
+    if fmt == "base64" {
+        let data = std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard) catch {
+            _ => return Value.Null,
+        }
+        return Value.Bytea(data)
+    }
+    if fmt == "escape" {
+        let out = Vec.with_capacity<u8>(text.len())
+        let i: u64 = 0
+        while i < text.len() {
+            let byte = text.byte(i)
+            if byte == 92 && i + 1 < text.len() {
+                if text.byte(i + 1) == 92 {
+                    out.push(92)
+                    i += 2
+                    continue
+                }
+                if i + 3 < text.len() && text.byte(i + 1) >= 48 && text.byte(i + 1) <= 55 && text.byte(i + 2) >= 48 && text.byte(i + 2) <= 55 && text.byte(i + 3) >= 48 && text.byte(i + 3) <= 55 {
+                    let value = (text.byte(i + 1) - 48) * 64 + (text.byte(i + 2) - 48) * 8 + (text.byte(i + 3) - 48)
+                    out.push(value)
+                    i += 4
+                    continue
+                }
+            }
+            out.push(byte)
+            i += 1
+        }
+        return Value.Bytea(out)
+    }
+    let message = "unrecognized encoding: \"${format}\""
+    fail .Runtime { code: "22023", message }
+}
+
+fn extra_byte_array_to_vec(digest: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(digest.len())
+    for i in 0..digest.len() {
+        out.push(digest[i])
+    }
+    out
+}
+
+fn extra_factorial_value(left: view Value) -> Value fails { SqlError } {
+    let n: i64 = match left {
+        .Int(number) => number,
+        .Numeric(text) => match canonicalize_numeric_text(text) {
+            .Some(canonical) => std.num.parse_i64(canonical) catch {
+                _ => fail .Runtime { code: "22023", message: "factorial argument must be an integer" },
+            },
+            .None => return Value.Null,
+        },
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    if n < 0 {
+        fail .Runtime { code: "22023", message: "factorial of a negative number is undefined" }
+    }
+    if n > 30000 {
+        fail .Runtime { code: "22003", message: "value overflows numeric format" }
+    }
+    let acc = "1"
+    let current: i64 = 2
+    while current <= n {
+        acc = numeric_multiply_text(acc, std.text.show(current))
+        current += 1
+    }
+    Value.Numeric(acc)
+}
+
+fn extra_age_parts(dt1: i64, dt2: i64) -> (i64, i64, i64) {
+    let day_micros: i64 = 86_400_000_000
+    let q1 = dt1 / day_micros
+    let r1 = dt1 % day_micros
+    let days1 = if r1 != 0 && dt1 < 0 { q1 - 1 } else { q1 }
+    let tod1 = dt1 - days1 * day_micros
+    let q2 = dt2 / day_micros
+    let r2 = dt2 % day_micros
+    let days2 = if r2 != 0 && dt2 < 0 { q2 - 1 } else { q2 }
+    let tod2 = dt2 - days2 * day_micros
+    let (year1, month1, day1) = date_year_month_day(days1)
+    let (year2, month2, day2) = date_year_month_day(days2)
+    let hour1 = tod1 / 3_600_000_000
+    let minute1 = (tod1 % 3_600_000_000) / 60_000_000
+    let second1 = (tod1 % 60_000_000) / 1_000_000
+    let usec1 = tod1 % 1_000_000
+    let hour2 = tod2 / 3_600_000_000
+    let minute2 = (tod2 % 3_600_000_000) / 60_000_000
+    let second2 = (tod2 % 60_000_000) / 1_000_000
+    let usec2 = tod2 % 1_000_000
+    let mut_usec = usec1 - usec2
+    let mut_sec = second1 - second2
+    let mut_min = minute1 - minute2
+    let mut_hour = hour1 - hour2
+    let mut_mday = day1 - day2
+    let mut_mon = month1 - month2
+    let mut_year = year1 - year2
+    if dt1 < dt2 {
+        mut_usec = -mut_usec
+        mut_sec = -mut_sec
+        mut_min = -mut_min
+        mut_hour = -mut_hour
+        mut_mday = -mut_mday
+        mut_mon = -mut_mon
+        mut_year = -mut_year
+    }
+    while mut_usec < 0 {
+        mut_usec += 1_000_000
+        mut_sec -= 1
+    }
+    while mut_sec < 0 {
+        mut_sec += 60
+        mut_min -= 1
+    }
+    while mut_min < 0 {
+        mut_min += 60
+        mut_hour -= 1
+    }
+    while mut_hour < 0 {
+        mut_hour += 24
+        mut_mday -= 1
+    }
+    while mut_mday < 0 {
+        if dt1 < dt2 {
+            mut_mday += date_days_in_month(year1, month1)
+        } else {
+            mut_mday += date_days_in_month(year2, month2)
+        }
+        mut_mon -= 1
+    }
+    while mut_mon < 0 {
+        mut_mon += 12
+        mut_year -= 1
+    }
+    if dt1 < dt2 {
+        mut_usec = -mut_usec
+        mut_sec = -mut_sec
+        mut_min = -mut_min
+        mut_hour = -mut_hour
+        mut_mday = -mut_mday
+        mut_mon = -mut_mon
+        mut_year = -mut_year
+    }
+    let months = mut_year * 12 + mut_mon
+    let micros = mut_hour * 3_600_000_000 + mut_min * 60_000_000 + mut_sec * 1_000_000 + mut_usec
+    (months, mut_mday, micros)
+}
+
+fn extra_age_value(left: view Value, args: [Value]) -> Value {
+    if args.len() < 1 {
+        return Value.Null
+    }
+    let dt1: i64 = match left {
+        .Timestamp(micros) => micros,
+        .Date(days) => days * 86_400_000_000,
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    let dt2: i64 = match args[0] {
+        .Timestamp(micros) => micros,
+        .Date(days) => days * 86_400_000_000,
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    let parts = extra_age_parts(dt1, dt2)
+    let (months, days, micros) = parts
+    Value.Interval(months, days, micros)
+}
+
+fn extra_starts_ci(text: str, at: u64, token: str) -> bool {
+    if at + token.len() > text.len() {
+        return false
+    }
+    for i in 0..token.len() {
+        let left = jsonpath_ascii_fold(text.byte(at + i), true)
+        let right = jsonpath_ascii_fold(token.byte(i), true)
+        if left != right {
+            return false
+        }
+    }
+    true
+}
+
+fn extra_name_case(token: str, name: str) -> str {
+    let has_upper = false
+    let has_lower = false
+    for i in 0..token.len() {
+        let byte = token.byte(i)
+        if byte >= 65 && byte <= 90 {
+            has_upper = true
+        }
+        if byte >= 97 && byte <= 122 {
+            has_lower = true
+        }
+    }
+    if has_upper && !has_lower {
+        return std.text.ascii_upper_str(name)
+    }
+    if !has_upper && has_lower {
+        return std.text.ascii_lower_str(name)
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.len() == 0 {
+        return lower
+    }
+    let out = std.text.ascii_upper_str(lower[0..1].clone())
+    out.push(lower[1..lower.len()].clone())
+    out
+}
+
+fn extra_pad_number(value: i64, width: u64) -> str {
+    let negative = value < 0
+    let magnitude = if negative { -value } else { value }
+    let digits = std.text.show(magnitude)
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    if digits.len() < width {
+        for _ in 0..width - digits.len() {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+fn extra_pad_name(text: str, width: u64, fm: bool) -> str {
+    let out = text.clone()
+    if fm {
+        return out
+    }
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn extra_iso_week(days: i64) -> (i64, i64) {
+    // ISO weekday: Monday=1..Sunday=7
+    let dow = ((days + 4) % 7 + 7) % 7
+    let iso_dow = if dow == 0 { 7 } else { dow }
+    let thursday = days + (4 - iso_dow)
+    let (iso_year, _, _) = date_year_month_day(thursday)
+    let jan1 = days_from_date(iso_year, 1, 1)
+    let week = (thursday - jan1) / 7 + 1
+    (iso_year, week)
+}
+
+fn extra_to_char_temporal(micros: i64, fmt: str) -> str {
+    let day_micros: i64 = 86_400_000_000
+    let q = micros / day_micros
+    let r = micros % day_micros
+    let days = if r != 0 && micros < 0 { q - 1 } else { q }
+    let tod = micros - days * day_micros
+    let hour = tod / 3_600_000_000
+    let minute = (tod % 3_600_000_000) / 60_000_000
+    let second = (tod % 60_000_000) / 1_000_000
+    let usec = tod % 1_000_000
+    let (year, month, day) = date_year_month_day(days)
+    let month_names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let month_short: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let day_names: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let day_short: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let dow = ((days + 4) % 7 + 7) % 7
+    let out = ""
+    let i: u64 = 0
+    let fm = false
+    while i < fmt.len() {
+        let byte = fmt.byte(i)
+        if byte == 34 {
+            i += 1
+            while i < fmt.len() && fmt.byte(i) != 34 {
+                out.push(fmt[i..i + 1])
+                i += 1
+            }
+            if i < fmt.len() {
+                i += 1
+            }
+            continue
+        }
+        if extra_starts_ci(fmt, i, "FM") {
+            fm = true
+            i += 2
+            continue
+        }
+        let matched = false
+        if extra_starts_ci(fmt, i, "IYYY") {
+            let iso = extra_iso_week(days)
+            let (iso_year, _) = iso
+            if fm {
+                out.push(std.text.show(iso_year))
+            } else {
+                out.push(extra_pad_number(iso_year, 4))
+            }
+            i += 4
+            matched = true
+        } else if extra_starts_ci(fmt, i, "YYYY") {
+            let text = extra_pad_number(year, 4)
+            if fm && year >= 0 && year < 1000 {
+                out.push(std.text.show(year))
+            } else {
+                out.push(text)
+            }
+            i += 4
+            matched = true
+        } else if extra_starts_ci(fmt, i, "YYY") {
+            let text = extra_pad_number(year % 1000, 3)
+            if fm {
+                out.push(std.text.show(year % 1000))
+            } else {
+                out.push(text)
+            }
+            i += 3
+            matched = true
+        } else if extra_starts_ci(fmt, i, "YY") {
+            let value = year % 100
+            if fm {
+                out.push(std.text.show(value))
+            } else {
+                out.push(extra_pad_number(value, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "MONTH") {
+            let name = extra_name_case(fmt[i..i + 5].clone(), month_names[(month - 1).to_u64()])
+            out.push(extra_pad_name(name, 9, fm))
+            i += 5
+            matched = true
+        } else if extra_starts_ci(fmt, i, "MON") {
+            let name = extra_name_case(fmt[i..i + 3].clone(), month_short[(month - 1).to_u64()])
+            out.push(extra_pad_name(name, 3, fm))
+            i += 3
+            matched = true
+        } else if extra_starts_ci(fmt, i, "MM") {
+            if fm {
+                out.push(std.text.show(month))
+            } else {
+                out.push(extra_pad_number(month, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "HH24") {
+            if fm {
+                out.push(std.text.show(hour))
+            } else {
+                out.push(extra_pad_number(hour, 2))
+            }
+            i += 4
+            matched = true
+        } else if extra_starts_ci(fmt, i, "HH12") || extra_starts_ci(fmt, i, "HH") {
+            let hour12 = hour % 12
+            let shown = if hour12 == 0 { 12 } else { hour12 }
+            if fm {
+                out.push(std.text.show(shown))
+            } else {
+                out.push(extra_pad_number(shown, 2))
+            }
+            i += if extra_starts_ci(fmt, i, "HH12") { 4 } else { 2 }
+            matched = true
+        } else if extra_starts_ci(fmt, i, "DDD") {
+            let doy = date_day_of_year(year, month, day)
+            if fm {
+                out.push(std.text.show(doy))
+            } else {
+                out.push(extra_pad_number(doy, 3))
+            }
+            i += 3
+            matched = true
+        } else if extra_starts_ci(fmt, i, "DD") {
+            if fm {
+                out.push(std.text.show(day))
+            } else {
+                out.push(extra_pad_number(day, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "DAY") {
+            let name = extra_name_case(fmt[i..i + 3].clone(), day_names[dow.to_u64()])
+            out.push(extra_pad_name(name, 9, fm))
+            i += 3
+            matched = true
+        } else if extra_starts_ci(fmt, i, "DY") {
+            let name = extra_name_case(fmt[i..i + 2].clone(), day_short[dow.to_u64()])
+            out.push(extra_pad_name(name, 3, fm))
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "MI") {
+            if fm {
+                out.push(std.text.show(minute))
+            } else {
+                out.push(extra_pad_number(minute, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "MS") {
+            let ms = usec / 1000
+            if fm {
+                out.push(std.text.show(ms))
+            } else {
+                out.push(extra_pad_number(ms, 3))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "SS") {
+            if fm {
+                out.push(std.text.show(second))
+            } else {
+                out.push(extra_pad_number(second, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "US") {
+            if fm {
+                out.push(std.text.show(usec))
+            } else {
+                out.push(extra_pad_number(usec, 6))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "AM") || extra_starts_ci(fmt, i, "PM") {
+            let is_upper = fmt.byte(i) >= 65 && fmt.byte(i) <= 90
+            let suffix = if hour < 12 { "AM" } else { "PM" }
+            if is_upper {
+                out.push(suffix)
+            } else {
+                out.push(std.text.ascii_lower_str(suffix))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "IW") {
+            let iso = extra_iso_week(days)
+            let (_, week) = iso
+            if fm {
+                out.push(std.text.show(week))
+            } else {
+                out.push(extra_pad_number(week, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "WW") {
+            let doy = date_day_of_year(year, month, day)
+            let week = (doy - 1) / 7 + 1
+            if fm {
+                out.push(std.text.show(week))
+            } else {
+                out.push(extra_pad_number(week, 2))
+            }
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "ID") {
+            let iso_dow = if dow == 0 { 7 } else { dow }
+            out.push(std.text.show(iso_dow))
+            i += 2
+            matched = true
+        } else if extra_starts_ci(fmt, i, "CC") {
+            let century = (year - 1) / 100 + 1
+            if fm {
+                out.push(std.text.show(century))
+            } else {
+                out.push(extra_pad_number(century, 2))
+            }
+            i += 2
+            matched = true
+        } else if byte == 87 || byte == 119 {
+            let week = (day - 1) / 7 + 1
+            out.push(std.text.show(week))
+            i += 1
+            matched = true
+        } else if byte == 81 || byte == 113 {
+            let quarter = (month - 1) / 3 + 1
+            out.push(std.text.show(quarter))
+            i += 1
+            matched = true
+        } else if byte == 68 || byte == 100 {
+            out.push(std.text.show(dow + 1))
+            i += 1
+            matched = true
+        }
+        if matched {
+            fm = false
+            continue
+        }
+        out.push(fmt[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+fn extra_to_char_numeric(number_text: str, fmt: str) -> str {
+    let fm = fmt.contains("FM") || fmt.contains("fm")
+    let pattern = std.text.replace(std.text.replace(fmt, "FM", ""), "fm", "")
+    let has_comma = pattern.contains(",")
+    let mut_int_placeholders: u64 = 0
+    let mut_frac_placeholders: u64 = 0
+    let mut_zero_placeholders: u64 = 0
+    let comma_count: u64 = 0
+    let mut_seen_point = false
+    let mut_frac_flags = ""
+    for i in 0..pattern.len() {
+        let byte = pattern.byte(i)
+        if byte == 46 || byte == 68 || byte == 100 {
+            mut_seen_point = true
+            continue
+        }
+        if byte == 44 {
+            if !mut_seen_point {
+                comma_count += 1
+            }
+            continue
+        }
+        if byte == 57 || byte == 48 {
+            if mut_seen_point {
+                mut_frac_placeholders += 1
+                if byte == 48 {
+                    mut_frac_flags.push("0")
+                } else {
+                    mut_frac_flags.push("9")
+                }
+            } else {
+                mut_int_placeholders += 1
+                if byte == 48 {
+                    mut_zero_placeholders += 1
+                }
+            }
+        }
+    }
+    if mut_int_placeholders == 0 && mut_frac_placeholders == 0 {
+        return pattern
+    }
+    let rounded = numeric_round_text(number_text, mut_frac_placeholders.to_i64())
+    let (negative, magnitude, scale) = numeric_parts(rounded)
+    let mut_int_digits = "0"
+    let mut_frac_digits = ""
+    if magnitude.len() > scale {
+        mut_int_digits = magnitude[0..magnitude.len() - scale].clone()
+    }
+    if scale > 0 {
+        if magnitude.len() >= scale {
+            mut_frac_digits = magnitude[magnitude.len() - scale..magnitude.len()].clone()
+        } else {
+            for _ in 0..scale - magnitude.len() {
+                mut_frac_digits.push("0")
+            }
+            mut_frac_digits.push(magnitude.clone())
+        }
+    }
+    let is_zero = mut_int_digits == "0" && mut_frac_digits == ""
+    // Overflow detection: integer digits must fit in the integer placeholders.
+    let mut_overflow = mut_int_digits.len() > mut_int_placeholders
+    if mut_overflow {
+        let out = ""
+        if !fm {
+            out.push(if negative { "-" } else { " " })
+        } else if negative {
+            out.push("-")
+        }
+        for i in 0..pattern.len() {
+            let byte = pattern.byte(i)
+            if byte == 46 || byte == 68 || byte == 100 {
+                out.push(".")
+            } else if byte == 44 {
+                out.push(",")
+            } else if byte == 57 || byte == 48 {
+                out.push("#")
+            } else {
+                out.push(pattern[i..i + 1])
+            }
+        }
+        return out
+    }
+    if mut_zero_placeholders > 0 {
+        while mut_int_digits.len() < mut_zero_placeholders {
+            mut_int_digits = "0${mut_int_digits}"
+        }
+    }
+    if mut_int_digits == "0" && mut_zero_placeholders == 0 && mut_frac_placeholders > 0 {
+        mut_int_digits = ""
+    }
+    if has_comma && mut_int_digits.len() > 0 {
+        let grouped = ""
+        for i in 0..mut_int_digits.len() {
+            if i > 0 && (mut_int_digits.len() - i) % 3 == 0 {
+                grouped.push(",")
+            }
+            grouped.push(mut_int_digits[i..i + 1])
+        }
+        mut_int_digits = grouped
+    }
+    let out = ""
+    if negative {
+        out.push("-")
+    } else if !fm {
+        out.push(" ")
+    }
+    out.push(mut_int_digits)
+    let return_padded: Option<str> = .None
+    if !fm {
+        let total_width = mut_int_placeholders + comma_count + 1
+        let pad_count = if out.len() < total_width { total_width - out.len() } else { 0 }
+        if pad_count > 0 {
+            let padded = ""
+            for _ in 0..pad_count {
+                padded.push(" ")
+            }
+            padded.push(out.clone())
+            return_padded = .Some(padded)
+        }
+    }
+    match return_padded {
+        .Some(value) => out = value,
+        .None => (),
+    }
+    if mut_frac_placeholders > 0 {
+        let mut_frac = mut_frac_digits.clone()
+        while mut_frac.len() < mut_frac_placeholders {
+            mut_frac.push("0")
+        }
+        if fm {
+            let mut_end = mut_frac.len()
+            while mut_end > 0 && mut_frac.byte(mut_end - 1) == 48 && mut_frac_flags.byte(mut_end - 1) == 57 {
+                mut_end -= 1
+            }
+            if mut_end > 0 {
+                out.push(".")
+                out.push(mut_frac[0..mut_end])
+            }
+        } else {
+            out.push(".")
+            out.push(mut_frac)
+        }
+    }
+    out
+}
+
+fn extra_to_char_value(left: view Value, args: [Value]) -> Value {
+    if args.len() < 1 {
+        return Value.Null
+    }
+    let fmt = match args[0] {
+        .Text(text) => text.clone(),
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    match left {
+        .Timestamp(micros) => Value.Text(extra_to_char_temporal(micros, fmt)),
+        .Date(days) => Value.Text(extra_to_char_temporal(days * 86_400_000_000, fmt)),
+        .Numeric(text) => Value.Text(extra_to_char_numeric(text, fmt)),
+        .Int(number) => Value.Text(extra_to_char_numeric(std.text.show(number), fmt)),
+        .Float(number) => Value.Text(extra_to_char_numeric(format_float(number), fmt)),
+        .Null => Value.Null,
+        _ => Value.Null,
+    }
+}
+
+fn extra_parse_month_name(text: str, at: u64, full: bool) -> Option<(i64, u64)> {
+    let month_names: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+    for i in 0..12 {
+        let name = month_names[i]
+        let length = if full { name.len() } else { 3 }
+        if at + length <= text.len() {
+            let candidate = std.text.ascii_lower_str(text[at..at + length].clone())
+            if candidate == name[0..length].clone() {
+                return .Some((i.to_i64() + 1, at + length))
+            }
+        }
+    }
+    .None
+}
+
+fn extra_read_number(text: str, at: u64, max_digits: u64) -> Option<(i64, u64)> {
+    let i = at
+    let value: i64 = 0
+    let digits: u64 = 0
+    while i < text.len() && digits < max_digits {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            break
+        }
+        value = value * 10 + (byte - 48).to_i64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return .None
+    }
+    .Some((value, i))
+}
+
+fn extra_parse_template(text: str, fmt: str, want_time: bool) -> Option<i64> {
+    let mut_year: i64 = 2000
+    let mut_month: i64 = 1
+    let mut_day: i64 = 1
+    let mut_hour: i64 = 0
+    let mut_minute: i64 = 0
+    let mut_second: i64 = 0
+    let mut_usec: i64 = 0
+    let mut_ampm: i64 = 0
+    let mut_doy: i64 = 0
+    let mut_have_doy = false
+    let si: u64 = 0
+    let fi: u64 = 0
+    while fi < fmt.len() {
+        let byte = fmt.byte(fi)
+        if byte == 34 {
+            fi += 1
+            while fi < fmt.len() && fmt.byte(fi) != 34 {
+                if si < text.len() {
+                    si += 1
+                }
+                fi += 1
+            }
+            if fi < fmt.len() {
+                fi += 1
+            }
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "FM") {
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "YYYY") {
+            let parsed = extra_read_number(text, si, 4)?
+            let (value, next) = parsed
+            mut_year = value
+            si = next
+            fi += 4
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "YY") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_year = if value < 70 { 2000 + value } else { 1900 + value }
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "MONTH") {
+            let parsed = extra_parse_month_name(text, si, true)?
+            let (value, next) = parsed
+            mut_month = value
+            si = next
+            fi += 5
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "MON") {
+            let parsed = extra_parse_month_name(text, si, false)?
+            let (value, next) = parsed
+            mut_month = value
+            si = next
+            fi += 3
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "MM") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_month = value
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "DDD") {
+            let parsed = extra_read_number(text, si, 3)?
+            let (value, next) = parsed
+            mut_doy = value
+            mut_have_doy = true
+            si = next
+            fi += 3
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "DD") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_day = value
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "HH24") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_hour = value
+            si = next
+            fi += 4
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "HH12") || extra_starts_ci(fmt, fi, "HH") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_hour = value % 12
+            mut_ampm = 1
+            si = next
+            fi += if extra_starts_ci(fmt, fi, "HH12") { 4 } else { 2 }
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "MI") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_minute = value
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "SS") {
+            let parsed = extra_read_number(text, si, 2)?
+            let (value, next) = parsed
+            mut_second = value
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "MS") {
+            let parsed = extra_read_number(text, si, 3)?
+            let (value, next) = parsed
+            let digits = next - si
+            let mut_value = value
+            if digits < 3 {
+                for _ in 0..3 - digits {
+                    mut_value *= 10
+                }
+            }
+            mut_usec = mut_value * 1000
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "US") {
+            let parsed = extra_read_number(text, si, 6)?
+            let (value, next) = parsed
+            let digits = next - si
+            let mut_value = value
+            if digits < 6 {
+                for _ in 0..6 - digits {
+                    mut_value *= 10
+                }
+            }
+            mut_usec = mut_value
+            si = next
+            fi += 2
+            continue
+        }
+        if extra_starts_ci(fmt, fi, "AM") || extra_starts_ci(fmt, fi, "PM") {
+            if si + 2 <= text.len() {
+                let marker = std.text.ascii_lower_str(text[si..si + 2].clone())
+                if marker == "pm" {
+                    mut_ampm = 2
+                } else if marker == "am" {
+                    mut_ampm = 1
+                }
+                si += 2
+            }
+            fi += 2
+            continue
+        }
+        if byte == 32 || byte == 9 {
+            while si < text.len() && (text.byte(si) == 32 || text.byte(si) == 9) {
+                si += 1
+            }
+            fi += 1
+            continue
+        }
+        // Skip whitespace before matching literal separators.
+        while si < text.len() && (text.byte(si) == 32 || text.byte(si) == 9) {
+            si += 1
+        }
+        if si < text.len() {
+            si += 1
+        }
+        fi += 1
+    }
+    if mut_ampm == 2 && mut_hour < 12 {
+        mut_hour += 12
+    }
+    let days = if mut_have_doy {
+        let jan1 = days_from_date(mut_year, 1, 1)
+        jan1 + mut_doy - 1
+    } else {
+        days_from_date(mut_year, mut_month, mut_day)
+    }
+    if want_time {
+        let seconds = days * 86400 + mut_hour * 3600 + mut_minute * 60 + mut_second
+        return .Some(seconds * 1_000_000 + mut_usec)
+    }
+    .Some(days)
+}
+
+fn extra_to_date_value(left: view Value, args: [Value], with_time: bool) -> Value {
+    if args.len() < 1 {
+        return Value.Null
+    }
+    let text = match left {
+        .Text(value) => value.clone(),
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    let fmt = match args[0] {
+        .Text(value) => value.clone(),
+        .Null => return Value.Null,
+        _ => return Value.Null,
+    }
+    let parsed = extra_parse_template(text, fmt, with_time)
+    match parsed {
+        .Some(value) => if with_time {
+            Value.Timestamp(value)
+        } else {
+            Value.Date(value)
+        },
+        .None => Value.Null,
+    }
+}
+
+fn scalar_extra_function_value(left: view Value, function_code: u16, args: [Value]) -> Value fails { SqlError } {
+    if function_code == 243 {
+        return extra_age_value(left, args)
+    }
+    if function_code == 244 {
+        return extra_to_char_value(left, args)
+    }
+    if function_code == 245 {
+        return extra_to_date_value(left, args, false)
+    }
+    if function_code == 246 {
+        return extra_to_date_value(left, args, true)
+    }
+    if function_code == 247 {
+        let data = match extra_bytes_from_value(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let format = match args[0] {
+            .Text(text) => text.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        return extra_encode_value(data, format)?
+    }
+    if function_code == 248 {
+        let text = match left {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        if args.len() < 1 {
+            return Value.Null
+        }
+        let format = match args[0] {
+            .Text(value) => value.clone(),
+            .Null => return Value.Null,
+            _ => return Value.Null,
+        }
+        return extra_decode_value(text, format)?
+    }
+    if function_code == 249 {
+        let data = match extra_bytes_from_value(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let digest = std.crypto.md5(data.view_of())
+        return Value.Text(std.enc.hex_str(digest))
+    }
+    if function_code == 250 {
+        let data = match extra_bytes_from_value(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let digest = std.crypto.sha256(data.view_of())
+        return Value.Bytea(extra_byte_array_to_vec(digest))
+    }
+    if function_code == 251 {
+        let data = match extra_bytes_from_value(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let digest = std.crypto.sha384(data.view_of())
+        return Value.Bytea(extra_byte_array_to_vec(digest))
+    }
+    if function_code == 252 {
+        let data = match extra_bytes_from_value(left) {
+            .Some(value) => value,
+            .None => return Value.Null,
+        }
+        let digest = std.crypto.sha512(data.view_of())
+        return Value.Bytea(extra_byte_array_to_vec(digest))
+    }
+    if function_code == 253 {
+        return extra_factorial_value(left)?
+    }
+    if function_code == 254 {
+        if left is .Null {
+            return Value.Text("unknown")
+        }
+        if left is .Text(_) {
+            return Value.Text("text")
+        }
+        return Value.Text(type_name_for(value_type_oid(left)))
+    }
+    Value.Null
+}

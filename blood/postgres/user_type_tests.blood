@@ -1,0 +1,251 @@
+namespace postgres.sql
+
+fn ut_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn ut_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        _ => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+test "user enum create insert ordering alter and drop" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE people (name text, current_mood mood)", ut_params())?
+    let _ = execute_statement(mut db, "INSERT INTO people VALUES ('a', 'happy'), ('b', 'sad'), ('c', 'ok')", ut_params())?
+    let rows = ut_rows(execute_statement(mut db, "SELECT name, current_mood FROM people ORDER BY current_mood", ut_params())?)
+    assert(rows.rows.len() == 3)
+    assert(value_text(rows.rows[0][1]) == .Some("sad"))
+    assert(value_text(rows.rows[1][1]) == .Some("ok"))
+    assert(value_text(rows.rows[2][1]) == .Some("happy"))
+    let filtered = ut_rows(execute_statement(mut db, "SELECT name FROM people WHERE current_mood > 'ok'", ut_params())?)
+    assert(filtered.rows.len() == 1)
+    assert(value_text(filtered.rows[0][0]) == .Some("a"))
+    let cast_rows = ut_rows(execute_statement(mut db, "SELECT 'happy'::mood, 'ok'::mood = 'ok'::mood, 'happy'::mood > 'ok'::mood", ut_params())?)
+    assert(value_text(cast_rows.rows[0][0]) == .Some("happy"))
+    assert(value_text(cast_rows.rows[0][1]) == .Some("t"))
+    assert(value_text(cast_rows.rows[0][2]) == .Some("t"))
+    let _ = execute_statement(mut db, "ALTER TYPE mood ADD VALUE 'ecstatic' AFTER 'happy'", ut_params())?
+    let added = ut_rows(execute_statement(mut db, "SELECT current_mood FROM people WHERE name = 'a'", ut_params())?)
+    assert(value_text(added.rows[0][0]) == .Some("happy"))
+    let _ = execute_statement(mut db, "ALTER TYPE mood ADD VALUE 'meh' AFTER 'sad'", ut_params())?
+    let reordered = ut_rows(execute_statement(mut db, "SELECT name FROM people ORDER BY current_mood", ut_params())?)
+    assert(value_text(reordered.rows[0][0]) == .Some("b"))
+    assert(value_text(reordered.rows[1][0]) == .Some("c"))
+    assert(value_text(reordered.rows[2][0]) == .Some("a"))
+    let _ = execute_statement(mut db, "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'", ut_params())?
+    let renamed = ut_rows(execute_statement(mut db, "SELECT current_mood FROM people WHERE name = 'c'", ut_params())?)
+    assert(value_text(renamed.rows[0][0]) == .Some("fine"))
+    let _ = execute_statement(mut db, "ALTER TYPE mood RENAME TO feeling", ut_params())?
+    assert(user_type_index_by_name(db.types, "feeling") is .Some(_))
+    let bad = try execute_statement(mut db, "INSERT INTO people VALUES ('d', 'bogus')", ut_params())
+    assert(bad is .Err(.Runtime { code: "22P02", .. }))
+    let dep = try execute_statement(mut db, "DROP TYPE feeling", ut_params())
+    assert(dep is .Err(.Runtime { code: "2BP01", .. }))
+    let _ = execute_statement(mut db, "DROP TABLE people", ut_params())?
+    let _ = execute_statement(mut db, "DROP TYPE feeling", ut_params())?
+    assert(user_type_index_by_name(db.types, "feeling") is .None)
+}
+
+test "user composite type row constructors field access and alter" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TYPE comp AS (a int, b text)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE items (id int, c comp)", ut_params())?
+    let _ = execute_statement(mut db, "INSERT INTO items VALUES (1, ROW(10, 'x')), (2, '(20,\"y z\")')", ut_params())?
+    let rows = ut_rows(execute_statement(mut db, "SELECT id, c, (c).a, (c).b FROM items ORDER BY id", ut_params())?)
+    assert(value_text(rows.rows[0][1]) == .Some("(10,x)"))
+    assert(value_text(rows.rows[0][2]) == .Some("10"))
+    assert(value_text(rows.rows[0][3]) == .Some("x"))
+    assert(value_text(rows.rows[1][1]) == .Some("(20,\"y z\")"))
+    assert(value_text(rows.rows[1][2]) == .Some("20"))
+    assert(value_text(rows.rows[1][3]) == .Some("y z"))
+    let cast_rows = ut_rows(execute_statement(mut db, "SELECT ROW(1, 'a')::comp, (ROW(1, 'a')::comp).a, (ROW(1, 'a')::comp).b, '(2,b)'::comp", ut_params())?)
+    assert(value_text(cast_rows.rows[0][0]) == .Some("(1,a)"))
+    assert(value_text(cast_rows.rows[0][1]) == .Some("1"))
+    assert(value_text(cast_rows.rows[0][2]) == .Some("a"))
+    assert(value_text(cast_rows.rows[0][3]) == .Some("(2,b)"))
+    let _ = execute_statement(mut db, "ALTER TYPE comp RENAME ATTRIBUTE b TO label", ut_params())?
+    let _ = execute_statement(mut db, "ALTER TYPE comp ADD ATTRIBUTE extra bool", ut_params())?
+    let _ = execute_statement(mut db, "ALTER TYPE comp DROP ATTRIBUTE extra", ut_params())?
+    let _ = execute_statement(mut db, "DROP TABLE items", ut_params())?
+    let _ = execute_statement(mut db, "DROP TYPE comp", ut_params())?
+}
+
+test "user domain constraints defaults and alter" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE DOMAIN posint AS int CHECK (VALUE > 0)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE nums (x posint, y posint DEFAULT 5)", ut_params())?
+    let _ = execute_statement(mut db, "INSERT INTO nums VALUES (1, 2)", ut_params())?
+    let _ = execute_statement(mut db, "INSERT INTO nums (x) VALUES (3)", ut_params())?
+    let rows = ut_rows(execute_statement(mut db, "SELECT x, y FROM nums ORDER BY x", ut_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[1][1]) == .Some("5"))
+    let bad = try execute_statement(mut db, "INSERT INTO nums VALUES (-1, 2)", ut_params())
+    assert(bad is .Err(.Runtime { code: "23514", .. }))
+    let add_bad = try execute_statement(mut db, "ALTER DOMAIN posint ADD CONSTRAINT gt2 CHECK (VALUE > 2)", ut_params())
+    assert(add_bad is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint ADD CONSTRAINT gt0 CHECK (VALUE > 0)", ut_params())?
+    let _ = execute_statement(mut db, "DELETE FROM nums WHERE x = 1", ut_params())?
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint ADD CONSTRAINT gt2 CHECK (VALUE > 2)", ut_params())?
+    let bad2 = try execute_statement(mut db, "INSERT INTO nums VALUES (2, 2)", ut_params())
+    assert(bad2 is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint DROP CONSTRAINT gt2", ut_params())?
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint DROP CONSTRAINT gt0", ut_params())?
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint SET NOT NULL", ut_params())?
+    let null_bad = try execute_statement(mut db, "INSERT INTO nums VALUES (NULL, 2)", ut_params())
+    assert(null_bad is .Err(.Runtime { code: "23502", .. }))
+    let _ = execute_statement(mut db, "ALTER DOMAIN posint DROP NOT NULL", ut_params())?
+    let _ = execute_statement(mut db, "DROP TABLE nums", ut_params())?
+    let _ = execute_statement(mut db, "DROP DOMAIN posint", ut_params())?
+}
+
+test "user range type casts and builtin range constructors" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TYPE intrange AS RANGE (subtype = int4)", ut_params())?
+    let rows = ut_rows(execute_statement(mut db, "SELECT '[1,5)'::intrange, '[1,5]'::intrange, 'empty'::intrange, '(,5]'::intrange", ut_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("[1,5)"))
+    assert(value_text(rows.rows[0][1]) == .Some("[1,5]"))
+    assert(value_text(rows.rows[0][2]) == .Some("empty"))
+    assert(value_text(rows.rows[0][3]) == .Some("(,5]"))
+    let built = ut_rows(execute_statement(mut db, "SELECT int4range(1,5), int4range(1,5,'[]'), int4range(1,5) @> 3, int4range(1,5) && int4range(4,8), lower(int4range(1,5)), upper(int4range(1,5)), isempty('empty'::int4range), lower_inc(int4range(1,5)), upper_inc(int4range(1,5)), lower_inf(int4range(NULL,5)), upper_inf(int4range(1,NULL))", ut_params())?)
+    assert(value_text(built.rows[0][0]) == .Some("[1,5)"))
+    assert(value_text(built.rows[0][1]) == .Some("[1,6)"))
+    assert(value_text(built.rows[0][2]) == .Some("t"))
+    assert(value_text(built.rows[0][3]) == .Some("t"))
+    assert(value_text(built.rows[0][4]) == .Some("1"))
+    assert(value_text(built.rows[0][5]) == .Some("5"))
+    assert(value_text(built.rows[0][6]) == .Some("t"))
+    assert(value_text(built.rows[0][7]) == .Some("t"))
+    assert(value_text(built.rows[0][8]) == .Some("f"))
+    assert(value_text(built.rows[0][9]) == .Some("t"))
+    assert(value_text(built.rows[0][10]) == .Some("t"))
+    let _ = execute_statement(mut db, "DROP TYPE intrange", ut_params())?
+}
+
+test "create cast operator and operator class catalogs" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE CAST (text AS int) WITH INOUT AS IMPLICIT", ut_params())?
+    assert(db.casts.len() == 1)
+    assert(db.casts[0].context == 2)
+    assert(db.casts[0].method == 2)
+    let _ = execute_statement(mut db, "DROP CAST (text AS int)", ut_params())?
+    assert(db.casts.len() == 0)
+    let _ = execute_statement(mut db, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = int4pl)", ut_params())?
+    assert(db.operators.len() == 1)
+    assert(db.operators[0].name == "===")
+    assert(db.operators[0].result_oid == 23)
+    let _ = execute_statement(mut db, "DROP OPERATOR === (int, int)", ut_params())?
+    assert(db.operators.len() == 0)
+    let _ = execute_statement(mut db, "CREATE OPERATOR CLASS int4_ops2 FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 btint4cmp(int4, int4)", ut_params())?
+    assert(db.opclasses.len() == 1)
+    assert(!db.opclasses[0].is_default)
+    let _ = execute_statement(mut db, "DROP OPERATOR CLASS int4_ops2 USING btree", ut_params())?
+    assert(db.opclasses.len() == 0)
+}
+
+test "user type catalogs expose enums ranges domains casts operators and classes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TYPE comp AS (a int, b text)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE DOMAIN posint AS int NOT NULL DEFAULT 5 CHECK (VALUE > 0)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TYPE intrange AS RANGE (subtype = int4)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE items (id int, m mood, c comp, p posint, r intrange)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE CAST (text AS int) WITH INOUT AS IMPLICIT", ut_params())?
+    let _ = execute_statement(mut db, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = int4pl)", ut_params())?
+    let _ = execute_statement(mut db, "CREATE OPERATOR CLASS int4_ops2 FOR TYPE int4 USING btree AS OPERATOR 1 <", ut_params())?
+    let types = ut_rows(execute_statement(mut db, "SELECT typname, typtype, typbasetype, typnotnull FROM pg_type WHERE typname IN ('mood', 'comp', 'posint', 'intrange') ORDER BY typname", ut_params())?)
+    assert(types.rows.len() == 4)
+    assert(value_text(types.rows[0][0]) == .Some("comp"))
+    assert(value_text(types.rows[0][1]) == .Some("c"))
+    assert(value_text(types.rows[1][0]) == .Some("intrange"))
+    assert(value_text(types.rows[1][1]) == .Some("r"))
+    assert(value_text(types.rows[2][0]) == .Some("mood"))
+    assert(value_text(types.rows[2][1]) == .Some("e"))
+    assert(value_text(types.rows[3][0]) == .Some("posint"))
+    assert(value_text(types.rows[3][1]) == .Some("d"))
+    assert(value_text(types.rows[3][2]) == .Some("23"))
+    assert(value_text(types.rows[3][3]) == .Some("t"))
+    let labels = ut_rows(execute_statement(mut db, "SELECT enumlabel, enumsortorder FROM pg_enum ORDER BY enumsortorder", ut_params())?)
+    assert(labels.rows.len() == 3)
+    assert(value_text(labels.rows[0][0]) == .Some("sad"))
+    assert(value_text(labels.rows[1][0]) == .Some("ok"))
+    assert(value_text(labels.rows[2][0]) == .Some("happy"))
+    let ranges = ut_rows(execute_statement(mut db, "SELECT rngtypid, rngsubtype FROM pg_range WHERE rngsubtype = 23 ORDER BY rngtypid", ut_params())?)
+    assert(ranges.rows.len() == 2)
+    assert(value_text(ranges.rows[0][1]) == .Some("23"))
+    let casts = ut_rows(execute_statement(mut db, "SELECT castsource, casttarget, castcontext, castmethod FROM pg_cast WHERE oid >= 50000", ut_params())?)
+    assert(casts.rows.len() == 1)
+    assert(value_text(casts.rows[0][0]) == .Some("25"))
+    assert(value_text(casts.rows[0][1]) == .Some("23"))
+    assert(value_text(casts.rows[0][2]) == .Some("i"))
+    assert(value_text(casts.rows[0][3]) == .Some("i"))
+    let operators = ut_rows(execute_statement(mut db, "SELECT oprname, oprleft, oprright, oprresult FROM pg_operator WHERE oprname = '==='", ut_params())?)
+    assert(operators.rows.len() == 1)
+    assert(value_text(operators.rows[0][3]) == .Some("23"))
+    let opclasses = ut_rows(execute_statement(mut db, "SELECT opcname, opcintype, opcdefault FROM pg_opclass WHERE opcname = 'int4_ops2'", ut_params())?)
+    assert(opclasses.rows.len() == 1)
+    assert(value_text(opclasses.rows[0][1]) == .Some("23"))
+    assert(value_text(opclasses.rows[0][2]) == .Some("f"))
+    let domains = ut_rows(execute_statement(mut db, "SELECT domain_name, data_type, domain_default FROM information_schema.domains WHERE domain_name = 'posint'", ut_params())?)
+    assert(domains.rows.len() == 1)
+    assert(value_text(domains.rows[0][0]) == .Some("posint"))
+    assert(value_text(domains.rows[0][1]) == .Some("integer"))
+    assert(value_text(domains.rows[0][2]) == .Some("5"))
+    let cols = ut_rows(execute_statement(mut db, "SELECT column_name, domain_name, data_type, is_nullable FROM information_schema.columns WHERE table_name = 'items' ORDER BY ordinal_position", ut_params())?)
+    assert(cols.rows.len() == 5)
+    assert(value_text(cols.rows[1][2]) == .Some("USER-DEFINED"))
+    assert(value_text(cols.rows[3][1]) == .Some("posint"))
+    assert(value_text(cols.rows[3][2]) == .Some("integer"))
+    assert(value_text(cols.rows[3][3]) == .Some("NO"))
+    assert(value_text(cols.rows[4][2]) == .Some("USER-DEFINED"))
+    let formatted = ut_rows(execute_statement(mut db, "SELECT format_type(40000, -1), format_type(40004, -1)", ut_params())?)
+    assert(value_text(formatted.rows[0][0]) == .Some("mood"))
+    assert(value_text(formatted.rows[0][1]) == .Some("posint"))
+}
+
+test "user types and values survive WAL and checkpoint recovery" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", ut_params())?
+        let _ = pdb.execute("CREATE TYPE comp AS (a int, b text)", ut_params())?
+        let _ = pdb.execute("CREATE DOMAIN posint AS int NOT NULL DEFAULT 5 CHECK (VALUE > 0)", ut_params())?
+        let _ = pdb.execute("CREATE TYPE intrange AS RANGE (subtype = int4)", ut_params())?
+        let _ = pdb.execute("CREATE TABLE items (id int PRIMARY KEY, m mood, c comp, p posint, r intrange)", ut_params())?
+        let _ = pdb.execute("INSERT INTO items VALUES (1, 'happy', ROW(10, 'x'), 7, '[1,5)'::intrange)", ut_params())?
+        let wal_recovered = PersistentDb.open(dir)?
+        assert(wal_recovered.db.tables.len() == 1 && wal_recovered.db.tables[0].rows.len() == 1)
+        let _ = pdb.execute("CHECKPOINT", ut_params())?
+        let _ = pdb.execute("INSERT INTO items VALUES (2, 'sad', '(20,\"y z\")', 9, '[2,4]'::intrange)", ut_params())?
+        let _ = pdb.execute("ALTER TYPE mood ADD VALUE 'meh' AFTER 'ok'", ut_params())?
+        let reopened = PersistentDb.open(dir)?
+        let result = ut_rows(execute_statement(mut clone_database(reopened.db), "SELECT id, m, c, p, r FROM items ORDER BY id", ut_params())?)
+        assert(result.rows.len() == 2)
+        assert(value_text(result.rows[0][1]) == .Some("happy"))
+        assert(value_text(result.rows[0][2]) == .Some("(10,x)"))
+        assert(value_text(result.rows[0][3]) == .Some("7"))
+        assert(value_text(result.rows[0][4]) == .Some("[1,5)"))
+        assert(value_text(result.rows[1][1]) == .Some("sad"))
+        assert(value_text(result.rows[1][2]) == .Some("(20,\"y z\")"))
+        assert(value_text(result.rows[1][4]) == .Some("[2,4]"))
+        let check_types = ut_rows(execute_statement(mut clone_database(reopened.db), "SELECT count(*) FROM pg_enum", ut_params())?)
+        assert(value_text(check_types.rows[0][0]) == .Some("4"))
+    }
+}
+
+test "domain defaults apply to columns without explicit default" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE DOMAIN defdom AS int DEFAULT 9", ut_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE defs (id int, v defdom)", ut_params())?
+    let _ = execute_statement(mut db, "INSERT INTO defs (id) VALUES (1)", ut_params())?
+    let rows = ut_rows(execute_statement(mut db, "SELECT v FROM defs", ut_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("9"))
+}

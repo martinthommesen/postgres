@@ -1,0 +1,1484 @@
+namespace postgres.sql
+
+const WINDOW_SLOT_SENTINEL: u64 = 1152921504606846976
+
+struct RawWindowOrderKey {
+    start: u64
+    end: u64
+    desc: bool
+    nulls_first: bool
+}
+
+struct RawWindowBound {
+    kind: u8
+    offset_start: u64
+    offset_end: u64
+}
+
+struct RawWindowSpec {
+    base_name: str
+    partition: Vec<(u64, u64)>
+    order: Vec<RawWindowOrderKey>
+    frame_mode: u8
+    has_frame: bool
+    start: RawWindowBound
+    end: RawWindowBound
+    exclude: u8
+}
+
+struct RawWindowCall {
+    name: str
+    star: bool
+    distinct: bool
+    args: Vec<(u64, u64)>
+    filter: Option<(u64, u64)>
+    over_name: str
+    spec: Option<RawWindowSpec>
+    start: u64
+    end: u64
+}
+
+struct NamedWindow {
+    name: str
+    spec: RawWindowSpec
+}
+
+struct WindowOrderKey {
+    expr: Vec<Token>
+    desc: bool
+    nulls_first: bool
+}
+
+struct WindowBound {
+    kind: u8
+    offset_value: Value
+}
+
+struct WindowSpec {
+    partition: Vec<Vec<Token>>
+    order: Vec<WindowOrderKey>
+    frame_mode: u8
+    has_frame: bool
+    start: WindowBound
+    end: WindowBound
+    exclude: u8
+}
+
+struct WindowCall {
+    name: str
+    star: bool
+    args: Vec<Vec<Token>>
+    filter: Option<Vec<Token>>
+    spec: WindowSpec
+    result_oid: u32
+    input_oid: u32
+}
+
+fn window_name_token(token: view Token) -> Option<str> {
+    match token.kind {
+        .Ident(name) => .Some(name.clone()),
+        .QuotedIdent(name) => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+fn is_window_function_at(tokens: [Token], at: u64) -> bool {
+    if at + 1 >= tokens.len() || tokens[at + 1].kind != .Symbol(40) {
+        return false
+    }
+    let named = window_name_token(tokens[at])
+    if named is .None {
+        return false
+    }
+    let close = find_matching_paren(tokens, at + 1) catch { _ => return false }
+    let cursor = close + 1
+    let after_filter = if cursor + 1 < tokens.len() && tokens[cursor].kind == .Ident("filter") && tokens[cursor + 1].kind == .Symbol(40) {
+        let filter_close = find_matching_paren(tokens, cursor + 1) catch { _ => return false }
+        filter_close + 1
+    } else {
+        cursor
+    }
+    after_filter < tokens.len() && tokens[after_filter].kind == .Ident("over")
+}
+
+fn window_slice_contains_window_call(tokens: [Token], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if is_window_function_at(tokens, i) {
+            return true
+        }
+    }
+    false
+}
+
+fn empty_raw_window_bound() -> RawWindowBound {
+    RawWindowBound { kind: 2, offset_start: 0, offset_end: 0 }
+}
+
+fn empty_raw_window_spec() -> RawWindowSpec {
+    RawWindowSpec {
+        base_name: ""
+        partition: Vec.new<(u64, u64)>()
+        order: Vec.new<RawWindowOrderKey>()
+        frame_mode: 0
+        has_frame: false
+        start: empty_raw_window_bound()
+        end: empty_raw_window_bound()
+        exclude: 0
+    }
+}
+
+fn clone_raw_window_bound(bound: view RawWindowBound) -> RawWindowBound {
+    RawWindowBound { kind: bound.kind, offset_start: bound.offset_start, offset_end: bound.offset_end }
+}
+
+fn clone_raw_window_order(order: [RawWindowOrderKey]) -> Vec<RawWindowOrderKey> {
+    let out = Vec.with_capacity<RawWindowOrderKey>(order.len())
+    for key in order {
+        out.push(RawWindowOrderKey { start: key.start, end: key.end, desc: key.desc, nulls_first: key.nulls_first })
+    }
+    out
+}
+
+fn clone_raw_partition(partition: [(u64, u64)]) -> Vec<(u64, u64)> {
+    let out = Vec.with_capacity<(u64, u64)>(partition.len())
+    for range in partition {
+        out.push((range.0, range.1))
+    }
+    out
+}
+
+fn clone_raw_window_spec(spec: view RawWindowSpec) -> RawWindowSpec {
+    RawWindowSpec {
+        base_name: spec.base_name.clone()
+        partition: clone_raw_partition(spec.partition)
+        order: clone_raw_window_order(spec.order)
+        frame_mode: spec.frame_mode
+        has_frame: spec.has_frame
+        start: clone_raw_window_bound(spec.start)
+        end: clone_raw_window_bound(spec.end)
+        exclude: spec.exclude
+    }
+}
+
+fn window_clause_keyword(name: str) -> bool {
+    name == "partition" || name == "order" || name == "rows" || name == "range" || name == "groups" || name == "exclude"
+}
+
+fn parse_raw_window_bound(tokens: [Token], start: u64, close: u64) -> (RawWindowBound, u64) fails { SqlError } {
+    if tokens[start].kind == .Ident("unbounded") {
+        let direction = tokens[start + 1].kind
+        let kind: u8 = if direction == .Ident("preceding") {
+            0
+        } else if direction == .Ident("following") {
+            4
+        } else {
+            fail .Syntax { message: "expected PRECEDING or FOLLOWING after UNBOUNDED", position: tokens[start + 1].start }
+        }
+        return (RawWindowBound { kind, offset_start: 0, offset_end: 0 }, start + 2)
+    }
+    if tokens[start].kind == .Ident("current") {
+        if tokens[start + 1].kind != .Ident("row") {
+            fail .Syntax { message: "expected ROW after CURRENT", position: tokens[start + 1].start }
+        }
+        return (RawWindowBound { kind: 2, offset_start: 0, offset_end: 0 }, start + 2)
+    }
+    let depth: u64 = 0
+    let cursor = start
+    while cursor < close {
+        match tokens[cursor].kind {
+            .Symbol(40) | .Symbol(91) => depth += 1,
+            .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && (name == "preceding" || name == "following") {
+                    if cursor == start {
+                        fail .Syntax { message: "expected frame offset", position: tokens[cursor].start }
+                    }
+                    let kind: u8 = if name == "preceding" { 1 } else { 3 }
+                    return (RawWindowBound { kind, offset_start: start, offset_end: cursor }, cursor + 1)
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+        cursor += 1
+    }
+    fail .Syntax { message: "expected PRECEDING or FOLLOWING in frame bound", position: tokens[start].start }
+}
+
+fn parse_window_spec_tokens(tokens: [Token], open: u64) -> (RawWindowSpec, u64) fails { SqlError } {
+    if tokens[open].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( for window specification", position: tokens[open].start }
+    }
+    let close = find_matching_paren(tokens, open)?
+    let spec = empty_raw_window_spec()
+    let cursor = open + 1
+    let named = window_name_token(tokens[cursor])
+    if named is .Some(base) {
+        if !window_clause_keyword(base) {
+            spec.base_name = base
+            cursor += 1
+        }
+    }
+    if tokens[cursor].kind == .Ident("partition") {
+        cursor += 1
+        if tokens[cursor].kind != .Ident("by") {
+            fail .Syntax { message: "expected BY after PARTITION", position: tokens[cursor].start }
+        }
+        cursor += 1
+        loop {
+            let expr_start = cursor
+            let depth: u64 = 0
+            while cursor < close {
+                match tokens[cursor].kind {
+                    .Symbol(40) | .Symbol(91) => depth += 1,
+                    .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                    .Symbol(44) => if depth == 0 { break },
+                    .Ident(name) => if depth == 0 && window_clause_keyword(name) { break },
+                    .End => break,
+                    _ => (),
+                }
+                cursor += 1
+            }
+            if cursor == expr_start {
+                fail .Syntax { message: "expected PARTITION BY expression", position: tokens[expr_start].start }
+            }
+            spec.partition.push((expr_start, cursor))
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[cursor].kind == .Ident("order") {
+        cursor += 1
+        if tokens[cursor].kind != .Ident("by") {
+            fail .Syntax { message: "expected BY after ORDER", position: tokens[cursor].start }
+        }
+        cursor += 1
+        loop {
+            let expr_start = cursor
+            let depth: u64 = 0
+            while cursor < close {
+                match tokens[cursor].kind {
+                    .Symbol(40) | .Symbol(91) => depth += 1,
+                    .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                    .Symbol(44) => if depth == 0 { break },
+                    .Ident(name) => {
+                        if depth == 0 && (name == "asc" || name == "desc" || name == "nulls" || name == "using" || name == "rows" || name == "range" || name == "groups" || name == "exclude") {
+                            break
+                        }
+                    },
+                    .End => break,
+                    _ => (),
+                }
+                cursor += 1
+            }
+            if cursor == expr_start {
+                fail .Syntax { message: "expected ORDER BY expression in window", position: tokens[expr_start].start }
+            }
+            let expr_end = cursor
+            let parsed_direction = parse_sort_direction(tokens, cursor)?
+            let desc = parsed_direction.0
+            let nulls_first = parsed_direction.1
+            cursor = parsed_direction.2
+            spec.order.push(RawWindowOrderKey { start: expr_start, end: expr_end, desc, nulls_first })
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            break
+        }
+    }
+    if tokens[cursor].kind == .Ident("rows") || tokens[cursor].kind == .Ident("range") || tokens[cursor].kind == .Ident("groups") {
+        let mode_name = match tokens[cursor].kind {
+            .Ident(name) => name.clone(),
+            _ => "",
+        }
+        spec.has_frame = true
+        spec.frame_mode = if mode_name == "rows" { 1 } else if mode_name == "range" { 2 } else { 3 }
+        cursor += 1
+        if tokens[cursor].kind == .Ident("between") {
+            cursor += 1
+            let parsed_start = parse_raw_window_bound(tokens, cursor, close)?
+            spec.start = parsed_start.0
+            cursor = parsed_start.1
+            if tokens[cursor].kind != .Ident("and") {
+                fail .Syntax { message: "expected AND in frame clause", position: tokens[cursor].start }
+            }
+            cursor += 1
+            let parsed_end = parse_raw_window_bound(tokens, cursor, close)?
+            spec.end = parsed_end.0
+            cursor = parsed_end.1
+        } else {
+            let parsed_start = parse_raw_window_bound(tokens, cursor, close)?
+            spec.start = parsed_start.0
+            cursor = parsed_start.1
+            spec.end = RawWindowBound { kind: 2, offset_start: 0, offset_end: 0 }
+        }
+    }
+    if tokens[cursor].kind == .Ident("exclude") {
+        cursor += 1
+        if tokens[cursor].kind == .Ident("current") {
+            if tokens[cursor + 1].kind != .Ident("row") {
+                fail .Syntax { message: "expected ROW after EXCLUDE CURRENT", position: tokens[cursor + 1].start }
+            }
+            spec.exclude = 1
+            cursor += 2
+        } else if tokens[cursor].kind == .Ident("group") {
+            spec.exclude = 2
+            cursor += 1
+        } else if tokens[cursor].kind == .Ident("ties") {
+            spec.exclude = 3
+            cursor += 1
+        } else if tokens[cursor].kind == .Ident("no") {
+            if tokens[cursor + 1].kind != .Ident("others") {
+                fail .Syntax { message: "expected OTHERS after EXCLUDE NO", position: tokens[cursor + 1].start }
+            }
+            spec.exclude = 0
+            cursor += 2
+        } else {
+            fail .Syntax { message: "invalid EXCLUDE option", position: tokens[cursor].start }
+        }
+    }
+    if cursor != close {
+        fail .Syntax { message: "unexpected token in window specification", position: tokens[cursor].start }
+    }
+    (spec, close)
+}
+
+fn parse_raw_window_call(tokens: [Token], at: u64) -> (RawWindowCall, u64) fails { SqlError } {
+    let name = match window_name_token(tokens[at]) {
+        .Some(value) => value,
+        .None => fail .Syntax { message: "expected window function name", position: tokens[at].start },
+    }
+    let open = at + 1
+    let close = find_matching_paren(tokens, open)?
+    let args = Vec.new<(u64, u64)>()
+    let star = false
+    let distinct = false
+    let cursor = open + 1
+    if tokens[cursor].kind == .Symbol(42) {
+        star = true
+        cursor += 1
+        if cursor != close {
+            fail .Syntax { message: "unexpected token after * in window function", position: tokens[cursor].start }
+        }
+    } else if cursor < close {
+        if tokens[cursor].kind == .Ident("distinct") {
+            distinct = true
+            cursor += 1
+        } else if tokens[cursor].kind == .Ident("all") {
+            cursor += 1
+        }
+        loop {
+            let arg_start = cursor
+            let depth: u64 = 0
+            while cursor < close {
+                match tokens[cursor].kind {
+                    .Symbol(40) | .Symbol(91) => depth += 1,
+                    .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                    .Symbol(44) => if depth == 0 { break },
+                    .End => break,
+                    _ => (),
+                }
+                cursor += 1
+            }
+            if cursor == arg_start {
+                fail .Syntax { message: "expected window function argument", position: tokens[arg_start].start }
+            }
+            args.push((arg_start, cursor))
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            break
+        }
+        if cursor != close {
+            fail .Syntax { message: "expected ) after window function arguments", position: tokens[cursor].start }
+        }
+    }
+    let filter_range: Option<(u64, u64)> = .None
+    cursor = close + 1
+    if tokens[cursor].kind == .Ident("filter") {
+        if tokens[cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after FILTER", position: tokens[cursor + 1].start }
+        }
+        let filter_close = find_matching_paren(tokens, cursor + 1)?
+        if tokens[cursor + 2].kind != .Ident("where") {
+            fail .Syntax { message: "expected WHERE in FILTER", position: tokens[cursor + 2].start }
+        }
+        if cursor + 3 >= filter_close {
+            fail .Syntax { message: "expected predicate in FILTER", position: tokens[filter_close].start }
+        }
+        filter_range = .Some((cursor + 3, filter_close))
+        cursor = filter_close + 1
+    }
+    if tokens[cursor].kind != .Ident("over") {
+        fail .Syntax { message: "expected OVER", position: tokens[cursor].start }
+    }
+    cursor += 1
+    let over_name = ""
+    let spec: Option<RawWindowSpec> = .None
+    if tokens[cursor].kind == .Symbol(40) {
+        let parsed = parse_window_spec_tokens(tokens, cursor)?
+        spec = .Some(parsed.0)
+        cursor = parsed.1 + 1
+    } else {
+        let target = window_name_token(tokens[cursor])
+        if target is .Some(label) {
+            over_name = label
+            cursor += 1
+        } else {
+            fail .Syntax { message: "expected window name or ( after OVER", position: tokens[cursor].start }
+        }
+    }
+    (RawWindowCall { name, star, distinct, args, filter: filter_range, over_name, spec, start: at, end: cursor }, cursor)
+}
+
+fn parse_window_clause(tokens: [Token]) -> Option<(u64, Vec<NamedWindow>, u64)> {
+    let depth: u64 = 0
+    let found: u64 = 0
+    let has_found = false
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Symbol(40) => depth += 1,
+            .Symbol(41) => if depth > 0 { depth -= 1 },
+            .Ident(name) => {
+                if depth == 0 && !has_found && name == "window" && i + 3 < tokens.len() && tokens[i + 2].kind == .Ident("as") && tokens[i + 3].kind == .Symbol(40) {
+                    if window_name_token(tokens[i + 1]) is .Some(_) {
+                        found = i
+                        has_found = true
+                    }
+                }
+            },
+            .End => break,
+            _ => (),
+        }
+    }
+    if !has_found {
+        return .None
+    }
+    let defs = Vec.new<NamedWindow>()
+    let cursor = found + 1
+    loop {
+        let name = match window_name_token(tokens[cursor]) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if tokens[cursor + 1].kind != .Ident("as") {
+            return .None
+        }
+        if tokens[cursor + 2].kind != .Symbol(40) {
+            return .None
+        }
+        let parsed = parse_window_spec_tokens(tokens, cursor + 2) catch { _ => return .None }
+        defs.push(NamedWindow { name, spec: parsed.0 })
+        cursor = parsed.1 + 1
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    .Some((found, defs, cursor))
+}
+
+fn find_named_window(defs: [NamedWindow], name: str) -> Option<RawWindowSpec> {
+    for def in defs {
+        if def.name == name {
+            return .Some(clone_raw_window_spec(def.spec))
+        }
+    }
+    .None
+}
+
+fn resolve_named_window(name: str, defs: [NamedWindow], depth: u64) -> RawWindowSpec fails { SqlError } {
+    if depth > 16 {
+        fail .Runtime { code: "42P20", message: "window definition cycles" }
+    }
+    let found = find_named_window(defs, name)
+    match found {
+        .Some(raw) => {
+            let base = if raw.base_name != "" {
+                resolve_named_window(raw.base_name, defs, depth + 1)?
+            } else {
+                empty_raw_window_spec()
+            }
+            merge_raw_window_spec(move base, raw)
+        },
+        .None => fail .Runtime { code: "42704", message: "window \"${name}\" does not exist" },
+    }
+}
+
+fn merge_raw_window_spec(move base: RawWindowSpec, override: view RawWindowSpec) -> RawWindowSpec {
+    let out = base
+    if override.partition.len() > 0 {
+        out.partition = clone_raw_partition(override.partition)
+    }
+    if override.order.len() > 0 {
+        out.order = clone_raw_window_order(override.order)
+    }
+    if override.has_frame {
+        out.frame_mode = override.frame_mode
+        out.has_frame = true
+        out.start = clone_raw_window_bound(override.start)
+        out.end = clone_raw_window_bound(override.end)
+    }
+    if override.exclude != 0 {
+        out.exclude = override.exclude
+    }
+    out
+}
+
+fn resolve_raw_spec_parts(over_name: str, spec: Option<RawWindowSpec>, defs: [NamedWindow]) -> RawWindowSpec fails { SqlError } {
+    if over_name != "" {
+        return resolve_named_window(over_name, defs, 0)?
+    }
+    match spec {
+        .Some(parsed) => {
+            let base = if parsed.base_name != "" {
+                resolve_named_window(parsed.base_name, defs, 0)?
+            } else {
+                empty_raw_window_spec()
+            }
+            merge_raw_window_spec(move base, parsed)
+        },
+        .None => fail .Syntax { message: "expected window specification", position: 0 },
+    }
+}
+
+fn window_slice_tokens(tokens: [Token], start: u64, end: u64) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(end - start + 1)
+    for i in start..end {
+        out.push(clone_token(tokens[i]))
+    }
+    let position = if end < tokens.len() {
+        tokens[end].start
+    } else if tokens.len() > 0 {
+        tokens[tokens.len() - 1].end
+    } else {
+        0
+    }
+    out.push(Token { kind: .End, start: position, end: position })
+    out
+}
+
+fn bind_window_bound(raw: view RawWindowBound, mode: u8, tokens: [Token], params: [Option<Value>], is_start: bool) -> WindowBound fails { SqlError } {
+    if raw.kind != 1 && raw.kind != 3 {
+        return WindowBound { kind: raw.kind, offset_value: Value.Null }
+    }
+    let expr = window_slice_tokens(tokens, raw.offset_start, raw.offset_end)
+    let scope = empty_group_source()
+    let empty_row = Vec.new<Value>()
+    let empty_db = Database.new()
+    let evaluated = eval_correlated_expr(empty_db, expr, 0, params, scope, empty_row)?
+    if expr[evaluated.1].kind != .End {
+        fail .Syntax { message: "unexpected token in frame offset", position: expr[evaluated.1].start }
+    }
+    let value = evaluated.0
+    if value is .Null {
+        if is_start {
+            fail .Runtime { code: "22023", message: "frame starting offset must not be null" }
+        }
+        fail .Runtime { code: "22023", message: "frame ending offset must not be null" }
+    }
+    if mode == 1 || mode == 3 {
+        match value {
+            .Int(number) => {
+                if number < 0 {
+                    if is_start {
+                        fail .Runtime { code: "22013", message: "frame starting offset must not be negative" }
+                    }
+                    fail .Runtime { code: "22013", message: "frame ending offset must not be negative" }
+                }
+            },
+            _ => fail .Runtime { code: "22023", message: "frame offset must be an integer" },
+        }
+    } else if mode == 2 {
+        match value {
+            .Int(number) => if number < 0 { fail .Runtime { code: "22013", message: "invalid preceding or following size in window function" } },
+            .Float(number) => if number < 0.0 { fail .Runtime { code: "22013", message: "invalid preceding or following size in window function" } },
+            .Numeric(text) => if compare_numeric_text(text, "0") < 0 { fail .Runtime { code: "22013", message: "invalid preceding or following size in window function" } },
+            .Interval(months, days, micros) => if months < 0 || days < 0 || micros < 0 { fail .Runtime { code: "22013", message: "invalid preceding or following size in window function" } },
+            _ => (),
+        }
+    }
+    WindowBound { kind: raw.kind, offset_value: value }
+}
+
+fn validate_window_frame(raw: view RawWindowSpec) fails { SqlError } {
+    if !raw.has_frame {
+        return
+    }
+    if raw.start.kind == 4 {
+        fail .Runtime { code: "42P20", message: "frame start cannot be UNBOUNDED FOLLOWING" }
+    }
+    if raw.end.kind == 0 {
+        fail .Runtime { code: "42P20", message: "frame end cannot be UNBOUNDED PRECEDING" }
+    }
+    if raw.start.kind == 3 && (raw.end.kind == 0 || raw.end.kind == 1 || raw.end.kind == 2) {
+        fail .Runtime { code: "42P20", message: "frame starting from following row cannot have preceding rows" }
+    }
+    if raw.start.kind == 2 && raw.end.kind == 1 {
+        fail .Runtime { code: "42P20", message: "frame starting from current row cannot have preceding rows" }
+    }
+}
+
+fn bind_window_spec_group(raw: view RawWindowSpec, tokens: [Token], source: view JoinSourceData, keys: [u64], params: [Option<Value>], mut calls: Vec<AggregateCall>) -> WindowSpec fails { SqlError } {
+    validate_window_frame(raw)?
+    let partition = Vec.new<Vec<Token>>()
+    let nested_windows = Vec.new<WindowCall>()
+    for range in raw.partition {
+        if window_slice_contains_window_call(tokens, range.0, range.1) {
+            fail .Runtime { code: "42P20", message: "window function calls cannot be nested" }
+        }
+        partition.push(bind_group_expression_impl(tokens, range.0, range.1, source, keys, [], params, mut calls, mut nested_windows, [], false)?)
+    }
+    let order = Vec.new<WindowOrderKey>()
+    for key in raw.order {
+        if window_slice_contains_window_call(tokens, key.start, key.end) {
+            fail .Runtime { code: "42P20", message: "window function calls cannot be nested" }
+        }
+        let expr = bind_group_expression_impl(tokens, key.start, key.end, source, keys, [], params, mut calls, mut nested_windows, [], false)?
+        order.push(WindowOrderKey { expr, desc: key.desc, nulls_first: key.nulls_first })
+    }
+    let start = bind_window_bound(raw.start, raw.frame_mode, tokens, params, true)?
+    let end = bind_window_bound(raw.end, raw.frame_mode, tokens, params, false)?
+    WindowSpec {
+        partition
+        order
+        frame_mode: raw.frame_mode
+        has_frame: raw.has_frame
+        start
+        end
+        exclude: raw.exclude
+    }
+}
+
+fn window_function_kind(name: str) -> u8 {
+    if name == "row_number" { 1 }
+    else if name == "rank" { 2 }
+    else if name == "dense_rank" { 3 }
+    else if name == "ntile" { 4 }
+    else if name == "percent_rank" { 5 }
+    else if name == "cume_dist" { 6 }
+    else if name == "lag" { 7 }
+    else if name == "lead" { 8 }
+    else if name == "first_value" { 9 }
+    else if name == "last_value" { 10 }
+    else if name == "nth_value" { 11 }
+    else if is_aggregate_name(name) { 12 }
+    else { 0 }
+}
+
+fn window_result_info(name: str, star: bool, arg_oids: [u32]) -> (u32, u32) fails { SqlError } {
+    if name == "row_number" || name == "rank" || name == "dense_rank" || name == "percent_rank" || name == "cume_dist" {
+        if star || arg_oids.len() != 0 {
+            fail .Runtime { code: "42883", message: "function ${name} does not accept arguments" }
+        }
+        let oid: u32 = if name == "percent_rank" || name == "cume_dist" { 701 } else { 20 }
+        return (0, oid)
+    }
+    if name == "ntile" {
+        if star || arg_oids.len() != 1 {
+            fail .Runtime { code: "42883", message: "function ntile requires one argument" }
+        }
+        return (0, 23)
+    }
+    if name == "lag" || name == "lead" {
+        if star || arg_oids.len() < 1 || arg_oids.len() > 3 {
+            fail .Runtime { code: "42883", message: "function ${name} requires one to three arguments" }
+        }
+        let oid = arg_oids[0]
+        return (0, if oid == 0 || oid == 705 { 25 } else { oid })
+    }
+    if name == "first_value" || name == "last_value" {
+        if star || arg_oids.len() != 1 {
+            fail .Runtime { code: "42883", message: "function ${name} requires one argument" }
+        }
+        let oid = arg_oids[0]
+        return (0, if oid == 0 || oid == 705 { 25 } else { oid })
+    }
+    if name == "nth_value" {
+        if star || arg_oids.len() != 2 {
+            fail .Runtime { code: "42883", message: "function nth_value requires two arguments" }
+        }
+        let oid = arg_oids[0]
+        return (0, if oid == 0 || oid == 705 { 25 } else { oid })
+    }
+    if name == "string_agg" {
+        if star || arg_oids.len() != 2 {
+            fail .Runtime { code: "42883", message: "function string_agg requires two arguments" }
+        }
+        return (25, 25)
+    }
+    if is_aggregate_name(name) {
+        if name == "count" {
+            if star {
+                if arg_oids.len() != 0 {
+                    fail .Runtime { code: "42883", message: "count(*) does not accept arguments" }
+                }
+                return (0, 20)
+            }
+            if arg_oids.len() != 1 {
+                fail .Runtime { code: "42883", message: "count requires one argument" }
+            }
+            return (arg_oids[0], 20)
+        }
+        if is_multi_arg_aggregate(name) {
+            if star || arg_oids.len() != 2 {
+                fail .Runtime { code: "42883", message: "function ${name} requires two arguments" }
+            }
+            let input = arg_oids[0]
+            let result = aggregate_result_oid(name, input)?
+            return (input, result)
+        }
+        if star || arg_oids.len() != 1 {
+            fail .Runtime { code: "42883", message: "function ${name} requires one argument" }
+        }
+        let input = arg_oids[0]
+        let result = aggregate_result_oid(name, input)?
+        return (input, result)
+    }
+    fail .Runtime { code: "42883", message: "function ${name} is not a window function" }
+}
+
+fn clone_aggregate_call(call: view AggregateCall) -> AggregateCall {
+    let argument: Option<Vec<Token>> = match call.argument {
+        .Some(expr) => .Some(clone_token_vec(expr)),
+        .None => .None,
+    }
+    let argument2: Option<Vec<Token>> = match call.argument2 {
+        .Some(expr) => .Some(clone_token_vec(expr)),
+        .None => .None,
+    }
+    let within_order: Option<Vec<Token>> = match call.within_order {
+        .Some(expr) => .Some(clone_token_vec(expr)),
+        .None => .None,
+    }
+    let filter: Option<Vec<Token>> = match call.filter {
+        .Some(expr) => .Some(clone_token_vec(expr)),
+        .None => .None,
+    }
+    let order_keys = Vec.with_capacity<OrderKey>(call.order_keys.len())
+    for key in call.order_keys {
+        order_keys.push(OrderKey { column: key.column, desc: key.desc, nulls_first: key.nulls_first, expr_is: key.expr_is, expr_start: key.expr_start, expr_end: key.expr_end })
+    }
+    let grouping_keys = Vec.with_capacity<u64>(call.grouping_keys.len())
+    for key_index in call.grouping_keys {
+        grouping_keys.push(key_index)
+    }
+    AggregateCall {
+        name: call.name.clone()
+        star: call.star
+        distinct: call.distinct
+        column: call.column
+        argument
+        argument2
+        predicate_argument: call.predicate_argument
+        input_oid: call.input_oid
+        result_oid: call.result_oid
+        order_keys
+        filter
+        grouping: call.grouping
+        grouping_keys
+        within_group: call.within_group
+        within_order
+        within_desc: call.within_desc
+        within_nulls_first: call.within_nulls_first
+    }
+}
+
+fn window_type_calls(calls: [AggregateCall], windows: [WindowCall]) -> Vec<AggregateCall> {
+    let out = Vec.with_capacity<AggregateCall>(calls.len() + windows.len())
+    for call in calls {
+        out.push(clone_aggregate_call(call))
+    }
+    for call in windows {
+        out.push(AggregateCall {
+            name: call.name.clone()
+            star: call.star
+            distinct: false
+            column: 0
+            argument: .None
+            argument2: .None
+            predicate_argument: false
+            input_oid: call.input_oid
+            result_oid: call.result_oid
+            order_keys: Vec.new<OrderKey>()
+            filter: .None
+            grouping: false
+            grouping_keys: Vec.new<u64>()
+            within_group: false
+            within_order: .None
+            within_desc: false
+            within_nulls_first: false
+        })
+    }
+    out
+}
+
+fn rewrite_window_slots(tokens: [Token], base: u64) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .BoundColumn(slot) => {
+                if slot >= WINDOW_SLOT_SENTINEL {
+                    out.push(Token { kind: .BoundColumn(base + (slot - WINDOW_SLOT_SENTINEL)), start: tokens[i].start, end: tokens[i].end })
+                } else {
+                    out.push(clone_token(tokens[i]))
+                }
+            },
+            _ => out.push(clone_token(tokens[i])),
+        }
+    }
+    out
+}
+
+fn query_has_nonwindow_aggregate(tokens: [Token]) -> bool {
+    let depth: u64 = 0
+    let subquery_depth: u64 = 0
+    for i in 0..tokens.len() {
+        if subquery_depth == 0 && is_aggregate_call(tokens, i) && !is_window_function_at(tokens, i) {
+            return true
+        }
+        match tokens[i].kind {
+            .Symbol(40) => {
+                depth += 1
+                if subquery_depth == 0 && i + 1 < tokens.len() && starts_row_query(tokens[i + 1]) {
+                    subquery_depth = depth
+                }
+            },
+            .Symbol(41) => {
+                if subquery_depth == depth {
+                    subquery_depth = 0
+                }
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_top_level_window(tokens: [Token]) -> bool {
+    if parse_window_clause(tokens) is .Some(_) {
+        return true
+    }
+    let depth: u64 = 0
+    let subquery_depth: u64 = 0
+    for i in 0..tokens.len() {
+        if subquery_depth == 0 && is_window_function_at(tokens, i) {
+            return true
+        }
+        match tokens[i].kind {
+            .Symbol(40) => {
+                depth += 1
+                if subquery_depth == 0 && i + 1 < tokens.len() && starts_row_query(tokens[i + 1]) {
+                    subquery_depth = depth
+                }
+            },
+            .Symbol(41) => {
+                if subquery_depth == depth {
+                    subquery_depth = 0
+                }
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn window_query_grouped(tokens: [Token]) -> bool {
+    if query_has_nonwindow_aggregate(tokens) {
+        return true
+    }
+    let depth: u64 = 0
+    let subquery_depth: u64 = 0
+    for i in 0..tokens.len() {
+        if subquery_depth == 0 && depth == 0 {
+            match tokens[i].kind {
+                .Ident(name) => {
+                    if name == "having" && i > 1 && tokens[i - 1].kind != .Ident("as") && tokens[i - 1].kind != .Symbol(46) {
+                        return true
+                    }
+                    if name == "group" && tokens[i + 1].kind == .Ident("by") && i > 1 && tokens[i - 1].kind != .Ident("as") && tokens[i - 1].kind != .Symbol(46) {
+                        return true
+                    }
+                },
+                _ => (),
+            }
+        }
+        match tokens[i].kind {
+            .Symbol(40) => {
+                depth += 1
+                if subquery_depth == 0 && i + 1 < tokens.len() && starts_row_query(tokens[i + 1]) {
+                    subquery_depth = depth
+                }
+            },
+            .Symbol(41) => {
+                if subquery_depth == depth {
+                    subquery_depth = 0
+                }
+                if depth > 0 {
+                    depth -= 1
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn window_eval_expr(db: Database, expr: [Token], params: [Option<Value>], row: [Value]) -> Value fails { SqlError } {
+    let scope = empty_group_source()
+    let evaluated = eval_correlated_expr(db, expr, 0, params, scope, row)?
+    if expr[evaluated.1].kind != .End {
+        fail .Unsupported { feature: "window expression", position: expr[evaluated.1].start }
+    }
+    evaluated.0
+}
+
+fn window_eval_predicate(db: Database, pred: [Token], params: [Option<Value>], row: [Value]) -> bool fails { SqlError } {
+    let scope = empty_group_source()
+    let evaluated = eval_row_predicate_or(db, pred, 0, params, scope, row)?
+    if pred[evaluated.1].kind != .End {
+        fail .Syntax { message: "unexpected token in FILTER predicate", position: pred[evaluated.1].start }
+    }
+    evaluated.0 is .Some(true)
+}
+
+fn window_order_compare(left: [Value], right: [Value], order: [WindowOrderKey]) -> i64 {
+    for i in 0..order.len() {
+        let key = order[i]
+        let ordering = compare_order_nulls(left[i], right[i], key.desc, key.nulls_first)
+        if ordering != 0 {
+            return ordering
+        }
+    }
+    0
+}
+
+fn window_value_i64(value: view Value, message: str) -> i64 fails { SqlError } {
+    match value {
+        .Int(number) => number,
+        _ => fail .Runtime { code: "22023", message: message.clone() },
+    }
+}
+
+fn window_bound_offset(bound: view WindowBound) -> i64 {
+    match bound.offset_value {
+        .Int(number) => number,
+        _ => 0,
+    }
+}
+
+fn window_rows_raw(pos: u64, part_len: u64, kind: u8, offset: i64, is_start: bool) -> i64 {
+    if kind == 0 {
+        return 0
+    }
+    if kind == 4 {
+        if is_start {
+            return part_len.to_i64()
+        }
+        return part_len.to_i64() - 1
+    }
+    if kind == 2 {
+        return pos.to_i64()
+    }
+    if kind == 1 {
+        return pos.to_i64() - offset
+    }
+    if kind == 3 {
+        return pos.to_i64() + offset
+    }
+    0
+}
+
+fn window_groups_bound(group: u64, part_len: u64, group_count: u64, kind: u8, offset: i64, is_start: bool, gstart: [u64], gend: [u64]) -> i64 {
+    let last_group = group_count.to_i64() - 1
+    if kind == 0 {
+        return 0
+    }
+    if kind == 4 {
+        if is_start {
+            return part_len.to_i64()
+        }
+        return part_len.to_i64() - 1
+    }
+    let target: i64 = if kind == 2 {
+        group.to_i64()
+    } else if kind == 1 {
+        group.to_i64() - offset
+    } else if kind == 3 {
+        group.to_i64() + offset
+    } else {
+        0
+    }
+    if target < 0 {
+        if is_start {
+            return 0
+        }
+        return -1
+    }
+    if target > last_group {
+        if is_start {
+            return part_len.to_i64()
+        }
+        return part_len.to_i64() - 1
+    }
+    let index = target.to_u64()
+    if is_start {
+        gstart[index].to_i64()
+    } else {
+        gend[index].to_i64()
+    }
+}
+
+fn window_range_compare(value: view Value, boundary: view Value, desc: bool, nulls_first: bool) -> i64 {
+    match (value, boundary) {
+        (.Date(days), .Timestamp(micros)) => {
+            let ordering = compare_i64(days * 86_400_000_000, micros)
+            if desc { -ordering } else { ordering }
+        },
+        (.Timestamp(micros), .Date(days)) => {
+            let ordering = compare_i64(micros, days * 86_400_000_000)
+            if desc { -ordering } else { ordering }
+        },
+        _ => compare_order_nulls(value, boundary, desc, nulls_first),
+    }
+}
+
+fn window_range_bound(pos: u64, part_len: u64, kind: u8, offset_value: view Value, is_start: bool, desc: bool, nulls_first: bool, sorted: [u64], order_values: [Vec<Value>], peer_start: [u64], peer_end: [u64]) -> i64 fails { SqlError } {
+    if kind == 0 {
+        return 0
+    }
+    if kind == 4 {
+        return part_len.to_i64() - 1
+    }
+    if kind == 2 {
+        if is_start {
+            return peer_start[pos].to_i64()
+        }
+        return peer_end[pos].to_i64()
+    }
+    if order_values[sorted[pos]].len() != 1 {
+        fail .Runtime { code: "42P20", message: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column" }
+    }
+    let current = order_values[sorted[pos]][0]
+    if current is .Null {
+        let nulls_last = !nulls_first
+        if nulls_last {
+            if is_start {
+                return peer_start[pos].to_i64()
+            }
+            return part_len.to_i64() - 1
+        }
+        if is_start {
+            return 0
+        }
+        return peer_end[pos].to_i64()
+    }
+    let preceding = kind == 1
+    let add = if preceding { desc } else { !desc }
+    let op: u8 = if add { 43 } else { 45 }
+    let empty_db = Database.new()
+    let boundary = arithmetic(empty_db, clone_value(current), op, clone_value(offset_value))?
+    if is_start {
+        for j in 0..part_len {
+            let value = order_values[sorted[j]][0]
+            if value is .Null {
+                continue
+            }
+            if window_range_compare(value, boundary, desc, nulls_first) >= 0 {
+                return j.to_i64()
+            }
+        }
+        return part_len.to_i64()
+    }
+    let last: i64 = -1
+    for j in 0..part_len {
+        let value = order_values[sorted[j]][0]
+        if value is .Null {
+            continue
+        }
+        if window_range_compare(value, boundary, desc, nulls_first) <= 0 {
+            last = j.to_i64()
+        }
+    }
+    last
+}
+
+fn compute_window_frame(spec: view WindowSpec, sorted: [u64], order_values: [Vec<Value>], peer_start: [u64], peer_end: [u64], peer_group: [u64], gstart: [u64], gend: [u64], pos: u64) -> Vec<u64> fails { SqlError } {
+    let part_len = sorted.len()
+    let positions = Vec.new<u64>()
+    let has_frame = spec.has_frame
+    let mode = if has_frame { spec.frame_mode } else { 2 }
+    let start_kind = if has_frame { spec.start.kind } else { 0 }
+    let end_kind = if has_frame {
+        spec.end.kind
+    } else if spec.order.len() > 0 {
+        2
+    } else {
+        4
+    }
+    let exclude = if has_frame { spec.exclude } else { 0 }
+    let start_offset = if has_frame { window_bound_offset(spec.start) } else { 0 }
+    let end_offset = if has_frame { window_bound_offset(spec.end) } else { 0 }
+    let raw_start: i64 = if mode == 1 {
+        window_rows_raw(pos, part_len, start_kind, start_offset, true)
+    } else if mode == 3 {
+        let group_count = if part_len > 0 { peer_group[part_len - 1] + 1 } else { 0 }
+        window_groups_bound(peer_group[pos], part_len, group_count, start_kind, start_offset, true, gstart, gend)
+    } else if has_frame && (start_kind == 1 || start_kind == 3) {
+        let desc = spec.order[0].desc
+        let nulls_first = spec.order[0].nulls_first
+        window_range_bound(pos, part_len, start_kind, spec.start.offset_value, true, desc, nulls_first, sorted, order_values, peer_start, peer_end)?
+    } else {
+        window_range_bound(pos, part_len, start_kind, Value.Null, true, false, false, sorted, order_values, peer_start, peer_end)?
+    }
+    let raw_end: i64 = if mode == 1 {
+        window_rows_raw(pos, part_len, end_kind, end_offset, false)
+    } else if mode == 3 {
+        let group_count = if part_len > 0 { peer_group[part_len - 1] + 1 } else { 0 }
+        window_groups_bound(peer_group[pos], part_len, group_count, end_kind, end_offset, false, gstart, gend)
+    } else if has_frame && (end_kind == 1 || end_kind == 3) {
+        let desc = spec.order[0].desc
+        let nulls_first = spec.order[0].nulls_first
+        window_range_bound(pos, part_len, end_kind, spec.end.offset_value, false, desc, nulls_first, sorted, order_values, peer_start, peer_end)?
+    } else {
+        window_range_bound(pos, part_len, end_kind, Value.Null, false, false, false, sorted, order_values, peer_start, peer_end)?
+    }
+    let start_pos: i64 = if raw_start < 0 {
+        0
+    } else if raw_start >= part_len.to_i64() {
+        part_len.to_i64()
+    } else {
+        raw_start
+    }
+    let end_pos: i64 = if raw_end < 0 {
+        -1
+    } else if raw_end >= part_len.to_i64() {
+        part_len.to_i64() - 1
+    } else {
+        raw_end
+    }
+    if start_pos > end_pos || start_pos >= part_len.to_i64() || end_pos < 0 {
+        return positions
+    }
+    let s = start_pos.to_u64()
+    let e = end_pos.to_u64()
+    let mut_p = s
+    while mut_p <= e {
+        let excluded = if exclude == 1 {
+            mut_p == pos
+        } else if exclude == 2 {
+            mut_p >= peer_start[pos] && mut_p <= peer_end[pos]
+        } else if exclude == 3 {
+            mut_p != pos && mut_p >= peer_start[pos] && mut_p <= peer_end[pos]
+        } else {
+            false
+        }
+        if !excluded {
+            positions.push(mut_p)
+        }
+        mut_p += 1
+    }
+    positions
+}
+
+fn evaluate_window_call(db: Database, call: view WindowCall, base_rows: [Vec<Value>], params: [Option<Value>]) -> Vec<Value> fails { SqlError } {
+    let n = base_rows.len()
+    let results = Vec.with_capacity<Value>(n)
+    for _ in 0..n {
+        results.push(Value.Null)
+    }
+    if n == 0 {
+        return results
+    }
+    let spec = call.spec
+    if spec.has_frame && spec.frame_mode == 2 && spec.order.len() != 1 && ((spec.start.kind == 1 || spec.start.kind == 3) || (spec.end.kind == 1 || spec.end.kind == 3)) {
+        fail .Runtime { code: "42P20", message: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column" }
+    }
+    let partition_keys = Vec.with_capacity<Vec<Value>>(n)
+    for i in 0..n {
+        let keys = Vec.with_capacity<Value>(spec.partition.len())
+        for expr in spec.partition {
+            keys.push(window_eval_expr(db, expr, params, base_rows[i])?)
+        }
+        partition_keys.push(keys)
+    }
+    let order_values = Vec.with_capacity<Vec<Value>>(n)
+    if spec.order.len() > 0 {
+        for i in 0..n {
+            let keys = Vec.with_capacity<Value>(spec.order.len())
+            for key in spec.order {
+                keys.push(window_eval_expr(db, key.expr, params, base_rows[i])?)
+            }
+            order_values.push(keys)
+        }
+    } else {
+        for _ in 0..n {
+            order_values.push(Vec.new<Value>())
+        }
+    }
+    let arg_values = Vec.with_capacity<Value>(n)
+    let filter_keep = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        if !call.star && call.args.len() > 0 {
+            if call.name == "string_agg" && call.args.len() >= 2 {
+                let value = window_eval_expr(db, call.args[0], params, base_rows[i])?
+                let delimiter = window_eval_expr(db, call.args[1], params, base_rows[i])?
+                let fields = Vec.new<Value>()
+                fields.push(value)
+                fields.push(delimiter)
+                arg_values.push(.Composite(0, fields))
+            } else {
+                arg_values.push(window_eval_expr(db, call.args[0], params, base_rows[i])?)
+            }
+        } else {
+            arg_values.push(Value.Null)
+        }
+        if call.filter is .Some(pred) {
+            filter_keep.push(window_eval_predicate(db, pred, params, base_rows[i])?)
+        } else {
+            filter_keep.push(true)
+        }
+    }
+    let partitions = Vec.new<Vec<u64>>()
+    for i in 0..n {
+        let found: Option<u64> = .None
+        for p in 0..partitions.len() {
+            let first_index = partitions[p][0]
+            if group_keys_equal(partition_keys[first_index], partition_keys[i]) {
+                found = .Some(p)
+                break
+            }
+        }
+        match found {
+            .Some(p) => partitions[p].push(i),
+            .None => {
+                let bucket = Vec.new<u64>()
+                bucket.push(i)
+                partitions.push(bucket)
+            },
+        }
+    }
+    let kind = window_function_kind(call.name)
+    let base_width = base_rows[0].len()
+    let agg_call = AggregateCall {
+        name: call.name.clone()
+        star: call.star
+        distinct: false
+        column: base_width
+        argument: .None
+        argument2: .None
+        predicate_argument: false
+        input_oid: call.input_oid
+        result_oid: call.result_oid
+        order_keys: Vec.new<OrderKey>()
+        filter: .None
+        grouping: false
+        grouping_keys: Vec.new<u64>()
+        within_group: false
+        within_order: .None
+        within_desc: false
+        within_nulls_first: false
+    }
+    for bucket in partitions {
+        let sorted = Vec.with_capacity<u64>(bucket.len())
+        for value in bucket {
+            sorted.push(value)
+        }
+        if spec.order.len() > 0 {
+            for i in 1..sorted.len() {
+                let cursor = i
+                while cursor > 0 {
+                    let left_index = sorted[cursor - 1]
+                    let right_index = sorted[cursor]
+                    if window_order_compare(order_values[left_index], order_values[right_index], spec.order) <= 0 {
+                        break
+                    }
+                    std.Vec.swap(mut sorted, cursor - 1, cursor)
+                    cursor -= 1
+                }
+            }
+        }
+        let part_len = sorted.len()
+        let peer_start = Vec.filled<u64>(part_len, 0)
+        let peer_end = Vec.filled<u64>(part_len, 0)
+        let peer_group = Vec.filled<u64>(part_len, 0)
+        let mut_pos: u64 = 0
+        let mut_group: u64 = 0
+        while mut_pos < part_len {
+            let group_end = mut_pos
+            while group_end + 1 < part_len {
+                let a = sorted[group_end]
+                let b = sorted[group_end + 1]
+                if window_order_compare(order_values[a], order_values[b], spec.order) != 0 {
+                    break
+                }
+                group_end += 1
+            }
+            let p = mut_pos
+            while p <= group_end {
+                peer_start[p] = mut_pos
+                peer_end[p] = group_end
+                peer_group[p] = mut_group
+                p += 1
+            }
+            mut_group += 1
+            mut_pos = group_end + 1
+        }
+        let group_count = mut_group
+        let gstart = Vec.filled<u64>(group_count, 0)
+        let gend = Vec.filled<u64>(group_count, 0)
+        for p in 0..part_len {
+            let g = peer_group[p]
+            if p == peer_start[p] {
+                gstart[g] = p
+            }
+            if p == peer_end[p] {
+                gend[g] = p
+            }
+        }
+        for pos in 0..part_len {
+            let row_index = sorted[pos]
+            if kind == 1 {
+                results[row_index] = .Int((pos + 1).to_i64())
+            } else if kind == 2 {
+                results[row_index] = .Int((peer_start[pos] + 1).to_i64())
+            } else if kind == 3 {
+                results[row_index] = .Int((peer_group[pos] + 1).to_i64())
+            } else if kind == 4 {
+                let n_value = window_eval_expr(db, call.args[0], params, base_rows[row_index])?
+                if n_value is .Null {
+                    results[row_index] = .Null
+                } else {
+                    let buckets = window_value_i64(n_value, "argument of ntile must be an integer")?
+                    if buckets <= 0 {
+                        fail .Runtime { code: "22014", message: "argument of ntile must be greater than zero" }
+                    }
+                    let bucket_count = buckets.to_u64()
+                    let base = part_len / bucket_count
+                    let extra = part_len % bucket_count
+                    let bucket_number: u64 = if base == 0 {
+                        pos + 1
+                    } else {
+                        let big_total = extra * (base + 1)
+                        if pos < big_total {
+                            pos / (base + 1) + 1
+                        } else {
+                            extra + (pos - big_total) / base + 1
+                        }
+                    }
+                    results[row_index] = .Int(bucket_number.to_i64())
+                }
+            } else if kind == 5 {
+                if part_len <= 1 {
+                    results[row_index] = .Float(0.0)
+                } else {
+                    results[row_index] = .Float(peer_start[pos].to_f64() / (part_len - 1).to_f64())
+                }
+            } else if kind == 6 {
+                results[row_index] = .Float((peer_end[pos] + 1).to_f64() / part_len.to_f64())
+            } else if kind == 7 || kind == 8 {
+                let offset_value: Value = if call.args.len() >= 2 {
+                    window_eval_expr(db, call.args[1], params, base_rows[row_index])?
+                } else {
+                    .Int(1)
+                }
+                if offset_value is .Null {
+                    results[row_index] = .Null
+                } else {
+                    let offset = window_value_i64(offset_value, "argument of ${call.name} must be an integer")?
+                    let target: i64 = if kind == 7 {
+                        pos.to_i64() - offset
+                    } else {
+                        pos.to_i64() + offset
+                    }
+                    if target >= 0 && target < part_len.to_i64() {
+                        let target_index = sorted[target.to_u64()]
+                        let value = window_eval_expr(db, call.args[0], params, base_rows[target_index])?
+                        results[row_index] = coerce_value(value, call.result_oid)?
+                    } else if call.args.len() >= 3 {
+                        let value = window_eval_expr(db, call.args[2], params, base_rows[row_index])?
+                        results[row_index] = coerce_value(value, call.result_oid)?
+                    } else {
+                        results[row_index] = .Null
+                    }
+                }
+            } else if kind == 9 || kind == 10 || kind == 11 {
+                let frame = compute_window_frame(spec, sorted, order_values, peer_start, peer_end, peer_group, gstart, gend, pos)?
+                if kind == 9 {
+                    if frame.len() == 0 {
+                        results[row_index] = .Null
+                    } else {
+                        results[row_index] = window_eval_expr(db, call.args[0], params, base_rows[sorted[frame[0]]])?
+                    }
+                } else if kind == 10 {
+                    if frame.len() == 0 {
+                        results[row_index] = .Null
+                    } else {
+                        results[row_index] = window_eval_expr(db, call.args[0], params, base_rows[sorted[frame[frame.len() - 1]]])?
+                    }
+                } else {
+                    let n_value = window_eval_expr(db, call.args[1], params, base_rows[row_index])?
+                    if n_value is .Null {
+                        results[row_index] = .Null
+                    } else {
+                        let ordinal = window_value_i64(n_value, "argument of nth_value must be an integer")?
+                        if ordinal <= 0 {
+                            fail .Runtime { code: "22016", message: "argument of nth_value must be greater than zero" }
+                        }
+                        if ordinal.to_u64() > frame.len() {
+                            results[row_index] = .Null
+                        } else {
+                            results[row_index] = window_eval_expr(db, call.args[0], params, base_rows[sorted[frame[ordinal.to_u64() - 1]]])?
+                        }
+                    }
+                }
+            } else if kind == 12 {
+                let frame = compute_window_frame(spec, sorted, order_values, peer_start, peer_end, peer_group, gstart, gend, pos)?
+                let frame_rows = Vec.new<Vec<Value>>()
+                for frame_pos in frame {
+                    let frame_index = sorted[frame_pos]
+                    if !filter_keep[frame_index] {
+                        continue
+                    }
+                    let row = clone_row_values(base_rows[frame_index])
+                    if !call.star {
+                        row.push(clone_value(arg_values[frame_index]))
+                    }
+                    frame_rows.push(row)
+                }
+                results[row_index] = reduce_aggregate(agg_call, frame_rows)?
+            } else {
+                fail .Runtime { code: "42883", message: "function ${call.name} is not a window function" }
+            }
+        }
+    }
+    results
+}
+
+fn evaluate_windows(db: Database, calls: [WindowCall], base_rows: [Vec<Value>], params: [Option<Value>]) -> Vec<Vec<Value>> fails { SqlError } {
+    let per_call = Vec.new<Vec<Value>>()
+    for call in calls {
+        per_call.push(evaluate_window_call(db, call, base_rows, params)?)
+    }
+    let out = Vec.with_capacity<Vec<Value>>(base_rows.len())
+    for i in 0..base_rows.len() {
+        let row = Vec.with_capacity<Value>(calls.len())
+        for c in 0..calls.len() {
+            row.push(clone_value(per_call[c][i]))
+        }
+        out.push(row)
+    }
+    out
+}

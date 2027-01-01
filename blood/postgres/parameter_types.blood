@@ -8,8 +8,20 @@ struct PtInferState {
 
 struct PtSource {
     table_index: u64
+    has_table: bool
+    columns: Vec<ColumnDef>
     name: str
     alias: str
+}
+
+fn pt_base_source(table_index: u64, name: str, alias: str) -> PtSource {
+    PtSource {
+        table_index
+        has_table: true
+        columns: Vec.new<ColumnDef>()
+        name: name.clone()
+        alias: alias.clone()
+    }
 }
 
 fn pt_max_param(tokens: [Token]) -> u32 {
@@ -366,9 +378,17 @@ fn pt_find_source_column(tables: [Table], sources: [PtSource], qualifier: str, n
     for i in 0..sources.len() {
         let source = sources[i]
         if qualifier.len() == 0 || source.alias == qualifier || source.name == qualifier {
-            let table = tables[source.table_index]
-            if find_column(table.columns, name) is .Some(column_index) {
-                return table.columns[column_index].type_oid
+            if source.has_table {
+                let table = tables[source.table_index]
+                if find_column(table.columns, name) is .Some(column_index) {
+                    return table.columns[column_index].type_oid
+                }
+            } else {
+                for column_index in 0..source.columns.len() {
+                    if source.columns[column_index].name == name {
+                        return source.columns[column_index].type_oid
+                    }
+                }
             }
         }
     }
@@ -642,7 +662,7 @@ fn pt_infer_arithmetic(tokens: [Token], left_start: u64, left_end: u64, right_st
 }
 
 fn pt_clause_word(name: str) -> bool {
-    name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset" || name == "union" || name == "intersect" || name == "except" || name == "returning" || name == "for" || name == "join" || name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross" || name == "outer"
+    name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "union" || name == "intersect" || name == "except" || name == "returning" || name == "for" || name == "join" || name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross" || name == "outer"
 }
 
 fn pt_find_from_index(tokens: [Token]) -> Option<u64> {
@@ -680,71 +700,157 @@ fn pt_skip_alias(tokens: [Token], start: u64, end: u64) -> u64 fails { SqlError 
     next
 }
 
-fn pt_parse_sources(tokens: [Token], start: u64, end: u64, tables: [Table], mut sources: Vec<PtSource>) -> () fails { SqlError } {
+fn pt_typed_tokens(tokens: [Token], state: view PtInferState) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        match token.kind {
+            .Param(index) => {
+                let effective = pt_effective(state, index)
+                let oid = if effective == 0 { 25u32 } else { effective }
+                out.push(Token { kind: .ParamType(oid), start: token.start, end: token.end })
+            },
+            _ => out.push(clone_token(token)),
+        }
+    }
+    out
+}
+
+fn pt_try_describe_source(tokens: [Token], at: u64, tables: [Table], views: [ViewDef], depth: u64) -> Option<JoinSourceData> {
+    let parsed = describe_source(tokens, at, tables, views, depth) catch {
+        _ => return .None,
+    }
+    .Some(parsed.0)
+}
+
+fn pt_scan_query(tokens: [Token], tables: [Table], views: [ViewDef], mut state: PtInferState, expected: [u32], depth: u64) -> () fails { SqlError } {
+    if depth > 64 {
+        fail .Runtime { code: "54001", message: "query nesting is too deep" }
+    }
+    if tokens.len() == 0 || tokens[0].kind == .End {
+        return
+    }
+    if tokens[0].kind == .Ident("with") {
+        if tokens.len() > 1 && tokens[1].kind == .Ident("recursive") {
+            return
+        }
+        pt_scan_cte_bodies(tokens, tables, views, mut state, depth)?
+        if expand_with_tokens(tokens)? is .Some(main) {
+            pt_scan_select(main, tables, views, mut state, expected, depth + 1)?
+        }
+        return
+    }
+    pt_scan_select(tokens, tables, views, mut state, expected, depth)?
+}
+
+fn pt_scan_cte_bodies(tokens: [Token], tables: [Table], views: [ViewDef], mut state: PtInferState, depth: u64) -> () fails { SqlError } {
+    let cursor: u64 = 1
+    let ctes = Vec.new<CteDefinition>()
+    loop {
+        let (name, after_name) = read_name(tokens, cursor)?
+        cursor = after_name
+        let columns = Vec.new<str>()
+        if cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
+            cursor += 1
+            loop {
+                let (column_name, after_column) = read_name(tokens, cursor)?
+                columns.push(column_name)
+                cursor = after_column
+                if tokens[cursor].kind == .Symbol(44) {
+                    cursor += 1
+                    continue
+                }
+                if tokens[cursor].kind == .Symbol(41) {
+                    cursor += 1
+                    break
+                }
+                fail .Syntax { message: "expected comma or ) in WITH column list", position: tokens[cursor].start }
+            }
+        }
+        let (open_index, close_index) = cte_body(tokens, cursor)?
+        let inner = copy_subquery_tokens(tokens, open_index, close_index)
+        let expanded_inner = substitute_cte_references(inner, ctes)
+        let _ = pt_scan_query(expanded_inner, tables, views, mut state, [], depth + 1)?
+        ctes.push(CteDefinition { name: std.text.ascii_lower_str(name), tokens: expanded_inner, columns })
+        cursor = close_index + 1
+        if cursor < tokens.len() && tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+}
+
+fn pt_parse_sources(tokens: [Token], start: u64, end: u64, tables: [Table], views: [ViewDef], mut state: PtInferState, depth: u64) -> Vec<PtSource> fails { SqlError } {
+    if depth > 64 {
+        fail .Runtime { code: "54001", message: "query nesting is too deep" }
+    }
+    let positions = Vec.new<u64>()
     let cursor = start
     let expecting_table = true
-    let depth: u64 = 0
+    let paren_depth: u64 = 0
     while cursor < end {
         let token = tokens[cursor]
         match token.kind {
             .Symbol(40) => {
-                if depth == 0 && expecting_table {
-                    let close = find_matching_paren(tokens, cursor)?
-                    let after_close = close + 1
-                    cursor = pt_skip_alias(tokens, after_close, end)?
+                if paren_depth == 0 && expecting_table {
+                    if cursor + 1 < tokens.len() && starts_row_query(tokens[cursor + 1]) {
+                        let parsed = parse_lateral_derived_template(tokens, cursor)?
+                        let template = parsed.0
+                        let _ = pt_scan_query(template.tokens, tables, views, mut state, [], depth + 1)?
+                        positions.push(cursor)
+                        cursor = parsed.1
+                    } else {
+                        let close = find_matching_paren(tokens, cursor)?
+                        cursor = pt_skip_alias(tokens, close + 1, end)?
+                    }
                     expecting_table = false
                 } else {
-                    depth += 1
+                    paren_depth += 1
                     cursor += 1
                 }
             },
             .Symbol(41) => {
-                if depth > 0 {
-                    depth -= 1
+                if paren_depth > 0 {
+                    paren_depth -= 1
                 }
                 cursor += 1
             },
             .Symbol(44) => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     expecting_table = true
                 }
                 cursor += 1
             },
             .Ident(name) => {
-                if depth == 0 && name == "join" {
+                if paren_depth == 0 && expecting_table && name == "lateral" {
+                    cursor += 1
+                } else if paren_depth == 0 && name == "join" {
                     expecting_table = true
                     cursor += 1
-                } else if depth == 0 && (name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross" || name == "outer" || name == "natural" || name == "on" || name == "using") {
+                } else if paren_depth == 0 && (name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross" || name == "outer" || name == "natural" || name == "on" || name == "using") {
                     cursor += 1
-                } else if depth == 0 && expecting_table {
+                } else if paren_depth == 0 && expecting_table {
                     let (table_name, after_name) = read_name(tokens, cursor)?
-                    let after_source = after_name
-                    if after_source < end && tokens[after_source].kind == .Symbol(40) {
-                        let close = find_matching_paren(tokens, after_source)?
+                    positions.push(cursor)
+                    if after_name < end && tokens[after_name].kind == .Symbol(40) {
+                        let close = find_matching_paren(tokens, after_name)?
                         cursor = pt_skip_alias(tokens, close + 1, end)?
-                        expecting_table = false
                     } else {
-                        let alias = table_name.clone()
                         let next = after_name
                         if next < end && tokens[next].kind == .Ident("as") {
                             let parsed = read_name(tokens, next + 1)?
-                            alias = parsed.0
                             next = parsed.1
                         } else if next < end && tokens[next].kind is .Ident(candidate) {
                             if !pt_clause_word(candidate) {
-                                alias = candidate.clone()
-                                next = next + 1
+                                next += 1
                             }
-                        } else if next < end && tokens[next].kind is .QuotedIdent(candidate) {
-                            alias = candidate.clone()
-                            next = next + 1
+                        } else if next < end && tokens[next].kind is .QuotedIdent(_) {
+                            next += 1
                         }
-                        if find_table(tables, table_name) is .Some(table_index) {
-                            sources.push(PtSource { table_index, name: table_name, alias })
-                        }
-                        expecting_table = false
                         cursor = next
                     }
+                    expecting_table = false
                 } else {
                     cursor += 1
                 }
@@ -752,6 +858,34 @@ fn pt_parse_sources(tokens: [Token], start: u64, end: u64, tables: [Table], mut 
             _ => cursor += 1,
         }
     }
+    let sources = Vec.new<PtSource>()
+    if positions.len() == 0 {
+        return sources
+    }
+    let typed = pt_typed_tokens(tokens, state)
+    for index in 0..positions.len() {
+        let position = positions[index]
+        if tokens[position].kind == .Symbol(40) {
+            let described = pt_try_describe_source(typed, position, tables, views, depth)
+            if described is .Some(data) {
+                sources.push(PtSource { table_index: 0, has_table: false, columns: data.columns, name: data.table, alias: data.alias })
+            }
+            continue
+        }
+        let (table_name, after_name) = read_name(tokens, position)?
+        if find_table(tables, table_name) is .Some(table_index) {
+            let (alias, _) = parse_optional_alias(tokens, after_name)?
+            let effective_alias = if alias == "" { table_name.clone() } else { alias }
+            sources.push(pt_base_source(table_index, table_name, effective_alias))
+            continue
+        }
+        let described = pt_try_describe_source(typed, position, tables, views, depth)
+        if described is .Some(data) {
+            let effective_alias = if data.alias == "" { data.table.clone() } else { data.alias }
+            sources.push(PtSource { table_index: 0, has_table: false, columns: data.columns, name: data.table, alias: effective_alias })
+        }
+    }
+    sources
 }
 
 fn pt_predicate_end(tokens: [Token], start: u64, is_on: bool) -> u64 {
@@ -761,7 +895,7 @@ fn pt_predicate_end(tokens: [Token], start: u64, is_on: bool) -> u64 {
             .Symbol(40) | .Symbol(91) => depth += 1,
             .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
             .Symbol(59) => if depth == 0 { return i },
-            .Ident(name) => if depth == 0 && (name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset" || name == "union" || name == "intersect" || name == "except" || name == "returning" || name == "for" || (is_on && (name == "join" || name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross"))) {
+            .Ident(name) => if depth == 0 && (name == "where" || name == "group" || name == "having" || name == "order" || name == "limit" || name == "offset" || name == "fetch" || name == "union" || name == "intersect" || name == "except" || name == "returning" || name == "for" || (is_on && (name == "join" || name == "inner" || name == "left" || name == "right" || name == "full" || name == "cross"))) {
                 return i
             },
             .End => return i,
@@ -842,7 +976,7 @@ fn pt_limit_end(tokens: [Token], start: u64) -> u64 {
             .Symbol(40) | .Symbol(91) => depth += 1,
             .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
             .Symbol(59) => if depth == 0 { return i },
-            .Ident(name) => if depth == 0 && (name == "limit" || name == "offset" || name == "for" || name == "fetch") {
+            .Ident(name) => if depth == 0 && (name == "limit" || name == "offset" || name == "for" || name == "fetch" || name == "row" || name == "rows") {
                 return i
             },
             .End => return i,
@@ -872,13 +1006,47 @@ fn pt_scan_limit_offset(tokens: [Token], tables: [Table], sources: [PtSource], m
                 cursor += 1
             },
             .Ident(name) => {
-                if depth == 0 && (name == "limit" || name == "offset") {
+                if depth == 0 && name == "limit" {
+                    let start = cursor + 1
+                    if tokens[start].kind == .Ident("all") {
+                        cursor = start + 1
+                    } else {
+                        let end = pt_limit_end(tokens, start)
+                        if start < end {
+                            let _ = pt_infer_expr(tokens, start, end, tables, sources, mut state, 20, true)?
+                        }
+                        cursor = end
+                    }
+                } else if depth == 0 && name == "offset" {
                     let start = cursor + 1
                     let end = pt_limit_end(tokens, start)
-                    if start < end && !(end == start + 1 && tokens[start].kind == .Ident("all")) {
+                    if start < end && tokens[start].kind != .Ident("all") {
                         let _ = pt_infer_expr(tokens, start, end, tables, sources, mut state, 20, true)?
                     }
                     cursor = end
+                    if tokens[cursor].kind == .Ident("row") || tokens[cursor].kind == .Ident("rows") {
+                        cursor += 1
+                    }
+                } else if depth == 0 && name == "fetch" {
+                    let start = cursor + 1
+                    if tokens[start].kind == .Ident("first") || tokens[start].kind == .Ident("next") {
+                        start += 1
+                    }
+                    if tokens[start].kind == .Ident("row") || tokens[start].kind == .Ident("rows") {
+                        cursor = start + 1
+                    } else {
+                        let end = pt_limit_end(tokens, start)
+                        if start < end {
+                            let _ = pt_infer_expr(tokens, start, end, tables, sources, mut state, 20, true)?
+                        }
+                        cursor = end
+                        if tokens[cursor].kind == .Ident("row") || tokens[cursor].kind == .Ident("rows") {
+                            cursor += 1
+                        }
+                    }
+                    if tokens[cursor].kind == .Ident("only") {
+                        cursor += 1
+                    }
                 } else {
                     cursor += 1
                 }
@@ -986,15 +1154,18 @@ fn pt_infer_order_item(tokens: [Token], start: u64, end: u64, tables: [Table], s
     }
 }
 
-fn pt_scan_select(tokens: [Token], tables: [Table], mut state: PtInferState, expected: [u32]) -> () fails { SqlError } {
+fn pt_scan_select(tokens: [Token], tables: [Table], views: [ViewDef], mut state: PtInferState, expected: [u32], depth: u64) -> () fails { SqlError } {
+    if depth > 64 {
+        fail .Runtime { code: "54001", message: "query nesting is too deep" }
+    }
     if tokens.len() < 2 {
         fail .Syntax { message: "expected SELECT", position: tokens[0].start }
     }
     if find_top_level_set_operator(tokens) is .Some(op) {
         let left = pt_clone_range(tokens, 0, op.index)
         let right = pt_clone_range(tokens, op.right_start, tokens.len())
-        pt_scan_select(left, tables, mut state, expected)?
-        pt_scan_select(right, tables, mut state, expected)?
+        pt_scan_select(left, tables, views, mut state, expected, depth + 1)?
+        pt_scan_select(right, tables, views, mut state, expected, depth + 1)?
         return
     }
     if tokens[0].kind == .Ident("values") {
@@ -1005,9 +1176,10 @@ fn pt_scan_select(tokens: [Token], tables: [Table], mut state: PtInferState, exp
     let sources = Vec.new<PtSource>()
     if from_index is .Some(index) {
         let source_end = pt_from_clause_end(tokens, index + 1)
-        pt_parse_sources(tokens, index + 1, source_end, tables, mut sources)?
+        sources = pt_parse_sources(tokens, index + 1, source_end, tables, views, mut state, depth)?
     }
-    let list_start = if tokens[1].kind == .Ident("distinct") || tokens[1].kind == .Ident("all") { 2 } else { 1 }
+    let select_prefix = parse_select_prefix(tokens)?
+    let list_start = select_prefix.next
     let list_end = match from_index {
         .Some(index) => index,
         .None => pt_from_clause_end(tokens, list_start),
@@ -1127,8 +1299,8 @@ fn pt_scan_on_conflict(tokens: [Token], at: u64, table_index: u64, table_name: s
     }
     let table = tables[table_index]
     let sources = Vec.new<PtSource>()
-    sources.push(PtSource { table_index, name: table_name.clone(), alias: table_name.clone() })
-    sources.push(PtSource { table_index, name: "excluded", alias: "excluded" })
+    sources.push(pt_base_source(table_index, table_name.clone(), table_name.clone()))
+    sources.push(pt_base_source(table_index, "excluded", "excluded"))
     let set_start = cursor
     let set_end = pt_predicate_end(tokens, set_start, false)
     let assignment_start = set_start
@@ -1157,7 +1329,7 @@ fn pt_scan_on_conflict(tokens: [Token], at: u64, table_index: u64, table_name: s
     cursor
 }
 
-fn pt_scan_insert(tokens: [Token], tables: [Table], mut state: PtInferState) -> () fails { SqlError } {
+fn pt_scan_insert(tokens: [Token], tables: [Table], views: [ViewDef], mut state: PtInferState, depth: u64) -> () fails { SqlError } {
     if tokens[1].kind != .Ident("into") {
         return
     }
@@ -1212,7 +1384,7 @@ fn pt_scan_insert(tokens: [Token], tables: [Table], mut state: PtInferState) -> 
         for i in 0..target_columns.len() {
             expected.push(table.columns[target_columns[i]].type_oid)
         }
-        pt_scan_select(select_tokens, tables, mut state, expected)?
+        pt_scan_select(select_tokens, tables, views, mut state, expected, depth + 1)?
         cursor = select_end
     } else if tokens[cursor].kind == .Ident("values") {
         cursor += 1
@@ -1271,7 +1443,7 @@ fn pt_scan_insert(tokens: [Token], tables: [Table], mut state: PtInferState) -> 
     }
     if cursor < tokens.len() && tokens[cursor].kind == .Ident("returning") {
         let returning_sources = Vec.new<PtSource>()
-        returning_sources.push(PtSource { table_index, name: table_name.clone(), alias: table_name.clone() })
+        returning_sources.push(pt_base_source(table_index, table_name.clone(), table_name.clone()))
         pt_scan_returning(tokens, cursor + 1, tables, returning_sources, mut state)?
     }
 }
@@ -1301,7 +1473,7 @@ fn pt_scan_update(tokens: [Token], tables: [Table], mut state: PtInferState) -> 
         mut_cursor += 1
     }
     let sources = Vec.new<PtSource>()
-    sources.push(PtSource { table_index, name: table_name, alias })
+    sources.push(pt_base_source(table_index, table_name, alias))
     let table = tables[table_index]
     if mut_cursor < tokens.len() && tokens[mut_cursor].kind == .Ident("set") {
         let set_start = mut_cursor + 1
@@ -1390,7 +1562,7 @@ fn pt_scan_delete(tokens: [Token], tables: [Table], mut state: PtInferState) -> 
         cursor += 1
     }
     let sources = Vec.new<PtSource>()
-    sources.push(PtSource { table_index, name: table_name, alias })
+    sources.push(pt_base_source(table_index, table_name, alias))
     pt_scan_predicates(tokens, cursor, tables, sources, mut state)?
     let returning = pt_find_keyword(tokens, cursor, pt_statement_end(tokens, cursor), "returning")
     if returning is .Some(index) {
@@ -1398,7 +1570,7 @@ fn pt_scan_delete(tokens: [Token], tables: [Table], mut state: PtInferState) -> 
     }
 }
 
-fn pt_scan_statement(tokens: [Token], tables: [Table], mut state: PtInferState) -> () fails { SqlError } {
+fn pt_scan_statement(tokens: [Token], tables: [Table], views: [ViewDef], mut state: PtInferState, depth: u64) -> () fails { SqlError } {
     if tokens.len() == 0 || tokens[0].kind == .End {
         return
     }
@@ -1406,20 +1578,29 @@ fn pt_scan_statement(tokens: [Token], tables: [Table], mut state: PtInferState) 
         .Ident(name) => name.clone(),
         _ => return,
     }
-    if starts_row_query(tokens[0]) {
-        pt_scan_select(tokens, tables, mut state, [])?
+    if keyword == "with" || starts_row_query(tokens[0]) {
+        pt_scan_query(tokens, tables, views, mut state, [], depth)?
     } else if keyword == "insert" {
-        pt_scan_insert(tokens, tables, mut state)?
+        pt_scan_insert(tokens, tables, views, mut state, depth)?
     } else if keyword == "update" {
         pt_scan_update(tokens, tables, mut state)?
     } else if keyword == "delete" {
         pt_scan_delete(tokens, tables, mut state)?
+    } else if keyword == "declare" {
+        let for_at = pt_find_keyword(tokens, 1, tokens.len(), "for")
+        if for_at is .Some(index) {
+            let query_tokens = Vec.with_capacity<Token>(tokens.len() - index - 1)
+            for i in index + 1..tokens.len() {
+                query_tokens.push(clone_token(tokens[i]))
+            }
+            pt_scan_query(query_tokens, tables, views, mut state, [], depth)?
+        }
     }
     pt_scan_casts(tokens, mut state)?
 }
 
 pub fn infer_parameter_types(db: view Database, xid: u64, sql: str, supplied: [u32]) -> Vec<u32> fails { SqlError } {
-    let tokens = lex(sql)?
+    let tokens = rewrite_table_shorthand(lex(sql)?)
     let maximum = pt_validate_params(tokens, supplied)?
     if maximum == 0 {
         return pt_copy_supplied(supplied)
@@ -1433,9 +1614,10 @@ pub fn infer_parameter_types(db: view Database, xid: u64, sql: str, supplied: [u
         pending = catalog_position(db, xid)
     }
     if pending is .Some(index) {
-        pt_scan_statement(tokens, db.pending_catalogs[index].tables, mut state)?
+        let own = db.pending_catalogs[index]
+        pt_scan_statement(tokens, own.tables, own.views, mut state, 0)?
     } else {
-        pt_scan_statement(tokens, db.tables, mut state)?
+        pt_scan_statement(tokens, db.tables, db.views, mut state, 0)?
     }
     pt_finish(state)
 }

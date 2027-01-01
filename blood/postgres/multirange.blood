@@ -1,0 +1,860 @@
+namespace postgres.sql
+
+// Multirange type helpers: canonicalization, I/O, and set operations over
+// canonical (non-empty, sorted, non-overlapping, non-adjacent) range lists.
+
+pub fn multirange_oid_for_range_pure(range_oid: u32) -> u32 {
+    if range_oid == 3904 {
+        4451
+    } else if range_oid == 3906 {
+        4532
+    } else if range_oid == 3908 {
+        4533
+    } else if range_oid == 3910 {
+        4534
+    } else if range_oid == 3912 {
+        4535
+    } else if range_oid == 3926 {
+        4536
+    } else {
+        0
+    }
+}
+
+pub fn range_oid_for_multirange_pure(multirange_oid: u32) -> u32 {
+    if multirange_oid == 4451 {
+        3904
+    } else if multirange_oid == 4532 {
+        3906
+    } else if multirange_oid == 4533 {
+        3908
+    } else if multirange_oid == 4534 {
+        3910
+    } else if multirange_oid == 4535 {
+        3912
+    } else if multirange_oid == 4536 {
+        3926
+    } else {
+        0
+    }
+}
+
+pub fn multirange_subtype_pure(multirange_oid: u32) -> u32 {
+    range_subtype_oid_pure(range_oid_for_multirange_pure(multirange_oid))
+}
+
+pub fn format_multirange(ranges: [Value]) -> str {
+    let out = "{"
+    for i in 0..ranges.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        match ranges[i] {
+            .Range(_, flags, lower, upper) => out.push(format_range(flags, lower, upper)),
+            _ => (),
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn parse_multirange_text_db(db: Database, text: str, multirange_oid: u32, range_oid: u32, subtype_oid: u32, subtype_typmod: i32) -> Option<Value> fails { SqlError } {
+    let len = text.len()
+    let mut_start: u64 = 0
+    let mut_end = len
+    while mut_start < mut_end && boolean_input_space(text.byte(mut_start)) {
+        mut_start += 1
+    }
+    while mut_end > mut_start && boolean_input_space(text.byte(mut_end - 1)) {
+        mut_end -= 1
+    }
+    if mut_end - mut_start < 2 || text.byte(mut_start) != 123 || text.byte(mut_end - 1) != 125 {
+        return .None
+    }
+    let limit = mut_end - 1
+    let mut_cursor = geo_skip_ws(text, mut_start + 1, limit)
+    let ranges = Vec.new<Value>()
+    while mut_cursor < limit {
+        let first = text.byte(mut_cursor)
+        if first == 101 || first == 69 {
+            if mut_cursor + 5 <= limit && std.text.eq_ignore_ascii_case(text[mut_cursor..mut_cursor + 5], "empty") {
+                ranges.push(.Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>()))
+                mut_cursor = geo_skip_ws(text, mut_cursor + 5, limit)
+            } else {
+                return .None
+            }
+        } else {
+            if first != 91 && first != 40 {
+                return .None
+            }
+            let scan = mut_cursor + 1
+            let quoted = false
+            let close = limit
+            let found = false
+            while scan < limit {
+                let byte = text.byte(scan)
+                if byte == 34 {
+                    quoted = !quoted
+                } else if !quoted && (byte == 93 || byte == 41) {
+                    close = scan + 1
+                    found = true
+                    break
+                }
+                scan += 1
+            }
+            if !found {
+                return .None
+            }
+            let piece = text[mut_cursor..close]
+            let parsed = parse_range_text_db(db, piece, subtype_oid, subtype_typmod, range_oid)?
+            match parsed {
+                .Some(range_value) => ranges.push(range_value),
+                .None => return .None,
+            }
+            mut_cursor = geo_skip_ws(text, close, limit)
+        }
+        if mut_cursor >= limit {
+            break
+        }
+        if text.byte(mut_cursor) != 44 {
+            return .None
+        }
+        mut_cursor = geo_skip_ws(text, mut_cursor + 1, limit)
+    }
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, ranges)
+    .Some(.Multirange(multirange_oid, canonical))
+}
+
+pub fn range_hull_value(range_oid: u32, subtype_oid: u32, flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> Value {
+    if (flags1 & 1) != 0 {
+        return .Range(range_oid, flags2, clone_range_values(lower2), clone_range_values(upper2))
+    }
+    if (flags2 & 1) != 0 {
+        return .Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1))
+    }
+    let mut_flags: u8 = 0
+    let out_lower = Vec.new<Value>()
+    let out_upper = Vec.new<Value>()
+    if (flags1 & 8) != 0 || (flags2 & 8) != 0 {
+        mut_flags = mut_flags | 8
+    } else {
+        let cmp = range_bound_cmp(lower1[0], lower2[0])
+        if cmp < 0 {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else if cmp > 0 {
+            out_lower.push(clone_value(lower2[0]))
+            if (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        } else {
+            out_lower.push(clone_value(lower1[0]))
+            if (flags1 & 2) != 0 || (flags2 & 2) != 0 { mut_flags = mut_flags | 2 }
+        }
+    }
+    if (flags1 & 16) != 0 || (flags2 & 16) != 0 {
+        mut_flags = mut_flags | 16
+    } else {
+        let cmp = range_bound_cmp(upper1[0], upper2[0])
+        if cmp > 0 {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else if cmp < 0 {
+            out_upper.push(clone_value(upper2[0]))
+            if (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        } else {
+            out_upper.push(clone_value(upper1[0]))
+            if (flags1 & 4) != 0 || (flags2 & 4) != 0 { mut_flags = mut_flags | 4 }
+        }
+    }
+    let canonical = canonicalize_range(range_oid, subtype_oid, mut_flags, out_lower, out_upper)
+    .Range(range_oid, canonical.0, canonical.1, canonical.2)
+}
+
+pub fn canonicalize_multirange(range_oid: u32, subtype_oid: u32, ranges: Vec<Value>) -> Vec<Value> {
+    let filtered = Vec.new<Value>()
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, flags, _, _) => {
+                if (flags & 1) == 0 {
+                    filtered.push(clone_value(ranges[i]))
+                }
+            },
+            _ => (),
+        }
+    }
+    for i in 1..filtered.len() {
+        let mut_cursor = i
+        while mut_cursor > 0 {
+            let prev = filtered[mut_cursor - 1]
+            let cur = filtered[mut_cursor]
+            let cmp = match (prev, cur) {
+                (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => compare_range_values(f1, l1, u1, f2, l2, u2),
+                _ => 0,
+            }
+            if cmp <= 0 {
+                break
+            }
+            std.Vec.swap(mut filtered, mut_cursor - 1, mut_cursor)
+            mut_cursor -= 1
+        }
+    }
+    let out = Vec.new<Value>()
+    for i in 0..filtered.len() {
+        if out.len() == 0 {
+            out.push(clone_value(filtered[i]))
+            continue
+        }
+        let last = out[out.len() - 1]
+        let mut_merged = false
+        match (last, filtered[i]) {
+            (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => {
+                if range_contiguous(f1, l1, u1, f2, l2, u2) {
+                    out[out.len() - 1] = range_hull_value(range_oid, subtype_oid, f1, l1, u1, f2, l2, u2)
+                    mut_merged = true
+                }
+            },
+            _ => (),
+        }
+        if !mut_merged {
+            out.push(clone_value(filtered[i]))
+        }
+    }
+    out
+}
+
+pub fn make_multirange_value(db: Database, multirange_oid: u32, range_oid: u32, subtype_oid: u32, subtype_typmod: i32, ranges: Vec<Value>) -> Value fails { SqlError } {
+    let converted = Vec.new<Value>()
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Null => return .Null,
+            .Range(value_oid, flags, lower, upper) => {
+                if value_oid == range_oid {
+                    converted.push(.Range(value_oid, flags, clone_range_values(lower), clone_range_values(upper)))
+                } else {
+                    fail .Runtime { code: "42883", message: "multirange constructor argument type mismatch" }
+                }
+            },
+            .Array(elements, _) => {
+                for j in 0..elements.len() {
+                    match elements[j] {
+                        .Null => return .Null,
+                        .Range(value_oid, flags, lower, upper) => {
+                            if value_oid == range_oid {
+                                converted.push(.Range(value_oid, flags, clone_range_values(lower), clone_range_values(upper)))
+                            } else {
+                                fail .Runtime { code: "42883", message: "multirange constructor argument type mismatch" }
+                            }
+                        },
+                        _ => fail .Runtime { code: "42883", message: "multirange constructor argument type mismatch" },
+                    }
+                }
+            },
+            .Text(text) => {
+                let parsed = parse_range_text_db(db, text, subtype_oid, subtype_typmod, range_oid)?
+                match parsed {
+                    .Some(value) => converted.push(value),
+                    .None => fail .Runtime { code: "22P02", message: "malformed range literal" },
+                }
+            },
+            _ => fail .Runtime { code: "42883", message: "multirange constructor argument type mismatch" },
+        }
+    }
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, converted)
+    .Multirange(multirange_oid, canonical)
+}
+
+pub fn multirange_contains_value(ranges: [Value], value: view Value) -> bool {
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, flags, lower, upper) => {
+                if range_contains_value(flags, lower, upper, value) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn multirange_contains_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    if (flags & 1) != 0 {
+        return true
+    }
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, f1, l1, u1) => {
+                if range_contains_range(f1, l1, u1, flags, lower, upper) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn multirange_contains_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    for i in 0..ranges2.len() {
+        match ranges2[i] {
+            .Range(_, flags, lower, upper) => {
+                if !multirange_contains_range(ranges1, flags, lower, upper) {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+pub fn range_contains_multirange(flags: u8, lower: [Value], upper: [Value], ranges: [Value]) -> bool {
+    if ranges.len() == 0 {
+        return true
+    }
+    if (flags & 1) != 0 {
+        return false
+    }
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, f2, l2, u2) => {
+                if !range_contains_range(flags, lower, upper, f2, l2, u2) {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+pub fn multirange_overlaps_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, f1, l1, u1) => {
+                if range_overlaps(f1, l1, u1, flags, lower, upper) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn multirange_overlaps_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    for i in 0..ranges1.len() {
+        match ranges1[i] {
+            .Range(_, f1, l1, u1) => {
+                if multirange_overlaps_range(ranges2, f1, l1, u1) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn range_adjacent(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return false
+    }
+    if range_overlaps(flags1, lower1, upper1, flags2, lower2, upper2) {
+        return false
+    }
+    range_contiguous(flags1, lower1, upper1, flags2, lower2, upper2)
+}
+
+pub fn multirange_adjacent_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    for i in 0..ranges.len() {
+        match ranges[i] {
+            .Range(_, f1, l1, u1) => {
+                if range_adjacent(f1, l1, u1, flags, lower, upper) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn multirange_adjacent_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    for i in 0..ranges1.len() {
+        match ranges1[i] {
+            .Range(_, f1, l1, u1) => {
+                if multirange_adjacent_range(ranges2, f1, l1, u1) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn multirange_before_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    if ranges.len() == 0 {
+        return false
+    }
+    match ranges[ranges.len() - 1] {
+        .Range(_, f1, l1, u1) => range_before(f1, l1, u1, flags, lower, upper),
+        _ => false,
+    }
+}
+
+pub fn range_before_multirange(flags: u8, lower: [Value], upper: [Value], ranges: [Value]) -> bool {
+    if ranges.len() == 0 {
+        return false
+    }
+    match ranges[0] {
+        .Range(_, f2, l2, u2) => range_before(flags, lower, upper, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn multirange_before_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    if ranges1.len() == 0 || ranges2.len() == 0 {
+        return false
+    }
+    match (ranges1[ranges1.len() - 1], ranges2[0]) {
+        (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => range_before(f1, l1, u1, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn range_overleft(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return false
+    }
+    if (flags1 & 16) != 0 || (flags2 & 16) != 0 {
+        return true
+    }
+    let cmp = range_bound_cmp(upper1[0], upper2[0])
+    if cmp < 0 {
+        return true
+    }
+    if cmp > 0 {
+        return false
+    }
+    !((flags1 & 4) == 0 && (flags2 & 4) != 0)
+}
+
+pub fn range_overright(flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> bool {
+    if (flags1 & 1) != 0 || (flags2 & 1) != 0 {
+        return false
+    }
+    if (flags1 & 8) != 0 || (flags2 & 8) != 0 {
+        return true
+    }
+    let cmp = range_bound_cmp(lower1[0], lower2[0])
+    if cmp > 0 {
+        return true
+    }
+    if cmp < 0 {
+        return false
+    }
+    !((flags1 & 2) == 0 && (flags2 & 2) != 0)
+}
+
+pub fn multirange_overleft_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    if ranges.len() == 0 || (flags & 1) != 0 {
+        return false
+    }
+    match ranges[ranges.len() - 1] {
+        .Range(_, f1, l1, u1) => range_overleft(f1, l1, u1, flags, lower, upper),
+        _ => false,
+    }
+}
+
+pub fn range_overleft_multirange(flags: u8, lower: [Value], upper: [Value], ranges: [Value]) -> bool {
+    if ranges.len() == 0 || (flags & 1) != 0 {
+        return false
+    }
+    match ranges[ranges.len() - 1] {
+        .Range(_, f2, l2, u2) => range_overleft(flags, lower, upper, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn multirange_overleft_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    if ranges1.len() == 0 || ranges2.len() == 0 {
+        return false
+    }
+    match (ranges1[ranges1.len() - 1], ranges2[ranges2.len() - 1]) {
+        (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => range_overleft(f1, l1, u1, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn multirange_overright_range(ranges: [Value], flags: u8, lower: [Value], upper: [Value]) -> bool {
+    if ranges.len() == 0 || (flags & 1) != 0 {
+        return false
+    }
+    match ranges[0] {
+        .Range(_, f1, l1, u1) => range_overright(f1, l1, u1, flags, lower, upper),
+        _ => false,
+    }
+}
+
+pub fn range_overright_multirange(flags: u8, lower: [Value], upper: [Value], ranges: [Value]) -> bool {
+    if ranges.len() == 0 || (flags & 1) != 0 {
+        return false
+    }
+    match ranges[0] {
+        .Range(_, f2, l2, u2) => range_overright(flags, lower, upper, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn multirange_overright_multirange(ranges1: [Value], ranges2: [Value]) -> bool {
+    if ranges1.len() == 0 || ranges2.len() == 0 {
+        return false
+    }
+    match (ranges1[0], ranges2[0]) {
+        (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => range_overright(f1, l1, u1, f2, l2, u2),
+        _ => false,
+    }
+}
+
+pub fn multirange_union_value(db: Database, multirange_oid: u32, range_oid: u32, subtype_oid: u32, ranges1: [Value], ranges2: [Value]) -> Value {
+    let _ = db
+    let combined = Vec.new<Value>()
+    for i in 0..ranges1.len() {
+        combined.push(clone_value(ranges1[i]))
+    }
+    for i in 0..ranges2.len() {
+        combined.push(clone_value(ranges2[i]))
+    }
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, combined)
+    .Multirange(multirange_oid, canonical)
+}
+
+pub fn multirange_intersect_value(db: Database, multirange_oid: u32, range_oid: u32, subtype_oid: u32, ranges1: [Value], ranges2: [Value]) -> Value fails { SqlError } {
+    let pieces = Vec.new<Value>()
+    for i in 0..ranges1.len() {
+        match ranges1[i] {
+            .Range(_, flags, lower, upper) => {
+                for j in 0..ranges2.len() {
+                    match ranges2[j] {
+                        .Range(_, f2, l2, u2) => {
+                            let intersected = range_intersect_value(db, range_oid, subtype_oid, flags, lower, upper, f2, l2, u2)?
+                            match intersected {
+                                .Range(_, out_flags, _, _) => {
+                                    if (out_flags & 1) == 0 {
+                                        pieces.push(intersected)
+                                    }
+                                },
+                                _ => (),
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, pieces)
+    .Multirange(multirange_oid, canonical)
+}
+
+pub fn range_difference_pieces(range_oid: u32, subtype_oid: u32, flags1: u8, lower1: [Value], upper1: [Value], flags2: u8, lower2: [Value], upper2: [Value]) -> Vec<Value> {
+    let pieces = Vec.new<Value>()
+    if (flags1 & 1) != 0 {
+        return pieces
+    }
+    if (flags2 & 1) != 0 {
+        pieces.push(.Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1)))
+        return pieces
+    }
+    if !range_overlaps(flags1, lower1, upper1, flags2, lower2, upper2) {
+        pieces.push(.Range(range_oid, flags1, clone_range_values(lower1), clone_range_values(upper1)))
+        return pieces
+    }
+    if range_contains_range(flags2, lower2, upper2, flags1, lower1, upper1) {
+        return pieces
+    }
+    let lower_inf1 = (flags1 & 8) != 0
+    let upper_inf1 = (flags1 & 16) != 0
+    let lower_inf2 = (flags2 & 8) != 0
+    let upper_inf2 = (flags2 & 16) != 0
+    let left_exists = !lower_inf2 && (lower_inf1 || range_bound_cmp(lower1[0], lower2[0]) < 0)
+    let right_exists = !upper_inf2 && (upper_inf1 || range_bound_cmp(upper1[0], upper2[0]) > 0)
+    if left_exists {
+        let left_flags: u8 = if lower_inf1 { 8 } else if (flags1 & 2) != 0 { 2 } else { 0 }
+        let mut_out_flags = left_flags
+        if (flags2 & 2) == 0 {
+            mut_out_flags = mut_out_flags | 4
+        }
+        let out_lower = Vec.new<Value>()
+        if !lower_inf1 {
+            out_lower.push(clone_value(lower1[0]))
+        }
+        let out_upper = Vec.new<Value>()
+        out_upper.push(clone_value(lower2[0]))
+        let canonical = canonicalize_range(range_oid, subtype_oid, mut_out_flags, out_lower, out_upper)
+        if (canonical.0 & 1) == 0 {
+            pieces.push(.Range(range_oid, canonical.0, canonical.1, canonical.2))
+        }
+    }
+    if right_exists {
+        let mut_out_flags: u8 = 0
+        if (flags2 & 4) == 0 {
+            mut_out_flags = mut_out_flags | 2
+        }
+        if upper_inf1 {
+            mut_out_flags = mut_out_flags | 16
+        } else if (flags1 & 4) != 0 {
+            mut_out_flags = mut_out_flags | 4
+        }
+        let out_lower = Vec.new<Value>()
+        out_lower.push(clone_value(upper2[0]))
+        let out_upper = Vec.new<Value>()
+        if !upper_inf1 {
+            out_upper.push(clone_value(upper1[0]))
+        }
+        let canonical = canonicalize_range(range_oid, subtype_oid, mut_out_flags, out_lower, out_upper)
+        if (canonical.0 & 1) == 0 {
+            pieces.push(.Range(range_oid, canonical.0, canonical.1, canonical.2))
+        }
+    }
+    pieces
+}
+
+pub fn multirange_difference_value(db: Database, multirange_oid: u32, range_oid: u32, subtype_oid: u32, ranges1: [Value], ranges2: [Value]) -> Value {
+    let _ = db
+    let current = Vec.new<Value>()
+    for i in 0..ranges1.len() {
+        current.push(clone_value(ranges1[i]))
+    }
+    for j in 0..ranges2.len() {
+        match ranges2[j] {
+            .Range(_, f2, l2, u2) => {
+                let next = Vec.new<Value>()
+                for i in 0..current.len() {
+                    match current[i] {
+                        .Range(_, f1, l1, u1) => {
+                            let pieces = range_difference_pieces(range_oid, subtype_oid, f1, l1, u1, f2, l2, u2)
+                            for k in 0..pieces.len() {
+                                next.push(clone_value(pieces[k]))
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                current = next
+            },
+            _ => (),
+        }
+    }
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, current)
+    .Multirange(multirange_oid, canonical)
+}
+
+pub fn multirange_merge_value(ranges: [Value], range_oid: u32, subtype_oid: u32) -> Value {
+    if ranges.len() == 0 {
+        return .Range(range_oid, 1, Vec.new<Value>(), Vec.new<Value>())
+    }
+    let mut_flags: u8 = 1
+    let lower = Vec.new<Value>()
+    let upper = Vec.new<Value>()
+    let mut_lower: Vec<Value> = Vec.new<Value>()
+    let mut_upper: Vec<Value> = Vec.new<Value>()
+    match ranges[0] {
+        .Range(_, f, l, u) => {
+            mut_flags = f
+            for i in 0..l.len() { mut_lower.push(clone_value(l[i])) }
+            for i in 0..u.len() { mut_upper.push(clone_value(u[i])) }
+        },
+        _ => (),
+    }
+    for i in 1..ranges.len() {
+        match ranges[i] {
+            .Range(_, f, l, u) => {
+                match range_hull_value(range_oid, subtype_oid, mut_flags, mut_lower, mut_upper, f, l, u) {
+                    .Range(_, nf, nl, nu) => {
+                        mut_flags = nf
+                        mut_lower = clone_range_values(nl)
+                        mut_upper = clone_range_values(nu)
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    let _ = lower
+    let _ = upper
+    .Range(range_oid, mut_flags, mut_lower, mut_upper)
+}
+
+pub fn compare_multirange_values(left: [Value], right: [Value]) -> i64 {
+    let limit = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..limit {
+        let cmp = match (left[i], right[i]) {
+            (.Range(_, f1, l1, u1), .Range(_, f2, l2, u2)) => compare_range_values(f1, l1, u1, f2, l2, u2),
+            _ => 0,
+        }
+        if cmp != 0 {
+            return cmp
+        }
+    }
+    if left.len() < right.len() {
+        -1
+    } else if left.len() > right.len() {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn canonicalize_multirange_value(multirange_oid: u32, range_oid: u32, subtype_oid: u32, ranges: Vec<Value>) -> Value {
+    let canonical = canonicalize_multirange(range_oid, subtype_oid, ranges)
+    .Multirange(multirange_oid, canonical)
+}
+
+pub fn scalar_multirange_function(function_code: u16, left: view Value, args: [Value]) -> Value fails { SqlError } {
+    if function_code == 278 || function_code == 279 || function_code == 280 || function_code == 281 || function_code == 282 || function_code == 283 {
+        let multirange_oid: u32 = if function_code == 278 { 4451 } else if function_code == 279 { 4536 } else if function_code == 280 { 4532 } else if function_code == 281 { 4535 } else if function_code == 282 { 4533 } else { 4534 }
+        let range_oid = range_oid_for_multirange_pure(multirange_oid)
+        let subtype_oid = multirange_subtype_pure(multirange_oid)
+        let items = Vec.new<Value>()
+        if args.len() == 0 && left is .Bool(_) {
+            // A zero-argument call is represented with a Bool sentinel left.
+            return make_multirange_value(Database.new(), multirange_oid, range_oid, subtype_oid, -1, items)?
+        }
+        if left is .Null {
+            return Value.Null
+        }
+        items.push(clone_value(left))
+        for i in 0..args.len() {
+            if args[i] is .Null {
+                return Value.Null
+            }
+            items.push(clone_value(args[i]))
+        }
+        return make_multirange_value(Database.new(), multirange_oid, range_oid, subtype_oid, -1, items)?
+    }
+    if function_code == 284 {
+        if left is .Null {
+            return Value.Null
+        }
+        return match left {
+            .Range(range_oid, flags, lower, upper) => {
+                let multirange_oid = multirange_oid_for_range_pure(range_oid)
+                if multirange_oid == 0 {
+                    return Value.Null
+                }
+                let subtype_oid = range_subtype_oid_pure(range_oid)
+                let single = Vec.with_capacity<Value>(1)
+                single.push(.Range(range_oid, flags, clone_range_values(lower), clone_range_values(upper)))
+                let canonical = canonicalize_multirange(range_oid, subtype_oid, single)
+                .Multirange(multirange_oid, canonical)
+            },
+            _ => Value.Null,
+        }
+    }
+    Value.Null
+}
+
+pub fn apply_multirange_binary_operator(left: view Value, op: u8, right: view Value) -> Option<Value> {
+    match (left, right) {
+        (.Multirange(oid1, r1), .Multirange(oid2, r2)) => {
+            let _ = oid1
+            let _ = oid2
+            if op == 6 {
+                return .Some(.Bool(multirange_overlaps_multirange(r1, r2)))
+            }
+            if op == 9 {
+                return .Some(.Bool(multirange_contains_multirange(r1, r2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(multirange_contains_multirange(r2, r1)))
+            }
+            if op == 4 {
+                return .Some(.Bool(multirange_before_multirange(r1, r2)))
+            }
+            if op == 5 {
+                return .Some(.Bool(multirange_before_multirange(r2, r1)))
+            }
+            if op == 11 {
+                return .Some(.Bool(multirange_overleft_multirange(r1, r2)))
+            }
+            if op == 12 {
+                return .Some(.Bool(multirange_overright_multirange(r1, r2)))
+            }
+            if op == 18 {
+                return .Some(.Bool(multirange_adjacent_multirange(r1, r2)))
+            }
+            .None
+        },
+        (.Multirange(_, r1), .Range(_, f2, l2, u2)) => {
+            if op == 6 {
+                return .Some(.Bool(multirange_overlaps_range(r1, f2, l2, u2)))
+            }
+            if op == 9 {
+                return .Some(.Bool(multirange_contains_range(r1, f2, l2, u2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(range_contains_multirange(f2, l2, u2, r1)))
+            }
+            if op == 4 {
+                return .Some(.Bool(multirange_before_range(r1, f2, l2, u2)))
+            }
+            if op == 5 {
+                return .Some(.Bool(range_before_multirange(f2, l2, u2, r1)))
+            }
+            if op == 11 {
+                return .Some(.Bool(multirange_overleft_range(r1, f2, l2, u2)))
+            }
+            if op == 12 {
+                return .Some(.Bool(multirange_overright_range(r1, f2, l2, u2)))
+            }
+            if op == 18 {
+                return .Some(.Bool(multirange_adjacent_range(r1, f2, l2, u2)))
+            }
+            .None
+        },
+        (.Range(_, f1, l1, u1), .Multirange(_, r2)) => {
+            if op == 6 {
+                return .Some(.Bool(multirange_overlaps_range(r2, f1, l1, u1)))
+            }
+            if op == 9 {
+                return .Some(.Bool(range_contains_multirange(f1, l1, u1, r2)))
+            }
+            if op == 10 {
+                return .Some(.Bool(multirange_contains_range(r2, f1, l1, u1)))
+            }
+            if op == 4 {
+                return .Some(.Bool(range_before_multirange(f1, l1, u1, r2)))
+            }
+            if op == 5 {
+                return .Some(.Bool(multirange_before_range(r2, f1, l1, u1)))
+            }
+            if op == 11 {
+                return .Some(.Bool(range_overleft_multirange(f1, l1, u1, r2)))
+            }
+            if op == 12 {
+                return .Some(.Bool(range_overright_multirange(f1, l1, u1, r2)))
+            }
+            if op == 18 {
+                return .Some(.Bool(multirange_adjacent_range(r2, f1, l1, u1)))
+            }
+            .None
+        },
+        (.Multirange(_, r1), other) => {
+            if op == 9 {
+                return .Some(.Bool(multirange_contains_value(r1, other)))
+            }
+            .None
+        },
+        (other, .Multirange(_, r2)) => {
+            if op == 10 {
+                return .Some(.Bool(multirange_contains_value(r2, other)))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}

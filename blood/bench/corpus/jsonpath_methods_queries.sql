@@ -1,0 +1,36 @@
+CREATE TABLE diff_jp_methods (id integer PRIMARY KEY, doc jsonb);
+INSERT INTO diff_jp_methods VALUES
+  (1, '{"items":[{"name":"apple","price":5},{"name":"banana","price":15}],"meta":{"x":"20","y":32}}'),
+  (2, '{"items":[{"name":"cherry","price":25}]}');
+SELECT jsonb_path_query_array('{"x": "20", "y": 32}', '$.keyvalue()');
+SELECT jsonb_path_query('1234.5678', '$.decimal(6, 2)');
+SELECT jsonb_path_query('{"len": "1.9"}', '$.len.double()');
+SELECT jsonb_path_query_array('[1, "yes", false, 0]', '$[*].boolean()');
+SELECT jsonb_path_query_array('[1.23, "xyz", false]', '$[*].string()');
+SELECT jsonb_path_query('"2023-08-15 12:34:56"', '$.timestamp()');
+SELECT jsonb_path_query('"2023-08-15 12:34:56.789"', '$.timestamp(2)');
+SELECT jsonb_path_query('"2023-08-15 12:34:56 +05:30"', '$.timestamp_tz()');
+SELECT jsonb_path_query('"2023-08-15"', '$.date()');
+SELECT jsonb_path_query('"12:34:56"', '$.time()');
+SELECT jsonb_path_query_array('["12:30", "18:40"]', '$[*].datetime("HH24:MI")');
+SELECT jsonb_path_query_array('{"a":[1,2,3,4,5]}', '$.a[1 to 3]');
+SELECT jsonb_path_query_array('{"a":[1,2,3,4,5]}', '$.a[0, 2, last]');
+SELECT jsonb_path_query_array('{"a":[1,2,3,4,5]}', '$.a[last-1 to last]');
+SELECT jsonb_path_query_array('{"a":{"b":1},"c":2}', '$.**');
+SELECT jsonb_path_query_array('{"a":{"b":1},"c":2}', '$.**{1}');
+SELECT jsonb_path_query_array('{"a":{"b":1},"c":2}', '$.**{1 to 2}');
+SELECT jsonb_path_query_array('{"a":[1,2,3]}', '$.a[*] ? (@ >= $min && @ <= $max)', '{"min":2,"max":3}');
+SELECT jsonb_path_exists('{"a":[1,2,3]}', '$.a[*] ? (@ >= $min)', '{"min":2}');
+SELECT jsonb_path_match('{"a":1}', '$.a == $x', '{"x":1}');
+SELECT jsonb_path_match('{"a":1}', '$.a == $x', '{"x":2}');
+SELECT jsonb_path_query_array('[1, 3, 7, "foo"]', '$[*] ? ((@ > 0) is unknown)');
+SELECT jsonb_path_query_array('["a", "b", "c"]', '$[*] ? (@ <= "b")');
+SELECT jsonb_path_query_array('["a.c", "abc"]', '$[*] ? (@ like_regex "a.c" flag "q")');
+SELECT jsonb_path_query('{"x":[1,2],"y":[2,4]}', 'strict $.* ? (exists (@ ? (@[*] > 2)))');
+SELECT jsonb_path_query('{"a":1}', '$.a == 2');
+SELECT jsonb_path_query('{"a":[1,2,3]}', '$.a[*] > 1');
+SELECT jsonb_path_exists('{"a":1}', '$.a == 2');
+SELECT id, jsonb_path_query_array(doc, '$.items[*].price.double()') FROM diff_jp_methods ORDER BY id;
+SELECT id, jsonb_path_query_array(doc, '$.items[*] ? (@.price > 10).name') FROM diff_jp_methods ORDER BY id;
+SELECT id FROM diff_jp_methods WHERE doc @@ '$.items[*].price.decimal() > 10' ORDER BY id;
+SELECT id FROM diff_jp_methods WHERE doc @@ '$.items.size() == 2' ORDER BY id;

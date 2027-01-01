@@ -200,6 +200,10 @@ test "extended failed transaction rejects operations except transaction end" {
         assert(er_frame(parsed_sel, 0).tag == MSG_PARSE_COMPLETE)
         let bound_sel = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("p", "sel", Vec.new<Option<Vec<u8>>>()))?
         assert(er_frame(bound_sel, 0).tag == MSG_BIND_COMPLETE)
+        let parsed_nodata = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("ins_nodata", "INSERT INTO t (id) VALUES (999)", Vec.new<u32>()))?
+        assert(er_frame(parsed_nodata, 0).tag == MSG_PARSE_COMPLETE)
+        let bound_nodata = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("nodata_portal", "ins_nodata", Vec.new<Option<Vec<u8>>>()))?
+        assert(er_frame(bound_nodata, 0).tag == MSG_BIND_COMPLETE)
         let _ = pdb.execute_session(mut dbs, "BEGIN", er_params())?
 
         let parsed_dup = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("dup", "INSERT INTO t (id) VALUES ($1)", [23u32].to_vec()))?
@@ -220,8 +224,19 @@ test "extended failed transaction rejects operations except transaction end" {
         er_assert_error(rejected_describe_stmt, "25P02")
         er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
 
+        let described_nodata = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(83, "ins_nodata"))?
+        assert(described_nodata.len() == 2)
+        assert(er_frame(described_nodata, 0).tag == MSG_PARAMETER_DESCRIPTION)
+        assert(er_frame(described_nodata, 1).tag == MSG_NO_DATA)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
         let rejected_describe_portal = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "p"))?
         er_assert_error(rejected_describe_portal, "25P02")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
+
+        let described_nodata_portal = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "nodata_portal"))?
+        assert(described_nodata_portal.len() == 1)
+        assert(er_frame(described_nodata_portal, 0).tag == MSG_NO_DATA)
         er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Sync)?, TX_FAILED)
 
         let rejected_execute = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("p"))?
@@ -401,4 +416,27 @@ test "in-memory extended handler converts errors to frames and ignores until Syn
     er_assert_error(bad, "26000")
     er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_FAILED)
     assert(postgres.sql.execute_statement(mut db, "COMMIT", er_params())? is .Command("ROLLBACK"))
+}
+
+test "query tail Parse errors recover after Sync" {
+    let session = ExtendedSession.new()
+    let db = postgres.sql.Database.new()
+    let bad_garbage = handle_extended(mut session, mut db, er_parse("tail1", "VALUES (1) LIMIT 1 garbage", Vec.new<u32>()))?
+    er_assert_error(bad_garbage, "42601")
+    assert(session.skip_until_sync)
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
+    let bad_coercion = handle_extended(mut session, mut db, er_parse("tail2", "VALUES (1) LIMIT 'x'", Vec.new<u32>()))?
+    er_assert_error(bad_coercion, "22P02")
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
+    let bad_set = handle_extended(mut session, mut db, er_parse("tail3", "SELECT 1 UNION SELECT 2 LIMIT 'x'", Vec.new<u32>()))?
+    er_assert_error(bad_set, "22P02")
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
+    let bad_order = handle_extended(mut session, mut db, er_parse("tail4", "VALUES (1) ORDER BY -1", Vec.new<u32>()))?
+    er_assert_error(bad_order, "42P10")
+    er_assert_sync(handle_extended(mut session, mut db, FrontendMessage.Sync)?, TX_IDLE)
+    let good = handle_extended(mut session, mut db, er_parse("tail_good", "VALUES (1) ORDER BY column1 OFFSET 0 ROWS FETCH FIRST 1 ROWS ONLY", Vec.new<u32>()))?
+    assert(er_frame(good, 0).tag == MSG_PARSE_COMPLETE)
+    let query = session.statement_responses(mut db, "SELECT 1", er_params())?
+    let last = query.len() - 1
+    assert(er_frame(query, last).tag == MSG_READY_FOR_QUERY && er_frame(query, last).payload[0] == TX_IDLE)
 }

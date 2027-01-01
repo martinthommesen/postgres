@@ -1,0 +1,626 @@
+namespace postgres.sql
+
+pub struct ProceduralLanguage {
+    pub oid: u64
+    pub name: str
+    pub owner: u64
+    pub is_pl: bool
+    pub trusted: bool
+    pub call_handler: u64
+    pub inline_handler: u64
+    pub validator: u64
+    pub call_handler_name: str
+    pub inline_handler_name: str
+    pub validator_name: str
+    pub builtin: bool
+    pub extension: str
+}
+
+pub const LANG_INTERNAL_OID: u64 = 12
+pub const LANG_C_OID: u64 = 13
+pub const LANG_SQL_OID: u64 = 14
+pub const LANG_PLPGSQL_OID: u64 = 13194
+
+pub const HANDLER_FMGR_INTERNAL_VALIDATOR: u64 = 2246
+pub const HANDLER_FMGR_C_VALIDATOR: u64 = 2247
+pub const HANDLER_FMGR_SQL_VALIDATOR: u64 = 2248
+pub const HANDLER_PLPGSQL_CALL: u64 = 13191
+pub const HANDLER_PLPGSQL_INLINE: u64 = 13192
+pub const HANDLER_PLPGSQL_VALIDATOR: u64 = 13193
+
+pub fn bootstrap_languages() -> Vec<ProceduralLanguage> {
+    let out = Vec.new<ProceduralLanguage>()
+    out.push(ProceduralLanguage {
+        oid: LANG_INTERNAL_OID
+        name: "internal".clone()
+        owner: ROLE_BOOTSTRAP_OID
+        is_pl: false
+        trusted: false
+        call_handler: 0
+        inline_handler: 0
+        validator: HANDLER_FMGR_INTERNAL_VALIDATOR
+        call_handler_name: "".clone()
+        inline_handler_name: "".clone()
+        validator_name: "fmgr_internal_validator".clone()
+        builtin: true
+        extension: "".clone()
+    })
+    out.push(ProceduralLanguage {
+        oid: LANG_C_OID
+        name: "c".clone()
+        owner: ROLE_BOOTSTRAP_OID
+        is_pl: false
+        trusted: false
+        call_handler: 0
+        inline_handler: 0
+        validator: HANDLER_FMGR_C_VALIDATOR
+        call_handler_name: "".clone()
+        inline_handler_name: "".clone()
+        validator_name: "fmgr_c_validator".clone()
+        builtin: true
+        extension: "".clone()
+    })
+    out.push(ProceduralLanguage {
+        oid: LANG_SQL_OID
+        name: "sql".clone()
+        owner: ROLE_BOOTSTRAP_OID
+        is_pl: false
+        trusted: true
+        call_handler: 0
+        inline_handler: 0
+        validator: HANDLER_FMGR_SQL_VALIDATOR
+        call_handler_name: "".clone()
+        inline_handler_name: "".clone()
+        validator_name: "fmgr_sql_validator".clone()
+        builtin: true
+        extension: "".clone()
+    })
+    out.push(plpgsql_language_def())
+    out
+}
+
+pub fn plpgsql_language_def() -> ProceduralLanguage {
+    ProceduralLanguage {
+        oid: LANG_PLPGSQL_OID
+        name: "plpgsql".clone()
+        owner: ROLE_BOOTSTRAP_OID
+        is_pl: true
+        trusted: true
+        call_handler: HANDLER_PLPGSQL_CALL
+        inline_handler: HANDLER_PLPGSQL_INLINE
+        validator: HANDLER_PLPGSQL_VALIDATOR
+        call_handler_name: "plpgsql_call_handler".clone()
+        inline_handler_name: "plpgsql_inline_handler".clone()
+        validator_name: "plpgsql_validator".clone()
+        builtin: true
+        extension: "plpgsql".clone()
+    }
+}
+
+pub fn find_language_index(db: view Database, name: str) -> Option<u64> {
+    for i in 0..db.languages.len() {
+        if db.languages[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_language_by_oid(db: view Database, oid: u64) -> Option<u64> {
+    for i in 0..db.languages.len() {
+        if db.languages[i].oid == oid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn language_exists(db: view Database, name: str) -> bool {
+    find_language_index(db, name) is .Some(_)
+}
+
+pub fn language_oid_by_name(db: view Database, name: str) -> u64 {
+    match find_language_index(db, name) {
+        .Some(index) => db.languages[index].oid,
+        .None => 0,
+    }
+}
+
+pub fn ensure_plpgsql_language(mut db: Database) {
+    if find_language_index(db, "plpgsql") is .None {
+        db.languages.push(plpgsql_language_def())
+    }
+}
+
+pub fn remove_language_by_name(mut db: Database, name: str) {
+    let kept = Vec.new<ProceduralLanguage>()
+    for i in 0..db.languages.len() {
+        if db.languages[i].name != name {
+            kept.push(clone_procedural_language(db.languages[i]))
+        }
+    }
+    db.languages = kept
+}
+
+pub fn clone_procedural_language(lang: view ProceduralLanguage) -> ProceduralLanguage {
+    ProceduralLanguage {
+        oid: lang.oid
+        name: lang.name.clone()
+        owner: lang.owner
+        is_pl: lang.is_pl
+        trusted: lang.trusted
+        call_handler: lang.call_handler
+        inline_handler: lang.inline_handler
+        validator: lang.validator
+        call_handler_name: lang.call_handler_name.clone()
+        inline_handler_name: lang.inline_handler_name.clone()
+        validator_name: lang.validator_name.clone()
+        builtin: lang.builtin
+        extension: lang.extension.clone()
+    }
+}
+
+fn lang_next_oid(db: view Database) -> u64 {
+    let next: u64 = 13200
+    for i in 0..db.languages.len() {
+        if db.languages[i].oid >= next {
+            next = db.languages[i].oid + 1
+        }
+    }
+    next
+}
+
+fn lang_role_usage_allowed(db: view Database, lang: view ProceduralLanguage) -> bool {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) {
+        return true
+    }
+    if !lang.trusted {
+        return false
+    }
+    if lang.builtin {
+        return true
+    }
+    true
+}
+
+fn lang_handler_lookup(db: view Database, name: str) -> Option<(u64, u32)> {
+    if name == "plpgsql_call_handler" {
+        return .Some((HANDLER_PLPGSQL_CALL, 2280))
+    }
+    if name == "plpgsql_inline_handler" {
+        return .Some((HANDLER_PLPGSQL_INLINE, 2281))
+    }
+    if name == "plpgsql_validator" {
+        return .Some((HANDLER_PLPGSQL_VALIDATOR, 2278))
+    }
+    if name == "fmgr_internal_validator" {
+        return .Some((HANDLER_FMGR_INTERNAL_VALIDATOR, 2278))
+    }
+    if name == "fmgr_c_validator" {
+        return .Some((HANDLER_FMGR_C_VALIDATOR, 2278))
+    }
+    if name == "fmgr_sql_validator" {
+        return .Some((HANDLER_FMGR_SQL_VALIDATOR, 2278))
+    }
+    match find_user_function(db, name, 0) {
+        .Some(index) => .Some((db.functions[index].oid, db.functions[index].result_oid)),
+        .None => .None,
+    }
+}
+
+fn lang_resolve_handler(db: view Database, name: str, expected_oid: u32, label: str) -> u64 fails { SqlError } {
+    match lang_handler_lookup(db, name) {
+        .Some(found) => {
+            if found.1 != expected_oid {
+                let message = "function ${name} must return type ${label}"
+                fail .Runtime { code: "42P13", message }
+            }
+            found.0
+        },
+        .None => {
+            let message = "function ${name}() does not exist"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+}
+
+fn lang_read_handler_word(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (first, after) = read_name(tokens, at)?
+    let mut_name = std.text.ascii_lower_str(first)
+    let mut_cursor = after
+    if tokens[mut_cursor].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, mut_cursor + 1)?
+        mut_name = std.text.ascii_lower_str(second)
+        mut_cursor = after_second
+    }
+    (mut_name, mut_cursor)
+}
+
+pub fn execute_create_language(mut db: Database, tokens: [Token], or_replace_flag: bool) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let mut_or_replace = or_replace_flag
+    let mut_cursor = at
+    if tokens[mut_cursor].kind == .Ident("or") && tokens[mut_cursor + 1].kind == .Ident("replace") {
+        mut_or_replace = true
+        mut_cursor += 2
+    }
+    let mut_trusted = false
+    if tokens[mut_cursor].kind == .Ident("trusted") {
+        mut_trusted = true
+        mut_cursor += 1
+    }
+    if tokens[mut_cursor].kind == .Ident("procedural") {
+        mut_cursor += 1
+    }
+    if tokens[mut_cursor].kind != .Ident("language") {
+        fail .Syntax { message: "expected LANGUAGE", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let mut_name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+
+    let has_handler = tokens[mut_cursor].kind == .Ident("handler")
+    let has_inline = tokens[mut_cursor].kind == .Ident("inline")
+    let has_validator = tokens[mut_cursor].kind == .Ident("validator")
+    if !has_handler && !has_inline && !has_validator {
+        finish_statement(tokens, mut_cursor)?
+        if mut_or_replace {
+            return execute_create_extension(mut db, build_language_as_extension_tokens(mut_name), true)?
+        }
+        return execute_create_extension(mut db, build_language_as_extension_tokens(mut_name), false)?
+    }
+
+    let mut_call_oid: u64 = 0
+    let mut_inline_oid: u64 = 0
+    let mut_validator_oid: u64 = 0
+    let mut_call_name = "".clone()
+    let mut_inline_name = "".clone()
+    let mut_validator_name = "".clone()
+    let mut_done = false
+    while !mut_done {
+        if tokens[mut_cursor].kind == .End || tokens[mut_cursor].kind == .Symbol(59) {
+            break
+        }
+        let word = match tokens[mut_cursor].kind {
+            .Ident(value) => value.clone(),
+            _ => "".clone(),
+        }
+        if word == "handler" {
+            let parsed = lang_read_handler_word(tokens, mut_cursor + 1)?
+            mut_call_name = parsed.0
+            mut_call_oid = lang_resolve_handler(db, mut_call_name, 2280, "language_handler")?
+            mut_cursor = parsed.1
+        } else if word == "inline" {
+            let parsed = lang_read_handler_word(tokens, mut_cursor + 1)?
+            mut_inline_name = parsed.0
+            mut_inline_oid = lang_resolve_handler(db, mut_inline_name, 2281, "internal")?
+            mut_cursor = parsed.1
+        } else if word == "validator" {
+            let parsed = lang_read_handler_word(tokens, mut_cursor + 1)?
+            mut_validator_name = parsed.0
+            mut_validator_oid = lang_resolve_handler(db, mut_validator_name, 2278, "void")?
+            mut_cursor = parsed.1
+        } else {
+            fail .Syntax { message: "unexpected token in CREATE LANGUAGE", position: tokens[mut_cursor].start }
+        }
+    }
+    finish_statement(tokens, mut_cursor)?
+    let existing = find_language_index(db, mut_name)
+    let mut_oid: u64 = 0
+    match existing {
+        .Some(index) => {
+            if db.languages[index].builtin || db.languages[index].extension != "" {
+                if mut_or_replace && db.languages[index].extension != "" {
+                    return .Command("CREATE EXTENSION")
+                }
+                let message = "language \"${mut_name}\" already exists"
+                fail .Runtime { code: "42710", message }
+            }
+            if !mut_or_replace {
+                let message = "language \"${mut_name}\" already exists"
+                fail .Runtime { code: "42710", message }
+            }
+            let user_oid = current_user_oid(db)
+            if !role_is_superuser(db, user_oid) && db.languages[index].owner != user_oid {
+                let message = "must be owner of language ${mut_name}"
+                fail .Runtime { code: "42501", message }
+            }
+            mut_oid = db.languages[index].oid
+            let new_lang = ProceduralLanguage {
+                oid: mut_oid
+                name: mut_name.clone()
+                owner: current_user_oid(db)
+                is_pl: mut_call_oid != 0
+                trusted: mut_trusted
+                call_handler: mut_call_oid
+                inline_handler: mut_inline_oid
+                validator: mut_validator_oid
+                call_handler_name: mut_call_name.clone()
+                inline_handler_name: mut_inline_name.clone()
+                validator_name: mut_validator_name.clone()
+                builtin: false
+                extension: "".clone()
+            }
+            db.languages[index] = new_lang
+        },
+        .None => {
+            let user_oid = current_user_oid(db)
+            if !role_is_superuser(db, user_oid) {
+                let message = "permission denied to create language \"${mut_name}\""
+                fail .Runtime { code: "42501", message }
+            }
+            mut_oid = lang_next_oid(db)
+            db.languages.push(ProceduralLanguage {
+                oid: mut_oid
+                name: mut_name.clone()
+                owner: user_oid
+                is_pl: mut_call_oid != 0
+                trusted: mut_trusted
+                call_handler: mut_call_oid
+                inline_handler: mut_inline_oid
+                validator: mut_validator_oid
+                call_handler_name: mut_call_name.clone()
+                inline_handler_name: mut_inline_name.clone()
+                validator_name: mut_validator_name.clone()
+                builtin: false
+                extension: "".clone()
+            })
+        },
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE LANGUAGE")
+}
+
+fn build_language_as_extension_tokens(name: str) -> Vec<Token> {
+    let out = Vec.new<Token>()
+    out.push(Token { kind: .Ident("create".clone()), start: 0, end: 0 })
+    out.push(Token { kind: .Ident("extension".clone()), start: 0, end: 0 })
+    out.push(Token { kind: .Ident(name.clone()), start: 0, end: 0 })
+    out.push(Token { kind: .End, start: 0, end: 0 })
+    out
+}
+
+pub fn execute_alter_language(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 1
+    if tokens[mut_cursor].kind == .Ident("procedural") {
+        mut_cursor += 1
+    }
+    if tokens[mut_cursor].kind != .Ident("language") {
+        fail .Syntax { message: "expected LANGUAGE", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+    let name = std.text.ascii_lower_str(raw_name)
+    mut_cursor = after_name
+    let index = match find_language_index(db, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "language \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let user_oid = current_user_oid(db)
+    if !role_is_superuser(db, user_oid) && db.languages[index].owner != user_oid {
+        let message = "must be owner of language ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+    if tokens[mut_cursor].kind == .Ident("rename") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[mut_cursor + 1].start }
+        }
+        let (raw_new, after_new) = read_name(tokens, mut_cursor + 2)?
+        let new_name = std.text.ascii_lower_str(raw_new)
+        finish_statement(tokens, after_new)?
+        if find_language_index(db, new_name) is .Some(_) {
+            let message = "language \"${new_name}\" already exists"
+            fail .Runtime { code: "42710", message }
+        }
+        db.languages[index].name = new_name
+    } else if tokens[mut_cursor].kind == .Ident("owner") {
+        if tokens[mut_cursor + 1].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[mut_cursor + 1].start }
+        }
+        let owner_name = lang_resolve_owner_name(db, tokens, mut_cursor + 2)?
+        let owner_oid = match role_oid_by_name(db, owner_name) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${owner_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        let end_cursor = lang_owner_clause_end(tokens, mut_cursor + 2)?
+        finish_statement(tokens, end_cursor)?
+        db.languages[index].owner = owner_oid
+    } else {
+        fail .Syntax { message: "unexpected token in ALTER LANGUAGE", position: tokens[mut_cursor].start }
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("ALTER LANGUAGE")
+}
+
+fn lang_resolve_owner_name(db: view Database, tokens: [Token], at: u64) -> str fails { SqlError } {
+    let word = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        _ => {
+            let parsed = read_name(tokens, at)?
+            return parsed.0
+        },
+    }
+    if word == "current_user" || word == "current_role" {
+        return db.current_user.clone()
+    }
+    if word == "session_user" {
+        return db.session_user.clone()
+    }
+    word
+}
+
+fn lang_owner_clause_end(tokens: [Token], at: u64) -> u64 fails { SqlError } {
+    let word = match tokens[at].kind {
+        .Ident(value) => value.clone(),
+        _ => {
+            let parsed = read_name(tokens, at)?
+            return parsed.1
+        },
+    }
+    if word == "current_user" || word == "current_role" || word == "session_user" {
+        return at + 1
+    }
+    let parsed = read_name(tokens, at)?
+    parsed.1
+}
+
+pub fn execute_drop_language(mut db: Database, tokens: [Token], cascade_flag: bool) -> StatementResult fails { SqlError } {
+    let mut_cursor: u64 = 1
+    if tokens[mut_cursor].kind == .Ident("procedural") {
+        mut_cursor += 1
+    }
+    if tokens[mut_cursor].kind != .Ident("language") {
+        fail .Syntax { message: "expected LANGUAGE", position: tokens[mut_cursor].start }
+    }
+    mut_cursor += 1
+    let mut_if_exists = false
+    if tokens[mut_cursor].kind == .Ident("if") && tokens[mut_cursor + 1].kind == .Ident("exists") {
+        mut_if_exists = true
+        mut_cursor += 2
+    }
+    let names = Vec.new<str>()
+    loop {
+        let (raw_name, after_name) = read_name(tokens, mut_cursor)?
+        names.push(std.text.ascii_lower_str(raw_name))
+        mut_cursor = after_name
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        break
+    }
+    let mut_cascade = cascade_flag
+    if tokens[mut_cursor].kind == .Ident("cascade") {
+        mut_cascade = true
+        mut_cursor += 1
+    } else if tokens[mut_cursor].kind == .Ident("restrict") {
+        mut_cursor += 1
+    }
+    finish_statement(tokens, mut_cursor)?
+    for name in names {
+        let index = find_language_index(db, name)
+        match index {
+            .Some(found) => {
+                let lang = db.languages[found]
+                if lang.builtin && lang.extension == "" {
+                    let message = "cannot drop language ${name} because it is required by the database system"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                if lang.extension != "" && !mut_cascade {
+                    let message = "cannot drop language ${name} because extension ${lang.extension} requires it"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let user_oid = current_user_oid(db)
+                if !role_is_superuser(db, user_oid) && lang.owner != user_oid {
+                    let message = "must be owner of language ${name}"
+                    fail .Runtime { code: "42501", message }
+                }
+                let dependents = lang_dependent_functions(db, name)
+                if dependents.len() > 0 {
+                    if !mut_cascade {
+                        let message = "cannot drop language ${name} because other objects depend on it"
+                        fail .Runtime { code: "2BP01", message }
+                    }
+                    remove_functions_by_language(mut db, name)
+                }
+                let _ = std.Vec.try_remove(mut db.languages, found)
+                db.last_statement_wrote = true
+                db.last_statement_temp = false
+            },
+            .None => {
+                if mut_if_exists {
+                    continue
+                }
+                let message = "language \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+    }
+    .Command("DROP LANGUAGE")
+}
+
+fn lang_dependent_functions(db: view Database, name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..db.functions.len() {
+        if db.functions[i].language == name {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn remove_functions_by_language(mut db: Database, name: str) {
+    let kept = Vec.new<UserFunction>()
+    for i in 0..db.functions.len() {
+        if db.functions[i].language != name {
+            kept.push(db.functions[i].clone())
+        }
+    }
+    db.functions = kept
+}
+
+pub fn language_function_usable(db: view Database, name: str) -> bool fails { SqlError } {
+    let index = match find_language_index(db, name) {
+        .Some(value) => value,
+        .None => {
+            let message = "language \"${name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        },
+    }
+    let lang = db.languages[index]
+    if !lang_role_usage_allowed(db, lang) {
+        let message = "permission denied for language ${name}"
+        fail .Runtime { code: "42501", message }
+    }
+    true
+}
+
+pub fn language_execution_kind(db: view Database, name: str) -> u8 {
+    let index = match find_language_index(db, name) {
+        .Some(value) => value,
+        .None => return 0,
+    }
+    let lang = db.languages[index]
+    if lang.name == "sql" {
+        return 1
+    }
+    if lang.call_handler == HANDLER_PLPGSQL_CALL {
+        return 2
+    }
+    0
+}
+
+pub fn language_inline_supported(db: view Database, name: str) -> bool {
+    let index = match find_language_index(db, name) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let lang = db.languages[index]
+    if lang.name == "plpgsql" || lang.inline_handler == HANDLER_PLPGSQL_INLINE {
+        return true
+    }
+    false
+}
+
+pub fn pg_language_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for i in 0..db.languages.len() {
+        let lang = db.languages[i]
+        rows.push(cat_row([
+            cat_oid(lang.oid), cat_name(lang.name.clone()), cat_oid(lang.owner), cat_bool(lang.is_pl),
+            cat_bool(lang.trusted), cat_oid(lang.call_handler), cat_oid(lang.inline_handler),
+            cat_oid(lang.validator), .Null,
+        ]))
+    }
+    rows
+}

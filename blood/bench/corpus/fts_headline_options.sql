@@ -1,0 +1,16 @@
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox'));
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox'), 'MaxWords=5, MinWords=2');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox'), 'MaxWords=3, MinWords=1, MaxFragments=2');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'lazy'), 'HighlightAll=true');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'quick & dog'), 'StartSel=[, StopSel=]');
+SELECT ts_headline('simple', 'alpha beta gamma delta epsilon zeta', to_tsquery('simple', 'gamma'), 'MaxWords=2, MinWords=1, FragmentDelimiter= / ');
+SELECT ts_headline('simple', 'one two three four five six seven eight nine ten', to_tsquery('simple', 'five'));
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog. The lazy dog sleeps. The quick fox runs.', to_tsquery('english', 'fox | lazy'), 'MaxWords=6, MinWords=3, MaxFragments=2');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'quick & dog'), 'ShortWord=5');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'quick & dog'), 'HighlightAll=true, MaxFragments=2, MaxWords=2');
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'nonexistent'));
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'quick <-> brown'));
+SELECT ts_headline('english', 'The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox & !lazy'));
+SELECT ts_headline('The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'));
+SELECT ts_headline('The quick brown fox jumps over the lazy dog', to_tsquery('english', 'fox'), 'StartSel=[, StopSel=]');
+SELECT get_current_ts_config();

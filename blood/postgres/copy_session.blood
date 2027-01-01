@@ -1,97 +1,142 @@
 namespace postgres.protocol
 
-pub fn copy_in_start_frames(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
+fn copy_error_frames_with(error: view postgres.sql.SqlError, dbs: view postgres.sql.DbSession, include_ready: bool) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let frames = Vec.new<Vec<u8>>()
+    frames.push(encode_sql_error(error)?)
+    if include_ready {
+        frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
+    }
+    frames
+}
+
+fn copy_failure_with(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError, include_ready: bool) -> Vec<Vec<u8>> fails { ProtocolError } {
+    pdb.fail_session(mut dbs)
+    copy_error_frames_with(error, dbs, include_ready)?
+}
+
+fn copy_in_start_core(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
     if dbs.failed {
-        return (false, copy_error_frames(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs)?)
+        return (false, copy_error_frames_with(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs, false)?)
     }
     let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
-        error => return (false, copy_failure(mut pdb, mut dbs, error)?),
+        error => return (false, copy_failure_with(mut pdb, mut dbs, error, false)?),
     }
-    let formats = Vec.filled<u16>(resolved.len(), 0)
-    let payload = encode_copy_response(0, formats)?
+    let binary = spec.format == 2
+    let formats = Vec.filled<u16>(resolved.len(), if binary { 1 } else { 0 })
+    let payload = encode_copy_response(if binary { 1 } else { 0 }, formats)?
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_COPY_IN_RESPONSE, payload))
     (true, frames)
 }
 
-pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+pub fn copy_in_start_frames(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
+    let (ready, frames) = copy_in_start_core(mut pdb, mut dbs, spec)?
+    if !ready {
+        frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
+    }
+    (ready, frames)
+}
+
+pub fn copy_in_start_frames_extended(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: view postgres.sql.CopySpec) -> (bool, Vec<Vec<u8>>) fails { ProtocolError } {
+    copy_in_start_core(mut pdb, mut dbs, spec)?
+}
+
+fn copy_out_core(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> (bool, u64, Vec<Vec<u8>>) needs { std.sys.Fs } fails { ProtocolError } {
     let select_sql = postgres.sql.copy_select_sql(spec)
     let result = pdb.execute_session(mut dbs, select_sql, Vec.new<Option<postgres.sql.Value>>()) catch {
-        error => return copy_error_frames(error, dbs)?,
+        error => return (false, 0, copy_error_frames_with(error, dbs, false)?),
     }
     let set = match result {
         .Rows(value) => value,
-        .Command(_) => return copy_error_frames(postgres.sql.SqlError.Runtime { code: "0A000", message: "COPY query did not return rows" }, dbs)?,
+        .Command(_) => return (false, 0, copy_error_frames_with(postgres.sql.SqlError.Runtime { code: "0A000", message: "COPY query did not return rows" }, dbs, false)?),
     }
-    let lines = postgres.sql.copy_format_rows(set, spec)
-    let formats = Vec.filled<u16>(set.columns.len(), 0)
+    let count = set.rows.len()
     let frames = Vec.new<Vec<u8>>()
-    frames.push(encode_frame(MSG_COPY_OUT_RESPONSE, encode_copy_response(0, formats)?))
-    for line in lines {
-        frames.push(encode_frame(MSG_COPY_DATA, std.bytes.of_str(line)))
+    if spec.format == 2 {
+        let formats = Vec.filled<u16>(set.columns.len(), 1)
+        frames.push(encode_frame(MSG_COPY_OUT_RESPONSE, encode_copy_response(1, formats)?))
+        let payload = copy_format_binary(set) catch {
+            error => return (false, 0, copy_error_frames_with(error, dbs, false)?),
+        }
+        frames.push(encode_frame(MSG_COPY_DATA, payload))
+    } else {
+        let lines = postgres.sql.copy_format_rows(set, spec)
+        let formats = Vec.filled<u16>(set.columns.len(), 0)
+        frames.push(encode_frame(MSG_COPY_OUT_RESPONSE, encode_copy_response(0, formats)?))
+        for line in lines {
+            frames.push(encode_frame(MSG_COPY_DATA, std.bytes.of_str(line)))
+        }
     }
     frames.push(encode_frame(MSG_COPY_DONE, Vec.new<u8>()))
-    let count = set.rows.len()
     frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("COPY ${count}")?))
+    (true, count, frames)
+}
+
+pub fn copy_out_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let (_, _, frames) = copy_out_core(mut pdb, mut dbs, spec)?
     frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
     frames
 }
 
-pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+pub fn copy_out_stream_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec) -> (bool, u64, Vec<Vec<u8>>) needs { std.sys.Fs } fails { ProtocolError } {
+    copy_out_core(mut pdb, mut dbs, spec)?
+}
+
+fn copy_in_core(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> (bool, u64, Vec<Vec<u8>>) needs { std.sys.Fs } fails { ProtocolError } {
     if dbs.failed {
-        return copy_error_frames(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs)?
+        return (false, 0, copy_error_frames_with(.Runtime { code: "25P02", message: "current transaction is aborted, commands ignored until end of transaction block" }, dbs, false)?)
     }
     let resolved = postgres.sql.session_copy_columns(pdb.db, dbs, spec) catch {
-        error => return copy_failure(mut pdb, mut dbs, error)?,
+        error => return (false, 0, copy_failure_with(mut pdb, mut dbs, error, false)?),
     }
-    let rows = postgres.sql.copy_parse_rows(data, resolved.len(), spec) catch {
-        error => return copy_failure(mut pdb, mut dbs, error)?,
+    let rows = copy_decode_rows(data, resolved, spec) catch {
+        error => return (false, 0, copy_failure_with(mut pdb, mut dbs, error, false)?),
     }
     let insert_sql = build_copy_insert(spec, resolved)
     let own_transaction = dbs.tx is .None
     if own_transaction {
         let _ = pdb.execute_session(mut dbs, "BEGIN", Vec.new<Option<postgres.sql.Value>>()) catch {
-            error => return copy_error_frames(error, dbs)?,
+            error => return (false, 0, copy_error_frames_with(error, dbs, false)?),
         }
     }
     let count: u64 = 0
     for row in move rows {
         let params = Vec.with_capacity<Option<postgres.sql.Value>>(resolved.len())
-        let column_index: u64 = 0
-        for field in move row {
-            let type_oid = resolved[column_index].1
-            let value = postgres.sql.copy_convert_value(field, type_oid) catch {
-                error => {
-                    if own_transaction {
-                        let _ = rollback_copy(mut pdb, mut dbs)
-                    } else {
-                        pdb.fail_session(mut dbs)
-                    }
-                    return copy_error_frames(error, dbs)?
-                },
-            }
+        for value in move row {
             params.push(.Some(value))
-            column_index += 1
         }
         let _ = pdb.execute_session(mut dbs, insert_sql, params) catch {
             error => {
                 if own_transaction {
                     let _ = rollback_copy(mut pdb, mut dbs)
                 }
-                return copy_error_frames(error, dbs)?
+                return (false, 0, copy_error_frames_with(error, dbs, false)?)
             },
         }
         count += 1
     }
     if own_transaction {
         let _ = pdb.execute_session(mut dbs, "COMMIT", Vec.new<Option<postgres.sql.Value>>()) catch {
-            error => return copy_error_frames(error, dbs)?,
+            error => return (false, 0, copy_error_frames_with(error, dbs, false)?),
         }
     }
     let frames = Vec.new<Vec<u8>>()
     frames.push(encode_frame(MSG_COMMAND_COMPLETE, encode_command_complete("COPY ${count}")?))
+    (true, count, frames)
+}
+
+pub fn copy_in_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { ProtocolError } {
+    let (_, _, frames) = copy_in_core(mut pdb, mut dbs, spec, data)?
     frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
     frames
+}
+
+pub fn copy_in_stream_responses(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, spec: postgres.sql.CopySpec, data: [u8]) -> (bool, u64, Vec<Vec<u8>>) needs { std.sys.Fs } fails { ProtocolError } {
+    copy_in_core(mut pdb, mut dbs, spec, data)?
+}
+
+pub fn copy_stream_failure(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
+    copy_failure_with(mut pdb, mut dbs, error, false)?
 }
 
 fn build_copy_insert(spec: view postgres.sql.CopySpec, resolved: [(str, u32)]) -> str {
@@ -123,14 +168,143 @@ fn rollback_copy(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSes
     result is .Command(_)
 }
 
-fn copy_error_frames(error: view postgres.sql.SqlError, dbs: view postgres.sql.DbSession) -> Vec<Vec<u8>> fails { ProtocolError } {
-    let frames = Vec.new<Vec<u8>>()
-    frames.push(encode_sql_error(error)?)
-    frames.push(encode_frame(MSG_READY_FOR_QUERY, encode_ready_for_query(session_tx_status(dbs))?))
-    frames
+fn copy_decode_rows(data: [u8], resolved: [(str, u32)], spec: view postgres.sql.CopySpec) -> Vec<Vec<postgres.sql.Value>> fails { postgres.sql.SqlError } {
+    if spec.format == 2 {
+        return copy_parse_binary_values(data, resolved)?
+    }
+    let parsed = postgres.sql.copy_parse_rows(data, resolved.len(), spec)?
+    let rows = Vec.with_capacity<Vec<postgres.sql.Value>>(parsed.len())
+    for row in move parsed {
+        let values = Vec.with_capacity<postgres.sql.Value>(resolved.len())
+        let column: u64 = 0
+        for field in move row {
+            values.push(postgres.sql.copy_convert_value(field, resolved[column].1)?)
+            column += 1
+        }
+        rows.push(values)
+    }
+    rows
+}
+
+fn copy_binary_signature_matches(data: [u8], offset: u64) -> bool {
+    let signature: [u8] = [80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0]
+    if offset + 11 > data.len() {
+        return false
+    }
+    for i in 0..11 {
+        if data[offset + i] != signature[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn copy_format_binary(set: view postgres.sql.ResultSet) -> Vec<u8> fails { postgres.sql.SqlError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes([80, 71, 67, 79, 80, 89, 10, 255, 13, 10, 0])
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    for row in set.rows {
+        if row.len() > 65535 {
+            fail .Runtime { code: "22P03", message: "invalid field count in COPY data" }
+        }
+        out.push_u16_be(row.len().to_u16())
+        for i in 0..row.len() {
+            let cell = row[i]
+            if cell is .Null {
+                out.push_u32_be(0xffffffffu32)
+            } else {
+                let encoded = binary_result_value(cell, set.columns[i].type_oid)?
+                out.push_u32_be(encoded.len().to_u32())
+                out.push_bytes(encoded)
+            }
+        }
+    }
+    out.push_u16_be(0xffffu16)
+    out.into_vec()
+}
+
+pub fn copy_parse_binary_values(data: [u8], resolved: [(str, u32)]) -> Vec<Vec<postgres.sql.Value>> fails { postgres.sql.SqlError } {
+    if !copy_binary_signature_matches(data, 0) {
+        fail .Runtime { code: "22P04", message: "COPY file signature not recognized" }
+    }
+    let at: u64 = 11
+    if at + 4 > data.len() {
+        fail .Runtime { code: "22P04", message: "invalid COPY file header (missing flags)" }
+    }
+    let flags = std.bytes.load_u32_be(data, at)
+    at += 4
+    if (flags & (1u32 << 16)) != 0 {
+        fail .Runtime { code: "22P04", message: "invalid COPY file header (WITH OIDS)" }
+    }
+    if (flags >> 16) != 0 {
+        fail .Runtime { code: "22P04", message: "unrecognized critical flags in COPY file header" }
+    }
+    if at + 4 > data.len() {
+        fail .Runtime { code: "22P04", message: "invalid COPY file header (missing length)" }
+    }
+    let extension_length = std.bytes.load_i32_be(data, at).to_i64()
+    at += 4
+    if extension_length < 0 {
+        fail .Runtime { code: "22P04", message: "invalid COPY file header (missing length)" }
+    }
+    let extension_size = extension_length.to_u64()
+    if extension_size > data.len() - at {
+        fail .Runtime { code: "22P04", message: "invalid COPY file header (wrong length)" }
+    }
+    at += extension_size
+    let rows = Vec.new<Vec<postgres.sql.Value>>()
+    let done = false
+    while !done {
+        if at + 2 > data.len() {
+            fail .Runtime { code: "22P04", message: "unexpected EOF in COPY data" }
+        }
+        let field_count = std.bytes.load_u16_be(data, at)
+        at += 2
+        if field_count == 0xffff {
+            done = true
+            continue
+        }
+        let count = field_count.to_u64()
+        if count != resolved.len() {
+            fail .Runtime { code: "22P04", message: "wrong number of fields in COPY data" }
+        }
+        let row = Vec.with_capacity<postgres.sql.Value>(count)
+        for column in 0..count {
+            if at + 4 > data.len() {
+                fail .Runtime { code: "22P04", message: "unexpected EOF in COPY data" }
+            }
+            let field_size = std.bytes.load_i32_be(data, at).to_i64()
+            at += 4
+            if field_size == -1 {
+                row.push(postgres.sql.Value.Null)
+                continue
+            }
+            if field_size < 0 {
+                fail .Runtime { code: "22P04", message: "invalid field size" }
+            }
+            let size = field_size.to_u64()
+            if size > data.len() - at {
+                fail .Runtime { code: "22P04", message: "unexpected EOF in COPY data" }
+            }
+            let field_bytes = data[at..at + size].to_vec()
+            at += size
+            let oid = resolved[column].1
+            let field_option: Option<Vec<u8>> = .Some(field_bytes)
+            let decoded = decode_param(oid, 1, field_option)?
+            match decoded {
+                .Some(value) => row.push(value),
+                .None => row.push(postgres.sql.Value.Null),
+            }
+        }
+        rows.push(row)
+    }
+    if at != data.len() {
+        fail .Runtime { code: "22P04", message: "received copy data after EOF marker" }
+    }
+    rows
 }
 
 pub fn copy_failure(mut pdb: postgres.sql.PersistentDb, mut dbs: postgres.sql.DbSession, error: view postgres.sql.SqlError) -> Vec<Vec<u8>> fails { ProtocolError } {
-    pdb.fail_session(mut dbs)
-    copy_error_frames(error, dbs)?
+    copy_failure_with(mut pdb, mut dbs, error, true)?
 }

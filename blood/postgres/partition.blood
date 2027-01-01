@@ -1,0 +1,1423 @@
+namespace postgres.sql
+
+const HASH_PARTITION_SEED: u64 = 0x7A5B22367996DCFD
+
+fn pg_rotl32(x: u32, bits: u32) -> u32 {
+    (x << bits) | (x >> (32 - bits))
+}
+
+fn pg_mix(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let x = a
+    let y = b
+    let z = c
+    x = std.u32.wrapping_sub(x, z)
+    x = x ^ pg_rotl32(z, 4)
+    z = std.u32.wrapping_add(z, y)
+    y = std.u32.wrapping_sub(y, x)
+    y = y ^ pg_rotl32(x, 6)
+    x = std.u32.wrapping_add(x, z)
+    z = std.u32.wrapping_sub(z, y)
+    z = z ^ pg_rotl32(y, 8)
+    y = std.u32.wrapping_add(y, x)
+    x = std.u32.wrapping_sub(x, z)
+    x = x ^ pg_rotl32(z, 16)
+    z = std.u32.wrapping_add(z, y)
+    y = std.u32.wrapping_sub(y, x)
+    y = y ^ pg_rotl32(x, 19)
+    x = std.u32.wrapping_add(x, z)
+    z = std.u32.wrapping_sub(z, y)
+    z = z ^ pg_rotl32(y, 4)
+    y = std.u32.wrapping_add(y, x)
+    (x, y, z)
+}
+
+fn pg_final(a: u32, b: u32, c: u32) -> (u32, u32, u32) {
+    let x = a
+    let y = b
+    let z = c
+    z = z ^ y
+    z = std.u32.wrapping_sub(z, pg_rotl32(y, 14))
+    x = x ^ z
+    x = std.u32.wrapping_sub(x, pg_rotl32(z, 11))
+    y = y ^ x
+    y = std.u32.wrapping_sub(y, pg_rotl32(x, 25))
+    z = z ^ y
+    z = std.u32.wrapping_sub(z, pg_rotl32(y, 16))
+    x = x ^ z
+    x = std.u32.wrapping_sub(x, pg_rotl32(z, 4))
+    y = y ^ x
+    y = std.u32.wrapping_sub(y, pg_rotl32(x, 14))
+    z = z ^ y
+    z = std.u32.wrapping_sub(z, pg_rotl32(y, 24))
+    (x, y, z)
+}
+
+fn pg_hash_bytes_core(bytes: [u8], seed: u64, extended: bool) -> u64 {
+    let len = bytes.len().to_u32()
+    let mut_a: u32 = std.u32.wrapping_add(0x9e3779b9, std.u32.wrapping_add(len, 3923095))
+    let mut_b = mut_a
+    let mut_c = mut_a
+    if seed != 0 {
+        mut_a = std.u32.wrapping_add(mut_a, (seed >> 32).to_u32())
+        mut_b = std.u32.wrapping_add(mut_b, seed.to_u32())
+        let mixed = pg_mix(mut_a, mut_b, mut_c)
+        mut_a = mixed.0
+        mut_b = mixed.1
+        mut_c = mixed.2
+    }
+    let at: u64 = 0
+    while at + 12 <= bytes.len() {
+        let w0 = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+        let w1 = bytes[at + 4].to_u32() | (bytes[at + 5].to_u32() << 8) | (bytes[at + 6].to_u32() << 16) | (bytes[at + 7].to_u32() << 24)
+        let w2 = bytes[at + 8].to_u32() | (bytes[at + 9].to_u32() << 8) | (bytes[at + 10].to_u32() << 16) | (bytes[at + 11].to_u32() << 24)
+        mut_a = std.u32.wrapping_add(mut_a, w0)
+        mut_b = std.u32.wrapping_add(mut_b, w1)
+        mut_c = std.u32.wrapping_add(mut_c, w2)
+        let mixed = pg_mix(mut_a, mut_b, mut_c)
+        mut_a = mixed.0
+        mut_b = mixed.1
+        mut_c = mixed.2
+        at += 12
+    }
+    let tail = bytes.len() - at
+    if tail >= 4 {
+        let w0 = bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+        mut_a = std.u32.wrapping_add(mut_a, w0)
+    } else {
+        let shift: u32 = 0
+        for j in 0..tail {
+            mut_a = std.u32.wrapping_add(mut_a, bytes[at + j].to_u32() << shift)
+            shift += 8
+        }
+    }
+    if tail >= 8 {
+        let w1 = bytes[at + 4].to_u32() | (bytes[at + 5].to_u32() << 8) | (bytes[at + 6].to_u32() << 16) | (bytes[at + 7].to_u32() << 24)
+        mut_b = std.u32.wrapping_add(mut_b, w1)
+    } else if tail > 4 {
+        let shift: u32 = 0
+        for j in 4..tail {
+            mut_b = std.u32.wrapping_add(mut_b, bytes[at + j].to_u32() << shift)
+            shift += 8
+        }
+    }
+    if tail > 8 {
+        let shift: u32 = 8
+        for j in 8..tail {
+            mut_c = std.u32.wrapping_add(mut_c, bytes[at + j].to_u32() << shift)
+            shift += 8
+        }
+    }
+    let done = pg_final(mut_a, mut_b, mut_c)
+    if extended {
+        (done.1.to_u64() << 32) | done.2.to_u64()
+    } else {
+        done.2.to_u64()
+    }
+}
+
+pub fn pg_hash_bytes(bytes: [u8]) -> u32 {
+    pg_hash_bytes_core(bytes, 0, false).to_u32()
+}
+
+pub fn pg_hash_bytes_extended(bytes: [u8], seed: u64) -> u64 {
+    pg_hash_bytes_core(bytes, seed, true)
+}
+
+pub fn pg_hash_uint32(value: u32) -> u32 {
+    let bytes = std.bytes.Bytes.with_capacity(4)
+    bytes.push_u32_le(value)
+    pg_hash_bytes(bytes.view_of())
+}
+
+pub fn pg_hash_uint32_extended(value: u32, seed: u64) -> u64 {
+    let bytes = std.bytes.Bytes.with_capacity(4)
+    bytes.push_u32_le(value)
+    pg_hash_bytes_extended(bytes.view_of(), seed)
+}
+
+fn pg_hash_int64_extended(value: i64, seed: u64) -> u64 {
+    let low = value.to_u64().to_u32()
+    let high = (value >> 32).to_u32()
+    let folded = if value >= 0 { low ^ high } else { low ^ ~high }
+    pg_hash_uint32_extended(folded, seed)
+}
+
+fn pg_hash_float8_extended(number: f64, seed: u64) -> u64 {
+    if number == 0.0 {
+        return if seed == 0 { 0 } else { seed }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_le(std.f64.to_bits(number))
+    pg_hash_bytes_extended(bytes.view_of(), seed)
+}
+
+fn pg_hash_value_extended(value: view Value, type_oid: u32, seed: u64) -> u64 {
+    match value {
+        .Int(number) => {
+            if type_oid == 20 {
+                pg_hash_int64_extended(number, seed)
+            } else if type_oid == 16 {
+                pg_hash_uint32_extended(if number != 0 { 1 } else { 0 }, seed)
+            } else {
+                pg_hash_uint32_extended(number.to_u64().to_u32(), seed)
+            }
+        },
+        .Bool(flag) => pg_hash_uint32_extended(if flag { 1 } else { 0 }, seed),
+        .Float(number) => pg_hash_float8_extended(number, seed),
+        .Date(days) => pg_hash_uint32_extended(days.to_u64().to_u32(), seed),
+        .Timestamp(micros) => pg_hash_int64_extended(micros, seed),
+        .Text(text) => {
+            let bytes = std.bytes.of_str(text)
+            pg_hash_bytes_extended(bytes, seed)
+        },
+        .Numeric(text) => {
+            let bytes = std.bytes.of_str(text)
+            pg_hash_bytes_extended(bytes, seed)
+        },
+        _ => {
+            let text = value_text(value) ?? ""
+            let bytes = std.bytes.of_str(text)
+            pg_hash_bytes_extended(bytes, seed)
+        },
+    }
+}
+
+pub fn table_is_partitioned(table: view Table) -> bool {
+    table.partition_strategy != 0
+}
+
+pub fn table_is_partition(table: view Table) -> bool {
+    table.partition_bound is .Some(_)
+}
+
+pub fn table_descendant_of(db: view Database, child_name: str, ancestor_name: str) -> bool {
+    let current = Vec.new<str>()
+    current.push(child_name.clone())
+    let seen = Vec.new<str>()
+    while current.len() > 0 {
+        let name = current[current.len() - 1].clone()
+        let _ = std.Vec.try_remove(mut current, current.len() - 1)
+        if seen.contains(name) {
+            continue
+        }
+        seen.push(name.clone())
+        match find_table(db.tables, name) {
+            .Some(index) => {
+                let table = db.tables[index]
+                for parent in table.parents {
+                    if parent == ancestor_name {
+                        return true
+                    }
+                    current.push(parent.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn table_children_indices(db: view Database, parent_name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..db.tables.len() {
+        let parents = db.tables[i].parents
+        for j in 0..parents.len() {
+            if parents[j] == parent_name {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn table_family_indices(db: view Database, root_index: u64, include_descendants: bool) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    out.push(root_index)
+    if !include_descendants {
+        return out
+    }
+    let pending = Vec.new<u64>()
+    pending.push(root_index)
+    let pos: u64 = 0
+    while pos < pending.len() {
+        let parent_index = pending[pos]
+        pos += 1
+        let parent_name = db.tables[parent_index].name.clone()
+        let children = table_children_indices(db, parent_name)
+        for i in 0..children.len() {
+            let child = children[i]
+            let already = out.contains(child)
+            if !already {
+                out.push(child)
+                pending.push(child)
+            }
+        }
+    }
+    out
+}
+
+pub fn table_oid_for_index(db: view Database, table_index: u64) -> u64 {
+    16384 + db.schemas.len() + table_index
+}
+
+pub fn make_system_column(name: str, type_oid: u32, type_size: i16) -> ColumnDef {
+    ColumnDef {
+        name: name.clone()
+        type_oid
+        type_size
+        typmod: -1
+        nullable: true
+        unique: false
+        primary_key: false
+        default_value: .None
+        default_tokens: .None
+        references: .None
+        identity: 0
+        identity_next: 1
+        generated_tokens: .None
+        collation_oid: 0
+        system: true
+    }
+}
+
+pub fn tableoid_column() -> ColumnDef {
+    make_system_column("tableoid", 26, 4)
+}
+
+pub fn parent_column_map(db: view Database, parent_index: u64, child_index: u64) -> Option<Vec<u64>> {
+    let parent_columns = db.tables[parent_index].columns
+    let child_columns = db.tables[child_index].columns
+    let mapping = Vec.with_capacity<u64>(parent_columns.len())
+    for i in 0..parent_columns.len() {
+        match find_column(child_columns, parent_columns[i].name) {
+            .Some(child_col) => mapping.push(child_col),
+            .None => return .None,
+        }
+    }
+    .Some(mapping)
+}
+
+pub fn mapped_row_from_child(row: [Value], mapping: [u64]) -> Vec<Value> {
+    let out = Vec.with_capacity<Value>(mapping.len() + 1)
+    for i in 0..mapping.len() {
+        out.push(clone_value(row[mapping[i]]))
+    }
+    out
+}
+
+pub fn clone_partition_endpoint(endpoint: view PartitionEndpoint) -> PartitionEndpoint {
+    PartitionEndpoint { kind: endpoint.kind, value: clone_value(endpoint.value) }
+}
+
+pub fn clone_partition_endpoints(endpoints: [PartitionEndpoint]) -> Vec<PartitionEndpoint> {
+    let out = Vec.with_capacity<PartitionEndpoint>(endpoints.len())
+    for i in 0..endpoints.len() {
+        out.push(clone_partition_endpoint(endpoints[i]))
+    }
+    out
+}
+
+pub fn clone_partition_bound(bound: view PartitionBound) -> PartitionBound {
+    let lists = Vec.with_capacity<Vec<PartitionEndpoint>>(bound.list_values.len())
+    for i in 0..bound.list_values.len() {
+        lists.push(clone_partition_endpoints(bound.list_values[i]))
+    }
+    PartitionBound {
+        kind: bound.kind
+        range_lower: clone_partition_endpoints(bound.range_lower)
+        range_upper: clone_partition_endpoints(bound.range_upper)
+        list_values: lists
+        hash_modulus: bound.hash_modulus
+        hash_remainder: bound.hash_remainder
+    }
+}
+
+pub fn partition_bound_kind_name(bound: view PartitionBound) -> str {
+    if bound.kind == 1 {
+        "range"
+    } else if bound.kind == 2 {
+        "list"
+    } else if bound.kind == 3 {
+        "hash"
+    } else {
+        "default"
+    }
+}
+
+fn endpoint_matches_value(endpoint: view PartitionEndpoint, value: view Value) -> bool {
+    if endpoint.kind != 0 {
+        return false
+    }
+    if endpoint.value is .Null && value is .Null {
+        return true
+    }
+    if endpoint.value is .Null || value is .Null {
+        return false
+    }
+    compare_values(value, 0, endpoint.value)
+}
+
+fn endpoint_cmp_value(endpoint: view PartitionEndpoint, value: view Value) -> i64 {
+    if endpoint.kind == 1 {
+        return -1
+    }
+    if endpoint.kind == 2 {
+        return 1
+    }
+    if value is .Null {
+        return 1
+    }
+    if endpoint.value is .Null {
+        return -1
+    }
+    match compare_same_type(endpoint.value, value) {
+        .Some(ordering) => ordering,
+        .None => 0,
+    }
+}
+
+fn range_value_in_bounds(lower: [PartitionEndpoint], upper: [PartitionEndpoint], values: [Value]) -> bool {
+    if lower.len() != values.len() || upper.len() != values.len() {
+        return false
+    }
+    let lower_ok = false
+    for i in 0..values.len() {
+        let cmp = endpoint_cmp_value(lower[i], values[i])
+        if cmp < 0 {
+            lower_ok = true
+            break
+        }
+        if cmp > 0 {
+            return false
+        }
+    }
+    if !lower_ok {
+        lower_ok = true
+    }
+    for i in 0..values.len() {
+        let cmp = endpoint_cmp_value(upper[i], values[i])
+        if cmp > 0 {
+            return true
+        }
+        if cmp < 0 {
+            return false
+        }
+    }
+    false
+}
+
+fn list_value_matches(values: [PartitionEndpoint], row_values: [Value]) -> bool {
+    if values.len() != row_values.len() {
+        return false
+    }
+    for i in 0..values.len() {
+        if !endpoint_matches_value(values[i], row_values[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn row_satisfies_partition_bound(db: view Database, parent_index: u64, bound: view PartitionBound, row: [Value]) -> bool {
+    if bound.kind == 4 {
+        return true
+    }
+    let parent = db.tables[parent_index]
+    let key_count = parent.partition_columns.len()
+    let key_values = Vec.with_capacity<Value>(key_count)
+    for i in 0..key_count {
+        let col = parent.partition_columns[i]
+        if col < row.len() {
+            key_values.push(clone_value(row[col]))
+        } else {
+            key_values.push(Value.Null)
+        }
+    }
+    if bound.kind == 1 {
+        return range_value_in_bounds(bound.range_lower, bound.range_upper, key_values)
+    }
+    if bound.kind == 2 {
+        for i in 0..bound.list_values.len() {
+            if list_value_matches(bound.list_values[i], key_values) {
+                return true
+            }
+        }
+        return false
+    }
+    if bound.kind == 3 {
+        let mut_hash: u64 = 0
+        for i in 0..key_values.len() {
+            let value = key_values[i]
+            if value is .Null {
+                continue
+            }
+            let col = parent.partition_columns[i]
+            let type_oid = if col < parent.columns.len() { parent.columns[col].type_oid } else { 25 }
+            let part_hash = pg_hash_value_extended(value, type_oid, HASH_PARTITION_SEED)
+            let combined = std.u64.wrapping_add(part_hash, 0x49a0f4dd15e5a8e3)
+            let combined2 = std.u64.wrapping_add(combined, mut_hash << 54)
+            let combined3 = std.u64.wrapping_add(combined2, mut_hash >> 7)
+            mut_hash = mut_hash ^ combined3
+        }
+        return mut_hash % bound.hash_modulus == bound.hash_remainder
+    }
+    false
+}
+
+pub fn partition_bound_matches_child_row(db: view Database, child_index: u64, row: [Value]) -> bool {
+    let child = db.tables[child_index]
+    match child.partition_bound {
+        .Some(bound) => {
+            if bound.kind == 4 {
+                return true
+            }
+            if child.parents.len() == 0 {
+                return true
+            }
+            let parent_name = child.parents[0].clone()
+            match find_table(db.tables, parent_name) {
+                .Some(parent_index) => {
+                    let parent_map = parent_column_map(db, parent_index, child_index)
+                    match parent_map {
+                        .Some(mapping) => {
+                            let parent_row = mapped_row_from_child(row, mapping)
+                            row_satisfies_partition_bound(db, parent_index, bound, parent_row)
+                        },
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+        .None => true,
+    }
+}
+
+pub fn find_partition_for_row(db: view Database, parent_index: u64, row: [Value]) -> Option<u64> {
+    let parent_name = db.tables[parent_index].name.clone()
+    let children = table_children_indices(db, parent_name)
+    let default_child: Option<u64> = .None
+    for i in 0..children.len() {
+        let child_index = children[i]
+        let child = db.tables[child_index]
+        match child.partition_bound {
+            .Some(bound) => {
+                if bound.kind == 4 {
+                    if default_child is .None {
+                        default_child = .Some(child_index)
+                    }
+                } else if row_satisfies_partition_bound(db, parent_index, bound, row) {
+                    if table_is_partitioned(child) {
+                        return find_partition_for_row(db, child_index, row)
+                    }
+                    return .Some(child_index)
+                }
+            },
+            .None => (),
+        }
+    }
+    match default_child {
+        .Some(child_index) => {
+            if table_is_partitioned(db.tables[child_index]) {
+                return find_partition_for_row(db, child_index, row)
+            }
+            .Some(child_index)
+        },
+        .None => .None,
+    }
+}
+
+fn partition_endpoint_sql(endpoint: view PartitionEndpoint, type_oid: u32) -> str {
+    if endpoint.kind == 1 {
+        return "MINVALUE"
+    }
+    if endpoint.kind == 2 {
+        return "MAXVALUE"
+    }
+    let value = endpoint.value
+    if value is .Null {
+        return "NULL"
+    }
+    let text = value_text(value) ?? ""
+    if type_oid == 23 || type_oid == 20 || type_oid == 1700 {
+        return text
+    }
+    if type_oid == 16 {
+        return if text == "t" { "true" } else { "false" }
+    }
+    let out = "'"
+    for i in 0..text.len() {
+        if text.byte(i) == 39 {
+            out.push("''")
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out.push("'")
+    out
+}
+
+fn partition_endpoints_sql(endpoints: [PartitionEndpoint], columns: [u64], table_columns: [ColumnDef]) -> str {
+    let out = "("
+    for i in 0..endpoints.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        let col = if i < columns.len() { columns[i] } else { 0 }
+        let type_oid = if col < table_columns.len() { table_columns[col].type_oid } else { 25 }
+        out.push(partition_endpoint_sql(endpoints[i], type_oid))
+    }
+    out.push(")")
+    out
+}
+
+pub fn partition_bound_sql(bound: view PartitionBound, columns: [u64], table_columns: [ColumnDef]) -> str {
+    if bound.kind == 4 {
+        return "DEFAULT"
+    }
+    if bound.kind == 1 {
+        let out = "FOR VALUES FROM "
+        out.push(partition_endpoints_sql(bound.range_lower, columns, table_columns))
+        out.push(" TO ")
+        out.push(partition_endpoints_sql(bound.range_upper, columns, table_columns))
+        return out
+    }
+    if bound.kind == 2 {
+        let out = "FOR VALUES IN ("
+        for i in 0..bound.list_values.len() {
+            if i > 0 {
+                out.push(", ")
+            }
+            let row = bound.list_values[i]
+            if row.len() > 1 {
+                out.push("(")
+            }
+            for j in 0..row.len() {
+                if j > 0 {
+                    out.push(", ")
+                }
+                let col = if j < columns.len() { columns[j] } else { 0 }
+                let type_oid = if col < table_columns.len() { table_columns[col].type_oid } else { 25 }
+                out.push(partition_endpoint_sql(row[j], type_oid))
+            }
+            if row.len() > 1 {
+                out.push(")")
+            }
+        }
+        out.push(")")
+        return out
+    }
+    let out = "FOR VALUES WITH (modulus "
+    out.push(std.text.show(bound.hash_modulus))
+    out.push(", remainder ")
+    out.push(std.text.show(bound.hash_remainder))
+    out.push(")")
+    out
+}
+
+fn parse_partition_endpoint(tokens: [Token], at: u64, type_oid: u32, params: [Option<Value>]) -> (PartitionEndpoint, u64) fails { SqlError } {
+    if tokens[at].kind == .Ident("minvalue") {
+        return (PartitionEndpoint { kind: 1, value: Value.Null }, at + 1)
+    }
+    if tokens[at].kind == .Ident("maxvalue") {
+        return (PartitionEndpoint { kind: 2, value: Value.Null }, at + 1)
+    }
+    let evaluated = eval_expression(tokens, at, params)?
+    let coerced = coerce_value(evaluated.0, type_oid)?
+    (PartitionEndpoint { kind: 0, value: coerced }, evaluated.1)
+}
+
+fn parse_partition_endpoint_list(tokens: [Token], at: u64, columns: [u64], table_columns: [ColumnDef], params: [Option<Value>]) -> (Vec<PartitionEndpoint>, u64) fails { SqlError } {
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( in partition bound", position: tokens[at].start }
+    }
+    let mut_cursor = at + 1
+    let out = Vec.with_capacity<PartitionEndpoint>(columns.len())
+    loop {
+        if out.len() >= columns.len() {
+            fail .Syntax { message: "too many values in partition bound", position: tokens[mut_cursor].start }
+        }
+        let col = columns[out.len()]
+        let type_oid = if col < table_columns.len() { table_columns[col].type_oid } else { 25 }
+        let parsed = parse_partition_endpoint(tokens, mut_cursor, type_oid, params)?
+        out.push(parsed.0)
+        mut_cursor = parsed.1
+        if tokens[mut_cursor].kind == .Symbol(44) {
+            mut_cursor += 1
+            continue
+        }
+        if tokens[mut_cursor].kind == .Symbol(41) {
+            mut_cursor += 1
+            break
+        }
+        fail .Syntax { message: "expected comma or ) in partition bound", position: tokens[mut_cursor].start }
+    }
+    if out.len() != columns.len() {
+        fail .Syntax { message: "wrong number of partition key values", position: tokens[at].start }
+    }
+    (out, mut_cursor)
+}
+
+pub fn parse_partition_by_clause(tokens: [Token], at: u64, columns: [ColumnDef]) -> (u8, Vec<u64>, u64) fails { SqlError } {
+    if tokens[at].kind != .Ident("partition") || tokens[at + 1].kind != .Ident("by") {
+        return (0, Vec.new<u64>(), at)
+    }
+    let cursor = at + 2
+    let strategy: u8 = if tokens[cursor].kind == .Ident("range") {
+        1
+    } else if tokens[cursor].kind == .Ident("list") {
+        2
+    } else if tokens[cursor].kind == .Ident("hash") {
+        3
+    } else {
+        fail .Syntax { message: "expected RANGE, LIST, or HASH after PARTITION BY", position: tokens[cursor].start }
+    }
+    if tokens[cursor + 1].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after partition strategy", position: tokens[cursor + 1].start }
+    }
+    let close = find_matching_paren(tokens, cursor + 1)?
+    let keys = Vec.new<u64>()
+    let mut_pos = cursor + 2
+    loop {
+        if mut_pos >= close {
+            fail .Syntax { message: "expected partition key column", position: tokens[mut_pos].start }
+        }
+        let parsed = read_name(tokens, mut_pos)?
+        let key_name = parsed.0
+        mut_pos = parsed.1
+        if mut_pos != close && tokens[mut_pos].kind != .Symbol(44) {
+            fail .Unsupported { feature: "partition key expression", position: tokens[mut_pos].start }
+        }
+        match find_column(columns, key_name) {
+            .Some(index) => keys.push(index),
+            .None => {
+                let message = "column \"${key_name}\" named in partition key does not exist"
+                fail .Runtime { code: "42703", message }
+            },
+        }
+        if mut_pos < close && tokens[mut_pos].kind == .Symbol(44) {
+            mut_pos += 1
+            continue
+        }
+        break
+    }
+    if keys.len() == 0 {
+        fail .Syntax { message: "partition key requires at least one column", position: tokens[cursor].start }
+    }
+    (strategy, keys, close + 1)
+}
+
+pub fn parse_partition_bound_clause(tokens: [Token], at: u64, parent: view Table, params: [Option<Value>]) -> (PartitionBound, u64) fails { SqlError } {
+    let cursor = at
+    if tokens[cursor].kind == .Ident("default") {
+        let empty = Vec.new<PartitionEndpoint>()
+        return (PartitionBound {
+            kind: 4
+            range_lower: empty
+            range_upper: Vec.new<PartitionEndpoint>()
+            list_values: Vec.new<Vec<PartitionEndpoint>>()
+            hash_modulus: 0
+            hash_remainder: 0
+        }, cursor + 1)
+    }
+    if tokens[cursor].kind != .Ident("for") || tokens[cursor + 1].kind != .Ident("values") {
+        fail .Syntax { message: "expected FOR VALUES or DEFAULT in partition definition", position: tokens[cursor].start }
+    }
+    let kind_cursor = cursor + 2
+    if parent.partition_strategy == 1 {
+        if tokens[kind_cursor].kind != .Ident("from") {
+            fail .Syntax { message: "expected FROM for range partition", position: tokens[kind_cursor].start }
+        }
+        let lower_parsed = parse_partition_endpoint_list(tokens, kind_cursor + 1, parent.partition_columns, parent.columns, params)?
+        let lower = lower_parsed.0
+        let mut_pos = lower_parsed.1
+        if tokens[mut_pos].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO in range partition", position: tokens[mut_pos].start }
+        }
+        let upper_parsed = parse_partition_endpoint_list(tokens, mut_pos + 1, parent.partition_columns, parent.columns, params)?
+        return (PartitionBound {
+            kind: 1
+            range_lower: lower
+            range_upper: upper_parsed.0
+            list_values: Vec.new<Vec<PartitionEndpoint>>()
+            hash_modulus: 0
+            hash_remainder: 0
+        }, upper_parsed.1)
+    }
+    if parent.partition_strategy == 2 {
+        if tokens[kind_cursor].kind != .Ident("in") {
+            fail .Syntax { message: "expected IN for list partition", position: tokens[kind_cursor].start }
+        }
+        if tokens[kind_cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after IN", position: tokens[kind_cursor + 1].start }
+        }
+        let close = find_matching_paren(tokens, kind_cursor + 1)?
+        let mut_pos = kind_cursor + 2
+        let values = Vec.new<Vec<PartitionEndpoint>>()
+        while mut_pos < close {
+            let row = Vec.new<PartitionEndpoint>()
+            if parent.partition_columns.len() == 1 {
+                let col = parent.partition_columns[0]
+                let type_oid = if col < parent.columns.len() { parent.columns[col].type_oid } else { 25 }
+                let parsed = parse_partition_endpoint(tokens, mut_pos, type_oid, params)?
+                row.push(parsed.0)
+                mut_pos = parsed.1
+            } else {
+                let parsed = parse_partition_endpoint_list(tokens, mut_pos, parent.partition_columns, parent.columns, params)?
+                row = parsed.0
+                mut_pos = parsed.1
+            }
+            values.push(row)
+            if mut_pos < close {
+                if tokens[mut_pos].kind != .Symbol(44) {
+                    fail .Syntax { message: "expected comma in list partition bound", position: tokens[mut_pos].start }
+                }
+                mut_pos += 1
+            }
+        }
+        if values.len() == 0 {
+            fail .Syntax { message: "list partition requires at least one value", position: tokens[kind_cursor].start }
+        }
+        return (PartitionBound {
+            kind: 2
+            range_lower: Vec.new<PartitionEndpoint>()
+            range_upper: Vec.new<PartitionEndpoint>()
+            list_values: values
+            hash_modulus: 0
+            hash_remainder: 0
+        }, close + 1)
+    }
+    if parent.partition_strategy == 3 {
+        if tokens[kind_cursor].kind != .Ident("with") || tokens[kind_cursor + 1].kind != .Symbol(40) {
+            fail .Syntax { message: "expected WITH ( for hash partition", position: tokens[kind_cursor].start }
+        }
+        let close = find_matching_paren(tokens, kind_cursor + 1)?
+        let mut_pos = kind_cursor + 2
+        let modulus: u64 = 0
+        let remainder: u64 = 0
+        while mut_pos < close {
+            let parsed_key = read_name(tokens, mut_pos)?
+            let option_name = parsed_key.0
+            mut_pos = parsed_key.1
+            let parsed_value = eval_expression(tokens, mut_pos, params)?
+            let number = match parsed_value.0 {
+                .Int(value) => value.to_u64(),
+                _ => fail .Syntax { message: "expected integer in hash partition bound", position: tokens[mut_pos].start },
+            }
+            mut_pos = parsed_value.1
+            if option_name == "modulus" {
+                modulus = number
+            } else if option_name == "remainder" {
+                remainder = number
+            } else {
+                fail .Syntax { message: "expected MODULUS or REMAINDER", position: tokens[mut_pos].start }
+            }
+            if mut_pos < close {
+                if tokens[mut_pos].kind != .Symbol(44) {
+                    fail .Syntax { message: "expected comma in hash partition bound", position: tokens[mut_pos].start }
+                }
+                mut_pos += 1
+            }
+        }
+        if modulus == 0 || remainder >= modulus {
+            fail .Runtime { code: "42P16", message: "invalid hash partition bound" }
+        }
+        return (PartitionBound {
+            kind: 3
+            range_lower: Vec.new<PartitionEndpoint>()
+            range_upper: Vec.new<PartitionEndpoint>()
+            list_values: Vec.new<Vec<PartitionEndpoint>>()
+            hash_modulus: modulus
+            hash_remainder: remainder
+        }, close + 1)
+    }
+    fail .Syntax { message: "table is not partitioned", position: tokens[at].start }
+}
+
+pub fn partition_bound_kind_from_strategy(strategy: u8) -> u8 {
+    if strategy == 1 {
+        1
+    } else if strategy == 2 {
+        2
+    } else {
+        3
+    }
+}
+
+pub fn partition_bound_overlaps(left: view PartitionBound, right: view PartitionBound) -> bool {
+    if left.kind == 4 || right.kind == 4 {
+        return false
+    }
+    if left.kind != right.kind {
+        return false
+    }
+    if left.kind == 3 {
+        return left.hash_modulus == right.hash_modulus && left.hash_remainder == right.hash_remainder
+    }
+    if left.kind == 2 {
+        for i in 0..left.list_values.len() {
+            for j in 0..right.list_values.len() {
+                if left.list_values[i].len() == right.list_values[j].len() {
+                    let same = true
+                    for k in 0..left.list_values[i].len() {
+                        if !endpoint_matches_value(left.list_values[i][k], right.list_values[j][k].value) {
+                            same = false
+                        }
+                    }
+                    if same {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let lower_cmp = compare_range_endpoints(left.range_lower, right.range_lower)
+    let left_upper_vs_right_lower = compare_range_endpoints(left.range_upper, right.range_lower)
+    let right_upper_vs_left_lower = compare_range_endpoints(right.range_upper, left.range_lower)
+    if left_upper_vs_right_lower <= 0 || right_upper_vs_left_lower <= 0 {
+        return false
+    }
+    let _ = lower_cmp
+    true
+}
+
+fn compare_range_endpoints(left: [PartitionEndpoint], right: [PartitionEndpoint]) -> i64 {
+    let count = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..count {
+        let a = left[i]
+        let b = right[i]
+        if a.kind == 1 && b.kind == 1 {
+            continue
+        }
+        if a.kind == 1 {
+            return -1
+        }
+        if b.kind == 1 {
+            return 1
+        }
+        if a.kind == 2 && b.kind == 2 {
+            continue
+        }
+        if a.kind == 2 {
+            return 1
+        }
+        if b.kind == 2 {
+            return -1
+        }
+        match compare_same_type(a.value, b.value) {
+            .Some(ordering) => if ordering != 0 { return ordering },
+            .None => (),
+        }
+    }
+    if left.len() < right.len() { -1 } else if left.len() > right.len() { 1 } else { 0 }
+}
+
+pub fn validate_partition_key_values(parent: view Table, lower: [PartitionEndpoint], upper: [PartitionEndpoint]) -> () fails { SqlError } {
+    if lower.len() != parent.partition_columns.len() || upper.len() != parent.partition_columns.len() {
+        fail .Runtime { code: "42P16", message: "wrong number of partition key values" }
+    }
+    if compare_range_endpoints(lower, upper) >= 0 {
+        fail .Runtime { code: "42P16", message: "range partition bound is not valid" }
+    }
+}
+
+pub fn partition_ancestor_chain(db: view Database, table_index: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let current = Vec.new<u64>()
+    current.push(table_index)
+    let seen = Vec.new<u64>()
+    while current.len() > 0 {
+        let index = current[current.len() - 1]
+        let _ = std.Vec.try_remove(mut current, current.len() - 1)
+        if seen.contains(index) {
+            continue
+        }
+        seen.push(index)
+        let parents = db.tables[index].parents
+        for i in 0..parents.len() {
+            match find_table(db.tables, parents[i]) {
+                .Some(parent_index) => {
+                    if !seen.contains(parent_index) {
+                        out.push(parent_index)
+                        current.push(parent_index)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+pub fn table_has_descendants(db: view Database, table_index: u64) -> bool {
+    table_children_indices(db, db.tables[table_index].name.clone()).len() > 0
+}
+
+pub fn relation_oid_for_name(db: view Database, name: str) -> Option<u64> {
+    let index = build_catalog_index(db)
+    for t in 0..db.tables.len() {
+        if db.tables[t].name == name {
+            return .Some(index.table_oids[t])
+        }
+    }
+    for v in 0..db.views.len() {
+        if db.views[v].name == name {
+            return .Some(index.view_oids[v])
+        }
+    }
+    for s in 0..db.sequences.len() {
+        if db.sequences[s].name == name {
+            return .Some(index.sequence_oids[s])
+        }
+    }
+    .None
+}
+
+pub fn relation_name_for_oid(db: view Database, oid: u64) -> Option<str> {
+    let index = build_catalog_index(db)
+    for t in 0..db.tables.len() {
+        if index.table_oids[t] == oid {
+            let name = db.tables[t].name.clone()
+            if object_schema(name) == "public" {
+                return .Some(object_basename(name))
+            }
+            return .Some(name)
+        }
+    }
+    for v in 0..db.views.len() {
+        if index.view_oids[v] == oid {
+            let name = db.views[v].name.clone()
+            if object_schema(name) == "public" {
+                return .Some(object_basename(name))
+            }
+            return .Some(name)
+        }
+    }
+    for s in 0..db.sequences.len() {
+        if index.sequence_oids[s] == oid {
+            let name = db.sequences[s].name.clone()
+            if object_schema(name) == "public" {
+                return .Some(object_basename(name))
+            }
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+pub fn resolve_regclass_value(db: view Database, value: view Value) -> Value fails { SqlError } {
+    match value {
+        .Null => .Null,
+        .Int(number) => .Int(number),
+        .Text(text) => {
+            let parsed = parse_regclass_text(text)?
+            let key = match resolve_relation_lookup(db, parsed.0, parsed.1) {
+                .Some(found) => found,
+                .None => {
+                    let message = "relation \"${text}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+            match relation_oid_for_name(db, key) {
+                .Some(oid) => .Int(oid.to_i64()),
+                .None => {
+                    let message = "relation \"${text}\" does not exist"
+                    fail .Runtime { code: "42P01", message }
+                },
+            }
+        },
+        _ => fail .Runtime { code: "42804", message: "cannot cast value to regclass" },
+    }
+}
+
+pub fn format_regclass_result(db: view Database, move result: StatementResult) -> StatementResult {
+    match move result {
+        .Command(tag) => .Command(tag),
+        .Rows(set) => {
+            let has_regclass = for i in 0..set.columns.len() {
+                if set.columns[i].type_oid == 2205 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_regclass {
+                return .Rows(set)
+            }
+            for ri in 0..set.rows.len() {
+                for ci in 0..set.columns.len() {
+                    if set.columns[ci].type_oid != 2205 {
+                        continue
+                    }
+                    if set.rows[ri][ci] is .Int(oid_value) {
+                        let oid = oid_value.to_u64()
+                        match relation_name_for_oid(db, oid) {
+                            .Some(name) => {
+                                let replacement = Value.Text(name)
+                                let _ = std.mem.replace(mut set.rows[ri][ci], replacement)
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            }
+            .Rows(set)
+        },
+    }
+}
+
+pub fn rewrite_regclass_casts(db: view Database, tokens: [Token]) -> Vec<Token> fails { SqlError } {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        if i + 3 < tokens.len() && tokens[i + 1].kind == .Symbol(58) && tokens[i + 2].kind == .Symbol(58) {
+            let target = match tokens[i + 3].kind {
+                .Ident(name) => name.clone(),
+                _ => "",
+            }
+            if target == "regclass" {
+                if tokens[i].kind is .String(text) {
+                    let parsed = parse_regclass_text(text)?
+                    let key = match resolve_relation_lookup(db, parsed.0, parsed.1) {
+                        .Some(found) => found,
+                        .None => {
+                            let message = "relation \"${text}\" does not exist"
+                            fail .Runtime { code: "42P01", message }
+                        },
+                    }
+                    match relation_oid_for_name(db, key) {
+                        .Some(oid) => {
+                            out.push(Token { kind: .Int(oid.to_i64()), start: tokens[i].start, end: tokens[i + 3].end })
+                            i += 4
+                            continue
+                        },
+                        .None => {
+                            let message = "relation \"${text}\" does not exist"
+                            fail .Runtime { code: "42P01", message }
+                        },
+                    }
+                }
+            }
+        }
+        out.push(clone_token(tokens[i]))
+        i += 1
+    }
+    out
+}
+
+fn clone_tokens_fallback(tokens: [Token]) -> Vec<Token> {
+    let out = Vec.with_capacity<Token>(tokens.len())
+    for i in 0..tokens.len() {
+        out.push(clone_token(tokens[i]))
+    }
+    out
+}
+
+pub fn partition_copy_indexes(mut db: Database, parent_index: u64, child_index: u64) -> () fails { SqlError } {
+    let parent_name = db.tables[parent_index].name.clone()
+    let parent_cols = Vec.with_capacity<ColumnDef>(db.tables[parent_index].columns.len())
+    for ci in 0..db.tables[parent_index].columns.len() {
+        parent_cols.push(clone_column_def(db.tables[parent_index].columns[ci]))
+    }
+    for ii in 0..db.tables[parent_index].indexes.len() {
+        let parent_idx = db.tables[parent_index].indexes[ii]
+        let col_name = if parent_idx.column < parent_cols.len() { parent_cols[parent_idx.column].name.clone() } else { continue }
+        let child_col = match find_column(db.tables[child_index].columns, col_name) {
+            .Some(index) => index,
+            .None => continue,
+        }
+        let already = for ci in 0..db.tables[child_index].indexes.len() {
+            let existing = db.tables[child_index].indexes[ci]
+            if existing.column == child_col && existing.unique == parent_idx.unique {
+                break true
+            }
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+        let mut_name = unique_constraint_name(db.tables[child_index], "${object_basename(db.tables[child_index].name)}_${col_name}_idx")
+        db.tables[child_index].indexes.push(Index {
+            name: mut_name
+            column: child_col
+            unique: parent_idx.unique
+            implicit: parent_idx.implicit
+            has_where: parent_idx.has_where
+            where_tokens: clone_token_vec(parent_idx.where_tokens)
+            entries: Vec.new<IndexEntry>()
+            method: parent_idx.method.clone()
+        })
+    }
+    let mut_rebuild = false
+    let parent_composites = Vec.with_capacity<CompositeUnique>(db.tables[parent_index].composite_uniques.len())
+    for ui in 0..db.tables[parent_index].composite_uniques.len() {
+        let source_unique = db.tables[parent_index].composite_uniques[ui]
+        let cols_copy = Vec.with_capacity<u64>(source_unique.columns.len())
+        for k in 0..source_unique.columns.len() {
+            cols_copy.push(source_unique.columns[k])
+        }
+        parent_composites.push(CompositeUnique { name: source_unique.name.clone(), columns: cols_copy, primary: source_unique.primary })
+    }
+    for ui in 0..parent_composites.len() {
+        let parent_unique = parent_composites[ui]
+        let names = Vec.with_capacity<str>(parent_unique.columns.len())
+        let mut_missing = false
+        for k in 0..parent_unique.columns.len() {
+            let pcol = parent_unique.columns[k]
+            if pcol >= parent_cols.len() {
+                mut_missing = true
+                break
+            }
+            match find_column(db.tables[child_index].columns, parent_cols[pcol].name) {
+                .Some(found) => names.push(db.tables[child_index].columns[found].name.clone()),
+                .None => {
+                    mut_missing = true
+                    break
+                },
+            }
+        }
+        if mut_missing {
+            continue
+        }
+        let already = for ci in 0..db.tables[child_index].composite_uniques.len() {
+            let existing = db.tables[child_index].composite_uniques[ci]
+            if existing.name == parent_unique.name {
+                break true
+            }
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+        let cols = Vec.with_capacity<u64>(parent_unique.columns.len())
+        for k in 0..names.len() {
+            match find_column(db.tables[child_index].columns, names[k]) {
+                .Some(found) => cols.push(found),
+                .None => (),
+            }
+        }
+        let mut_name = unique_constraint_name(db.tables[child_index], "${object_basename(db.tables[child_index].name)}_${parent_unique.name}")
+        db.tables[child_index].composite_uniques.push(CompositeUnique { name: mut_name, columns: cols, primary: parent_unique.primary })
+    }
+    let _ = parent_name
+    let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[child_index]) catch {
+        _ => (),
+    }
+}
+
+pub fn partition_propagate_index(mut db: Database, parent_index: u64, root_index: u64) -> () fails { SqlError } {
+    let family = table_family_indices(db, root_index, true)
+    for fi in 0..family.len() {
+        let child_index = family[fi]
+        if child_index == parent_index {
+            continue
+        }
+        partition_copy_indexes(mut db, parent_index, child_index)?
+    }
+}
+
+pub fn partition_family_indices(db: view Database, root_index: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    out.push(root_index)
+    let pending = Vec.new<u64>()
+    pending.push(root_index)
+    let pos: u64 = 0
+    while pos < pending.len() {
+        let parent_index = pending[pos]
+        pos += 1
+        let parent_name = db.tables[parent_index].name.clone()
+        let children = table_children_indices(db, parent_name)
+        for i in 0..children.len() {
+            let child = children[i]
+            if db.tables[child].partition_bound is .None {
+                continue
+            }
+            if !out.contains(child) {
+                out.push(child)
+                pending.push(child)
+            }
+        }
+    }
+    out
+}
+
+pub fn partition_check_default_conflicts(db: view Database, parent_index: u64, new_bound: view PartitionBound, new_child_index: u64, snapshot: view Snapshot, xid: u64) -> () fails { SqlError } {
+    let parent_name = db.tables[parent_index].name.clone()
+    let siblings = table_children_indices(db, parent_name)
+    if new_bound.kind != 4 {
+        for si in 0..siblings.len() {
+            let sibling_index = siblings[si]
+            if sibling_index == new_child_index {
+                continue
+            }
+            let sibling = db.tables[sibling_index]
+            let is_default = match sibling.partition_bound {
+                .Some(bound) => bound.kind == 4,
+                .None => false,
+            }
+            if !is_default {
+                continue
+            }
+            for ri in 0..sibling.rows.len() {
+                let row = sibling.rows[ri]
+                if !row_visible(db, row, snapshot, xid) {
+                    continue
+                }
+                if row_satisfies_partition_bound(db, parent_index, new_bound, row.values) {
+                    let message = "updated partition constraint for default partition \"${sibling.name}\" would be violated by some row"
+                    fail .Runtime { code: "23514", message }
+                }
+            }
+        }
+    } else {
+        let child = db.tables[new_child_index]
+        for ri in 0..child.rows.len() {
+            let row = child.rows[ri]
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            for si in 0..siblings.len() {
+                let sibling_index = siblings[si]
+                if sibling_index == new_child_index {
+                    continue
+                }
+                match db.tables[sibling_index].partition_bound {
+                    .Some(other) => {
+                        if other.kind != 4 && row_satisfies_partition_bound(db, parent_index, other, row.values) {
+                            let message = "partition \"${child.name}\" would overlap partition \"${db.tables[sibling_index].name}\""
+                            fail .Runtime { code: "23514", message }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+}
+
+fn partition_value_hash_for_row(db: view Database, parent_index: u64, values: [Value]) -> u64 {
+    let parent = db.tables[parent_index]
+    let mut_hash: u64 = 0
+    for i in 0..values.len() {
+        if values[i] is .Null {
+            continue
+        }
+        let col = if i < parent.partition_columns.len() { parent.partition_columns[i] } else { 0 }
+        let type_oid = if col < parent.columns.len() { parent.columns[col].type_oid } else { 25 }
+        let part_hash = pg_hash_value_extended(values[i], type_oid, HASH_PARTITION_SEED)
+        let combined = std.u64.wrapping_add(part_hash, 0x49a0f4dd15e5a8e3)
+        let combined2 = std.u64.wrapping_add(combined, mut_hash << 54)
+        let combined3 = std.u64.wrapping_add(combined2, mut_hash >> 7)
+        mut_hash = mut_hash ^ combined3
+    }
+    mut_hash
+}
+
+fn bound_contradicts_conditions(db: view Database, parent_index: u64, bound: view PartitionBound, conditions: [Condition]) -> bool {
+    let parent = db.tables[parent_index]
+    if parent.partition_columns.len() != 1 {
+        return false
+    }
+    let key_col = parent.partition_columns[0]
+    for ci in 0..conditions.len() {
+        let condition = conditions[ci]
+        if condition.column != key_col {
+            continue
+        }
+        if condition.value is .Null {
+            continue
+        }
+        if bound.kind == 1 {
+            if bound.range_lower.len() != 1 || bound.range_upper.len() != 1 {
+                continue
+            }
+            let lower = bound.range_lower[0]
+            let upper = bound.range_upper[0]
+            if condition.op == 0 {
+                if endpoint_cmp_value(lower, condition.value) > 0 || endpoint_cmp_value(upper, condition.value) <= 0 {
+                    return true
+                }
+            } else if condition.op == 2 {
+                if endpoint_cmp_value(lower, condition.value) >= 0 {
+                    return true
+                }
+            } else if condition.op == 3 {
+                if endpoint_cmp_value(lower, condition.value) > 0 {
+                    return true
+                }
+            } else if condition.op == 4 {
+                if endpoint_cmp_value(upper, condition.value) <= 0 {
+                    return true
+                }
+            } else if condition.op == 5 {
+                if endpoint_cmp_value(upper, condition.value) <= 0 {
+                    return true
+                }
+            }
+        } else if bound.kind == 2 {
+            if condition.op == 0 {
+                let mut_matched = false
+                for vi in 0..bound.list_values.len() {
+                    let row = bound.list_values[vi]
+                    if row.len() == 1 && endpoint_matches_value(row[0], condition.value) {
+                        mut_matched = true
+                        break
+                    }
+                }
+                if !mut_matched {
+                    return true
+                }
+            } else if condition.op == 1 && bound.list_values.len() == 1 {
+                let row = bound.list_values[0]
+                if row.len() == 1 && endpoint_matches_value(row[0], condition.value) {
+                    return true
+                }
+            }
+        } else if bound.kind == 3 {
+            if condition.op == 0 && bound.hash_modulus > 0 {
+                let values = Vec.new<Value>()
+                values.push(clone_value(condition.value))
+                let hash = partition_value_hash_for_row(db, parent_index, values)
+                if hash % bound.hash_modulus != bound.hash_remainder {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn partition_prune_family(db: view Database, root_index: u64, only: bool, conditions: [Condition]) -> Vec<u64> {
+    if only || !table_is_partitioned(db.tables[root_index]) || conditions.len() == 0 {
+        return table_family_indices(db, root_index, !only)
+    }
+    let out = Vec.new<u64>()
+    out.push(root_index)
+    let children = table_children_indices(db, db.tables[root_index].name.clone())
+    for ci in 0..children.len() {
+        let child_index = children[ci]
+        let keep = match db.tables[child_index].partition_bound {
+            .Some(bound) => !bound_contradicts_conditions(db, root_index, bound, conditions),
+            .None => true,
+        }
+        if !keep {
+            continue
+        }
+        if table_is_partitioned(db.tables[child_index]) {
+            let sub = partition_prune_family(db, child_index, false, conditions)
+            for si in 0..sub.len() {
+                if !out.contains(sub[si]) {
+                    out.push(sub[si])
+                }
+            }
+        } else if !out.contains(child_index) {
+            out.push(child_index)
+        }
+    }
+    out
+}

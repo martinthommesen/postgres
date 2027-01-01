@@ -1,0 +1,10 @@
+CREATE TABLE diff_tbl (id int, label text);
+INSERT INTO diff_tbl VALUES (1, 'a'), (2, 'b'), (3, 'c');
+TABLE diff_tbl;
+TABLE ONLY diff_tbl ORDER BY id DESC LIMIT 2;
+TABLE diff_tbl UNION ALL TABLE diff_tbl ORDER BY id, label;
+SELECT * FROM (TABLE diff_tbl) AS s ORDER BY id;
+WITH q AS (TABLE diff_tbl) SELECT id, label FROM q ORDER BY id DESC;
+WITH q AS (TABLE diff_tbl) TABLE q ORDER BY id;
+SELECT id FROM (TABLE diff_tbl) AS s WHERE id > 1 ORDER BY id;
+TABLE diff_tbl ORDER BY id OFFSET 1 LIMIT 1;

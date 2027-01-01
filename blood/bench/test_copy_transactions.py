@@ -147,7 +147,7 @@ class PgConn:
 
 
 @contextmanager
-def c_server():
+def c_server(extra_options=""):
     initdb = os.environ["BLOOD_DIFF_INITDB"]
     pg_ctl = os.environ["BLOOD_DIFF_PG_CTL"]
     with tempfile.TemporaryDirectory() as td:
@@ -163,9 +163,12 @@ def c_server():
             ])
             if init.returncode != 0:
                 raise RuntimeError(init.stderr)
+            options = f"-p {port} -h 127.0.0.1 -k {sock_dir}"
+            if extra_options:
+                options = f"{options} {extra_options}"
             start = differential.run([
                 pg_ctl, "-D", str(cdata),
-                "-o", f"-p {port} -h 127.0.0.1 -k {sock_dir}",
+                "-o", options,
                 "-l", str(td / "pg.log"), "-w", "start",
             ])
             if start.returncode != 0:
@@ -180,12 +183,14 @@ def c_server():
 
 
 @contextmanager
-def blood_server():
+def blood_server(extra_env=None):
     with tempfile.TemporaryDirectory() as td:
         port = differential.free_port()
         env = os.environ.copy()
         env["BLOOD_PG_PORT"] = str(port)
         env["BLOOD_PG_DATA"] = str(Path(td) / "blooddata")
+        if extra_env:
+            env.update(extra_env)
         log_path = Path(td) / "blood.log"
         with open(log_path, "w") as log:
             proc = subprocess.Popen(

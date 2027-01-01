@@ -1,0 +1,18 @@
+DROP TABLE IF EXISTS diff_tbl_base;
+CREATE TABLE diff_tbl_base (id int, v text);
+INSERT INTO diff_tbl_base VALUES (1,'a'),(2,'b');
+TABLE diff_tbl_base;
+TABLE ONLY diff_tbl_base;
+TABLE diff_tbl_base ORDER BY id DESC;
+TABLE diff_tbl_base ORDER BY id DESC LIMIT 1;
+CREATE VIEW diff_tbl_view AS TABLE diff_tbl_base;
+SELECT * FROM diff_tbl_view ORDER BY id;
+CREATE SCHEMA diff_tbl_s;
+CREATE TABLE diff_tbl_s.t (id int);
+INSERT INTO diff_tbl_s.t VALUES (9);
+TABLE diff_tbl_s.t;
+TABLE diff_tbl_s.t ORDER BY id;
+DROP VIEW diff_tbl_view;
+DROP TABLE diff_tbl_base;
+DROP TABLE diff_tbl_s.t;
+DROP SCHEMA diff_tbl_s;

@@ -1,0 +1,380 @@
+namespace postgres.sql
+
+pub struct BuiltinAggregateSpec {
+    pub oid: u64
+    pub name: str
+    pub kind: u8
+    pub nargs: u64
+    pub rettype: u32
+    pub argtypes: str
+    pub transfn: str
+    pub finalfn: str
+    pub transtype: u32
+    pub initval: str
+}
+
+pub fn builtin_aggregate_specs() -> Vec<BuiltinAggregateSpec> {
+    let out = Vec.new<BuiltinAggregateSpec>()
+    out.push(BuiltinAggregateSpec { oid: 9100, name: "count".clone(), kind: 110, nargs: 0, rettype: 20, argtypes: "".clone(), transfn: "int8inc".clone(), finalfn: "-".clone(), transtype: 20, initval: "0".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9101, name: "count".clone(), kind: 110, nargs: 1, rettype: 20, argtypes: "2276".clone(), transfn: "int8inc_any".clone(), finalfn: "-".clone(), transtype: 20, initval: "0".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9102, name: "sum".clone(), kind: 110, nargs: 1, rettype: 23, argtypes: "23".clone(), transfn: "int4pl".clone(), finalfn: "-".clone(), transtype: 23, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9103, name: "sum".clone(), kind: 110, nargs: 1, rettype: 20, argtypes: "20".clone(), transfn: "int8pl".clone(), finalfn: "-".clone(), transtype: 20, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9104, name: "sum".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "1700".clone(), transfn: "numeric_pl".clone(), finalfn: "-".clone(), transtype: 1700, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9105, name: "sum".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8pl".clone(), finalfn: "-".clone(), transtype: 701, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9106, name: "avg".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_avg_accum".clone(), finalfn: "int8_avg".clone(), transtype: 1016, initval: "{0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9107, name: "avg".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "1700".clone(), transfn: "numeric_avg_accum".clone(), finalfn: "numeric_avg".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9108, name: "avg".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_avg".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9109, name: "min".clone(), kind: 110, nargs: 1, rettype: 2276, argtypes: "2276".clone(), transfn: "min".clone(), finalfn: "-".clone(), transtype: 2276, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9110, name: "max".clone(), kind: 110, nargs: 1, rettype: 2276, argtypes: "2276".clone(), transfn: "max".clone(), finalfn: "-".clone(), transtype: 2276, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9111, name: "bool_and".clone(), kind: 110, nargs: 1, rettype: 16, argtypes: "16".clone(), transfn: "booland_statefunc".clone(), finalfn: "-".clone(), transtype: 16, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9112, name: "bool_or".clone(), kind: 110, nargs: 1, rettype: 16, argtypes: "16".clone(), transfn: "boolor_statefunc".clone(), finalfn: "-".clone(), transtype: 16, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9113, name: "every".clone(), kind: 110, nargs: 1, rettype: 16, argtypes: "16".clone(), transfn: "booland_statefunc".clone(), finalfn: "-".clone(), transtype: 16, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9114, name: "bit_and".clone(), kind: 110, nargs: 1, rettype: 23, argtypes: "23".clone(), transfn: "int4and".clone(), finalfn: "-".clone(), transtype: 23, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9115, name: "bit_or".clone(), kind: 110, nargs: 1, rettype: 23, argtypes: "23".clone(), transfn: "int4or".clone(), finalfn: "-".clone(), transtype: 23, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9116, name: "bit_xor".clone(), kind: 110, nargs: 1, rettype: 23, argtypes: "23".clone(), transfn: "int4xor".clone(), finalfn: "-".clone(), transtype: 23, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9117, name: "array_agg".clone(), kind: 110, nargs: 1, rettype: 2277, argtypes: "2276".clone(), transfn: "array_agg_transfn".clone(), finalfn: "array_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9118, name: "json_agg".clone(), kind: 110, nargs: 1, rettype: 114, argtypes: "2276".clone(), transfn: "json_agg_transfn".clone(), finalfn: "json_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9119, name: "jsonb_agg".clone(), kind: 110, nargs: 1, rettype: 3802, argtypes: "2276".clone(), transfn: "jsonb_agg_transfn".clone(), finalfn: "jsonb_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9120, name: "string_agg".clone(), kind: 110, nargs: 2, rettype: 25, argtypes: "25 25".clone(), transfn: "string_agg_transfn".clone(), finalfn: "string_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9121, name: "string_agg".clone(), kind: 110, nargs: 2, rettype: 17, argtypes: "17 17".clone(), transfn: "bytea_string_agg_transfn".clone(), finalfn: "bytea_string_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9122, name: "json_object_agg".clone(), kind: 110, nargs: 2, rettype: 114, argtypes: "2276 2276".clone(), transfn: "json_object_agg_transfn".clone(), finalfn: "json_object_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9123, name: "jsonb_object_agg".clone(), kind: 110, nargs: 2, rettype: 3802, argtypes: "2276 2276".clone(), transfn: "jsonb_object_agg_transfn".clone(), finalfn: "jsonb_object_agg_finalfn".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9124, name: "variance".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_var_samp".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9125, name: "var_pop".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_var_pop".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9126, name: "var_samp".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_var_samp".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9127, name: "stddev".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_stddev_samp".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9128, name: "stddev_pop".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_stddev_pop".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9129, name: "stddev_samp".clone(), kind: 110, nargs: 1, rettype: 1700, argtypes: "23".clone(), transfn: "int4_accum".clone(), finalfn: "numeric_stddev_samp".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9130, name: "variance".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_var_samp".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9131, name: "var_pop".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_var_pop".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9132, name: "var_samp".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_var_samp".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9133, name: "stddev".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_stddev_samp".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9134, name: "stddev_pop".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_stddev_pop".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9135, name: "stddev_samp".clone(), kind: 110, nargs: 1, rettype: 701, argtypes: "701".clone(), transfn: "float8_accum".clone(), finalfn: "float8_stddev_samp".clone(), transtype: 1022, initval: "{0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9136, name: "corr".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_corr".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9137, name: "covar_pop".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_covar_pop".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9138, name: "covar_samp".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_covar_samp".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9139, name: "regr_count".clone(), kind: 110, nargs: 2, rettype: 20, argtypes: "701 701".clone(), transfn: "int8inc_float8_float8".clone(), finalfn: "-".clone(), transtype: 20, initval: "0".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9140, name: "regr_avgx".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_avgx".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9141, name: "regr_avgy".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_avgy".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9142, name: "regr_intercept".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_intercept".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9143, name: "regr_r2".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_r2".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9144, name: "regr_slope".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_slope".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9145, name: "regr_sxx".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_sxx".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9146, name: "regr_sxy".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_sxy".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9147, name: "regr_syy".clone(), kind: 110, nargs: 2, rettype: 701, argtypes: "701 701".clone(), transfn: "float8_regr_accum".clone(), finalfn: "float8_regr_syy".clone(), transtype: 1022, initval: "{0,0,0,0,0,0,0,0}".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9148, name: "percentile_cont".clone(), kind: 111, nargs: 1, rettype: 701, argtypes: "701 701".clone(), transfn: "ordered_set_transition".clone(), finalfn: "percentile_cont_float8_final".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9149, name: "percentile_disc".clone(), kind: 111, nargs: 1, rettype: 2276, argtypes: "701 2276".clone(), transfn: "ordered_set_transition".clone(), finalfn: "percentile_disc_final".clone(), transtype: 2281, initval: "".clone() })
+    out.push(BuiltinAggregateSpec { oid: 9150, name: "mode".clone(), kind: 111, nargs: 0, rettype: 2276, argtypes: "2276".clone(), transfn: "ordered_set_transition".clone(), finalfn: "mode_final".clone(), transtype: 2281, initval: "".clone() })
+    out
+}
+
+pub fn pg_aggregate_columns() -> Vec<ColumnDef> {
+    cat_cols_named([
+        "aggfnoid", "aggkind", "aggnumdirectargs", "aggtransfn", "aggfinalfn", "aggcombinefn", "aggserialfn",
+        "aggdeserialfn", "aggmtransfn", "aggminvtransfn", "aggmfinalfn", "aggfinalextra", "aggmfinalextra",
+        "aggfinalmodify", "aggmfinalmodify", "aggsortop", "aggtranstype", "aggtransspace", "aggmtranstype",
+        "aggmtransspace", "agginitval", "aggminitval",
+    ], [
+        CAT_REGPROC, CAT_CHAR, CAT_INT2, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC,
+        CAT_REGPROC, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC, CAT_BOOL, CAT_BOOL,
+        CAT_CHAR, CAT_CHAR, CAT_OID, CAT_OID, CAT_INT4, CAT_OID,
+        CAT_INT4, CAT_TEXT, CAT_TEXT,
+    ])
+}
+
+pub fn pg_aggregate_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for entry in builtin_aggregate_specs() {
+        let direct_args: u64 = if entry.kind == 111 && entry.name != "mode" { 1 } else { 0 }
+        rows.push(cat_row([
+            cat_oid(entry.oid), cat_char(if entry.kind == 111 { "o" } else { "n" }), cat_int(direct_args),
+            cat_text(entry.transfn.clone()),
+            if entry.finalfn == "-" { cat_char("-") } else { cat_text(entry.finalfn.clone()) },
+            cat_char("-"), cat_char("-"), cat_char("-"), cat_char("-"), cat_char("-"), cat_char("-"),
+            cat_bool(false), cat_bool(false), cat_char("r"), cat_char("r"), cat_oid(0), cat_oid(entry.transtype.to_u64()),
+            cat_int(0), cat_oid(0), cat_int(0),
+            if entry.initval == "" { .Null } else { cat_text(entry.initval.clone()) }, .Null,
+        ]))
+    }
+    for entry in db.aggregates {
+        rows.push(cat_row([
+            cat_oid(entry.oid), cat_char(if entry.kind == 111 { "o" } else { "n" }), cat_int(if entry.kind == 111 { entry.arg_oids.len() } else { 0 }),
+            cat_text(entry.sfunc.clone()),
+            if entry.finalfunc == "" { cat_char("-") } else { cat_text(entry.finalfunc.clone()) },
+            if entry.combinefunc == "" { cat_char("-") } else { cat_text(entry.combinefunc.clone()) },
+            if entry.serialfunc == "" { cat_char("-") } else { cat_text(entry.serialfunc.clone()) },
+            if entry.deserialfunc == "" { cat_char("-") } else { cat_text(entry.deserialfunc.clone()) },
+            cat_char("-"), cat_char("-"), cat_char("-"), cat_bool(false), cat_bool(false),
+            cat_char("r"), cat_char("r"), cat_oid(0), cat_oid(entry.state_type.to_u64()), cat_int(0), cat_oid(0),
+            cat_int(0),
+            match entry.initcond { .Some(text) => cat_text(text.clone()), .None => .Null },
+            .Null,
+        ]))
+    }
+    rows
+}
+
+fn cat_add_agg_proc(mut rows: Vec<Vec<Value>>, oid: u64, name: str, nargs: u64, rettype: u32, argtypes: str, namespace_oid: u64, owner: u64) -> () {
+    rows.push(cat_row([
+        cat_oid(oid), cat_name(name), cat_oid(namespace_oid), cat_oid(owner), cat_oid(12), .Float(1.0),
+        .Float(0.0), cat_oid(0), cat_char("-"), cat_char("a"), cat_bool(false), cat_bool(false), cat_bool(false),
+        cat_bool(false), cat_char("i"), cat_char("s"), cat_int(nargs), cat_int(0), cat_oid(rettype.to_u64()),
+        cat_text(argtypes), .Null, .Null, .Null, .Null, .Null, cat_text(name), .Null, .Null, .Null, .Null,
+    ]))
+}
+
+pub fn builtin_aggregate_proc_rows() -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for entry in builtin_aggregate_specs() {
+        cat_add_agg_proc(mut rows, entry.oid, entry.name.clone(), entry.nargs, entry.rettype, entry.argtypes.clone(), CAT_PG_CATALOG_NS, CAT_BOOTSTRAP_SUPERUSER)
+    }
+    rows
+}
+
+pub fn aggregate_def_result_oid(db: view Database, entry: view AggregateDef) -> u32 {
+    if entry.finalfunc != "" {
+        let name = object_basename(entry.finalfunc)
+        match find_user_function(db, name, 1) {
+            .Some(index) => return db.functions[index].result_oid,
+            .None => (),
+        }
+    }
+    entry.state_type
+}
+
+pub fn custom_aggregate_proc_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    for entry in db.aggregates {
+        let schema = object_schema(entry.name)
+        let ns_oid = schema_oid_for_name(db, schema)
+        let result_oid = aggregate_def_result_oid(db, entry)
+        let argtypes = ""
+        for i in 0..entry.arg_oids.len() {
+            if i > 0 {
+                argtypes.push(" ")
+            }
+            argtypes.push(std.text.show(entry.arg_oids[i].to_u64()))
+        }
+        cat_add_agg_proc(mut rows, entry.oid, object_basename(entry.name), entry.arg_oids.len(), result_oid, argtypes, ns_oid, entry.owner)
+    }
+    rows
+}
+
+pub fn find_aggregate_def(db: view Database, internal_name: str, input_oid: u32) -> Option<AggregateDef> {
+    let original = custom_aggregate_original_name(internal_name)
+    let qualified = original.contains(".")
+    let mut_fallback: Option<AggregateDef> = .None
+    for i in 0..db.aggregates.len() {
+        let entry = db.aggregates[i]
+        let name_matches = if qualified {
+            entry.name == original
+        } else {
+            object_basename(entry.name) == original
+        }
+        if !name_matches {
+            continue
+        }
+        if entry.arg_oids.len() > 0 && entry.arg_oids[0] == input_oid {
+            return .Some(entry.clone())
+        }
+        if mut_fallback is .None {
+            mut_fallback = .Some(entry.clone())
+        }
+    }
+    mut_fallback
+}
+
+pub fn custom_aggregate_result_oid(db: view Database, internal_name: str, input_oid: u32) -> u32 fails { SqlError } {
+    let entry = match find_aggregate_def(db, internal_name, input_oid) {
+        .Some(value) => value,
+        .None => {
+            let name = custom_aggregate_original_name(internal_name)
+            let message = "function ${name} does not accept this column type"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+    aggregate_def_result_oid(db, entry)
+}
+
+fn aggregate_parse_initcond(text: str, state_type: u32) -> Value fails { SqlError } {
+    if state_type == 25 {
+        return .Text(text.clone())
+    }
+    coerce_value(.Text(text.clone()), state_type)?
+}
+
+pub fn evaluate_custom_aggregate(call: view AggregateCall, rows: [Vec<Value>], params: [Option<Value>], source: view JoinSourceData) -> Value fails { SqlError } {
+    let fdb = match source.db {
+        .Some(value) => value,
+        .None => fail .Runtime { code: "42883", message: "function ${custom_aggregate_original_name(call.name)} does not exist" },
+    }
+    let entry = match find_aggregate_def(fdb, call.name, call.input_oid) {
+        .Some(value) => value,
+        .None => {
+            let message = "function ${custom_aggregate_original_name(call.name)} does not accept this column type"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+    let sfunc_name = object_basename(entry.sfunc)
+    let sfunc_index = match find_user_function(fdb, sfunc_name.clone(), 2) {
+        .Some(index) => index,
+        .None => {
+            let message = "function ${sfunc_name} does not exist"
+            fail .Runtime { code: "42883", message }
+        },
+    }
+    let sfunc = fdb.functions[sfunc_index]
+    let state: Value = .Null
+    let initialized = false
+    if entry.initcond is .Some(text) {
+        state = aggregate_parse_initcond(text.clone(), entry.state_type)?
+        initialized = true
+    }
+    for row in rows {
+        if call.filter is .Some(filter) && !aggregate_filter_matches(fdb, filter, params, source, row)? {
+            continue
+        }
+        let value = if call.argument is .Some(expr) {
+            eval_aggregate_argument(fdb, expr, call.predicate_argument, params, source, row)?
+        } else {
+            if call.column < row.len() {
+                clone_value(row[call.column])
+            } else {
+                Value.Null
+            }
+        }
+        if sfunc.strict && value is .Null {
+            continue
+        }
+        if !initialized {
+            if entry.initcond is .None && value is .Null {
+                continue
+            }
+            state = clone_value(value)
+            initialized = true
+            continue
+        }
+        let outcome = invoke_user_function(fdb, sfunc_index, [clone_value(state), value])?
+        state = function_outcome_scalar(move outcome)
+    }
+    if entry.finalfunc != "" {
+        let final_name = object_basename(entry.finalfunc)
+        let final_index = match find_user_function(fdb, final_name.clone(), 1) {
+            .Some(index) => index,
+            .None => {
+                let message = "function ${final_name} does not exist"
+                fail .Runtime { code: "42883", message }
+            },
+        }
+        if state is .Null && !initialized {
+            return Value.Null
+        }
+        let outcome = invoke_user_function(fdb, final_index, [state])?
+        return function_outcome_scalar(move outcome)
+    }
+    if !initialized {
+        return Value.Null
+    }
+    state
+}
+
+pub fn rewrite_custom_aggregate_calls(db: view Database, tokens: [Token]) -> Vec<Token> fails { SqlError } {
+    if db.aggregates.len() == 0 {
+        return clone_token_vec(tokens)
+    }
+    if tokens.len() > 1 && tokens[0].kind == .Ident("create") {
+        let index: u64 = 1
+        if tokens.len() > 3 && tokens[1].kind == .Ident("or") && tokens[2].kind == .Ident("replace") {
+            index = 3
+        }
+        if index < tokens.len() && tokens[index].kind == .Ident("aggregate") {
+            return clone_token_vec(tokens)
+        }
+    }
+    if tokens.len() > 1 && (tokens[0].kind == .Ident("drop") || tokens[0].kind == .Ident("alter")) && tokens[1].kind == .Ident("aggregate") {
+        return clone_token_vec(tokens)
+    }
+    let out = Vec.with_capacity<Token>(tokens.len())
+    let i: u64 = 0
+    while i < tokens.len() {
+        let mut_handled = false
+        if tokens[i].kind is .Ident(_) || tokens[i].kind is .QuotedIdent(_) {
+            let preceded_by_dot = i > 0 && tokens[i - 1].kind == .Symbol(46)
+            if !preceded_by_dot {
+                if i + 3 < tokens.len() && tokens[i + 1].kind == .Symbol(46) && tokens[i + 3].kind == .Symbol(40) {
+                    let (schema_part, name_part, after_name) = read_qualified_name_parts(tokens, i)?
+                    if after_name < tokens.len() && tokens[after_name].kind == .Symbol(40) {
+                        let qualified = qualify_in_schema(schema_part.clone(), name_part.clone())
+                        let matched = for entry in db.aggregates {
+                            if entry.name == qualified {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            let internal = custom_aggregate_rewrite_name(qualified)
+                            out.push(Token { kind: .Ident(internal), start: tokens[i].start, end: tokens[after_name - 1].end })
+                            i = after_name
+                            mut_handled = true
+                        }
+                    }
+                } else if i + 1 < tokens.len() && tokens[i + 1].kind == .Symbol(40) {
+                    let name = match tokens[i].kind {
+                        .Ident(value) => value.clone(),
+                        .QuotedIdent(value) => value.clone(),
+                        _ => "",
+                    }
+                    let matched = if name.starts_with("__blood_agg__") {
+                        false
+                    } else {
+                        for entry in db.aggregates {
+                            if object_basename(entry.name) == name {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    if matched {
+                        let internal = custom_aggregate_rewrite_name(name)
+                        out.push(Token { kind: .Ident(internal), start: tokens[i].start, end: tokens[i].end })
+                        i += 1
+                        mut_handled = true
+                    }
+                }
+            }
+        }
+        if !mut_handled {
+            out.push(clone_token(tokens[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+fn aggregate_tokens_identical(left: [Token], right: [Token]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        let same = match (left[i].kind, right[i].kind) {
+            (.End, .End) => true,
+            (.Ident(a), .Ident(b)) => a == b,
+            (.QuotedIdent(a), .QuotedIdent(b)) => a == b,
+            (.Int(a), .Int(b)) => a == b,
+            (.Float(a), .Float(b)) => a == b,
+            (.String(a), .String(b)) => a == b,
+            (.Param(a), .Param(b)) => a == b,
+            (.ParamType(a), .ParamType(b)) => a == b,
+            (.BoundColumn(a), .BoundColumn(b)) => a == b,
+            (.Symbol(a), .Symbol(b)) => a == b,
+            _ => false,
+        }
+        if !same {
+            return false
+        }
+    }
+    true
+}

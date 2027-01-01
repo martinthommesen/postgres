@@ -86,3 +86,80 @@ test "embedded pipeline errors roll back all commands before Sync" {
     er_assert_sync(handle_extended(mut session, mut db, .Sync)?, TX_IDLE)
     assert(db.tables.len() == 0 && db.pending_catalogs.len() == 0)
 }
+
+test "simple Query drops unnamed statement and portal inside an explicit transaction" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", [])?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("", "SELECT 1", Vec.new<u32>()))?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("", "", Vec.new<Option<Vec<u8>>>()))?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute(""))?
+        let batch = session.simple_query("SELECT 2")?
+        let _ = batch.run_in_session(mut session, mut pdb, mut dbs, [])?
+        er_assert_error(handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute(""))?, "34000")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_FAILED)
+        er_assert_error(handle_extended_persistent(mut session, mut pdb, mut dbs, er_bind("", "", Vec.new<Option<Vec<u8>>>()))?, "25P02")
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK", [])?
+    }
+}
+
+test "Bind validates format counts and defers result format codes to row emission" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = postgres.sql.PersistentDb.open(temp.path())?
+        let session = ExtendedSession.new()
+        let dbs = postgres.sql.DbSession.new()
+        let _ = pdb.execute("CREATE TABLE fmt_target (id int)", [])?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("sel", "SELECT 1", Vec.new<u32>()))?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("zero", "SELECT 1 WHERE false", Vec.new<u32>()))?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("param", "SELECT $1::int", [23u32].to_vec()))?
+        let _ = handle_extended_persistent(mut session, mut pdb, mut dbs, er_parse("ins", "INSERT INTO fmt_target VALUES (1)", Vec.new<u32>()))?
+
+        let bad_param = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "bp", statement: "param", param_formats: [2u16].to_vec(), params: [Option.Some([49u8].to_vec())].to_vec(), result_formats: Vec.new<u16>() }))?
+        er_assert_error(bad_param, "22023")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_IDLE)
+
+        let bad_count = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "bc", statement: "sel", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: [0u16, 0u16, 0u16].to_vec() }))?
+        er_assert_error(bad_count, "08P01")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_IDLE)
+
+        let no_data = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "ip", statement: "ins", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: [2u16].to_vec() }))?
+        assert(er_frame(no_data, 0).tag == MSG_BIND_COMPLETE)
+        let inserted = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("ip"))?
+        assert(er_frame(inserted, 0).tag == MSG_COMMAND_COMPLETE)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_IDLE)
+
+        let bound = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "sp", statement: "sel", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: [2u16].to_vec() }))?
+        assert(er_frame(bound, 0).tag == MSG_BIND_COMPLETE)
+        let described = handle_extended_persistent(mut session, mut pdb, mut dbs, er_describe(80, "sp"))?
+        assert(er_frame(described, 0).tag == MSG_ROW_DESCRIPTION)
+        er_assert_error(handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("sp"))?, "22023")
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_IDLE)
+
+        let zero_bound = handle_extended_persistent(mut session, mut pdb, mut dbs, FrontendMessage.Bind(BindCommand { portal: "zp", statement: "zero", param_formats: Vec.new<u16>(), params: Vec.new<Option<Vec<u8>>>(), result_formats: [2u16].to_vec() }))?
+        assert(er_frame(zero_bound, 0).tag == MSG_BIND_COMPLETE)
+        let zero_exec = handle_extended_persistent(mut session, mut pdb, mut dbs, er_execute("zp"))?
+        assert(er_frame(zero_exec, 0).tag == MSG_COMMAND_COMPLETE)
+        er_assert_sync(handle_extended_persistent(mut session, mut pdb, mut dbs, .Sync)?, TX_IDLE)
+    }
+}
+
+test "Copy messages outside COPY mode are ignored without failing the session" {
+    let db = postgres.sql.Database.new()
+    let session = ExtendedSession.new()
+    let _ = handle_extended(mut session, mut db, .CopyData([1u8, 2].to_vec()))?
+    let _ = handle_extended(mut session, mut db, .CopyDone)?
+    let _ = handle_extended(mut session, mut db, .CopyFail("late"))?
+    assert(!session.skip_until_sync)
+    let _ = handle_extended(mut session, mut db, er_parse("ok", "SELECT 1", Vec.new<u32>()))?
+    let _ = handle_extended(mut session, mut db, er_bind("okp", "ok", Vec.new<Option<Vec<u8>>>()))?
+    let executed = handle_extended(mut session, mut db, er_execute("okp"))?
+    assert(decode_frame(executed[0])?.tag == MSG_DATA_ROW)
+    er_assert_sync(handle_extended(mut session, mut db, .Sync)?, TX_IDLE)
+}

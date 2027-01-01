@@ -135,16 +135,7 @@ pub fn resolve_set_operation_columns(left: [ResultColumnInfo], right: [ResultCol
 }
 
 fn coerce_set_value(move value: Value, type_oid: u32, typmod: i32) -> Value fails { SqlError } {
-    let converted = match value {
-        .Numeric(text) => {
-            if type_oid == 701 {
-                .Float(parse_float8_value(text)?)
-            } else {
-                coerce_value(.Numeric(text), type_oid)?
-            }
-        },
-        other => coerce_value(other, type_oid)?,
-    }
+    let converted = coerce_value(move value, type_oid)?
     if type_oid == 1700 && typmod != -1 {
         return apply_numeric_typmod(converted, typmod)?
     }

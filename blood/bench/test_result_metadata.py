@@ -33,6 +33,31 @@ QUERIES = [
     "SELECT sum(v), avg(v), bool_and(b), sum(k) FROM meta_empty",
     "SELECT b, sum(v) + 1, avg(v) * 2, bool_and(b) "
     "FROM meta_items WHERE v IS NULL GROUP BY b",
+    # Full-text search types and functions.
+    "SELECT 'a:1 b:2'::tsvector",
+    "SELECT 'a & b'::tsquery",
+    "SELECT to_tsvector('english', 'The quick brown fox')",
+    "SELECT to_tsquery('english', 'fox & dog')",
+    "SELECT plainto_tsquery('english', 'The fat rats')",
+    "SELECT phraseto_tsquery('english', 'fat the rat')",
+    "SELECT websearch_to_tsquery('english', 'fat rat -cat')",
+    "SELECT setweight('a:1'::tsvector, 'A')",
+    "SELECT strip('a:1'::tsvector)",
+    "SELECT length('a b'::tsvector)",
+    "SELECT numnode('a & b'::tsquery)",
+    "SELECT querytree('a & b'::tsquery)",
+    "SELECT ts_rank('a:1'::tsvector, 'a'::tsquery)",
+    "SELECT ts_rank_cd('a:1'::tsvector, 'a'::tsquery)",
+    "SELECT ts_headline('english', 'The quick brown fox', to_tsquery('english', 'fox'))",
+    "SELECT tsvector_to_array('b a'::tsvector)",
+    "SELECT array_to_tsvector(ARRAY['b', 'a'])",
+    "SELECT json_to_tsvector('simple', '{\"a\": \"b\"}', '[\"string\"]')",
+    "SELECT 'a:1'::tsvector || 'b:2'::tsvector",
+    "SELECT 'a'::tsquery && 'b'::tsquery",
+    "SELECT 'a'::tsquery @> 'a & b'::tsquery",
+    "SELECT 'a'::tsvector @@ 'a'::tsquery",
+    "SELECT get_current_ts_config()",
+    "SELECT 'english'::regconfig",
 ]
 
 SETUP = [
@@ -82,6 +107,42 @@ class ResultMetadataTests(unittest.TestCase):
                 c_fields = self.metadata(self.c_port, sql)
                 b_fields = self.metadata(self.b_port, sql)
                 self.assertEqual(b_fields, c_fields)
+
+    def test_extended_describe_metadata_matches_c_postgres(self):
+        from test_extended_recovery import ExtendedConn, field_shape, read_events
+
+        queries = [
+            "SELECT to_tsvector('english', 'The quick brown fox')",
+            "SELECT to_tsquery('english', 'fox & dog')",
+            "SELECT ts_rank('a:1'::tsvector, 'a'::tsquery)",
+            "SELECT ts_headline('english', 'The quick brown fox', "
+            "to_tsquery('english', 'fox'))",
+            "SELECT tsvector_to_array('b a'::tsvector)",
+            "SELECT 'a'::tsvector || 'b'::tsvector",
+            "SELECT 'a'::tsquery && 'b'::tsquery",
+            "SELECT 'a'::tsquery <-> 'b'::tsquery",
+            "SELECT 'a'::tsquery @> 'a & b'::tsquery",
+            "SELECT 'a'::tsvector @@ 'a'::tsquery",
+            "SELECT 'a'::tsvector @@@ 'a'::tsquery",
+            "SELECT 'a:1'::tsvector < 'a:2'::tsvector",
+            "SELECT get_current_ts_config()",
+        ]
+
+        def describe(port):
+            conn = ExtendedConn(port)
+            try:
+                results = []
+                for index, sql in enumerate(queries):
+                    statement = f"fts_meta_{index}"
+                    conn.parse(statement, sql)
+                    conn.describe("S", statement)
+                    conn.sync()
+                    results.append(read_events(conn, field_shape=field_shape))
+                return results
+            finally:
+                conn.close()
+
+        self.assertEqual(describe(self.b_port), describe(self.c_port))
 
 
 if __name__ == "__main__":

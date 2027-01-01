@@ -651,3 +651,101 @@ test "observer checkpoint during pending DDL does not persist rolled back change
         assert(guard_after.rows.len() == 1)
     }
 }
+
+test "savepoints roll back DDL inside and around staged catalog changes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "BEGIN", ct_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE sp_base (id int)", ct_params())?
+    let _ = execute_statement(mut db, "SAVEPOINT s1", ct_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE sp_rolled_back (id int)", ct_params())?
+    let _ = execute_statement(mut db, "ROLLBACK TO SAVEPOINT s1", ct_params())?
+    let rows = ct_rows(execute_statement(mut db, "SELECT * FROM sp_base", ct_params())?)
+    assert(rows.rows.len() == 0)
+    let missing = try execute_statement(mut db, "SELECT * FROM sp_rolled_back", ct_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+    let _ = execute_statement(mut db, "ROLLBACK TO SAVEPOINT s1", ct_params())?
+    let _ = execute_statement(mut db, "COMMIT", ct_params())?
+    let base = ct_rows(execute_statement(mut db, "SELECT * FROM sp_base", ct_params())?)
+    assert(base.rows.len() == 0)
+    let still_missing = try execute_statement(mut db, "SELECT * FROM sp_rolled_back", ct_params())
+    assert(still_missing is .Err(.Runtime { code: "42P01", .. }))
+}
+
+test "savepoints preserve DDL made before the savepoint across commit" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE sp_keep (id int)", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s1", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE sp_drop (id int)", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO SAVEPOINT s1", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "COMMIT", ct_params())?
+        let reopened = PersistentDb.open(temp.path())?
+        let kept = ct_rows(reopened.execute("SELECT * FROM sp_keep", ct_params())?)
+        assert(kept.rows.len() == 0)
+        let dropped = try reopened.execute("SELECT * FROM sp_drop", ct_params())
+        assert(dropped is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "session savepoints roll back staged DDL and keep base table" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let pdb = PersistentDb.open(temp.path())?
+        let dbs = DbSession.new()
+        let _ = pdb.execute_session(mut dbs, "BEGIN", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE sp_base2 (id int)", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "SAVEPOINT s", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "CREATE TABLE sp_gone2 (id int)", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO SAVEPOINT s", ct_params())?
+        let base = ct_rows(pdb.execute_session(mut dbs, "SELECT * FROM sp_base2", ct_params())?)
+        assert(base.rows.len() == 0)
+        let gone = try pdb.execute_session(mut dbs, "SELECT * FROM sp_gone2", ct_params())
+        assert(gone is .Err(.Runtime { code: "42P01", .. }))
+        assert(dbs.failed)
+        let _ = pdb.execute_session(mut dbs, "ROLLBACK TO SAVEPOINT s", ct_params())?
+        let _ = pdb.execute_session(mut dbs, "COMMIT", ct_params())?
+        let reopened = PersistentDb.open(temp.path())?
+        let kept = ct_rows(reopened.execute("SELECT * FROM sp_base2", ct_params())?)
+        assert(kept.rows.len() == 0)
+        let dropped = try reopened.execute("SELECT * FROM sp_gone2", ct_params())
+        assert(dropped is .Err(.Runtime { code: "42P01", .. }))
+    }
+}
+
+test "transaction rollback restores checks, partial indexes, and renamed constraints" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE tx_ddl (id int, code text, active bool, CONSTRAINT tx_ddl_code CHECK (code <> 'bad'))", ct_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tx_ddl VALUES (1, 'ok', true)", ct_params())?
+    let tx = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx, "ALTER TABLE tx_ddl ADD CONSTRAINT tx_ddl_id CHECK (id > 0) NOT VALID", ct_params())?
+    let _ = execute_in_transaction(mut db, tx, "ALTER TABLE tx_ddl RENAME CONSTRAINT tx_ddl_code TO tx_ddl_code2", ct_params())?
+    let _ = execute_in_transaction(mut db, tx, "CREATE UNIQUE INDEX tx_ddl_partial ON tx_ddl (id) WHERE active", ct_params())?
+    abort_transaction(mut db, tx)?
+
+    let bad = try execute_statement(mut db, "INSERT INTO tx_ddl VALUES (2, 'bad', false)", ct_params())
+    assert(bad is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO tx_ddl VALUES (1, 'dup', true)", ct_params())?
+    let _ = execute_statement(mut db, "DELETE FROM tx_ddl WHERE code = 'dup'", ct_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE tx_ddl DROP CONSTRAINT tx_ddl_code", ct_params())?
+    let _ = execute_statement(mut db, "INSERT INTO tx_ddl VALUES (3, 'bad', false)", ct_params())?
+    let missing_check = try execute_statement(mut db, "ALTER TABLE tx_ddl DROP CONSTRAINT tx_ddl_id", ct_params())
+    assert(missing_check is .Err(.Runtime { code: "42704", .. }))
+    let missing_rename = try execute_statement(mut db, "ALTER TABLE tx_ddl DROP CONSTRAINT tx_ddl_code2", ct_params())
+    assert(missing_rename is .Err(.Runtime { code: "42704", .. }))
+
+    let tx2 = begin_transaction(mut db)
+    let _ = execute_in_transaction(mut db, tx2, "ALTER TABLE tx_ddl ADD CONSTRAINT tx_ddl_id CHECK (id > 0)", ct_params())?
+    let _ = execute_in_transaction(mut db, tx2, "ALTER TABLE tx_ddl RENAME CONSTRAINT tx_ddl_id TO tx_ddl_positive", ct_params())?
+    let _ = execute_in_transaction(mut db, tx2, "CREATE UNIQUE INDEX tx_ddl_partial ON tx_ddl (id) WHERE active", ct_params())?
+    commit_transaction(mut db, tx2)?
+    let bad_after_commit = try execute_statement(mut db, "INSERT INTO tx_ddl VALUES (0, 'zero', false)", ct_params())
+    assert(bad_after_commit is .Err(.Runtime { code: "23514", .. }))
+    let dup_after_commit = try execute_statement(mut db, "INSERT INTO tx_ddl VALUES (1, 'dup', true)", ct_params())
+    assert(dup_after_commit is .Err(.Runtime { code: "23505", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE tx_ddl DROP CONSTRAINT tx_ddl_positive", ct_params())?
+}

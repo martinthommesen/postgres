@@ -364,6 +364,14 @@ pub fn transport_serve_cached_query(mut transport: Transport, cached_query: [u8]
 }
 
 pub fn transport_wait_readable(transport: view Transport, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let has_pending = match transport {
+        .Plain(_, pending) => pending.len() > 0,
+        .Tls(_, pending) => pending.len() > 0,
+        .Closed => false,
+    }
+    if has_pending {
+        return true
+    }
     let borrowed = match transport {
         .Plain(fd, pending) => fd.borrow(),
         .Tls(stream) => stream.borrow_fd(),

@@ -1,0 +1,507 @@
+namespace postgres.sql
+
+fn maint_value_width(value: view Value) -> u64 {
+    match value {
+        .Null => 0,
+        .Bool(_) => 1,
+        .Int(_) => 4,
+        .Float(_) => 8,
+        .Date(_) => 4,
+        .Time(_) | .Timestamp(_) => 8,
+        .Interval(_, _, _) => 16,
+        .Text(text) => text.len() + 1,
+        .Json(text) | .Jsonb(text) | .Numeric(text) => text.len() + 1,
+        .Bytea(data) => data.len() + 1,
+        .Array(_, _) | .BoundedArray(_, _, _) => match value_text(value) {
+            .Some(text) => text.len() + 1,
+            .None => 8,
+        },
+        _ => 16,
+    }
+}
+
+pub fn compute_table_stat(db: view Database, table_index: u64, snapshot: view Snapshot, xid: u64) -> TableStat {
+    let table = db.tables[table_index]
+    let rows: u64 = 0
+    for row in table.rows {
+        if row_visible(db, row, snapshot, xid) {
+            rows += 1
+        }
+    }
+    let columns = Vec.with_capacity<ColumnStat>(table.columns.len())
+    let total_width: u64 = 0
+    for column_index in 0..table.columns.len() {
+        let null_count: u64 = 0
+        let non_null: u64 = 0
+        let width_sum: u64 = 0
+        let distinct = Vec.new<str>()
+        let min_value: Option<Value> = .None
+        let max_value: Option<Value> = .None
+        for row in table.rows {
+            if !row_visible(db, row, snapshot, xid) {
+                continue
+            }
+            if column_index >= row.values.len() {
+                null_count += 1
+                continue
+            }
+            let value = row.values[column_index]
+            if value is .Null {
+                null_count += 1
+                continue
+            }
+            non_null += 1
+            width_sum += maint_value_width(value)
+            let key = value_text(value) ?? ""
+            let seen = false
+            for existing in distinct {
+                if existing == key {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                distinct.push(key)
+            }
+            match min_value {
+                .Some(current) => {
+                    if compare_order(value, current, false) < 0 {
+                        min_value = .Some(clone_value(value))
+                    }
+                },
+                .None => min_value = .Some(clone_value(value)),
+            }
+            match max_value {
+                .Some(current) => {
+                    if compare_order(value, current, false) > 0 {
+                        max_value = .Some(clone_value(value))
+                    }
+                },
+                .None => max_value = .Some(clone_value(value)),
+            }
+        }
+        let avg_width: u64 = if non_null == 0 { 0 } else { width_sum / non_null }
+        total_width += avg_width
+        columns.push(ColumnStat {
+            null_count
+            distinct_count: distinct.len()
+            min_value
+            max_value
+            avg_width
+        })
+    }
+    let pages: u64 = if rows == 0 {
+        0
+    } else {
+        let bytes = rows * (total_width + 40)
+        let computed = (bytes + 8159) / 8192
+        if computed < 1 { 1 } else { computed }
+    }
+    TableStat { rows, pages, columns }
+}
+
+pub fn analyze_table_at(mut db: Database, table_index: u64, snapshot: view Snapshot, xid: u64) {
+    let stat = compute_table_stat(db, table_index, snapshot, xid)
+    db.tables[table_index].stats = .Some(stat)
+}
+
+fn maint_qualified_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (first, after_first) = read_name(tokens, at)?
+    if tokens[after_first].kind == .Symbol(46) {
+        let (second, after_second) = read_name(tokens, after_first + 1)?
+        return (second, after_second)
+    }
+    (first, after_first)
+}
+
+struct MaintOption {
+    pub name: str
+    pub value: str
+}
+
+fn maint_parse_option_list(tokens: [Token], at: u64, context: str) -> (Vec<MaintOption>, u64) fails { SqlError } {
+    let options = Vec.new<MaintOption>()
+    if tokens[at].kind != .Symbol(40) {
+        return (options, at)
+    }
+    let close = find_matching_paren(tokens, at)?
+    let mut_at: u64 = at + 1
+    while mut_at < close {
+        let name = match tokens[mut_at].kind {
+            .Ident(value) => value.clone(),
+            .QuotedIdent(value) => value.clone(),
+            _ => fail .Syntax { message: "expected option name", position: tokens[mut_at].start },
+        }
+        mut_at += 1
+        let value = ""
+        if mut_at < close && tokens[mut_at].kind != .Symbol(44) {
+            match tokens[mut_at].kind {
+                .Ident(text) => {
+                    value = text.clone()
+                    mut_at += 1
+                },
+                .QuotedIdent(text) => {
+                    value = text.clone()
+                    mut_at += 1
+                },
+                .String(text) => {
+                    value = text.clone()
+                    mut_at += 1
+                },
+                .Int(number) => {
+                    value = std.text.show(number)
+                    mut_at += 1
+                },
+                .Float(number) => {
+                    value = format_float(number)
+                    mut_at += 1
+                },
+                _ => fail .Syntax { message: "invalid ${context} option", position: tokens[mut_at].start },
+            }
+        }
+        options.push(MaintOption { name, value })
+        if mut_at < close {
+            if tokens[mut_at].kind != .Symbol(44) {
+                fail .Syntax { message: "expected comma in ${context} options", position: tokens[mut_at].start }
+            }
+            mut_at += 1
+        }
+    }
+    (options, close + 1)
+}
+
+fn maint_bool_option(name: str, value: str, context: str) -> bool fails { SqlError } {
+    if value.is_empty() {
+        return true
+    }
+    match guc_parse_bool_text(value) {
+        .Some(flag) => flag,
+        .None => {
+            let message = "invalid value for ${context} option \"${name}\": \"${value}\""
+            fail .Runtime { code: "22023", message }
+        },
+    }
+}
+
+fn maint_read_column_list(tokens: [Token], at: u64) -> (Vec<str>, u64) fails { SqlError } {
+    let columns = Vec.new<str>()
+    if tokens[at].kind != .Symbol(40) {
+        return (columns, at)
+    }
+    let close = find_matching_paren(tokens, at)?
+    let mut_at = at + 1
+    while mut_at < close {
+        let (name, after) = read_name(tokens, mut_at)?
+        columns.push(name)
+        mut_at = after
+        if mut_at < close {
+            if tokens[mut_at].kind != .Symbol(44) {
+                fail .Syntax { message: "expected comma in column list", position: tokens[mut_at].start }
+            }
+            mut_at += 1
+        }
+    }
+    (columns, close + 1)
+}
+
+fn maint_find_table_index(db: view Database, name: str) -> u64 fails { SqlError } {
+    match find_table(db.tables, name) {
+        .Some(index) => index,
+        .None => {
+            let message = "relation \"${name}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+}
+
+fn maint_validate_columns(table: view Table, columns: [str]) -> () fails { SqlError } {
+    for name in columns {
+        if find_column(table.columns, name) is .None {
+            let message = "column \"${name}\" of relation \"${table.name}\" does not exist"
+            fail .Runtime { code: "42703", message }
+        }
+    }
+}
+
+pub fn execute_analyze_command(mut db: Database, tokens: [Token], snapshot: view Snapshot, xid: u64) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let (options, after_options) = maint_parse_option_list(tokens, at, "ANALYZE")?
+    at = after_options
+    for option in options {
+        if option.name == "verbose" || option.name == "skip_locked" || option.name == "only" || option.name == "buffer_usage_limit" {
+            continue
+        }
+        let message = "unrecognized ANALYZE option \"${option.name}\""
+        fail .Runtime { code: "42601", message }
+    }
+    // Legacy unparenthesized option words.
+    loop {
+        if tokens[at].kind is .Ident(word) && (word == "verbose" || word == "skip_locked") {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+        for table_index in 0..db.tables.len() {
+            analyze_table_at(mut db, table_index, snapshot, xid)
+        }
+        return .Command("ANALYZE")
+    }
+    loop {
+        if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+            break
+        }
+        let (name, after_name) = maint_qualified_name(tokens, at)?
+        let table_index = maint_find_table_index(db, name)?
+        let (columns, after_columns) = maint_read_column_list(tokens, after_name)?
+        maint_validate_columns(db.tables[table_index], columns)?
+        analyze_table_at(mut db, table_index, snapshot, xid)
+        at = after_columns
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    finish_statement(tokens, at)?
+    .Command("ANALYZE")
+}
+
+fn vacuum_table_rows(mut db: Database, table_index: u64) -> u64 {
+    let removed: u64 = 0
+    let rows = std.mem.take(mut db.tables[table_index].rows)
+    let kept = Vec.new<RowVersion>()
+    for row in move rows {
+        let version = row
+        if status_of(db, version.xmin) == TX_ABORTED {
+            removed += 1
+            continue
+        }
+        if version.xmax != 0 {
+            let delete_status = status_of(db, version.xmax)
+            if delete_status == TX_ABORTED {
+                version.xmax = 0
+            } else if delete_status == TX_COMMITTED {
+                removed += 1
+                continue
+            }
+        }
+        kept.push(version)
+    }
+    db.tables[table_index].rows = kept
+    let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+    removed
+}
+
+pub fn execute_vacuum_command(mut db: Database, tokens: [Token], snapshot: view Snapshot, xid: u64) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let full = false
+    let do_analyze = false
+    let (options, after_options) = maint_parse_option_list(tokens, at, "VACUUM")?
+    at = after_options
+    if after_options > at || options.len() > 0 {
+        for option in options {
+            if option.name == "full" {
+                full = maint_bool_option(option.name, option.value, "VACUUM")?
+            } else if option.name == "analyze" || option.name == "analyse" {
+                do_analyze = maint_bool_option(option.name, option.value, "VACUUM")?
+            } else if option.name == "freeze" || option.name == "verbose" || option.name == "disable_page_skipping" || option.name == "skip_locked" || option.name == "truncate" || option.name == "only" || option.name == "process_main" || option.name == "process_toast" || option.name == "index_cleanup" || option.name == "parallel" || option.name == "buffer_usage_limit" {
+                continue
+            } else {
+                let message = "unrecognized VACUUM option \"${option.name}\""
+                fail .Runtime { code: "42601", message }
+            }
+        }
+    }
+    loop {
+        if tokens[at].kind is .Ident(word) {
+            if word == "full" {
+                full = true
+                at += 1
+                continue
+            } else if word == "freeze" || word == "verbose" || word == "disable_page_skipping" || word == "skip_locked" || word == "truncate" || word == "only" {
+                at += 1
+                continue
+            } else if word == "analyze" || word == "analyse" {
+                do_analyze = true
+                at += 1
+                continue
+            }
+        }
+        break
+    }
+    if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+        for table_index in 0..db.tables.len() {
+            let _ = vacuum_table_rows(mut db, table_index)
+            if full {
+                let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+            }
+            if do_analyze {
+                analyze_table_at(mut db, table_index, snapshot, xid)
+            }
+        }
+        return .Command("VACUUM")
+    }
+    loop {
+        if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+            break
+        }
+        let (name, after_name) = maint_qualified_name(tokens, at)?
+        let table_index = maint_find_table_index(db, name)?
+        let (columns, after_columns) = maint_read_column_list(tokens, after_name)?
+        maint_validate_columns(db.tables[table_index], columns)?
+        let _ = vacuum_table_rows(mut db, table_index)
+        if full {
+            let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+        }
+        if do_analyze {
+            analyze_table_at(mut db, table_index, snapshot, xid)
+        }
+        at = after_columns
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    finish_statement(tokens, at)?
+    .Command("VACUUM")
+}
+
+pub fn execute_reindex_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let (options, after_options) = maint_parse_option_list(tokens, at, "REINDEX")?
+    at = after_options
+    for option in options {
+        if option.name == "verbose" || option.name == "concurrently" || option.name == "tablespace" {
+            continue
+        }
+        let message = "unrecognized REINDEX option \"${option.name}\""
+        fail .Runtime { code: "42601", message }
+    }
+    if tokens[at].kind == .Ident("verbose") {
+        at += 1
+    }
+    let kind = match tokens[at].kind {
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected REINDEX target", position: tokens[at].start },
+    };
+    if kind != "index" && kind != "table" && kind != "schema" && kind != "database" && kind != "system" {
+        let message = "unrecognized REINDEX target \"${kind}\""
+        fail .Runtime { code: "42601", message }
+    }
+    at += 1
+    if tokens[at].kind == .Ident("concurrently") {
+        at += 1
+    }
+    if kind == "system" {
+        let _ = rebuild_all_indexes(mut db) catch { _ => () }
+        return .Command("REINDEX")
+    }
+    let (name, after_name) = maint_qualified_name(tokens, at)?
+    at = after_name
+    if tokens[at].kind == .Ident("concurrently") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    if kind == "index" {
+        match find_index_global(db.tables, name) {
+            .Some(found) => {
+                let table_index = found.0
+                let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+            },
+            .None => {
+                let message = "relation \"${name}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            },
+        }
+    } else if kind == "table" {
+        let table_index = maint_find_table_index(db, name)?
+        let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+    } else if kind == "schema" {
+        if name != "public" && name != "pg_catalog" {
+            let message = "schema \"${name}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        let _ = rebuild_all_indexes(mut db) catch { _ => () }
+    } else if kind == "database" {
+        if name != "postgres" {
+            fail .Runtime { code: "0A000", message: "can only reindex the currently open database" }
+        }
+        let _ = rebuild_all_indexes(mut db) catch { _ => () }
+    }
+    .Command("REINDEX")
+}
+
+fn cluster_sort_rows(move rows: Vec<RowVersion>, column: u64) -> Vec<RowVersion> {
+    let count = rows.len()
+    let mut_i: u64 = 1
+    while mut_i < count {
+        let mut_j = mut_i
+        while mut_j > 0 {
+            let left = rows[mut_j - 1].values[column]
+            let right = rows[mut_j].values[column]
+            if compare_order(left, right, false) <= 0 {
+                break
+            }
+            std.Vec.swap(mut rows, mut_j - 1, mut_j)
+            mut_j -= 1
+        }
+        mut_i += 1
+    }
+    rows
+}
+
+pub fn execute_cluster_command(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let (options, after_options) = maint_parse_option_list(tokens, at, "CLUSTER")?
+    at = after_options
+    for option in options {
+        if option.name == "verbose" {
+            continue
+        }
+        let message = "unrecognized CLUSTER option \"${option.name}\""
+        fail .Runtime { code: "42601", message }
+    }
+    if tokens[at].kind == .Ident("verbose") {
+        at += 1
+    }
+    if tokens[at].kind == .End || tokens[at].kind == .Symbol(59) {
+        return .Command("CLUSTER")
+    }
+    let (name, after_name) = maint_qualified_name(tokens, at)?
+    let table_index = maint_find_table_index(db, name)?
+    at = after_name
+    if tokens[at].kind == .Ident("using") {
+        let (index_name, after_index) = maint_qualified_name(tokens, at + 1)?
+        at = after_index
+        finish_statement(tokens, at)?
+        match find_index_global(db.tables, index_name) {
+            .Some(found) => {
+                if found.0 != table_index {
+                    let message = "index \"${index_name}\" for table \"${name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                }
+                let column = db.tables[table_index].indexes[found.1].column
+                let rows = std.mem.take(mut db.tables[table_index].rows)
+                let sorted = cluster_sort_rows(move rows, column)
+                db.tables[table_index].rows = sorted
+                let ctx = catalog_context(db)
+    let _ = rebuild_table_indexes(ctx, mut db.tables[table_index]) catch { _ => () }
+                return .Command("CLUSTER")
+            },
+            .None => {
+                let message = "index \"${index_name}\" for table \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+    }
+    finish_statement(tokens, at)?
+    .Command("CLUSTER")
+}

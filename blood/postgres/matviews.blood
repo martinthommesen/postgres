@@ -1,0 +1,281 @@
+namespace postgres.sql
+
+fn check_relation_selectable(db: view Database, table_index: u64) fails { SqlError } {
+    let table = db.tables[table_index]
+    if relation_is_matview(table) && !table.populated {
+        let message = "materialized view \"${object_basename(table.name)}\" has not been populated"
+        fail .Runtime { code: "55000", message }
+    }
+}
+
+fn execute_create_materialized_view(mut db: Database, tokens: [Token], sql: str, params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("materialized") || tokens[at + 1].kind != .Ident("view") {
+        fail .Syntax { message: "expected MATERIALIZED VIEW", position: tokens[at].start }
+    }
+    at += 2
+    let if_not_exists = match_if_not_exists(tokens, at)
+    if if_not_exists {
+        at += 3
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let name = resolve_relation_for_create(mut db, schema_raw, raw_name, false)?
+    let columns_override = Vec.new<str>()
+    if tokens[at].kind == .Symbol(40) {
+        let close_index = find_matching_paren(tokens, at)?
+        let cursor = at + 1
+        while cursor < close_index {
+            let (column_name, after_column) = read_name(tokens, cursor)?
+            columns_override.push(column_name)
+            cursor = after_column
+            if tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if cursor != close_index {
+                fail .Syntax { message: "expected comma or closing parenthesis", position: tokens[cursor].start }
+            }
+        }
+        at = close_index + 1
+    }
+    let parsed_options = parse_table_options(tokens, at)?
+    at = parsed_options.0
+    if parsed_options.1 != 0 {
+        fail .Runtime { code: "42P16", message: "ON COMMIT is not allowed on materialized views" }
+    }
+    if tokens[at].kind != .Ident("as") {
+        fail .Syntax { message: "expected AS in CREATE MATERIALIZED VIEW", position: tokens[at].start }
+    }
+    at += 1
+    if !starts_row_query(tokens[at]) {
+        fail .Syntax { message: "expected query after AS", position: tokens[at].start }
+    }
+    let query_end_info = find_ctas_query_end(tokens, at)?
+    let query_end = query_end_info.0
+    let skip_data = query_end_info.1
+    if relation_exists(db, name) {
+        if if_not_exists {
+            return .Command("CREATE MATERIALIZED VIEW")
+        }
+        let message = "relation \"${raw_name}\" already exists"
+        fail .Runtime { code: "42P07", message }
+    }
+    let query_tokens = clone_token_range(tokens, at, query_end)
+    let result = execute_with_xid(mut db, query_tokens, sql, params, xid, snapshot)?
+    let result_set = match result {
+        .Rows(set) => set,
+        .Command(_) => fail .Unsupported { feature: "CREATE MATERIALIZED VIEW result", position: tokens[at].start },
+    }
+    if columns_override.len() > 0 && columns_override.len() != result_set.columns.len() {
+        fail .Runtime { code: "42601", message: "CREATE MATERIALIZED VIEW has mismatched column count" }
+    }
+    let columns = Vec.with_capacity<ColumnDef>(result_set.columns.len())
+    for i in 0..result_set.columns.len() {
+        let info = result_set.columns[i]
+        let column_name = if columns_override.len() > 0 { columns_override[i].clone() } else { info.name.clone() }
+        columns.push(ColumnDef {
+            name: column_name
+            type_oid: info.type_oid
+            type_size: info.type_size
+            typmod: info.type_modifier
+            collation_oid: 0
+            nullable: true
+            unique: false
+            primary_key: false
+            default_value: .None
+            default_tokens: .None
+            references: .None
+            identity: 0
+            identity_next: 1
+            generated_tokens: .None
+            system: false
+        })
+    }
+    let rows = Vec.with_capacity<RowVersion>(result_set.rows.len())
+    if !skip_data {
+        for i in 0..result_set.rows.len() {
+            let row_id = allocate_row_id(mut db)
+            rows.push(RowVersion { xmin: xid, xmax: 0, row_id, values: clone_row_values(result_set.rows[i]) })
+        }
+    }
+    let row_count = rows.len()
+    let table = Table {
+        name: name.clone()
+        columns
+        rows
+        indexes: Vec.new<Index>()
+        composite_uniques: Vec.new<CompositeUnique>()
+        foreign_keys: Vec.new<TableForeignKey>()
+        checks: Vec.new<CheckConstraint>()
+        exclusion_constraints: Vec.new<ExclusionConstraint>()
+        persistence: 0
+        on_commit: 0
+        relkind: 1
+        matview_sql: sql.clone()
+        matview_tokens: clone_token_range(tokens, at, query_end)
+        populated: !skip_data
+        replica_identity: 0
+        replica_identity_index: ""
+        owner: current_user_oid(db)
+        rls_enabled: false
+        rls_forced: false
+        policies: Vec.new<Policy>()
+        stats: .None
+        parents: Vec.new<str>()
+        partition_strategy: 0
+        partition_columns: Vec.new<u64>()
+        partition_bound: .None
+    }
+    db.tables.push(table)
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    if skip_data {
+        .Command("CREATE MATERIALIZED VIEW")
+    } else {
+        .Command("SELECT ${row_count}")
+    }
+}
+
+fn execute_refresh_materialized_view(mut db: Database, tokens: [Token], params: [Option<Value>], xid: u64, snapshot: Snapshot) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("materialized") || tokens[at + 1].kind != .Ident("view") {
+        fail .Syntax { message: "expected MATERIALIZED VIEW", position: tokens[at].start }
+    }
+    at += 2
+    if tokens[at].kind == .Ident("concurrently") {
+        at += 1
+    }
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+    at = after_name
+    let skip_data = false
+    if tokens[at].kind == .Ident("with") {
+        if tokens[at + 1].kind == .Ident("no") && tokens[at + 2].kind == .Ident("data") {
+            skip_data = true
+            at += 3
+        } else if tokens[at + 1].kind == .Ident("data") {
+            at += 2
+        }
+    }
+    finish_statement(tokens, at)?
+    let lookup = resolve_relation_lookup(db, schema_raw, raw_name)
+    let key = match lookup {
+        .Some(value) => value,
+        .None => {
+            let message = "relation \"${display}\" does not exist"
+            fail .Runtime { code: "42P01", message }
+        },
+    }
+    let table_index = match find_table(db.tables, key) {
+        .Some(index) => index,
+        .None => {
+            let message = "\"${display}\" is not a materialized view"
+            fail .Runtime { code: "42809", message }
+        },
+    }
+    if !relation_is_matview(db.tables[table_index]) {
+        let message = "\"${display}\" is not a materialized view"
+        fail .Runtime { code: "42809", message }
+    }
+    if skip_data {
+        db.tables[table_index].rows = Vec.new<RowVersion>()
+        for i in 0..db.tables[table_index].indexes.len() {
+            db.tables[table_index].indexes[i].entries = Vec.new<IndexEntry>()
+        }
+        db.tables[table_index].populated = false
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("REFRESH MATERIALIZED VIEW")
+    }
+    let query_tokens = Vec.with_capacity<Token>(db.tables[table_index].matview_tokens.len())
+    for i in 0..db.tables[table_index].matview_tokens.len() {
+        query_tokens.push(clone_token(db.tables[table_index].matview_tokens[i]))
+    }
+    let result = execute_with_xid(mut db, query_tokens, "", params, xid, snapshot)?
+    let result_set = match result {
+        .Rows(set) => set,
+        .Command(_) => fail .Unsupported { feature: "REFRESH MATERIALIZED VIEW result", position: tokens[0].start },
+    }
+    if result_set.columns.len() != db.tables[table_index].columns.len() {
+        let message = "materialized view \"${object_basename(key)}\" query column count changed"
+        fail .Runtime { code: "42601", message }
+    }
+    let rows = Vec.with_capacity<RowVersion>(result_set.rows.len())
+    for i in 0..result_set.rows.len() {
+        let row_id = allocate_row_id(mut db)
+        rows.push(RowVersion { xmin: xid, xmax: 0, row_id, values: clone_row_values(result_set.rows[i]) })
+    }
+    db.tables[table_index].rows = rows
+    for i in 0..db.tables[table_index].indexes.len() {
+        db.tables[table_index].indexes[i].entries = Vec.new<IndexEntry>()
+    }
+    let ctx = catalog_context(db)
+    rebuild_table_indexes(ctx, mut db.tables[table_index])?
+    db.tables[table_index].populated = true
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("REFRESH MATERIALIZED VIEW")
+}
+
+fn execute_drop_materialized_view(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    if tokens[at].kind != .Ident("materialized") || tokens[at + 1].kind != .Ident("view") {
+        fail .Syntax { message: "expected MATERIALIZED VIEW", position: tokens[at].start }
+    }
+    at += 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let names = Vec.new<str>()
+    let displays = Vec.new<str>()
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+        let display = if schema_raw == "" { raw_name.clone() } else { "${schema_raw}.${raw_name}" }
+        displays.push(display)
+        match resolve_relation_lookup(db, schema_raw, raw_name) {
+            .Some(key) => names.push(key),
+            .None => names.push(""),
+        }
+        at = after_name
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for i in 0..names.len() {
+        if names[i] == "" {
+            if !if_exists {
+                let message = "materialized view \"${displays[i]}\" does not exist"
+                fail .Runtime { code: "42P01", message }
+            }
+            continue
+        }
+        let key = names[i].clone()
+        let table_index = match find_table(db.tables, key) {
+            .Some(index) => index,
+            .None => {
+                let message = "\"${displays[i]}\" is not a materialized view"
+                fail .Runtime { code: "42809", message }
+            },
+        }
+        if !relation_is_matview(db.tables[table_index]) {
+            let message = "\"${displays[i]}\" is not a materialized view"
+            fail .Runtime { code: "42809", message }
+        }
+        let temp = relation_is_temp(key)
+        let dropped_mv = db.tables[table_index].name.clone()
+        let _ = std.Vec.try_remove(mut db.tables, table_index)
+        comment_remove_relation(mut db, dropped_mv)
+        db.last_statement_wrote = true
+        db.last_statement_temp = temp
+    }
+    .Command("DROP MATERIALIZED VIEW")
+}

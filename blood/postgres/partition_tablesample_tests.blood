@@ -1,0 +1,215 @@
+namespace postgres.sql
+
+fn pt_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn pt_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn pt_command(move result: StatementResult) -> str {
+    match move result {
+        .Command(tag) => tag,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn pt_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "table inheritance visibility ONLY tableoid and DML routing" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pt_parent (a int, b text)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_child (b text, c int) INHERITS (pt_parent)", pt_params())?
+    assert(db.tables.len() == 2)
+    assert(db.tables[1].parents.len() == 1 && db.tables[1].parents[0] == "pt_parent")
+    assert(db.tables[1].columns.len() == 3)
+    assert(db.tables[1].columns[0].name == "a")
+    let _ = execute_statement(mut db, "INSERT INTO pt_parent VALUES (1, 'p')", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_child VALUES (2, 'c', 20)", pt_params())?
+
+    let all = pt_rows(execute_statement(mut db, "SELECT a, b FROM pt_parent ORDER BY a", pt_params())?)
+    assert(all.rows.len() == 2)
+    assert(pt_text(all, 0, 1) == "p" && pt_text(all, 1, 1) == "c")
+    let only_parent = pt_rows(execute_statement(mut db, "SELECT a FROM ONLY pt_parent ORDER BY a", pt_params())?)
+    assert(only_parent.rows.len() == 1 && pt_text(only_parent, 0, 0) == "1")
+    let child_only = pt_rows(execute_statement(mut db, "SELECT a, b, c FROM pt_child ORDER BY a", pt_params())?)
+    assert(child_only.rows.len() == 1 && pt_text(child_only, 0, 2) == "20")
+    let tableoids = pt_rows(execute_statement(mut db, "SELECT a, tableoid::regclass FROM pt_parent ORDER BY a", pt_params())?)
+    assert(pt_text(tableoids, 0, 1) == "pt_parent")
+    assert(pt_text(tableoids, 1, 1) == "pt_child")
+    let inherited = pt_rows(execute_statement(mut db, "SELECT inhrelid::regclass, inhparent::regclass FROM pg_inherits WHERE inhparent = 'pt_parent'::regclass", pt_params())?)
+    assert(inherited.rows.len() == 1)
+    assert(pt_text(inherited, 0, 0) == "pt_child")
+
+    let _ = execute_statement(mut db, "UPDATE pt_parent SET b = b || '!' WHERE a >= 1", pt_params())?
+    let updated = pt_rows(execute_statement(mut db, "SELECT a, b FROM pt_parent ORDER BY a", pt_params())?)
+    assert(pt_text(updated, 0, 1) == "p!" && pt_text(updated, 1, 1) == "c!")
+    let _ = execute_statement(mut db, "DELETE FROM pt_parent WHERE a = 2", pt_params())?
+    let after_delete = pt_rows(execute_statement(mut db, "SELECT count(*) FROM pt_parent", pt_params())?)
+    assert(pt_text(after_delete, 0, 0) == "1")
+    let _ = execute_statement(mut db, "TRUNCATE pt_parent", pt_params())?
+    let after_truncate = pt_rows(execute_statement(mut db, "SELECT count(*) FROM pt_child", pt_params())?)
+    assert(pt_text(after_truncate, 0, 0) == "0")
+}
+
+test "range list and hash partition routing and catalog metadata" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pt_range (a int, b text) PARTITION BY RANGE (a)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_range1 PARTITION OF pt_range FOR VALUES FROM (1) TO (10)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_range2 PARTITION OF pt_range FOR VALUES FROM (10) TO (20)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_range_d PARTITION OF pt_range DEFAULT", pt_params())?
+    assert(db.tables[0].partition_strategy == 1)
+    assert(db.tables[0].partition_columns.len() == 1)
+    assert(db.tables[1].partition_bound is .Some(_))
+    let _ = execute_statement(mut db, "INSERT INTO pt_range VALUES (2, 'two'), (12, 'twelve'), (20, 'twenty')", pt_params())?
+    let routed = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_range ORDER BY a", pt_params())?)
+    assert(routed.rows.len() == 3)
+    assert(pt_text(routed, 0, 0) == "pt_range1")
+    assert(pt_text(routed, 1, 0) == "pt_range2")
+    assert(pt_text(routed, 2, 0) == "pt_range_d")
+    let _ = execute_statement(mut db, "UPDATE pt_range SET a = a + 10 WHERE a = 2", pt_params())?
+    let moved = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_range WHERE b = 'two'", pt_params())?)
+    assert(moved.rows.len() == 1 && pt_text(moved, 0, 0) == "pt_range2")
+    let no_partition = try execute_statement(mut db, "CREATE TABLE pt_range_no_default (a int) PARTITION BY RANGE (a)", pt_params())
+    assert(no_partition is .Ok(.Command(_)))
+    let _ = execute_statement(mut db, "CREATE TABLE pt_range_only PARTITION OF pt_range_no_default FOR VALUES FROM (1) TO (5)", pt_params())?
+    let missing = try execute_statement(mut db, "INSERT INTO pt_range_no_default VALUES (9)", pt_params())
+    assert(missing is .Err(.Runtime { code: "23514", .. }))
+
+    let part_catalog = pt_rows(execute_statement(mut db, "SELECT partstrat, partnatts, partattrs, partclass FROM pg_partitioned_table WHERE partrelid = 'pt_range'::regclass", pt_params())?)
+    assert(pt_text(part_catalog, 0, 0) == "r")
+    assert(pt_text(part_catalog, 0, 1) == "1")
+    assert(pt_text(part_catalog, 0, 2) == "1")
+    assert(pt_text(part_catalog, 0, 3) == "1978")
+    let relmeta = pt_rows(execute_statement(mut db, "SELECT relkind, relispartition, pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname IN ('pt_range', 'pt_range1', 'pt_range_d') ORDER BY relname", pt_params())?)
+    assert(pt_text(relmeta, 0, 0) == "p" && pt_text(relmeta, 0, 1) == "f")
+    assert(pt_text(relmeta, 1, 0) == "r" && pt_text(relmeta, 1, 1) == "t")
+    assert(pt_text(relmeta, 1, 2) == "FOR VALUES FROM (1) TO (10)")
+    assert(pt_text(relmeta, 2, 2) == "DEFAULT")
+
+    let _ = execute_statement(mut db, "CREATE TABLE pt_list (a int) PARTITION BY LIST (a)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_list1 PARTITION OF pt_list FOR VALUES IN (1, 2)", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_list VALUES (1), (2)", pt_params())?
+    let list_rows = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_list ORDER BY a", pt_params())?)
+    assert(list_rows.rows.len() == 2 && pt_text(list_rows, 1, 0) == "pt_list1")
+
+    let _ = execute_statement(mut db, "CREATE TABLE pt_hash (a int) PARTITION BY HASH (a)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_hash0 PARTITION OF pt_hash FOR VALUES WITH (MODULUS 4, REMAINDER 0)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_hash1 PARTITION OF pt_hash FOR VALUES WITH (MODULUS 4, REMAINDER 1)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_hash2 PARTITION OF pt_hash FOR VALUES WITH (MODULUS 4, REMAINDER 2)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_hash3 PARTITION OF pt_hash FOR VALUES WITH (MODULUS 4, REMAINDER 3)", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_hash VALUES (0), (1), (2), (3)", pt_params())?
+    let hash_rows = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_hash ORDER BY a", pt_params())?)
+    assert(hash_rows.rows.len() == 4)
+    assert(pt_text(hash_rows, 0, 0) == "pt_hash0")
+    assert(pt_text(hash_rows, 1, 0) == "pt_hash0")
+    assert(pt_text(hash_rows, 2, 0) == "pt_hash2")
+    assert(pt_text(hash_rows, 3, 0) == "pt_hash1")
+}
+
+test "partition attach detach constraints and index propagation" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pt_att (a int, b text) PARTITION BY RANGE (a)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_att1 PARTITION OF pt_att FOR VALUES FROM (1) TO (10)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_att_extra (a int, b text)", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_att_extra VALUES (15, 'fifteen')", pt_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE pt_att ATTACH PARTITION pt_att_extra FOR VALUES FROM (10) TO (20)", pt_params())?
+    let attached = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_att ORDER BY a", pt_params())?)
+    assert(attached.rows.len() == 1 && pt_text(attached, 0, 0) == "pt_att_extra")
+    let _ = execute_statement(mut db, "CREATE INDEX pt_att_a_idx ON pt_att (a)", pt_params())?
+    assert(db.tables[1].indexes.len() == 1)
+    assert(db.tables[2].indexes.len() == 1)
+    let _ = execute_statement(mut db, "ALTER TABLE pt_att ADD CONSTRAINT pt_att_pos CHECK (a > 0)", pt_params())?
+    assert(db.tables[1].checks.len() == 1)
+    assert(db.tables[2].checks.len() == 1)
+    let bad = try execute_statement(mut db, "INSERT INTO pt_att VALUES (-1, 'bad')", pt_params())
+    assert(bad is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE pt_att DETACH PARTITION pt_att_extra", pt_params())?
+    let detached = pt_rows(execute_statement(mut db, "SELECT count(*) FROM pt_att", pt_params())?)
+    assert(pt_text(detached, 0, 0) == "0")
+    let still_there = pt_rows(execute_statement(mut db, "SELECT a FROM pt_att_extra", pt_params())?)
+    assert(still_there.rows.len() == 1)
+}
+
+test "tablesample system and bernoulli repeatable aliases joins and bounds" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE pt_ts (a int, b text)", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_ts VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e'),(6,'f'),(7,'g'),(8,'h'),(9,'i'),(10,'j')", pt_params())?
+    let bern = pt_rows(execute_statement(mut db, "SELECT a FROM pt_ts TABLESAMPLE BERNOULLI (50) REPEATABLE (0) ORDER BY a", pt_params())?)
+    assert(bern.rows.len() == 5)
+    assert(pt_text(bern, 0, 0) == "4" && pt_text(bern, 4, 0) == "9")
+    let sys = pt_rows(execute_statement(mut db, "SELECT a FROM pt_ts TABLESAMPLE SYSTEM (50) REPEATABLE (0) ORDER BY a", pt_params())?)
+    assert(sys.rows.len() == 0)
+    let all = pt_rows(execute_statement(mut db, "SELECT a FROM pt_ts AS t TABLESAMPLE SYSTEM (100) REPEATABLE (1) ORDER BY a", pt_params())?)
+    assert(all.rows.len() == 10)
+    let none = pt_rows(execute_statement(mut db, "SELECT count(*) FROM pt_ts TABLESAMPLE BERNOULLI (0) REPEATABLE (1)", pt_params())?)
+    assert(pt_text(none, 0, 0) == "0")
+    let joined = pt_rows(execute_statement(mut db, "SELECT t.a FROM pt_ts AS t TABLESAMPLE BERNOULLI (50) REPEATABLE (0) JOIN pt_ts AS s ON s.a = t.a ORDER BY t.a", pt_params())?)
+    assert(joined.rows.len() == 5 && pt_text(joined, 0, 0) == "4")
+    let filtered = pt_rows(execute_statement(mut db, "SELECT t.a FROM pt_ts AS t TABLESAMPLE BERNOULLI (50) REPEATABLE (0) WHERE t.a > 5 ORDER BY t.a", pt_params())?)
+    assert(filtered.rows.len() == 3 && pt_text(filtered, 0, 0) == "6")
+    let invalid = try execute_statement(mut db, "SELECT * FROM pt_ts TABLESAMPLE SYSTEM (101)", pt_params())
+    assert(invalid is .Err(.Runtime { code: "22023", .. }))
+    let null_arg = try execute_statement(mut db, "SELECT * FROM pt_ts TABLESAMPLE SYSTEM (NULL)", pt_params())
+    assert(null_arg is .Err(.Runtime { code: "22023", .. }))
+}
+
+test "partition and inheritance metadata and rows survive checkpoint replay" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let pdb = PersistentDb.open(dir)?
+        let _ = pdb.execute("CREATE TABLE pt_ck (a int, b text) PARTITION BY RANGE (a)", pt_params())?
+        let _ = pdb.execute("CREATE TABLE pt_ck1 PARTITION OF pt_ck FOR VALUES FROM (1) TO (10)", pt_params())?
+        let _ = pdb.execute("CREATE TABLE pt_ck_d PARTITION OF pt_ck DEFAULT", pt_params())?
+        let _ = pdb.execute("INSERT INTO pt_ck VALUES (2, 'two'), (12, 'twelve')", pt_params())?
+        let _ = pdb.execute("CREATE TABLE pt_ci (a int)", pt_params())?
+        let _ = pdb.execute("CREATE TABLE pt_cic (b text) INHERITS (pt_ci)", pt_params())?
+        let _ = pdb.execute("INSERT INTO pt_ci VALUES (1)", pt_params())?
+        let _ = pdb.execute("INSERT INTO pt_cic VALUES (2, 'child')", pt_params())?
+        let _ = pdb.checkpoint()?
+
+        let reopened = PersistentDb.open(dir)?
+        let rows = pt_rows(reopened.execute("SELECT tableoid::regclass, a FROM pt_ck ORDER BY a", pt_params())?)
+        assert(rows.rows.len() == 2)
+        assert(pt_text(rows, 0, 0) == "pt_ck1")
+        assert(pt_text(rows, 1, 0) == "pt_ck_d")
+        let bounds = pt_rows(reopened.execute("SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname IN ('pt_ck1', 'pt_ck_d') ORDER BY relname", pt_params())?)
+        assert(pt_text(bounds, 0, 0) == "FOR VALUES FROM (1) TO (10)")
+        assert(pt_text(bounds, 1, 0) == "DEFAULT")
+        let inherited = pt_rows(reopened.execute("SELECT tableoid::regclass, a FROM pt_ci ORDER BY a", pt_params())?)
+        assert(inherited.rows.len() == 2)
+        assert(pt_text(inherited, 0, 0) == "pt_ci")
+        assert(pt_text(inherited, 1, 0) == "pt_cic")
+        let links = pt_rows(reopened.execute("SELECT count(*) FROM pg_inherits", pt_params())?)
+        assert(pt_text(links, 0, 0) == "3")
+    }
+}
+
+test "partition DDL and tuple movement roll back inside transactions" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "BEGIN", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_rb (a int) PARTITION BY RANGE (a)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_rb1 PARTITION OF pt_rb FOR VALUES FROM (1) TO (10)", pt_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE pt_rb2 PARTITION OF pt_rb FOR VALUES FROM (10) TO (20)", pt_params())?
+    let _ = execute_statement(mut db, "INSERT INTO pt_rb VALUES (2)", pt_params())?
+    let _ = execute_statement(mut db, "UPDATE pt_rb SET a = 12 WHERE a = 2", pt_params())?
+    let moved = pt_rows(execute_statement(mut db, "SELECT tableoid::regclass, a FROM pt_rb", pt_params())?)
+    assert(moved.rows.len() == 1 && pt_text(moved, 0, 0) == "pt_rb2")
+    let _ = execute_statement(mut db, "ROLLBACK", pt_params())?
+    let missing = try execute_statement(mut db, "SELECT * FROM pt_rb", pt_params())
+    assert(missing is .Err(.Runtime { code: "42P01", .. }))
+}

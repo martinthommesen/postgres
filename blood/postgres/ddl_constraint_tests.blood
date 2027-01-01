@@ -1,0 +1,193 @@
+namespace postgres.sql
+
+fn ddl_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+test "multi-column CHECK constraints enforce row expressions with NULL semantics" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_mc (id int PRIMARY KEY, lo int, hi int, CHECK (lo IS NULL OR hi IS NULL OR lo <= hi), CONSTRAINT ddl_mc_positive CHECK (lo > 0 OR hi > 0))", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_mc VALUES (1, 1, 2), (2, NULL, 5), (3, 5, NULL), (4, NULL, NULL)", ddl_params())?
+    let invalid_range = try execute_statement(mut db, "INSERT INTO ddl_mc VALUES (5, 5, 2)", ddl_params())
+    assert(invalid_range is .Err(.Runtime { code: "23514", .. }))
+    let invalid_positive = try execute_statement(mut db, "INSERT INTO ddl_mc VALUES (6, -2, -1)", ddl_params())
+    assert(invalid_positive is .Err(.Runtime { code: "23514", .. }))
+    let invalid_update = try execute_statement(mut db, "UPDATE ddl_mc SET lo = 9 WHERE id = 1", ddl_params())
+    assert(invalid_update is .Err(.Runtime { code: "23514", .. }))
+    let rows = require_rows(execute_statement(mut db, "SELECT count(*) FROM ddl_mc", ddl_params())?)
+    assert(value_text(rows.rows[0][0]) == .Some("4"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_colref (a int, b int CHECK (b >= a))", ddl_params())?
+    let bad_colref = try execute_statement(mut db, "INSERT INTO ddl_colref VALUES (2, 1)", ddl_params())
+    assert(bad_colref is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO ddl_colref VALUES (1, 2)", ddl_params())?
+}
+
+test "ALTER TABLE check validation, rename, and column rename keep expressions current" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_nv (a int)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_nv VALUES (-1)", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_nv ADD CONSTRAINT ddl_nv_pos CHECK (a > 0) NOT VALID", ddl_params())?
+    let new_bad = try execute_statement(mut db, "INSERT INTO ddl_nv VALUES (-2)", ddl_params())
+    assert(new_bad is .Err(.Runtime { code: "23514", .. }))
+    let validate_bad = try execute_statement(mut db, "ALTER TABLE ddl_nv VALIDATE CONSTRAINT ddl_nv_pos", ddl_params())
+    assert(validate_bad is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "DELETE FROM ddl_nv WHERE a = -1", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_nv VALIDATE CONSTRAINT ddl_nv_pos", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_nv RENAME CONSTRAINT ddl_nv_pos TO ddl_nv_positive", ddl_params())?
+    let bad_after_rename = try execute_statement(mut db, "INSERT INTO ddl_nv VALUES (0)", ddl_params())
+    assert(bad_after_rename is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_nv DROP CONSTRAINT ddl_nv_positive", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_nv DROP CONSTRAINT IF EXISTS ddl_nv_positive", ddl_params())?
+    let missing = try execute_statement(mut db, "ALTER TABLE ddl_nv DROP CONSTRAINT ddl_nv_positive", ddl_params())
+    assert(missing is .Err(.Runtime { code: "42704", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO ddl_nv VALUES (-3)", ddl_params())?
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_ren (a int CHECK (a > 0))", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_ren RENAME COLUMN a TO b", ddl_params())?
+    let bad_renamed = try execute_statement(mut db, "INSERT INTO ddl_ren VALUES (-1)", ddl_params())
+    assert(bad_renamed is .Err(.Runtime { code: "23514", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ren VALUES (1)", ddl_params())?
+}
+
+test "ON CONFLICT partial targets, named constraints, and exclusion constraints" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_ocp (id int, active bool)", ddl_params())?
+    let _ = execute_statement(mut db, "CREATE UNIQUE INDEX ddl_ocp_active_idx ON ddl_ocp (id) WHERE active", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ocp VALUES (1, true), (1, false)", ddl_params())?
+    let duplicate = try execute_statement(mut db, "INSERT INTO ddl_ocp VALUES (1, true)", ddl_params())
+    assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+    let skipped = execute_statement(mut db, "INSERT INTO ddl_ocp VALUES (1, true) ON CONFLICT (id) WHERE active DO NOTHING", ddl_params())?
+    assert(command_tag(move skipped) == "INSERT 0 0")
+    let updated = require_rows(execute_statement(mut db, "INSERT INTO ddl_ocp VALUES (1, true) ON CONFLICT (id) WHERE active DO UPDATE SET active = false RETURNING id, active", ddl_params())?)
+    assert(updated.rows.len() == 1)
+    assert(value_text(updated.rows[0][1]) == .Some("f"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_occ (id int, v text, CONSTRAINT ddl_occ_pk PRIMARY KEY (id))", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_occ VALUES (1, 'a')", ddl_params())?
+    let conflict_named = require_rows(execute_statement(mut db, "INSERT INTO ddl_occ VALUES (1, 'b') ON CONFLICT ON CONSTRAINT ddl_occ_pk DO UPDATE SET v = excluded.v RETURNING id, v", ddl_params())?)
+    assert(conflict_named.rows.len() == 1)
+    assert(value_text(conflict_named.rows[0][1]) == .Some("b"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_occ2 (a int, b int, v text, CONSTRAINT ddl_occ2_ab UNIQUE (a, b))", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_occ2 VALUES (1, 2, 'x')", ddl_params())?
+    let conflict_composite = require_rows(execute_statement(mut db, "INSERT INTO ddl_occ2 VALUES (1, 2, 'y') ON CONFLICT ON CONSTRAINT ddl_occ2_ab DO UPDATE SET v = excluded.v RETURNING v", ddl_params())?)
+    assert(value_text(conflict_composite.rows[0][0]) == .Some("y"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_occ_default (id int PRIMARY KEY, v text)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_occ_default VALUES (1, 'a')", ddl_params())?
+    let conflict_pkey = require_rows(execute_statement(mut db, "INSERT INTO ddl_occ_default VALUES (1, 'b') ON CONFLICT ON CONSTRAINT ddl_occ_default_pkey DO UPDATE SET v = excluded.v RETURNING v", ddl_params())?)
+    assert(value_text(conflict_pkey.rows[0][0]) == .Some("b"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_excl (id int, code text, CONSTRAINT ddl_excl_code EXCLUDE USING btree (code WITH =))", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_excl VALUES (1, 'a'), (2, NULL), (3, NULL)", ddl_params())?
+    let exclusion_conflict = try execute_statement(mut db, "INSERT INTO ddl_excl VALUES (4, 'a')", ddl_params())
+    assert(exclusion_conflict is .Err(.Runtime { code: "23P01", .. }))
+    let excluded_skip = execute_statement(mut db, "INSERT INTO ddl_excl VALUES (4, 'a') ON CONFLICT DO NOTHING", ddl_params())?
+    assert(command_tag(move excluded_skip) == "INSERT 0 0")
+}
+
+test "CREATE TABLE AS options and remaining ALTER TABLE actions" {
+    let db = Database.new()
+    let empty_ctas = execute_statement(mut db, "CREATE TABLE ddl_ctas_empty (x, y) WITH (fillfactor = 70) AS SELECT 1, 2 WITH NO DATA", ddl_params())?
+    assert(command_tag(move empty_ctas) == "SELECT 0")
+    let empty_rows = require_rows(execute_statement(mut db, "SELECT count(*) FROM ddl_ctas_empty", ddl_params())?)
+    assert(value_text(empty_rows.rows[0][0]) == .Some("0"))
+    let data_ctas = execute_statement(mut db, "CREATE TABLE ddl_ctas_data AS SELECT 10 AS a, 20 AS b WITH DATA", ddl_params())?
+    assert(command_tag(move data_ctas) == "SELECT 1")
+    let data_rows = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_ctas_data", ddl_params())?)
+    assert(value_text(data_rows.rows[0][0]) == .Some("10"))
+    assert(value_text(data_rows.rows[0][1]) == .Some("20"))
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_options (id int) WITH (fillfactor = 80)", ddl_params())?
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_alt (id int, v int)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_alt (id) VALUES (1)", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_alt ALTER COLUMN v SET DEFAULT 7", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_alt (id) VALUES (2)", ddl_params())?
+    let defaults = require_rows(execute_statement(mut db, "SELECT id, v FROM ddl_alt ORDER BY id", ddl_params())?)
+    assert(value_text(defaults.rows[0][1]) is .None)
+    assert(value_text(defaults.rows[1][1]) == .Some("7"))
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_alt ALTER COLUMN v DROP DEFAULT", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_alt (id) VALUES (3)", ddl_params())?
+    let after_drop_default = require_rows(execute_statement(mut db, "SELECT v FROM ddl_alt WHERE id = 3", ddl_params())?)
+    assert(value_text(after_drop_default.rows[0][0]) is .None)
+    let set_not_null_bad = try execute_statement(mut db, "ALTER TABLE ddl_alt ALTER COLUMN v SET NOT NULL", ddl_params())
+    assert(set_not_null_bad is .Err(.Runtime { code: "23502", .. }))
+    let _ = execute_statement(mut db, "UPDATE ddl_alt SET v = 0 WHERE v IS NULL", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_alt ALTER COLUMN v SET NOT NULL", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_alt ALTER COLUMN v DROP NOT NULL", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_alt (id, v) VALUES (4, NULL)", ddl_params())?
+}
+
+test "CREATE TABLE LIKE INCLUDING ALL copies defaults, checks, and unique indexes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_like_src (a int NOT NULL DEFAULT 1 CHECK (a > 0), b text UNIQUE)", ddl_params())?
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_like_dst (LIKE ddl_like_src INCLUDING ALL)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_like_dst (b) VALUES ('x')", ddl_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_like_dst", ddl_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("x"))
+    let bad_default = try execute_statement(mut db, "INSERT INTO ddl_like_dst (a, b) VALUES (0, 'y')", ddl_params())
+    assert(bad_default is .Err(.Runtime { code: "23514", .. }))
+    let duplicate_b = try execute_statement(mut db, "INSERT INTO ddl_like_dst (b) VALUES ('x')", ddl_params())
+    assert(duplicate_b is .Err(.Runtime { code: "23505", .. }))
+}
+
+test "identity and generated stored columns compute values and reject explicit writes" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_ident (a int GENERATED ALWAYS AS IDENTITY, b int GENERATED BY DEFAULT AS IDENTITY)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ident DEFAULT VALUES", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ident (b) VALUES (5)", ddl_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_ident ORDER BY a", ddl_params())?)
+    assert(rows.rows.len() == 2)
+    assert(value_text(rows.rows[0][0]) == .Some("1"))
+    assert(value_text(rows.rows[0][1]) == .Some("1"))
+    assert(value_text(rows.rows[1][0]) == .Some("2"))
+    assert(value_text(rows.rows[1][1]) == .Some("5"))
+    let explicit_always = try execute_statement(mut db, "INSERT INTO ddl_ident (a, b) VALUES (10, 10)", ddl_params())
+    assert(explicit_always is .Err(.Runtime { code: "428C9", .. }))
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ident OVERRIDING SYSTEM VALUE VALUES (10, 10)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_ident DEFAULT VALUES", ddl_params())?
+    let after_override = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_ident WHERE a = 3", ddl_params())?)
+    assert(after_override.rows.len() == 1)
+    assert(value_text(after_override.rows[0][1]) == .Some("2"))
+
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_generated (a int, b int GENERATED ALWAYS AS (a * 2) STORED)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_generated (a) VALUES (3)", ddl_params())?
+    let generated = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_generated", ddl_params())?)
+    assert(value_text(generated.rows[0][0]) == .Some("3"))
+    assert(value_text(generated.rows[0][1]) == .Some("6"))
+    let _ = execute_statement(mut db, "UPDATE ddl_generated SET a = 4", ddl_params())?
+    let updated = require_rows(execute_statement(mut db, "SELECT a, b FROM ddl_generated", ddl_params())?)
+    assert(value_text(updated.rows[0][0]) == .Some("4"))
+    assert(value_text(updated.rows[0][1]) == .Some("8"))
+    let explicit_generated = try execute_statement(mut db, "INSERT INTO ddl_generated (a, b) VALUES (1, 2)", ddl_params())
+    assert(explicit_generated is .Err(.Runtime { code: "428C9", .. }))
+    let update_generated = try execute_statement(mut db, "UPDATE ddl_generated SET b = 5", ddl_params())
+    assert(update_generated is .Err(.Runtime { code: "428C9", .. }))
+}
+
+test "temporary tables can be created and queried" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TEMP TABLE ddl_temp (id int, label text)", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_temp VALUES (1, 'temp')", ddl_params())?
+    let rows = require_rows(execute_statement(mut db, "SELECT id, label FROM ddl_temp", ddl_params())?)
+    assert(rows.rows.len() == 1)
+    assert(value_text(rows.rows[0][1]) == .Some("temp"))
+    let _ = execute_statement(mut db, "DROP TABLE ddl_temp", ddl_params())?
+}
+
+
+test "default primary key constraint aliases work for rename and drop" {
+    let db = Database.new()
+    let _ = execute_statement(mut db, "CREATE TABLE ddl_pkey_alias (id int PRIMARY KEY, v text)", ddl_params())?
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_pkey_alias RENAME CONSTRAINT ddl_pkey_alias_pkey TO ddl_pkey_alias_pk", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_pkey_alias VALUES (1, 'a')", ddl_params())?
+    let duplicate = try execute_statement(mut db, "INSERT INTO ddl_pkey_alias VALUES (1, 'b')", ddl_params())
+    assert(duplicate is .Err(.Runtime { code: "23505", .. }))
+    let _ = execute_statement(mut db, "ALTER TABLE ddl_pkey_alias DROP CONSTRAINT ddl_pkey_alias_pk", ddl_params())?
+    let _ = execute_statement(mut db, "INSERT INTO ddl_pkey_alias VALUES (1, 'b')", ddl_params())?
+}
+
+

@@ -172,7 +172,11 @@ fn prepared_parse_execute(tokens: [Token]) -> PreparedSql fails { SqlError } {
 fn prepared_parse_deallocate(tokens: [Token]) -> PreparedSql fails { SqlError } {
     let cursor: u64 = 1
     if cursor < tokens.len() && tokens[cursor].kind == .Ident("prepare") {
-        cursor += 1
+        let after = cursor + 1
+        let has_target = after < tokens.len() && tokens[after].kind != .End && tokens[after].kind != .Symbol(59)
+        if has_target {
+            cursor += 1
+        }
     }
     if prepared_is_end(tokens, cursor) {
         fail .Syntax { message: "DEALLOCATE requires a statement name", position: prepared_token_start(tokens, cursor) }
@@ -187,6 +191,38 @@ fn prepared_parse_deallocate(tokens: [Token]) -> PreparedSql fails { SqlError } 
     }
     finish_statement(tokens, cursor)?
     PreparedSql.Deallocate { name: target }
+}
+
+
+pub fn parse_execute_at(tokens: [Token], at: u64) -> PreparedSql fails { SqlError } {
+    let shifted = Vec.new<Token>()
+    for i in at..tokens.len() {
+        shifted.push(clone_token(tokens[i]))
+    }
+    prepared_parse_execute(shifted)?
+}
+
+pub fn substitute_query_params(query: str, values: [Option<Value>]) -> str fails { SqlError } {
+    let tokens = lex(query)?
+    let out = Vec.with_capacity<Token>(tokens.len() + 4)
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        match token.kind {
+            .Param(index) => {
+                if index > 0 && index.to_u64() <= values.len() {
+                    let value = match values[index.to_u64() - 1] {
+                        .Some(bound) => bound,
+                        .None => Value.Null,
+                    }
+                    append_value_tokens(mut out, value, token.start, token.end)
+                } else {
+                    out.push(clone_token(token))
+                }
+            },
+            _ => out.push(clone_token(token)),
+        }
+    }
+    render_tokens_sql(out)
 }
 
 pub fn parse_prepared_sql(sql: str) -> Option<PreparedSql> fails { SqlError } {
@@ -208,6 +244,9 @@ pub fn parse_prepared_sql(sql: str) -> Option<PreparedSql> fails { SqlError } {
         _ => return .None,
     }
     if keyword == "prepare" {
+        if tokens.len() >= 2 && tokens[1].kind == .Ident("transaction") {
+            return .None
+        }
         return .Some(prepared_parse_prepare(sql, tokens)?)
     }
     if keyword == "execute" {

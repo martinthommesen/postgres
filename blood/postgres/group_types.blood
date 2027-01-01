@@ -46,6 +46,7 @@ fn group_type_arithmetic(left: u32, op: u8, right: u32) -> u32 {
         return if op == 42 { 1186 } else { 0 }
     }
     if left == 1700 || right == 1700 {
+        if (left == 701 || right == 701) && op != 37 { return 701 }
         let left_ok = left == 1700 || left == 23 || left == 20
         let right_ok = right == 1700 || right == 23 || right == 20
         if left_ok && right_ok {
@@ -96,6 +97,12 @@ fn group_type_concat(left: u32, right: u32) -> u32 {
     }
     if left == 3802 || right == 3802 {
         return 3802
+    }
+    if left == 3614 && right == 3614 {
+        return 3614
+    }
+    if left == 3615 && right == 3615 {
+        return 3615
     }
     if left == 25 || right == 25 {
         return 25
@@ -256,9 +263,33 @@ fn group_type_function_oid(name: str, args: [u32]) -> u32 {
         if args.len() > 1 { return group_type_common(first, args[1]) }
         return first
     }
+    if name == "convert_from" || name == "encode" || name == "pg_client_encoding" || name == "current_setting" || name == "set_config" || name == "pg_collation_actual_version" { return 25 }
+    if name == "convert" || name == "convert_to" || name == "decode" { return 17 }
+    if name == "pg_char_to_encoding" { return 23 }
     if name == "jsonb_object_keys" || name == "jsonb_array_elements_text" { return 25 }
     if name == "jsonb_array_elements" { return 3802 }
-    if name == "length" || name == "char_length" || name == "octet_length" || name == "strpos" || name == "ascii" || name == "array_length" || name == "array_lower" || name == "array_upper" || name == "array_ndims" || name == "cardinality" || name == "array_position" || name == "jsonb_array_length" {
+    if name == "factorial" {
+        return 1700
+    }
+    if name == "md5" || name == "to_char" || name == "pg_typeof" {
+        return 25
+    }
+    if name == "sha256" || name == "sha384" || name == "sha512" || name == "encode" || name == "decode" {
+        return 17
+    }
+    if name == "age" {
+        return 1186
+    }
+    if name == "to_date" {
+        return 1082
+    }
+    if name == "to_timestamp" {
+        return 1114
+    }
+    if name == "regexp_instr" {
+        return 23
+    }
+    if name == "regexp_instr" || name == "length" || name == "char_length" || name == "octet_length" || name == "strpos" || name == "ascii" || name == "array_length" || name == "array_lower" || name == "array_upper" || name == "array_ndims" || name == "cardinality" || name == "array_position" || name == "jsonb_array_length" {
         return 23
     }
     if name == "lower" || name == "upper" || name == "concat" || name == "concat_ws" || name == "substring" || name == "substr" || name == "left" || name == "right" || name == "replace" || name == "split_part" || name == "repeat" || name == "reverse" || name == "initcap" || name == "lpad" || name == "rpad" || name == "btrim" || name == "ltrim" || name == "rtrim" || name == "chr" || name == "format" || name == "quote_ident" || name == "quote_literal" || name == "quote_nullable" || name == "translate" || name == "jsonb_typeof" || name == "jsonb_pretty" || name == "array_to_string" || name == "array_dims" || name == "trim" || name == "overlay" {
@@ -341,8 +372,32 @@ fn group_type_function_oid(name: str, args: [u32]) -> u32 {
     if name == "string_to_array" {
         return 1009
     }
+    if name == "to_tsvector" || name == "setweight" || name == "strip" || name == "array_to_tsvector" || name == "json_to_tsvector" || name == "jsonb_to_tsvector" {
+        return 3614
+    }
+    if name == "to_tsquery" || name == "plainto_tsquery" || name == "phraseto_tsquery" || name == "websearch_to_tsquery" {
+        return 3615
+    }
+    if name == "numnode" {
+        return 23
+    }
+    if name == "querytree" || name == "ts_headline" {
+        return 25
+    }
+    if name == "ts_rank" || name == "ts_rank_cd" {
+        return 700
+    }
+    if name == "tsvector_to_array" {
+        return 1009
+    }
+    if name == "get_current_ts_config" {
+        return 3734
+    }
     if name == "to_jsonb" || name == "jsonb_build_object" || name == "jsonb_build_array" || name == "jsonb_strip_nulls" || name == "jsonb_set" || name == "jsonb_insert" || name == "jsonb_path_query_first" || name == "jsonb_path_query_array" || name == "jsonb_path_query" {
         return 3802
+    }
+    if name == "xmlparse" || name == "xmlelement" || name == "xmlforest" || name == "xmlconcat" || name == "xmlagg" {
+        return 142
     }
     if name == "date_part" {
         return 701
@@ -352,6 +407,15 @@ fn group_type_function_oid(name: str, args: [u32]) -> u32 {
             return 1114
         }
         return 0
+    }
+    if name == "pg_notify" {
+        return 2278
+    }
+    if name == "pg_listening_channels" {
+        return 25
+    }
+    if name == "pg_notification_queue_usage" {
+        return 701
     }
     0
 }
@@ -414,6 +478,12 @@ fn group_type_function(tokens: [Token], at: u64, keys: [u64], calls: [AggregateC
             return (0, at)
         }
         return (0, skipped)
+    }
+    if source.db is .Some(fdb) {
+        match find_user_function(fdb, name, args.len()) {
+            .Some(index) => return (fdb.functions[index].result_oid, closed),
+            .None => (),
+        }
     }
     (group_type_function_oid(name, args), closed)
 }
@@ -544,30 +614,8 @@ fn parse_type_reference(tokens: [Token], type_token: u64) -> (u32, u64, i32) fai
         .QuotedIdent(name) => name.clone(),
         _ => return (0, type_token, -1),
     }
-    let type_name = raw_name
-    let cursor = type_token + 1
-    if type_name == "double" && cursor < tokens.len() && tokens[cursor].kind is .Ident(word) && word == "precision" {
-        type_name = "double precision"
-        cursor += 1
-    }
-    let oid = type_oid_for(type_name, tokens[type_token].start)?
-    let modifier: i32 = -1
-    if (type_name == "numeric" || type_name == "decimal") && cursor < tokens.len() && tokens[cursor].kind == .Symbol(40) {
-        let parsed_typmod = parse_numeric_typmod(tokens, cursor)?
-        modifier = parsed_typmod.0
-        cursor = parsed_typmod.1
-    }
-    let result_oid = oid
-    if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(91) && tokens[cursor + 1].kind == .Symbol(93) {
-        result_oid = match array_oid_for_element(oid) {
-            .Some(array_oid) => array_oid,
-            .None => fail .Unsupported { feature: "array type", position: tokens[cursor].start },
-        }
-        cursor += 2
-        while cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(91) && tokens[cursor + 1].kind == .Symbol(93) {
-            cursor += 2
-        }
-    }
+    let _ = raw_name
+    let (result_oid, modifier, cursor) = parse_type_spec(tokens, type_token)?
     (result_oid, cursor, modifier)
 }
 
@@ -692,11 +740,23 @@ fn group_type_base(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall]
                 if name == "jsonb" {
                     return (3802, at + 2)
                 }
+                if name == "tsvector" {
+                    return (3614, at + 2)
+                }
+                if name == "tsquery" {
+                    return (3615, at + 2)
+                }
                 if name == "interval" {
                     return (1186, at + 2)
                 }
                 if name == "numeric" || name == "decimal" {
                     return (1700, at + 2)
+                }
+            }
+            if name == "collation" && at + 2 < tokens.len() && tokens[at + 1].kind == .Ident("for") && tokens[at + 2].kind == .Symbol(40) {
+                let skipped = group_type_skip_parens(tokens, at + 2)
+                if skipped > 0 {
+                    return (25, skipped)
                 }
             }
             if name == "case" {
@@ -737,6 +797,15 @@ fn group_type_primary(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCa
             continue
         }
         if tokens[cursor].kind == .Symbol(58) && cursor + 1 < tokens.len() && tokens[cursor + 1].kind == .Symbol(58) {
+            if source.db is .Some(fdb) {
+                let cast = resolve_type_spec_db(fdb, tokens, cursor + 2)?
+                if cast.2 <= cursor + 2 {
+                    break
+                }
+                oid = cast.0
+                cursor = cast.2
+                continue
+            }
             let cast = group_type_cast(tokens, cursor)?
             if cast.1 <= cursor {
                 break
@@ -744,6 +813,13 @@ fn group_type_primary(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCa
             oid = cast.0
             cursor = cast.1
             continue
+        }
+        if tokens[cursor].kind == .Ident("collate") {
+            let next = skip_collate_clause(tokens, cursor)
+            if next > cursor {
+                cursor = next
+                continue
+            }
         }
         break
     }
@@ -806,13 +882,53 @@ fn group_type_expr(tokens: [Token], at: u64, keys: [u64], calls: [AggregateCall]
     let parsed = group_type_additive(tokens, at, keys, calls, source, params)?
     let oid = parsed.0
     let cursor = parsed.1
-    while cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
-        let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
-        if right.1 <= cursor + 2 {
-            return (0, right.1)
+    let scanning = true
+    while scanning {
+        if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(124) && tokens[cursor + 1].kind == .Symbol(124) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = group_type_concat(oid, right.0)
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(38) && tokens[cursor + 1].kind == .Symbol(38) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = if oid == 3615 && right.0 == 3615 { 3615 } else { 0 }
+            cursor = right.1
+        } else if cursor + 2 < tokens.len() && tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(45) && tokens[cursor + 2].kind == .Symbol(62) {
+            let right = group_type_additive(tokens, cursor + 3, keys, calls, source, params)?
+            if right.1 <= cursor + 3 {
+                return (0, right.1)
+            }
+            oid = if oid == 3615 && right.0 == 3615 { 3615 } else { 0 }
+            cursor = right.1
+        } else if cursor + 2 < tokens.len() && tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(64) && tokens[cursor + 2].kind == .Symbol(64) {
+            let right = group_type_additive(tokens, cursor + 3, keys, calls, source, params)?
+            if right.1 <= cursor + 3 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(64) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else if cursor + 1 < tokens.len() && ((tokens[cursor].kind == .Symbol(64) && tokens[cursor + 1].kind == .Symbol(62)) || (tokens[cursor].kind == .Symbol(60) && tokens[cursor + 1].kind == .Symbol(64))) {
+            let right = group_type_additive(tokens, cursor + 2, keys, calls, source, params)?
+            if right.1 <= cursor + 2 {
+                return (0, right.1)
+            }
+            oid = 16
+            cursor = right.1
+        } else {
+            scanning = false
         }
-        oid = group_type_concat(oid, right.0)
-        cursor = right.1
     }
     (oid, cursor)
 }

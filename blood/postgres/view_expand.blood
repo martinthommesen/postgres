@@ -1,0 +1,264 @@
+namespace postgres.sql
+
+fn push_view_column_list(mut out: Vec<Token>, view: view ViewDef, pos: u64) -> () {
+    if view.columns.len() == 0 {
+        return
+    }
+    out.push(Token { kind: .Symbol(40), start: pos, end: pos })
+    for i in 0..view.columns.len() {
+        if i > 0 {
+            out.push(Token { kind: .Symbol(44), start: pos, end: pos })
+        }
+        out.push(Token { kind: .Ident(view.columns[i].clone()), start: pos, end: pos })
+    }
+    out.push(Token { kind: .Symbol(41), start: pos, end: pos })
+}
+
+pub fn expand_view_references(db: view Database, tokens: [Token]) -> Option<Vec<Token>> fails { SqlError } {
+    if db.views.len() == 0 {
+        return .None
+    }
+    let out = Vec.new<Token>()
+    let depth: u64 = 0
+    let from_flags = Vec.filled<bool>(tokens.len() + 2, false)
+    let replaced = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "from" {
+                from_flags[depth] = true
+            } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "fetch" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" || lowered == "on" || lowered == "using" {
+                from_flags[depth] = false
+            }
+        }
+        let prev_is_table_position = if i == 0 {
+            false
+        } else {
+            match tokens[i - 1].kind {
+                .Ident(previous) => previous == "from" || previous == "join",
+                .Symbol(44) => from_flags[depth],
+                _ => false,
+            }
+        }
+        if prev_is_table_position && (token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) {
+            let parsed = read_qualified_name_parts(tokens, i)?
+            let schema_raw = parsed.0
+            let raw_name = parsed.1
+            let after_name = parsed.2
+            let mut_found: Option<u64> = .None
+            if schema_raw != "" {
+                let resolved_schema = resolve_schema_alias(db, schema_raw)
+                if schema_exists(db, resolved_schema) {
+                    let key = qualify_in_schema(resolved_schema, raw_name)
+                    for v in 0..db.views.len() {
+                        if db.views[v].name == key {
+                            mut_found = .Some(v)
+                            break
+                        }
+                    }
+                }
+            } else {
+                let resolved = resolve_relation_lookup(db, "", raw_name)
+                match resolved {
+                    .Some(key) => {
+                        for v in 0..db.views.len() {
+                            if db.views[v].name == key {
+                                mut_found = .Some(v)
+                                break
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match mut_found {
+                .Some(view_index) => {
+                    let view = db.views[view_index]
+                    let base_alias = object_basename(view.name)
+                    let aliased = cte_followed_by_alias(tokens, after_name)
+                    let wrap = aliased && view.columns.len() > 0
+                    let pos = token.start
+                    let end_pos = tokens[after_name - 1].end
+                    if wrap {
+                        out.push(Token { kind: .Symbol(40), start: pos, end: pos })
+                        out.push(Token { kind: .Ident("select"), start: pos, end: pos })
+                        out.push(Token { kind: .Symbol(42), start: pos, end: pos })
+                        out.push(Token { kind: .Ident("from"), start: pos, end: pos })
+                    }
+                    out.push(Token { kind: .Symbol(40), start: pos, end: pos })
+                    for j in 0..view.tokens.len() {
+                        if view.tokens[j].kind != .End {
+                            out.push(clone_token(view.tokens[j]))
+                        }
+                    }
+                    out.push(Token { kind: .Symbol(41), start: end_pos, end: end_pos })
+                    if !aliased || wrap {
+                        out.push(Token { kind: .Ident("as"), start: end_pos, end: end_pos })
+                        out.push(Token { kind: .Ident(base_alias), start: end_pos, end: end_pos })
+                        push_view_column_list(mut out, view, end_pos)
+                    }
+                    if wrap {
+                        out.push(Token { kind: .Symbol(41), start: end_pos, end: end_pos })
+                    }
+                    i = after_name
+                    replaced = true
+                    continue
+                },
+                .None => (),
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    if replaced {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+fn push_qualified_relation_tokens(mut out: Vec<Token>, internal_name: str, start: u64, end: u64) -> () {
+    let schema = object_schema(internal_name)
+    let base = object_basename(internal_name)
+    if schema == "public" {
+        out.push(Token { kind: .Ident(base), start, end })
+        return
+    }
+    out.push(Token { kind: .Ident(schema), start, end })
+    out.push(Token { kind: .Symbol(46), start: start + 1, end: start + 1 })
+    out.push(Token { kind: .Ident(base), start: end, end })
+}
+
+pub fn qualify_view_relation_refs(db: view Database, tokens: [Token]) -> Vec<Token> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let depth: u64 = 0
+    let from_flags = Vec.filled<bool>(tokens.len() + 2, false)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "from" {
+                from_flags[depth] = true
+            } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "fetch" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" || lowered == "on" || lowered == "using" {
+                from_flags[depth] = false
+            }
+        }
+        let prev_is_table_position = if i == 0 {
+            false
+        } else {
+            match tokens[i - 1].kind {
+                .Ident(previous) => previous == "from" || previous == "join",
+                .Symbol(44) => from_flags[depth],
+                _ => false,
+            }
+        }
+        if prev_is_table_position && (token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) {
+            let parsed = read_qualified_name_parts(tokens, i)?
+            let after_name = parsed.2
+            let resolved = resolve_relation_lookup(db, parsed.0, parsed.1)
+            match resolved {
+                .Some(key) => {
+                    push_qualified_relation_tokens(mut out, key, token.start, tokens[after_name - 1].end)
+                    i = after_name
+                    continue
+                },
+                .None => (),
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    out
+}
+
+pub fn rename_view_relation_refs(db: view Database, tokens: [Token], old_key: str, new_key: str) -> Option<Vec<Token>> fails { SqlError } {
+    let out = Vec.new<Token>()
+    let depth: u64 = 0
+    let from_flags = Vec.filled<bool>(tokens.len() + 2, false)
+    let replaced = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Symbol(40) {
+            depth += 1
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind == .Symbol(41) {
+            if depth > 0 {
+                depth -= 1
+            }
+            out.push(clone_token(token))
+            i += 1
+            continue
+        }
+        if token.kind is .Ident(word) {
+            let lowered = std.text.ascii_lower_str(word)
+            if lowered == "from" {
+                from_flags[depth] = true
+            } else if lowered == "where" || lowered == "group" || lowered == "order" || lowered == "limit" || lowered == "offset" || lowered == "fetch" || lowered == "having" || lowered == "union" || lowered == "intersect" || lowered == "except" || lowered == "returning" || lowered == "set" || lowered == "values" || lowered == "on" || lowered == "using" {
+                from_flags[depth] = false
+            }
+        }
+        let prev_is_table_position = if i == 0 {
+            false
+        } else {
+            match tokens[i - 1].kind {
+                .Ident(previous) => previous == "from" || previous == "join",
+                .Symbol(44) => from_flags[depth],
+                _ => false,
+            }
+        }
+        if prev_is_table_position && (token.kind is .Ident(_) || token.kind is .QuotedIdent(_)) {
+            let parsed = read_qualified_name_parts(tokens, i)?
+            let after_name = parsed.2
+            let resolved = resolve_relation_lookup(db, parsed.0, parsed.1)
+            match resolved {
+                .Some(key) => {
+                    if key == old_key {
+                        push_qualified_relation_tokens(mut out, new_key, token.start, tokens[after_name - 1].end)
+                        i = after_name
+                        replaced = true
+                        continue
+                    }
+                },
+                .None => (),
+            }
+        }
+        out.push(clone_token(token))
+        i += 1
+    }
+    if replaced { .Some(out) } else { .None }
+}

@@ -2,6 +2,7 @@ namespace postgres.protocol
 
 @derive(Copy, Eq, Show)
 pub enum ScramError {
+    InvalidMechanism
     InvalidMessage
     InvalidProof
     CryptoFailed
@@ -9,6 +10,7 @@ pub enum ScramError {
 
 pub struct ScramServer {
     pub password: str
+    pub gs2_header: str
     pub client_first_bare: str
     pub server_first: str
     pub combined_nonce: str
@@ -22,6 +24,7 @@ pub fn ScramServer.new(password: str) -> ScramServer {
     owned.push(password)
     ScramServer {
         password: owned
+        gs2_header: ""
         client_first_bare: ""
         server_first: ""
         combined_nonce: ""
@@ -41,7 +44,7 @@ pub fn ScramServer.client_first(mut scram: ScramServer, payload: [u8], salt: [u8
         .None => fail .InvalidMessage,
     }
     if mechanism != "SCRAM-SHA-256" {
-        fail .InvalidMessage
+        fail .InvalidMechanism
     }
     let at = mechanism_end + 1
     if at + 4 > payload.len() {
@@ -59,6 +62,11 @@ pub fn ScramServer.client_first(mut scram: ScramServer, payload: [u8], salt: [u8
     if client_first.len() < 3 || client_first.byte(1) != 44 || client_first.byte(2) != 44 {
         fail .InvalidMessage
     }
+    if client_first.byte(0) != 110 && client_first.byte(0) != 121 {
+        fail .InvalidMessage
+    }
+    let gs2_header = ""
+    gs2_header.push(client_first[0..3])
     let bare = ""
     bare.push(client_first[3..client_first.len()])
     let client_nonce = match scram_attr(bare, "r") {
@@ -85,6 +93,7 @@ pub fn ScramServer.client_first(mut scram: ScramServer, payload: [u8], salt: [u8
     let stored_key = std.crypto.sha256(client_key)
     let server_key = std.crypto.hmac_sha256(salted.view_of(), server_label.view_of())
 
+    scram.gs2_header = gs2_header
     scram.client_first_bare = bare
     scram.server_first = server_first
     scram.combined_nonce = combined
@@ -116,6 +125,15 @@ pub fn ScramServer.client_final(mut scram: ScramServer, payload: [u8]) -> str fa
     if nonce != scram.combined_nonce {
         fail .InvalidMessage
     }
+    let channel_binding = match scram_attr(client_final_without_proof, "c") {
+        .Some(value) => value,
+        .None => fail .InvalidMessage,
+    }
+    let gs2_bytes = std.bytes.of_str(scram.gs2_header)
+    let expected_binding = std.enc.base64_str(gs2_bytes.view_of(), std.enc.Base64.Standard)
+    if !std.crypto.ct_eq(std.bytes.of_str(channel_binding).view_of(), std.bytes.of_str(expected_binding).view_of()) {
+        fail .InvalidMessage
+    }
     let proof_bytes = std.bytes.of_str(proof_text)
     let proof = std.enc.base64_decode_vec(proof_bytes.view_of(), std.enc.Base64.Standard) catch {
         std.Malformed { .. } => fail .InvalidMessage,
@@ -136,7 +154,7 @@ pub fn ScramServer.client_final(mut scram: ScramServer, payload: [u8]) -> str fa
         recovered.push(proof[i] ^ client_signature[i])
     }
     let recovered_hash = std.crypto.sha256(recovered.view_of())
-    if !std.bytes.eq(recovered_hash, scram.stored_key) {
+    if !std.crypto.ct_eq(recovered_hash, scram.stored_key) {
         fail .InvalidProof
     }
     let server_signature = std.crypto.hmac_sha256(scram.server_key, auth_bytes.view_of())

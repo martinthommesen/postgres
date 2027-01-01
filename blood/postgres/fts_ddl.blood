@@ -1,0 +1,1688 @@
+namespace postgres.sql
+
+// DDL for text search catalogs and virtual pg_ts_* catalog rows.
+
+fn fts_alloc_oid(mut db: Database) -> u64 {
+    let oid = db.next_fts_oid
+    db.next_fts_oid += 1
+    oid
+}
+
+fn fts_create_schema(db: view Database, schema_raw: str) -> (str, u64) fails { SqlError } {
+    let schema = if schema_raw == "" {
+        current_schema_name(db) ?? "public".clone()
+    } else {
+        resolve_schema_alias(db, schema_raw)
+    }
+    if !schema_exists(db, schema) {
+        let message = "schema \"${schema_raw}\" does not exist"
+        fail .Runtime { code: "3F000", message }
+    }
+    (schema.clone(), schema_oid_for_name(db, schema))
+}
+
+fn fts_find_builtin_parser(name: str) -> Option<FtsParserDef> {
+    let parsers = fts_builtin_parsers()
+    let i: u64 = 0
+    while i < parsers.len() {
+        if parsers[i].name == name {
+            return .Some(FtsParserDef {
+                oid: parsers[i].oid
+                name: parsers[i].name.clone()
+                ns: parsers[i].ns
+                start: parsers[i].start.clone()
+                token: parsers[i].token.clone()
+                end: parsers[i].end.clone()
+                headline: parsers[i].headline.clone()
+                lextype: parsers[i].lextype.clone()
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fts_find_builtin_template(name: str) -> Option<FtsTemplateDef> {
+    let templates = fts_builtin_templates()
+    let i: u64 = 0
+    while i < templates.len() {
+        if templates[i].name == name {
+            return .Some(FtsTemplateDef {
+                oid: templates[i].oid
+                name: templates[i].name.clone()
+                ns: templates[i].ns
+                init: templates[i].init.clone()
+                lexize: templates[i].lexize.clone()
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fts_find_parser_db(db: view Database, schema_raw: str, name: str) -> Option<FtsParserDef> {
+    let schema = if schema_raw == "" {
+        current_schema_name(db) ?? "public".clone()
+    } else {
+        resolve_schema_alias(db, schema_raw)
+    }
+    let ns = schema_oid_for_name(db, schema)
+    let i: u64 = 0
+    while i < db.fts_parsers.len() {
+        if db.fts_parsers[i].name == name && db.fts_parsers[i].ns == ns {
+            return .Some(FtsParserDef {
+                oid: db.fts_parsers[i].oid
+                name: db.fts_parsers[i].name.clone()
+                ns: db.fts_parsers[i].ns
+                start: db.fts_parsers[i].start.clone()
+                token: db.fts_parsers[i].token.clone()
+                end: db.fts_parsers[i].end.clone()
+                headline: db.fts_parsers[i].headline.clone()
+                lextype: db.fts_parsers[i].lextype.clone()
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fts_find_template_db(db: view Database, schema_raw: str, name: str) -> Option<FtsTemplateDef> {
+    let schema = if schema_raw == "" {
+        current_schema_name(db) ?? "public".clone()
+    } else {
+        resolve_schema_alias(db, schema_raw)
+    }
+    let ns = schema_oid_for_name(db, schema)
+    let i: u64 = 0
+    while i < db.fts_templates.len() {
+        if db.fts_templates[i].name == name && db.fts_templates[i].ns == ns {
+            return .Some(FtsTemplateDef {
+                oid: db.fts_templates[i].oid
+                name: db.fts_templates[i].name.clone()
+                ns: db.fts_templates[i].ns
+                init: db.fts_templates[i].init.clone()
+                lexize: db.fts_templates[i].lexize.clone()
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fts_lookup_parser(db: view Database, schema_raw: str, name: str) -> Option<FtsParserDef> {
+    if schema_raw == "" || schema_raw == "pg_catalog" {
+        match fts_find_builtin_parser(name) {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    fts_find_parser_db(db, schema_raw, name)
+}
+
+fn fts_lookup_template(db: view Database, schema_raw: str, name: str) -> Option<FtsTemplateDef> {
+    if schema_raw == "" || schema_raw == "pg_catalog" {
+        match fts_find_builtin_template(name) {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    fts_find_template_db(db, schema_raw, name)
+}
+
+fn fts_find_config_any(db: view Database, schema_raw: str, name: str) -> Option<(FtsConfigDef, bool)> {
+    if schema_raw == "" || schema_raw == "pg_catalog" {
+        match fts_find_builtin_config(name) {
+            .Some(value) => return .Some((value, true)),
+            .None => (),
+        }
+    }
+    match fts_find_config_in_db(db, schema_raw, name) {
+        .Some(value) => .Some((value, false)),
+        .None => .None,
+    }
+}
+
+fn fts_find_dict_any(db: view Database, schema_raw: str, name: str) -> Option<(FtsDictDef, bool)> {
+    if schema_raw == "" || schema_raw == "pg_catalog" {
+        let dicts = fts_builtin_dicts()
+        let i: u64 = 0
+        while i < dicts.len() {
+            if dicts[i].name == name {
+                return .Some((FtsDictDef {
+                    oid: dicts[i].oid
+                    name: dicts[i].name.clone()
+                    ns: dicts[i].ns
+                    owner: dicts[i].owner
+                    template: dicts[i].template
+                    init_option: dicts[i].init_option.clone()
+                }, true))
+            }
+            i += 1
+        }
+    }
+    match fts_find_dict_in_db(db, schema_raw, name) {
+        .Some(value) => .Some((value, false)),
+        .None => .None,
+    }
+}
+
+fn fts_read_option_name(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    let (schema, name, after) = read_qualified_name_parts(tokens, at)?
+    if schema == "" {
+        (name, after)
+    } else {
+        let out = ""
+        out.push(schema)
+        out.push(".")
+        out.push(name)
+        (out, after)
+    }
+}
+
+fn fts_read_option_value(tokens: [Token], at: u64) -> (str, u64) fails { SqlError } {
+    match tokens[at].kind {
+        .String(text) => (text.clone(), at + 1),
+        .Ident(name) => (name.clone(), at + 1),
+        .QuotedIdent(name) => (name.clone(), at + 1),
+        .Int(number) => (std.text.show(number), at + 1),
+        .Float(number) => (format_float(number), at + 1),
+        _ => fail .Syntax { message: "expected option value", position: tokens[at].start },
+    }
+}
+
+fn fts_require_schema_name(db: view Database, schema: str, name: str, kind: str) fails { SqlError } {
+    let display = if schema == "" { name.clone() } else { "${schema}.${name}" }
+    let message = "${kind} \"${display}\" does not exist"
+    fail .Runtime { code: "42704", message }
+}
+
+// -- CREATE -----------------------------------------------------------------
+
+fn execute_create_text_search(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 3
+    if tokens[at].kind == .Ident("configuration") {
+        return execute_create_ts_configuration(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("dictionary") {
+        return execute_create_ts_dictionary(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("parser") {
+        return execute_create_ts_parser(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("template") {
+        return execute_create_ts_template(mut db, tokens)?
+    }
+    fail .Syntax { message: "expected text search object type", position: tokens[at].start }
+}
+
+fn execute_create_ts_configuration(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let (schema, ns) = fts_create_schema(db, schema_raw)?
+    if fts_find_config_any(db, schema_raw, name).is_some() {
+        let message = "text search configuration \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after configuration name", position: tokens[at].start }
+    }
+    at += 1
+    let parser_oid: u64 = 0
+    let copy_source: Option<FtsConfigDef> = .None
+    let saw_option = false
+    while tokens[at].kind != .Symbol(41) {
+        let (key, after_key) = read_name(tokens, at)?
+        at = after_key
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in configuration definition", position: tokens[at].start }
+        }
+        at += 1
+        let (schema_part, value_name, after_value) = read_qualified_name_parts(tokens, at)?
+        at = after_value
+        if key == "parser" {
+            match fts_lookup_parser(db, schema_part, value_name) {
+                .Some(parser) => parser_oid = parser.oid,
+                .None => {
+                    let message = "text search parser \"${value_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        } else if key == "copy" {
+            match fts_find_config_any(db, schema_part, value_name) {
+                .Some(found) => copy_source = .Some(found.0),
+                .None => {
+                    let message = "text search configuration \"${value_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        } else {
+            fail .Syntax { message: "unrecognized configuration parameter \"${key}\"", position: tokens[at].start }
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        }
+    }
+    at += 1
+    finish_statement(tokens, at)?
+    let _ = saw_option
+    let oid = fts_alloc_oid(mut db)
+    let new_config = FtsConfigDef { oid, name: name.clone(), ns, owner: FTS_OWNER, parser: parser_oid }
+    if copy_source is .Some(source) {
+        if parser_oid == 0 {
+            new_config.parser = source.parser
+        }
+        let source_maps = if source.oid < 16384 {
+            fts_builtin_maps(source.oid)
+        } else {
+            fts_config_maps_for_db(db, source.oid)
+        }
+        for entry in source_maps {
+            db.fts_maps.push(FtsMapEntry { cfg: oid, toktype: entry.toktype, seqno: entry.seqno, dict: entry.dict })
+        }
+    }
+    db.fts_configs.push(new_config)
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE TEXT SEARCH CONFIGURATION")
+}
+
+fn execute_create_ts_dictionary(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let (schema, ns) = fts_create_schema(db, schema_raw)?
+    if fts_find_dict_any(db, schema_raw, name).is_some() {
+        let message = "text search dictionary \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after dictionary name", position: tokens[at].start }
+    }
+    at += 1
+    let template_oid: u64 = 0
+    let options = ""
+    let first_option = true
+    while tokens[at].kind != .Symbol(41) {
+        let (key, after_key) = read_name(tokens, at)?
+        at = after_key
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in dictionary definition", position: tokens[at].start }
+        }
+        at += 1
+        if key == "template" {
+            let (schema_part, value_name, after_value) = read_qualified_name_parts(tokens, at)?
+            at = after_value
+            match fts_lookup_template(db, schema_part, value_name) {
+                .Some(template) => template_oid = template.oid,
+                .None => {
+                    let message = "text search template \"${value_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+        } else {
+            let (value, after_value) = fts_read_option_value(tokens, at)?
+            at = after_value
+            if !first_option {
+                options.push(", ")
+            }
+            first_option = false
+            options.push(key)
+            options.push(" = '")
+            options.push(value.replace("'", "''"))
+            options.push("'")
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        }
+    }
+    at += 1
+    finish_statement(tokens, at)?
+    if template_oid == 0 {
+        fail .Syntax { message: "template is required for text search dictionary", position: tokens[1].start }
+    }
+    let oid = fts_alloc_oid(mut db)
+    db.fts_dicts.push(FtsDictDef {
+        oid
+        name
+        ns
+        owner: FTS_OWNER
+        template: template_oid
+        init_option: options
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE TEXT SEARCH DICTIONARY")
+}
+
+fn execute_create_ts_parser(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let (schema, ns) = fts_create_schema(db, schema_raw)?
+    if fts_find_parser_db(db, schema_raw, name).is_some() {
+        let message = "text search parser \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after parser name", position: tokens[at].start }
+    }
+    at += 1
+    let start_fn = ""
+    let token_fn = ""
+    let end_fn = ""
+    let headline_fn = ""
+    let lextype_fn = ""
+    while tokens[at].kind != .Symbol(41) {
+        let (key, after_key) = read_name(tokens, at)?
+        at = after_key
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in parser definition", position: tokens[at].start }
+        }
+        at += 1
+        let (value, after_value) = fts_read_option_name(tokens, at)?
+        at = after_value
+        if key == "start" {
+            start_fn = value
+        } else if key == "gettoken" {
+            token_fn = value
+        } else if key == "end" {
+            end_fn = value
+        } else if key == "headline" {
+            headline_fn = value
+        } else if key == "lextypes" {
+            lextype_fn = value
+        } else {
+            fail .Syntax { message: "unrecognized parser parameter \"${key}\"", position: tokens[at].start }
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        }
+    }
+    at += 1
+    finish_statement(tokens, at)?
+    if start_fn == "" || token_fn == "" || end_fn == "" || lextype_fn == "" {
+        fail .Syntax { message: "parser must define START, GETTOKEN, END and LEXTYPES", position: tokens[1].start }
+    }
+    let oid = fts_alloc_oid(mut db)
+    db.fts_parsers.push(FtsParserDef {
+        oid
+        name
+        ns
+        start: start_fn
+        token: token_fn
+        end: end_fn
+        headline: headline_fn
+        lextype: lextype_fn
+    })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE TEXT SEARCH PARSER")
+}
+
+fn execute_create_ts_template(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let (schema, ns) = fts_create_schema(db, schema_raw)?
+    if fts_find_template_db(db, schema_raw, name).is_some() {
+        let message = "text search template \"${name}\" already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after template name", position: tokens[at].start }
+    }
+    at += 1
+    let init_fn = ""
+    let lexize_fn = ""
+    while tokens[at].kind != .Symbol(41) {
+        let (key, after_key) = read_name(tokens, at)?
+        at = after_key
+        if tokens[at].kind != .Symbol(61) {
+            fail .Syntax { message: "expected = in template definition", position: tokens[at].start }
+        }
+        at += 1
+        let (value, after_value) = fts_read_option_name(tokens, at)?
+        at = after_value
+        if key == "init" {
+            init_fn = value
+        } else if key == "lexize" {
+            lexize_fn = value
+        } else {
+            fail .Syntax { message: "unrecognized template parameter \"${key}\"", position: tokens[at].start }
+        }
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+        }
+    }
+    at += 1
+    finish_statement(tokens, at)?
+    if lexize_fn == "" {
+        fail .Syntax { message: "template must define LEXIZE", position: tokens[1].start }
+    }
+    let oid = fts_alloc_oid(mut db)
+    db.fts_templates.push(FtsTemplateDef { oid, name, ns, init: init_fn, lexize: lexize_fn })
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE TEXT SEARCH TEMPLATE")
+}
+
+// -- DROP -------------------------------------------------------------------
+
+fn execute_drop_text_search(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 3
+    if tokens[at].kind == .Ident("configuration") {
+        return execute_drop_ts_configuration(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("dictionary") {
+        return execute_drop_ts_dictionary(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("parser") {
+        return execute_drop_ts_parser(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("template") {
+        return execute_drop_ts_template(mut db, tokens)?
+    }
+    fail .Syntax { message: "expected text search object type", position: tokens[at].start }
+}
+
+fn fts_parse_drop_names(tokens: [Token], at: u64) -> (bool, bool, Vec<(str, str)>, u64) fails { SqlError } {
+    let cursor = at
+    let if_exists = tokens[cursor].kind == .Ident("if") && tokens[cursor + 1].kind == .Ident("exists")
+    if if_exists {
+        cursor += 2
+    }
+    let names = Vec.new<(str, str)>()
+    while true {
+        let (schema, name, after) = read_qualified_name_parts(tokens, cursor)?
+        names.push((schema, name))
+        cursor = after
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    let cascade = tokens[cursor].kind == .Ident("cascade")
+    if cascade || tokens[cursor].kind == .Ident("restrict") {
+        cursor += 1
+    }
+    finish_statement(tokens, cursor)?
+    (if_exists, cascade, names, cursor)
+}
+
+fn execute_drop_ts_configuration(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let parsed = fts_parse_drop_names(tokens, 4)?
+    let if_exists = parsed.0
+    let names = parsed.2
+    for entry in names {
+        let schema_raw = entry.0
+        let name = entry.1
+        match fts_find_config_any(db, schema_raw, name) {
+            .Some(found) => {
+                if found.1 {
+                    let message = "cannot drop text search configuration ${name} because it is required by the database system"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let oid = found.0.oid
+                let kept_configs = Vec.new<FtsConfigDef>()
+                for cfg in db.fts_configs {
+                    if cfg.oid != oid {
+                        kept_configs.push(FtsConfigDef {
+                            oid: cfg.oid
+                            name: cfg.name.clone()
+                            ns: cfg.ns
+                            owner: cfg.owner
+                            parser: cfg.parser
+                        })
+                    }
+                }
+                db.fts_configs = kept_configs
+                let kept_maps = Vec.new<FtsMapEntry>()
+                for map in db.fts_maps {
+                    if map.cfg != oid {
+                        kept_maps.push(FtsMapEntry { cfg: map.cfg, toktype: map.toktype, seqno: map.seqno, dict: map.dict })
+                    }
+                }
+                db.fts_maps = kept_maps
+            },
+            .None => {
+                if !if_exists {
+                    fts_require_schema_name(db, schema_raw, name, "text search configuration")?
+                }
+            },
+        }
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("DROP TEXT SEARCH CONFIGURATION")
+}
+
+fn execute_drop_ts_dictionary(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let parsed = fts_parse_drop_names(tokens, 4)?
+    let if_exists = parsed.0
+    let cascade = parsed.1
+    let names = parsed.2
+    for entry in names {
+        let schema_raw = entry.0
+        let name = entry.1
+        match fts_find_dict_any(db, schema_raw, name) {
+            .Some(found) => {
+                if found.1 {
+                    let message = "cannot drop text search dictionary ${name} because it is required by the database system"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let oid = found.0.oid
+                let in_use = for i in 0..db.fts_maps.len() {
+                    if db.fts_maps[i].dict == oid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if in_use && !cascade {
+                    let message = "cannot drop text search dictionary ${name} because other objects depend on it"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let kept = Vec.new<FtsDictDef>()
+                for dict in db.fts_dicts {
+                    if dict.oid != oid {
+                        kept.push(FtsDictDef {
+                            oid: dict.oid
+                            name: dict.name.clone()
+                            ns: dict.ns
+                            owner: dict.owner
+                            template: dict.template
+                            init_option: dict.init_option.clone()
+                        })
+                    }
+                }
+                db.fts_dicts = kept
+                if cascade {
+                    let kept_maps = Vec.new<FtsMapEntry>()
+                    for map in db.fts_maps {
+                        if map.dict != oid {
+                            kept_maps.push(FtsMapEntry { cfg: map.cfg, toktype: map.toktype, seqno: map.seqno, dict: map.dict })
+                        }
+                    }
+                    db.fts_maps = kept_maps
+                }
+            },
+            .None => {
+                if !if_exists {
+                    fts_require_schema_name(db, schema_raw, name, "text search dictionary")?
+                }
+            },
+        }
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("DROP TEXT SEARCH DICTIONARY")
+}
+
+fn execute_drop_ts_parser(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let parsed = fts_parse_drop_names(tokens, 4)?
+    let if_exists = parsed.0
+    let cascade = parsed.1
+    let names = parsed.2
+    for entry in names {
+        let schema_raw = entry.0
+        let name = entry.1
+        if (schema_raw == "" || schema_raw == "pg_catalog") && fts_find_builtin_parser(name).is_some() {
+            let message = "cannot drop text search parser ${name} because it is required by the database system"
+            fail .Runtime { code: "2BP01", message }
+        }
+        match fts_find_parser_db(db, schema_raw, name) {
+            .Some(found) => {
+                let oid = found.oid
+                let in_use = for i in 0..db.fts_configs.len() {
+                    if db.fts_configs[i].parser == oid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if in_use && !cascade {
+                    let message = "cannot drop text search parser ${name} because other objects depend on it"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let kept = Vec.new<FtsParserDef>()
+                for parser in db.fts_parsers {
+                    if parser.oid != oid {
+                        kept.push(FtsParserDef {
+                            oid: parser.oid
+                            name: parser.name.clone()
+                            ns: parser.ns
+                            start: parser.start.clone()
+                            token: parser.token.clone()
+                            end: parser.end.clone()
+                            headline: parser.headline.clone()
+                            lextype: parser.lextype.clone()
+                        })
+                    }
+                }
+                db.fts_parsers = kept
+                if cascade {
+                    let kept_configs = Vec.new<FtsConfigDef>()
+                    for cfg in db.fts_configs {
+                        if cfg.parser != oid {
+                            kept_configs.push(FtsConfigDef {
+                                oid: cfg.oid
+                                name: cfg.name.clone()
+                                ns: cfg.ns
+                                owner: cfg.owner
+                                parser: cfg.parser
+                            })
+                        }
+                    }
+                    db.fts_configs = kept_configs
+                }
+            },
+            .None => {
+                if !if_exists {
+                    fts_require_schema_name(db, schema_raw, name, "text search parser")?
+                }
+            },
+        }
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("DROP TEXT SEARCH PARSER")
+}
+
+fn execute_drop_ts_template(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let parsed = fts_parse_drop_names(tokens, 4)?
+    let if_exists = parsed.0
+    let cascade = parsed.1
+    let names = parsed.2
+    for entry in names {
+        let schema_raw = entry.0
+        let name = entry.1
+        if (schema_raw == "" || schema_raw == "pg_catalog") && fts_find_builtin_template(name).is_some() {
+            let message = "cannot drop text search template ${name} because it is required by the database system"
+            fail .Runtime { code: "2BP01", message }
+        }
+        match fts_find_template_db(db, schema_raw, name) {
+            .Some(found) => {
+                let oid = found.oid
+                let in_use = for i in 0..db.fts_dicts.len() {
+                    if db.fts_dicts[i].template == oid {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if in_use && !cascade {
+                    let message = "cannot drop text search template ${name} because other objects depend on it"
+                    fail .Runtime { code: "2BP01", message }
+                }
+                let kept = Vec.new<FtsTemplateDef>()
+                for template in db.fts_templates {
+                    if template.oid != oid {
+                        kept.push(FtsTemplateDef {
+                            oid: template.oid
+                            name: template.name.clone()
+                            ns: template.ns
+                            init: template.init.clone()
+                            lexize: template.lexize.clone()
+                        })
+                    }
+                }
+                db.fts_templates = kept
+                if cascade {
+                    let kept_dicts = Vec.new<FtsDictDef>()
+                    for dict in db.fts_dicts {
+                        if dict.template != oid {
+                            kept_dicts.push(FtsDictDef {
+                                oid: dict.oid
+                                name: dict.name.clone()
+                                ns: dict.ns
+                                owner: dict.owner
+                                template: dict.template
+                                init_option: dict.init_option.clone()
+                            })
+                        }
+                    }
+                    db.fts_dicts = kept_dicts
+                }
+            },
+            .None => {
+                if !if_exists {
+                    fts_require_schema_name(db, schema_raw, name, "text search template")?
+                }
+            },
+        }
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("DROP TEXT SEARCH TEMPLATE")
+}
+
+// -- ALTER ------------------------------------------------------------------
+
+fn execute_alter_text_search(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 3
+    if tokens[at].kind == .Ident("configuration") {
+        return execute_alter_ts_configuration(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("dictionary") {
+        return execute_alter_ts_dictionary(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("parser") {
+        return execute_alter_ts_parser(mut db, tokens)?
+    }
+    if tokens[at].kind == .Ident("template") {
+        return execute_alter_ts_template(mut db, tokens)?
+    }
+    fail .Syntax { message: "expected text search object type", position: tokens[at].start }
+}
+
+fn fts_parse_token_types(tokens: [Token], at: u64) -> (Vec<u32>, u64) fails { SqlError } {
+    let types = Vec.new<u32>()
+    let cursor = at
+    while true {
+        let (raw, after) = read_name(tokens, cursor)?
+        let lowered = std.text.ascii_lower_str(raw)
+        let toktype = fts_token_type_id(lowered)
+        if toktype == 0 {
+            let message = "unrecognized token type: \"${raw}\""
+            fail .Runtime { code: "22023", message }
+        }
+        types.push(toktype)
+        cursor = after
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (types, cursor)
+}
+
+fn fts_parse_dict_list(db: view Database, tokens: [Token], at: u64) -> (Vec<u64>, u64) fails { SqlError } {
+    let dicts = Vec.new<u64>()
+    let cursor = at
+    while true {
+        let (schema_raw, name, after) = read_qualified_name_parts(tokens, cursor)?
+        match fts_find_dict_any(db, schema_raw, name) {
+            .Some(found) => dicts.push(found.0.oid),
+            .None => {
+                let message = "text search dictionary \"${name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        cursor = after
+        if tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        break
+    }
+    (dicts, cursor)
+}
+
+fn fts_add_mapping(mut db: Database, cfg: u64, toktype: u32, dicts: [u64], replace: bool) fails { SqlError } {
+    let exists = for i in 0..db.fts_maps.len() {
+        if db.fts_maps[i].cfg == cfg && db.fts_maps[i].toktype == toktype {
+            break true
+        }
+    } else {
+        false
+    }
+    if exists && !replace {
+        let message = "mapping for token type ${toktype} already exists"
+        fail .Runtime { code: "42710", message }
+    }
+    if exists {
+        let kept = Vec.new<FtsMapEntry>()
+        for map in db.fts_maps {
+            if !(map.cfg == cfg && map.toktype == toktype) {
+                kept.push(FtsMapEntry { cfg: map.cfg, toktype: map.toktype, seqno: map.seqno, dict: map.dict })
+            }
+        }
+        db.fts_maps = kept
+    }
+    let seq: u32 = 1
+    let seqno = seq
+    for dict in dicts {
+        db.fts_maps.push(FtsMapEntry { cfg, toktype, seqno, dict })
+        seqno += 1
+    }
+}
+
+fn fts_drop_mapping(mut db: Database, cfg: u64, toktype: u32, if_exists: bool) fails { SqlError } {
+    let exists = for i in 0..db.fts_maps.len() {
+        if db.fts_maps[i].cfg == cfg && db.fts_maps[i].toktype == toktype {
+            break true
+        }
+    } else {
+        false
+    }
+    if !exists {
+        if if_exists {
+            return
+        }
+        let message = "mapping for token type ${toktype} does not exist"
+        fail .Runtime { code: "42704", message }
+    }
+    let kept = Vec.new<FtsMapEntry>()
+    for map in db.fts_maps {
+        if !(map.cfg == cfg && map.toktype == toktype) {
+            kept.push(FtsMapEntry { cfg: map.cfg, toktype: map.toktype, seqno: map.seqno, dict: map.dict })
+        }
+    }
+    db.fts_maps = kept
+}
+
+fn fts_rename_config(mut db: Database, oid: u64, new_name: str) fails { SqlError } {
+    let i: u64 = 0
+    while i < db.fts_configs.len() {
+        if db.fts_configs[i].oid == oid {
+            let ns = db.fts_configs[i].ns
+            let j: u64 = 0
+            while j < db.fts_configs.len() {
+                if j != i && db.fts_configs[j].ns == ns && db.fts_configs[j].name == new_name {
+                    let message = "text search configuration \"${new_name}\" already exists"
+                    fail .Runtime { code: "42710", message }
+                }
+                j += 1
+            }
+            db.fts_configs[i].name = new_name.clone()
+            return
+        }
+        i += 1
+    }
+}
+
+fn execute_alter_ts_configuration(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let found = match fts_find_config_any(db, schema_raw, name) {
+        .Some(value) => value,
+        .None => {
+            fts_require_schema_name(db, schema_raw, name, "text search configuration")?
+            return .Command("ALTER TEXT SEARCH CONFIGURATION")
+        },
+    }
+    if found.1 {
+        let message = "cannot alter text search configuration ${name} because it is required by the database system"
+        fail .Runtime { code: "2BP01", message }
+    }
+    let cfg = found.0
+    if tokens[at].kind == .Ident("add") && tokens[at + 1].kind == .Ident("mapping") {
+        at += 2
+        if tokens[at].kind != .Ident("for") {
+            fail .Syntax { message: "expected FOR", position: tokens[at].start }
+        }
+        at += 1
+        let parsed_types = fts_parse_token_types(tokens, at)?
+        let types = parsed_types.0
+        at = parsed_types.1
+        if tokens[at].kind != .Ident("with") {
+            fail .Syntax { message: "expected WITH", position: tokens[at].start }
+        }
+        at += 1
+        let parsed_dicts = fts_parse_dict_list(db, tokens, at)?
+        let dicts = parsed_dicts.0
+        at = parsed_dicts.1
+        finish_statement(tokens, at)?
+        for toktype in types {
+            fts_add_mapping(mut db, cfg.oid, toktype, dicts, false)?
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    if tokens[at].kind == .Ident("alter") && tokens[at + 1].kind == .Ident("mapping") {
+        at += 2
+        let types = Vec.new<u32>()
+        if tokens[at].kind == .Ident("for") {
+            at += 1
+            let parsed_types = fts_parse_token_types(tokens, at)?
+            types = parsed_types.0
+            at = parsed_types.1
+        }
+        if tokens[at].kind == .Ident("replace") {
+            at += 1
+            let (old_schema, old_name, after_old) = read_qualified_name_parts(tokens, at)?
+            at = after_old
+            if tokens[at].kind != .Ident("with") {
+                fail .Syntax { message: "expected WITH", position: tokens[at].start }
+            }
+            at += 1
+            let (new_schema, new_name, after_new) = read_qualified_name_parts(tokens, at)?
+            at = after_new
+            finish_statement(tokens, at)?
+            let old_oid = match fts_find_dict_any(db, old_schema, old_name) {
+                .Some(value) => value.0.oid,
+                .None => {
+                    let message = "text search dictionary \"${old_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+            let new_oid = match fts_find_dict_any(db, new_schema, new_name) {
+                .Some(value) => value.0.oid,
+                .None => {
+                    let message = "text search dictionary \"${new_name}\" does not exist"
+                    fail .Runtime { code: "42704", message }
+                },
+            }
+            let changed = false
+            for i in 0..db.fts_maps.len() {
+                if db.fts_maps[i].cfg == cfg.oid && db.fts_maps[i].dict == old_oid {
+                    if types.len() == 0 {
+                        db.fts_maps[i].dict = new_oid
+                        changed = true
+                    } else {
+                        let matched = for k in 0..types.len() {
+                            if types[k] == db.fts_maps[i].toktype {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            db.fts_maps[i].dict = new_oid
+                            changed = true
+                        }
+                    }
+                }
+            }
+            let _ = changed
+            db.last_statement_wrote = true
+            db.last_statement_temp = false
+            return .Command("ALTER TEXT SEARCH CONFIGURATION")
+        }
+        if tokens[at].kind != .Ident("with") {
+            fail .Syntax { message: "expected WITH", position: tokens[at].start }
+        }
+        at += 1
+        let parsed_dicts = fts_parse_dict_list(db, tokens, at)?
+        let dicts = parsed_dicts.0
+        at = parsed_dicts.1
+        finish_statement(tokens, at)?
+        for toktype in types {
+            fts_add_mapping(mut db, cfg.oid, toktype, dicts, true)?
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    if tokens[at].kind == .Ident("drop") && tokens[at + 1].kind == .Ident("mapping") {
+        at += 2
+        let if_exists = tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists")
+        if if_exists {
+            at += 2
+        }
+        if tokens[at].kind != .Ident("for") {
+            fail .Syntax { message: "expected FOR", position: tokens[at].start }
+        }
+        at += 1
+        let parsed_types = fts_parse_token_types(tokens, at)?
+        let types = parsed_types.0
+        at = parsed_types.1
+        finish_statement(tokens, at)?
+        for toktype in types {
+            fts_drop_mapping(mut db, cfg.oid, toktype, if_exists)?
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    if tokens[at].kind == .Ident("rename") && tokens[at + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_new)?
+        fts_rename_config(mut db, cfg.oid, new_name)?
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    if tokens[at].kind == .Ident("owner") && tokens[at + 1].kind == .Ident("to") {
+        let (owner_name, after_owner) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_owner)?
+        let owner = if owner_name == "current_user" || owner_name == "session_user" || owner_name == "current_role" {
+            db.current_user.clone()
+        } else {
+            owner_name
+        }
+        match find_role_index_by_name(db, owner) {
+            .Some(index) => {
+                for i in 0..db.fts_configs.len() {
+                    if db.fts_configs[i].oid == cfg.oid {
+                        db.fts_configs[i].owner = db.roles[index].oid
+                    }
+                }
+            },
+            .None => {
+                let message = "role \"${owner}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    if tokens[at].kind == .Ident("set") && tokens[at + 1].kind == .Ident("schema") {
+        let (schema_raw, after_schema) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_schema)?
+        let (schema, ns) = fts_create_schema(db, schema_raw)?
+        for i in 0..db.fts_configs.len() {
+            if db.fts_configs[i].oid == cfg.oid {
+                db.fts_configs[i].ns = ns
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH CONFIGURATION")
+    }
+    fail .Syntax { message: "unsupported ALTER TEXT SEARCH CONFIGURATION action", position: tokens[at].start }
+}
+
+
+fn fts_parse_dict_option_list(raw: str) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    if raw.trim().len() == 0 {
+        return out
+    }
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (fts_is_space(raw.byte(i)) || raw.byte(i) == 44) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let key_start = i
+        while i < n && raw.byte(i) != 61 && raw.byte(i) != 44 {
+            i += 1
+        }
+        let key = fts_stem_slice(raw, key_start, i).trim()
+        if i < n && raw.byte(i) == 61 {
+            i += 1
+            while i < n && fts_is_space(raw.byte(i)) {
+                i += 1
+            }
+            let value = ""
+            if i < n && raw.byte(i) == 39 {
+                i += 1
+                let buf = ""
+                while i < n {
+                    if raw.byte(i) == 39 {
+                        if i + 1 < n && raw.byte(i + 1) == 39 {
+                            buf.push("'")
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        break
+                    }
+                    buf.push(raw[i..i + 1])
+                    i += 1
+                }
+                value = buf
+            } else {
+                let vstart = i
+                while i < n && raw.byte(i) != 44 {
+                    i += 1
+                }
+                value = fts_stem_slice(raw, vstart, i).trim()
+            }
+            out.push((key, value))
+        }
+        while i < n && raw.byte(i) != 44 {
+            i += 1
+        }
+    }
+    out
+}
+
+fn fts_format_dict_option_list(entries: [(str, str)]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < entries.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(entries[i].0)
+        out.push(" = '")
+        out.push(entries[i].1.replace("'", "''"))
+        out.push("'")
+        i += 1
+    }
+    out
+}
+
+fn execute_alter_ts_dictionary(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let found = match fts_find_dict_any(db, schema_raw, name) {
+        .Some(value) => value,
+        .None => {
+            fts_require_schema_name(db, schema_raw, name, "text search dictionary")?
+            return .Command("ALTER TEXT SEARCH DICTIONARY")
+        },
+    }
+    if found.1 {
+        let message = "cannot alter text search dictionary ${name} because it is required by the database system"
+        fail .Runtime { code: "2BP01", message }
+    }
+    let dict = found.0
+    if tokens[at].kind == .Ident("rename") && tokens[at + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_new)?
+        for i in 0..db.fts_dicts.len() {
+            if db.fts_dicts[i].oid == dict.oid {
+                db.fts_dicts[i].name = new_name.clone()
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH DICTIONARY")
+    }
+    if tokens[at].kind == .Ident("owner") && tokens[at + 1].kind == .Ident("to") {
+        let (owner_name, after_owner) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_owner)?
+        let owner = if owner_name == "current_user" || owner_name == "session_user" || owner_name == "current_role" {
+            db.current_user.clone()
+        } else {
+            owner_name
+        }
+        match find_role_index_by_name(db, owner) {
+            .Some(index) => {
+                for i in 0..db.fts_dicts.len() {
+                    if db.fts_dicts[i].oid == dict.oid {
+                        db.fts_dicts[i].owner = db.roles[index].oid
+                    }
+                }
+            },
+            .None => {
+                let message = "role \"${owner}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH DICTIONARY")
+    }
+    if tokens[at].kind == .Ident("set") && tokens[at + 1].kind == .Ident("schema") {
+        let (schema_raw2, after_schema) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_schema)?
+        let (schema, ns) = fts_create_schema(db, schema_raw2)?
+        for i in 0..db.fts_dicts.len() {
+            if db.fts_dicts[i].oid == dict.oid {
+                db.fts_dicts[i].ns = ns
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH DICTIONARY")
+    }
+    if tokens[at].kind == .Symbol(40) {
+        at += 1
+        let entries = fts_parse_dict_option_list(dict.init_option)
+        while tokens[at].kind != .Symbol(41) {
+            let (key, after_key) = read_name(tokens, at)?
+            at = after_key
+            if tokens[at].kind != .Symbol(61) {
+                fail .Syntax { message: "expected = in dictionary options", position: tokens[at].start }
+            }
+            at += 1
+            let (value, after_value) = fts_read_option_value(tokens, at)?
+            at = after_value
+            let key_lower = std.text.ascii_lower_str(key)
+            let kept = Vec.new<(str, str)>()
+            let k: u64 = 0
+            while k < entries.len() {
+                let existing = entries[k]
+                if std.text.ascii_lower_str(existing.0) != key_lower {
+                    kept.push((existing.0.clone(), existing.1.clone()))
+                }
+                k += 1
+            }
+            kept.push((key.clone(), value.clone()))
+            entries = kept
+            if tokens[at].kind == .Symbol(44) {
+                at += 1
+            }
+        }
+        at += 1
+        finish_statement(tokens, at)?
+        let options = fts_format_dict_option_list(entries)
+        for i in 0..db.fts_dicts.len() {
+            if db.fts_dicts[i].oid == dict.oid {
+                db.fts_dicts[i].init_option = options.clone()
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH DICTIONARY")
+    }
+    fail .Syntax { message: "unsupported ALTER TEXT SEARCH DICTIONARY action", position: tokens[at].start }
+}
+
+fn execute_alter_ts_parser(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let found = match fts_find_parser_db(db, schema_raw, name) {
+        .Some(value) => value,
+        .None => {
+            fts_require_schema_name(db, schema_raw, name, "text search parser")?
+            return .Command("ALTER TEXT SEARCH PARSER")
+        },
+    }
+    if tokens[at].kind == .Ident("rename") && tokens[at + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_new)?
+        for i in 0..db.fts_parsers.len() {
+            if db.fts_parsers[i].oid == found.oid {
+                db.fts_parsers[i].name = new_name.clone()
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH PARSER")
+    }
+    if tokens[at].kind == .Ident("set") && tokens[at + 1].kind == .Ident("schema") {
+        let (schema_raw2, after_schema) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_schema)?
+        let (schema, ns) = fts_create_schema(db, schema_raw2)?
+        for i in 0..db.fts_parsers.len() {
+            if db.fts_parsers[i].oid == found.oid {
+                db.fts_parsers[i].ns = ns
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH PARSER")
+    }
+    fail .Syntax { message: "unsupported ALTER TEXT SEARCH PARSER action", position: tokens[at].start }
+}
+
+fn execute_alter_ts_template(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 4
+    let (schema_raw, name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    let found = match fts_find_template_db(db, schema_raw, name) {
+        .Some(value) => value,
+        .None => {
+            fts_require_schema_name(db, schema_raw, name, "text search template")?
+            return .Command("ALTER TEXT SEARCH TEMPLATE")
+        },
+    }
+    if tokens[at].kind == .Ident("rename") && tokens[at + 1].kind == .Ident("to") {
+        let (new_name, after_new) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_new)?
+        for i in 0..db.fts_templates.len() {
+            if db.fts_templates[i].oid == found.oid {
+                db.fts_templates[i].name = new_name.clone()
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH TEMPLATE")
+    }
+    if tokens[at].kind == .Ident("set") && tokens[at + 1].kind == .Ident("schema") {
+        let (schema_raw2, after_schema) = read_name(tokens, at + 2)?
+        finish_statement(tokens, after_schema)?
+        let (schema, ns) = fts_create_schema(db, schema_raw2)?
+        for i in 0..db.fts_templates.len() {
+            if db.fts_templates[i].oid == found.oid {
+                db.fts_templates[i].ns = ns
+            }
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER TEXT SEARCH TEMPLATE")
+    }
+    fail .Syntax { message: "unsupported ALTER TEXT SEARCH TEMPLATE action", position: tokens[at].start }
+}
+
+// -- virtual catalog rows ---------------------------------------------------
+
+fn fts_pg_ts_config_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let configs = fts_builtin_configs()
+    for cfg in configs {
+        rows.push(cat_row([cat_oid(cfg.oid), cat_name(cfg.name.clone()), cat_oid(cfg.ns), cat_oid(cfg.owner), cat_oid(cfg.parser)]))
+    }
+    let i: u64 = 0
+    while i < db.fts_configs.len() {
+        let cfg = db.fts_configs[i]
+        rows.push(cat_row([cat_oid(cfg.oid), cat_name(cfg.name.clone()), cat_oid(cfg.ns), cat_oid(cfg.owner), cat_oid(cfg.parser)]))
+        i += 1
+    }
+    rows
+}
+
+fn fts_pg_ts_dict_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let dicts = fts_builtin_dicts()
+    for dict in dicts {
+        let option = if dict.init_option.len() == 0 { Value.Null } else { cat_text(dict.init_option.clone()) }
+        rows.push(cat_row([cat_oid(dict.oid), cat_name(dict.name.clone()), cat_oid(dict.ns), cat_oid(dict.owner), cat_oid(dict.template), option]))
+    }
+    let i: u64 = 0
+    while i < db.fts_dicts.len() {
+        let dict = db.fts_dicts[i]
+        let option = if dict.init_option.len() == 0 { Value.Null } else { cat_text(dict.init_option.clone()) }
+        rows.push(cat_row([cat_oid(dict.oid), cat_name(dict.name.clone()), cat_oid(dict.ns), cat_oid(dict.owner), cat_oid(dict.template), option]))
+        i += 1
+    }
+    rows
+}
+
+fn fts_regproc_text(name: str) -> str {
+    if name == "" {
+        "-".clone()
+    } else {
+        name.clone()
+    }
+}
+
+fn fts_pg_ts_parser_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let parsers = fts_builtin_parsers()
+    for parser in parsers {
+        rows.push(cat_row([
+            cat_oid(parser.oid), cat_name(parser.name.clone()), cat_oid(parser.ns),
+            cat_text(fts_regproc_text(parser.start.clone())), cat_text(fts_regproc_text(parser.token.clone())), cat_text(fts_regproc_text(parser.end.clone())),
+            cat_text(fts_regproc_text(parser.headline.clone())), cat_text(fts_regproc_text(parser.lextype.clone())),
+        ]))
+    }
+    let i: u64 = 0
+    while i < db.fts_parsers.len() {
+        let parser = db.fts_parsers[i]
+        rows.push(cat_row([
+            cat_oid(parser.oid), cat_name(parser.name.clone()), cat_oid(parser.ns),
+            cat_text(fts_regproc_text(parser.start.clone())), cat_text(fts_regproc_text(parser.token.clone())), cat_text(fts_regproc_text(parser.end.clone())),
+            cat_text(fts_regproc_text(parser.headline.clone())), cat_text(fts_regproc_text(parser.lextype.clone())),
+        ]))
+        i += 1
+    }
+    rows
+}
+
+fn fts_pg_ts_template_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let templates = fts_builtin_templates()
+    for template in templates {
+        rows.push(cat_row([
+            cat_oid(template.oid), cat_name(template.name.clone()), cat_oid(template.ns),
+            cat_text(fts_regproc_text(template.init.clone())), cat_text(fts_regproc_text(template.lexize.clone())),
+        ]))
+    }
+    let i: u64 = 0
+    while i < db.fts_templates.len() {
+        let template = db.fts_templates[i]
+        rows.push(cat_row([
+            cat_oid(template.oid), cat_name(template.name.clone()), cat_oid(template.ns),
+            cat_text(fts_regproc_text(template.init.clone())), cat_text(fts_regproc_text(template.lexize.clone())),
+        ]))
+        i += 1
+    }
+    rows
+}
+
+fn fts_pg_ts_config_map_rows(db: view Database) -> Vec<Vec<Value>> {
+    let rows = cat_rows_vec()
+    let configs = fts_builtin_configs()
+    for cfg in configs {
+        let maps = fts_builtin_maps(cfg.oid)
+        for entry in maps {
+            rows.push(cat_row([cat_oid(entry.cfg), cat_int(entry.toktype.to_u64()), cat_int(entry.seqno.to_u64()), cat_oid(entry.dict)]))
+        }
+    }
+    let i: u64 = 0
+    while i < db.fts_maps.len() {
+        let entry = db.fts_maps[i]
+        rows.push(cat_row([cat_oid(entry.cfg), cat_int(entry.toktype.to_u64()), cat_int(entry.seqno.to_u64()), cat_oid(entry.dict)]))
+        i += 1
+    }
+    rows
+}
+
+fn fts_pg_ts_config_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["oid", "cfgname", "cfgnamespace", "cfgowner", "cfgparser"], [CAT_OID, CAT_NAME, CAT_OID, CAT_OID, CAT_OID])
+}
+
+fn fts_pg_ts_dict_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["oid", "dictname", "dictnamespace", "dictowner", "dicttemplate", "dictinitoption"], [CAT_OID, CAT_NAME, CAT_OID, CAT_OID, CAT_OID, CAT_TEXT])
+}
+
+fn fts_pg_ts_parser_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["oid", "prsname", "prsnamespace", "prsstart", "prstoken", "prsend", "prsheadline", "prslextype"], [CAT_OID, CAT_NAME, CAT_OID, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC, CAT_REGPROC])
+}
+
+fn fts_pg_ts_template_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["oid", "tmplname", "tmplnamespace", "tmplinit", "tmpllexize"], [CAT_OID, CAT_NAME, CAT_OID, CAT_REGPROC, CAT_REGPROC])
+}
+
+fn fts_pg_ts_config_map_columns() -> Vec<ColumnDef> {
+    cat_cols_named(["mapcfg", "maptokentype", "mapseqno", "mapdict"], [CAT_OID, CAT_INT4, CAT_INT4, CAT_OID])
+}
+
+// -- checkpoint support ----------------------------------------------------
+
+fn fts_schema_name_for_oid(db: view Database, ns: u64) -> str {
+    if ns == 11 {
+        return "pg_catalog".clone()
+    }
+    if ns == 2200 {
+        return "public".clone()
+    }
+    let i: u64 = 0
+    while i < db.schemas.len() {
+        if 16384 + i == ns {
+            return db.schemas[i].name.clone()
+        }
+        i += 1
+    }
+    "public".clone()
+}
+
+fn fts_quote_qualified(schema: str, name: str) -> str {
+    let out = quote_ident(schema)
+    out.push(".")
+    out.push(quote_ident(name))
+    out
+}
+
+fn fts_qualified_ref(db: view Database, ns: u64, name: str) -> str {
+    fts_quote_qualified(fts_schema_name_for_oid(db, ns), name)
+}
+
+fn fts_template_ref_by_oid(db: view Database, oid: u64) -> str {
+    match fts_find_builtin_template_by_oid(oid) {
+        .Some(template) => return fts_qualified_ref(db, template.ns, template.name),
+        .None => (),
+    }
+    let i: u64 = 0
+    while i < db.fts_templates.len() {
+        if db.fts_templates[i].oid == oid {
+            return fts_qualified_ref(db, db.fts_templates[i].ns, db.fts_templates[i].name.clone())
+        }
+        i += 1
+    }
+    "\"pg_catalog\".\"simple\"".clone()
+}
+
+fn fts_find_builtin_template_by_oid(oid: u64) -> Option<FtsTemplateDef> {
+    let templates = fts_builtin_templates()
+    let i: u64 = 0
+    while i < templates.len() {
+        if templates[i].oid == oid {
+            return .Some(FtsTemplateDef {
+                oid: templates[i].oid
+                name: templates[i].name.clone()
+                ns: templates[i].ns
+                init: templates[i].init.clone()
+                lexize: templates[i].lexize.clone()
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+fn fts_parser_ref_by_oid(db: view Database, oid: u64) -> str {
+    let parsers = fts_builtin_parsers()
+    let i: u64 = 0
+    while i < parsers.len() {
+        if parsers[i].oid == oid {
+            return fts_qualified_ref(db, parsers[i].ns, parsers[i].name.clone())
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < db.fts_parsers.len() {
+        if db.fts_parsers[j].oid == oid {
+            return fts_qualified_ref(db, db.fts_parsers[j].ns, db.fts_parsers[j].name.clone())
+        }
+        j += 1
+    }
+    "\"pg_catalog\".\"default\"".clone()
+}
+
+fn fts_dict_ref_by_oid(db: view Database, oid: u64) -> str {
+    let dicts = fts_builtin_dicts()
+    let i: u64 = 0
+    while i < dicts.len() {
+        if dicts[i].oid == oid {
+            return fts_qualified_ref(db, dicts[i].ns, dicts[i].name.clone())
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < db.fts_dicts.len() {
+        if db.fts_dicts[j].oid == oid {
+            return fts_qualified_ref(db, db.fts_dicts[j].ns, db.fts_dicts[j].name.clone())
+        }
+        j += 1
+    }
+    "\"pg_catalog\".\"simple\"".clone()
+}
+
+pub fn fts_dump_statements(db: view Database) -> Vec<str> {
+    let statements = Vec.new<str>()
+    for parser in db.fts_parsers {
+        let stmt = "CREATE TEXT SEARCH PARSER "
+        stmt.push(fts_qualified_ref(db, parser.ns, parser.name.clone()))
+        stmt.push(" (START = ")
+        stmt.push(parser.start.clone())
+        stmt.push(", GETTOKEN = ")
+        stmt.push(parser.token.clone())
+        stmt.push(", END = ")
+        stmt.push(parser.end.clone())
+        stmt.push(", LEXTYPES = ")
+        stmt.push(parser.lextype.clone())
+        if parser.headline.len() > 0 {
+            stmt.push(", HEADLINE = ")
+            stmt.push(parser.headline.clone())
+        }
+        stmt.push(");")
+        statements.push(stmt)
+    }
+    for template in db.fts_templates {
+        let stmt = "CREATE TEXT SEARCH TEMPLATE "
+        stmt.push(fts_qualified_ref(db, template.ns, template.name.clone()))
+        stmt.push(" (")
+        if template.init.len() > 0 {
+            stmt.push("INIT = ")
+            stmt.push(template.init.clone())
+            stmt.push(", ")
+        }
+        stmt.push("LEXIZE = ")
+        stmt.push(template.lexize.clone())
+        stmt.push(");")
+        statements.push(stmt)
+    }
+    for dict in db.fts_dicts {
+        let stmt = "CREATE TEXT SEARCH DICTIONARY "
+        stmt.push(fts_qualified_ref(db, dict.ns, dict.name.clone()))
+        stmt.push(" (TEMPLATE = ")
+        stmt.push(fts_template_ref_by_oid(db, dict.template))
+        if dict.init_option.len() > 0 {
+            stmt.push(", ")
+            stmt.push(dict.init_option.clone())
+        }
+        stmt.push(");")
+        statements.push(stmt)
+    }
+    for cfg in db.fts_configs {
+        let stmt = "CREATE TEXT SEARCH CONFIGURATION "
+        stmt.push(fts_qualified_ref(db, cfg.ns, cfg.name.clone()))
+        stmt.push(" (PARSER = ")
+        stmt.push(fts_parser_ref_by_oid(db, cfg.parser))
+        stmt.push(");")
+        statements.push(stmt)
+        let types = Vec.new<u32>()
+        let i: u64 = 0
+        while i < db.fts_maps.len() {
+            if db.fts_maps[i].cfg == cfg.oid {
+                let exists = for k in 0..types.len() {
+                    if types[k] == db.fts_maps[i].toktype {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !exists {
+                    types.push(db.fts_maps[i].toktype)
+                }
+            }
+            i += 1
+        }
+        let k: u64 = 1
+        while k < types.len() {
+            let cursor = k
+            while cursor > 0 && types[cursor - 1] > types[cursor] {
+                std.Vec.swap(mut types, cursor - 1, cursor)
+                cursor -= 1
+            }
+            k += 1
+        }
+        for toktype in types {
+            let dict_oids = Vec.new<u64>()
+            let seqnos = Vec.new<u32>()
+            let j: u64 = 0
+            while j < db.fts_maps.len() {
+                if db.fts_maps[j].cfg == cfg.oid && db.fts_maps[j].toktype == toktype {
+                    dict_oids.push(db.fts_maps[j].dict)
+                    seqnos.push(db.fts_maps[j].seqno)
+                }
+                j += 1
+            }
+            let m: u64 = 1
+            while m < seqnos.len() {
+                let cursor = m
+                while cursor > 0 && seqnos[cursor - 1] > seqnos[cursor] {
+                    std.Vec.swap(mut seqnos, cursor - 1, cursor)
+                    std.Vec.swap(mut dict_oids, cursor - 1, cursor)
+                    cursor -= 1
+                }
+                m += 1
+            }
+            let alter = "ALTER TEXT SEARCH CONFIGURATION "
+            // placeholder replaced below
+            let stmt2 = "ALTER TEXT SEARCH CONFIGURATION "
+            stmt2.push(fts_qualified_ref(db, cfg.ns, cfg.name.clone()))
+            stmt2.push(" ADD MAPPING FOR ")
+            stmt2.push(fts_token_type_alias(toktype))
+            stmt2.push(" WITH ")
+            for d in 0..dict_oids.len() {
+                if d > 0 {
+                    stmt2.push(", ")
+                }
+                stmt2.push(fts_dict_ref_by_oid(db, dict_oids[d]))
+            }
+            stmt2.push(";")
+            let _ = alter
+            statements.push(stmt2)
+        }
+    }
+    statements
+}

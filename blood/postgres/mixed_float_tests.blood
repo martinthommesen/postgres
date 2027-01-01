@@ -1,0 +1,154 @@
+namespace postgres.sql
+
+fn mixed_float_empty_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn mixed_float_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn mixed_float_bits(value: view Value) -> u64 {
+    match value {
+        .Float(number) => std.f64.to_bits(number),
+        _ => {
+            assert(false)
+            0
+        },
+    }
+}
+
+test "numeric and float8 arithmetic promotes either operand to double precision" {
+    let db = Database.new()
+    let sql = "SELECT NUMERIC '0.5' + 2::float8, 2::float8 - NUMERIC '0.25', NUMERIC '0.5' * 4::float8, 6::float8 / NUMERIC '1.5'"
+    let columns = describe_query(db, 0, sql, [])?
+    let set = mixed_float_rows(execute_statement(mut db, sql, [])?)
+    let expected: [f64; 4] = [2.5, 1.75, 2.0, 4.0]
+    for i in 0..4 {
+        assert(columns[i].type_oid == 701 && set.columns[i].type_oid == 701)
+        assert(mixed_float_bits(set.rows[0][i]) == std.f64.to_bits(expected[i]))
+    }
+}
+
+test "mixed numeric and float8 comparisons convert numeric to float8" {
+    assert(compare_values(Value.Numeric("0"), 0, Value.Float(-0.0)))
+    assert(compare_values(Value.Numeric("-0"), 0, Value.Float(-0.0)))
+    assert(compare_values(Value.Float(-0.0), 0, Value.Numeric("0")))
+    assert(compare_values(Value.Numeric("0.000001"), 0, Value.Float(1e-6)))
+    assert(compare_values(Value.Float(1e-6), 0, Value.Numeric("0.000001")))
+    assert(compare_values(Value.Numeric("100000000000000000000"), 0, Value.Float(1e20)))
+    assert(compare_values(Value.Float(1e20), 0, Value.Numeric("100000000000000000000")))
+    assert(compare_values(Value.Numeric("9007199254740993"), 0, Value.Float(9007199254740992.0)))
+    assert(!compare_values(Value.Numeric("9007199254740993"), 4, Value.Float(9007199254740992.0)))
+    assert(compare_values(Value.Numeric("2"), 4, Value.Float(1.5)))
+    assert(compare_values(Value.Float(1.5), 2, Value.Numeric("2")))
+    assert(compare_values(Value.Numeric("-2"), 2, Value.Float(-1.5)))
+    assert(compare_values(Value.Float(-1.5), 4, Value.Numeric("-2")))
+
+    let nan = Value.Float(std.f64.NAN)
+    let inf = Value.Float(std.f64.INFINITY)
+    let neg_inf = Value.Float(std.f64.NEG_INFINITY)
+    assert(compare_values(Value.Numeric("NaN"), 0, nan))
+    assert(compare_values(nan, 0, Value.Numeric("NaN")))
+    assert(compare_values(Value.Numeric("NaN"), 4, inf))
+    assert(compare_values(Value.Numeric("NaN"), 4, neg_inf))
+    assert(compare_values(Value.Numeric("Infinity"), 0, inf))
+    assert(compare_values(Value.Numeric("-Infinity"), 0, neg_inf))
+    assert(compare_values(Value.Numeric("Infinity"), 4, Value.Float(1e308)))
+    assert(compare_values(Value.Numeric("-Infinity"), 2, Value.Float(-1e308)))
+}
+
+test "mixed numeric and float8 comparisons have a deterministic overflow fallback" {
+    let huge = Value.Numeric("10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    assert(compare_values(huge, 4, Value.Float(1.0)))
+    assert(!compare_values(huge, 0, Value.Float(1.0)))
+    assert(compare_values(Value.Float(1.0), 2, huge))
+    let tiny = Value.Numeric("0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001")
+    assert(compare_values(tiny, 4, Value.Float(0.0)))
+    assert(compare_values(tiny, 2, Value.Float(1.0)))
+}
+
+test "numeric to float8 coercion supports finite and special values" {
+    let finite = coerce_value(Value.Numeric("0.000001"), 701)?
+    assert(mixed_float_bits(finite) == std.f64.to_bits(1e-6))
+    let large = coerce_value(Value.Numeric("100000000000000000000"), 701)?
+    assert(mixed_float_bits(large) == std.f64.to_bits(1e20))
+    let zero = coerce_value(Value.Numeric("0"), 701)?
+    assert(mixed_float_bits(zero) == std.f64.to_bits(0.0))
+    let nan = coerce_value(Value.Numeric("NaN"), 701)?
+    assert(std.f64.is_nan(std.f64.from_bits(mixed_float_bits(nan))))
+    let inf = coerce_value(Value.Numeric("Infinity"), 701)?
+    assert(mixed_float_bits(inf) == 0x7ff0_0000_0000_0000)
+    let neg_inf = coerce_value(Value.Numeric("-Infinity"), 701)?
+    assert(mixed_float_bits(neg_inf) == 0xfff0_0000_0000_0000)
+
+    let overflow = try coerce_value(Value.Numeric("1e400"), 701)
+    assert(overflow is .Err(.Runtime { code: "22003", .. }))
+    let underflow = try coerce_value(Value.Numeric("1e-400"), 701)
+    assert(underflow is .Err(.Runtime { code: "22003", .. }))
+
+    let casts = eval_select("SELECT 'NaN'::numeric::double precision, 'Infinity'::numeric::double precision, '-Infinity'::numeric::double precision, '0.000001'::numeric::double precision, '-0'::numeric::double precision")?
+    let expected: [str; 3] = ["NaN", "Infinity", "-Infinity"]
+    for i in 0..5 {
+        assert(value_type_oid(casts[i].value) == 701)
+    }
+    for i in 0..expected.len() {
+        assert(value_text(casts[i].value) == .Some(expected[i].clone()))
+    }
+    assert(mixed_float_bits(casts[3].value) == std.f64.to_bits(1e-6))
+    assert(mixed_float_bits(casts[4].value) == std.f64.to_bits(0.0))
+    let overflow_cast = try eval_select("SELECT '1e400'::numeric::double precision")
+    assert(overflow_cast is .Err(.Runtime { code: "22003", .. }))
+}
+
+test "mixed numeric and float8 table comparisons match PostgreSQL" {
+    let db = Database.new()
+    let params = mixed_float_empty_params()
+    let _ = execute_statement(mut db, "CREATE TABLE mf (id int PRIMARY KEY, n numeric, f double precision)", params)?
+    let _ = execute_statement(mut db, "INSERT INTO mf VALUES (1, '1e20', '1e20'), (2, '0.000001', '1e-6'), (3, '-0', '-0'), (4, '0', '-0'), (5, 'NaN', 'NaN'), (6, 'Infinity', 'Infinity'), (7, '-Infinity', '-Infinity'), (8, '0.1', '0.1'), (9, '2.5', '2.5'), (10, '1', '2'), (11, '2', '1'), (12, NULL, '1'), (13, '1', NULL), (14, '-2.5', '-2.5')", params)?
+    let equal_1e20 = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = '1e20'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_1e20.rows.len() == 1 && value_text(equal_1e20.rows[0][0]) == .Some("1"))
+    let equal_small = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = '0.000001'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_small.rows.len() == 1 && value_text(equal_small.rows[0][0]) == .Some("2"))
+    let equal_zero = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = '-0'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_zero.rows.len() == 2)
+    assert(value_text(equal_zero.rows[0][0]) == .Some("3"))
+    assert(value_text(equal_zero.rows[1][0]) == .Some("4"))
+    let equal_nan = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = 'NaN'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_nan.rows.len() == 1 && value_text(equal_nan.rows[0][0]) == .Some("5"))
+    let equal_inf = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = 'Infinity'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_inf.rows.len() == 1 && value_text(equal_inf.rows[0][0]) == .Some("6"))
+    let equal_ninf = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = '-Infinity'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_ninf.rows.len() == 1 && value_text(equal_ninf.rows[0][0]) == .Some("7"))
+    let equal_decimal = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n = '0.1'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(equal_decimal.rows.len() == 1 && value_text(equal_decimal.rows[0][0]) == .Some("8"))
+    let by_numeric = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE f = '0.000001'::numeric ORDER BY id", mixed_float_empty_params())?)
+    assert(by_numeric.rows.len() == 1 && value_text(by_numeric.rows[0][0]) == .Some("2"))
+    let numeric_nan = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE f = 'NaN'::numeric ORDER BY id", mixed_float_empty_params())?)
+    assert(numeric_nan.rows.len() == 1 && value_text(numeric_nan.rows[0][0]) == .Some("5"))
+    let ordered = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mf WHERE n > '1'::double precision AND n <= '2.5'::double precision ORDER BY n, id", mixed_float_empty_params())?)
+    let ordered_expected: [i64; 2] = [11, 9]
+    assert(ordered.rows.len() == ordered_expected.len())
+    for i in 0..ordered_expected.len() {
+        assert(value_text(ordered.rows[i][0]) == .Some(std.text.show(ordered_expected[i])))
+    }
+
+    let _ = execute_statement(mut db, "CREATE TABLE mfc (id int PRIMARY KEY, f double precision)", mixed_float_empty_params())?
+    let _ = execute_statement(mut db, "INSERT INTO mfc VALUES (1, '0.000001'::numeric), (2, 'NaN'::numeric), (3, 'Infinity'::numeric), (4, '-Infinity'::numeric), (5, '-0'::numeric), (6, '1e20'::numeric)", mixed_float_empty_params())?
+    let special = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mfc WHERE f = 'NaN'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(special.rows.len() == 1 && value_text(special.rows[0][0]) == .Some("2"))
+    let inf = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mfc WHERE f = 'Infinity'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(inf.rows.len() == 1 && value_text(inf.rows[0][0]) == .Some("3"))
+    let neg_inf = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mfc WHERE f = '-Infinity'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(neg_inf.rows.len() == 1 && value_text(neg_inf.rows[0][0]) == .Some("4"))
+    let small = mixed_float_rows(execute_statement(mut db, "SELECT id FROM mfc WHERE f = '0.000001'::double precision ORDER BY id", mixed_float_empty_params())?)
+    assert(small.rows.len() == 1 && value_text(small.rows[0][0]) == .Some("1"))
+    let cast_overflow = try execute_statement(mut db, "INSERT INTO mfc VALUES (7, '1e400'::numeric)", mixed_float_empty_params())
+    assert(cast_overflow is .Err(.Runtime { code: "22003", .. }))
+}

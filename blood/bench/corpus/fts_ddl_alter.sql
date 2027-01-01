@@ -1,0 +1,15 @@
+CREATE TEXT SEARCH DICTIONARY fts_rep_a (TEMPLATE = simple);
+CREATE TEXT SEARCH DICTIONARY fts_rep_b (TEMPLATE = simple);
+CREATE TEXT SEARCH CONFIGURATION fts_rep_cfg (PARSER = default);
+ALTER TEXT SEARCH CONFIGURATION fts_rep_cfg ADD MAPPING FOR asciiword, numword WITH fts_rep_a;
+SELECT c.cfgname, m.maptokentype, d.dictname FROM pg_ts_config_map m JOIN pg_ts_config c ON c.oid = m.mapcfg JOIN pg_ts_dict d ON d.oid = m.mapdict WHERE c.cfgname = 'fts_rep_cfg' ORDER BY m.maptokentype;
+ALTER TEXT SEARCH CONFIGURATION fts_rep_cfg ALTER MAPPING FOR asciiword REPLACE fts_rep_a WITH fts_rep_b;
+SELECT c.cfgname, m.maptokentype, d.dictname FROM pg_ts_config_map m JOIN pg_ts_config c ON c.oid = m.mapcfg JOIN pg_ts_dict d ON d.oid = m.mapdict WHERE c.cfgname = 'fts_rep_cfg' ORDER BY m.maptokentype;
+ALTER TEXT SEARCH CONFIGURATION fts_rep_cfg ALTER MAPPING REPLACE fts_rep_b WITH simple;
+SELECT c.cfgname, m.maptokentype, d.dictname FROM pg_ts_config_map m JOIN pg_ts_config c ON c.oid = m.mapcfg JOIN pg_ts_dict d ON d.oid = m.mapdict WHERE c.cfgname = 'fts_rep_cfg' ORDER BY m.maptokentype;
+ALTER TEXT SEARCH CONFIGURATION fts_rep_cfg ALTER MAPPING FOR numword WITH fts_rep_b, simple;
+SELECT c.cfgname, m.maptokentype, m.mapseqno, d.dictname FROM pg_ts_config_map m JOIN pg_ts_config c ON c.oid = m.mapcfg JOIN pg_ts_dict d ON d.oid = m.mapdict WHERE c.cfgname = 'fts_rep_cfg' ORDER BY m.maptokentype, m.mapseqno;
+SELECT to_tsvector('fts_rep_cfg', 'The Quick 123');
+DROP TEXT SEARCH CONFIGURATION fts_rep_cfg;
+DROP TEXT SEARCH DICTIONARY fts_rep_b;
+DROP TEXT SEARCH DICTIONARY fts_rep_a;

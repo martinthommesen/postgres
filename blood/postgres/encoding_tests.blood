@@ -1,0 +1,121 @@
+namespace postgres.sql
+
+fn enc_test_params() -> Vec<Option<Value>> {
+    Vec.new<Option<Value>>()
+}
+
+fn enc_test_rows(move result: StatementResult) -> ResultSet {
+    match move result {
+        .Rows(rows) => rows,
+        .Command(_) => {
+            assert(false)
+            ResultSet { columns: Vec.new<ResultColumnInfo>(), rows: Vec.new<Vec<Value>>() }
+        },
+    }
+}
+
+fn enc_test_text(set: view ResultSet, row: u64, column: u64) -> str {
+    value_text(set.rows[row][column]) ?? ""
+}
+
+test "encoding catalog functions and client_encoding GUC" {
+    let db = Database.new()
+    assert(canonical_encoding_name("utf-8") == .Some("UTF8"))
+    assert(canonical_encoding_name("latin1") == .Some("LATIN1"))
+    assert(canonical_encoding_name("UNICODE") == .Some("UTF8"))
+    assert(encoding_code_for_name("UTF8") == .Some(6))
+    assert(encoding_code_for_name("LATIN1") == .Some(8))
+    assert(encoding_name_for_code(8) == "LATIN1")
+    let db_funcs = enc_test_rows(execute_statement(mut db, "SELECT pg_encoding_to_char(6), pg_encoding_to_char(8), pg_char_to_encoding('LATIN1'), pg_char_to_encoding('UTF-8'), pg_char_to_encoding('NOPE'), pg_client_encoding()", enc_test_params())?)
+    assert(enc_test_text(db_funcs, 0, 0) == "UTF8")
+    assert(enc_test_text(db_funcs, 0, 1) == "LATIN1")
+    assert(enc_test_text(db_funcs, 0, 2) == "8")
+    assert(enc_test_text(db_funcs, 0, 3) == "6")
+    assert(enc_test_text(db_funcs, 0, 4) == "-1")
+    assert(enc_test_text(db_funcs, 0, 5) == "UTF8")
+    let _ = execute_statement(mut db, "SET client_encoding TO 'LATIN1'", enc_test_params())?
+    let changed = enc_test_rows(execute_statement(mut db, "SELECT current_setting('client_encoding'), pg_client_encoding()", enc_test_params())?)
+    assert(enc_test_text(changed, 0, 0) == "LATIN1")
+    assert(enc_test_text(changed, 0, 1) == "LATIN1")
+    let invalid = try execute_statement(mut db, "SET client_encoding TO 'BOGUS'", enc_test_params())
+    assert(invalid is .Err(.Runtime { code: "22023", .. }))
+}
+
+test "convert convert_from convert_to and encode decode formats" {
+    let db = Database.new()
+    let converted = enc_test_rows(execute_statement(mut db, "SELECT convert_from('\\x68e96c6c6f'::bytea, 'LATIN1'), convert_from('\\x68c3a96c6c6f'::bytea, 'UTF8'), encode(convert_to('héllo', 'LATIN1'), 'hex'), encode(convert_to('€', 'WIN1252'), 'hex'), convert_from('\\x80'::bytea, 'WIN1252')", enc_test_params())?)
+    assert(enc_test_text(converted, 0, 0) == "héllo")
+    assert(enc_test_text(converted, 0, 1) == "héllo")
+    assert(enc_test_text(converted, 0, 2) == "68e96c6c6f")
+    assert(enc_test_text(converted, 0, 3) == "80")
+    assert(enc_test_text(converted, 0, 4) == "€")
+    let roundtrip = enc_test_rows(execute_statement(mut db, "SELECT convert_from(convert('\\xe9'::bytea, 'LATIN1', 'UTF8'), 'UTF8'), encode(convert_to('héllo', 'SQL_ASCII'), 'hex')", enc_test_params())?)
+    assert(enc_test_text(roundtrip, 0, 0) == "é")
+    assert(enc_test_text(roundtrip, 0, 1) == "68c3a96c6c6f")
+
+    let encoded = enc_test_rows(execute_statement(mut db, "SELECT encode('abc'::bytea, 'base64'), encode(decode('00ff20', 'hex'), 'escape'), decode('YWJj', 'base64'), decode('\\000\\001\\377 ', 'escape')", enc_test_params())?)
+    assert(enc_test_text(encoded, 0, 0) == "YWJj")
+    assert(enc_test_text(encoded, 0, 1) == "\\000\\377 ")
+    match encoded.rows[0][2] {
+        .Bytea(data) => {
+            assert(data.len() == 3)
+            assert(data[0] == 97 && data[1] == 98 && data[2] == 99)
+        },
+        _ => assert(false),
+    }
+    match encoded.rows[0][3] {
+        .Bytea(data) => {
+            assert(data.len() == 4)
+            assert(data[0] == 0 && data[1] == 1 && data[2] == 255 && data[3] == 32)
+        },
+        _ => assert(false),
+    }
+    let bad_format = try execute_statement(mut db, "SELECT encode('abc'::bytea, 'nope')", enc_test_params())
+    assert(bad_format is .Err(.Runtime { code: "22023", .. }))
+}
+
+test "UTF-8 character and byte length and substring semantics" {
+    let db = Database.new()
+    let values = enc_test_rows(execute_statement(mut db, "SELECT length('héllo'), octet_length('héllo'), char_length('héllo'), bit_length('é'), length('abc'::bytea), octet_length('abc'::bytea), substr('héllo', 2, 2), substring('héllo' from 2 for 2), substr('héllo', 0, 2), substr('héllo', -1, 3)", enc_test_params())?)
+    assert(enc_test_text(values, 0, 0) == "5")
+    assert(enc_test_text(values, 0, 1) == "6")
+    assert(enc_test_text(values, 0, 2) == "5")
+    assert(enc_test_text(values, 0, 3) == "16")
+    assert(enc_test_text(values, 0, 4) == "3")
+    assert(enc_test_text(values, 0, 5) == "3")
+    assert(enc_test_text(values, 0, 6) == "él")
+    assert(enc_test_text(values, 0, 7) == "él")
+    assert(enc_test_text(values, 0, 8) == "h")
+    assert(enc_test_text(values, 0, 9) == "h")
+}
+
+test "pg_conversion catalog and CREATE DROP CONVERSION" {
+    let db = Database.new()
+    let builtins = enc_test_rows(execute_statement(mut db, "SELECT conname, conforencoding, contoencoding, condefault FROM pg_conversion WHERE conforencoding = 6 AND contoencoding = 8 ORDER BY conname", enc_test_params())?)
+    assert(builtins.rows.len() >= 1)
+    assert(enc_test_text(builtins, 0, 0) == "utf8_to_iso_8859_1")
+    let _ = execute_statement(mut db, "CREATE FUNCTION enc_conv(a int, b int, c int, d int, e int) RETURNS int LANGUAGE sql AS 'SELECT a + b + c + d + e'", enc_test_params())?
+    let created = execute_statement(mut db, "CREATE CONVERSION enc_myconv FOR 'UTF8' TO 'LATIN1' FROM enc_conv", enc_test_params())?
+    match created {
+        .Command(tag) => assert(tag == "CREATE CONVERSION"),
+        _ => assert(false),
+    }
+    let row = enc_test_rows(execute_statement(mut db, "SELECT conname, conforencoding, contoencoding, conproc, condefault FROM pg_conversion WHERE conname = 'enc_myconv'", enc_test_params())?)
+    assert(row.rows.len() == 1)
+    assert(enc_test_text(row, 0, 0) == "enc_myconv")
+    assert(enc_test_text(row, 0, 1) == "6")
+    assert(enc_test_text(row, 0, 2) == "8")
+    assert(enc_test_text(row, 0, 3) == "enc_conv")
+    assert(enc_test_text(row, 0, 4) == "f")
+    let duplicate = try execute_statement(mut db, "CREATE CONVERSION enc_myconv FOR 'UTF8' TO 'LATIN1' FROM enc_conv", enc_test_params())
+    assert(duplicate is .Err(.Runtime { code: "42710", .. }))
+    let missing_func = try execute_statement(mut db, "CREATE CONVERSION enc_bad FOR 'UTF8' TO 'LATIN1' FROM enc_missing", enc_test_params())
+    assert(missing_func is .Err(.Runtime { code: "42883", .. }))
+    let dropped = execute_statement(mut db, "DROP CONVERSION enc_myconv", enc_test_params())?
+    match dropped {
+        .Command(tag) => assert(tag == "DROP CONVERSION"),
+        _ => assert(false),
+    }
+    let remaining = enc_test_rows(execute_statement(mut db, "SELECT count(*) FROM pg_conversion WHERE conname = 'enc_myconv'", enc_test_params())?)
+    assert(enc_test_text(remaining, 0, 0) == "0")
+}

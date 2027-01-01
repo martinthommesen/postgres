@@ -1,0 +1,657 @@
+namespace postgres.sql
+
+fn aggregate_read_option_value(tokens: [Token], at: u64, close: u64) -> (str, u64) fails { SqlError } {
+    if at >= close {
+        fail .Syntax { message: "expected aggregate option value", position: tokens[at].start }
+    }
+    match tokens[at].kind {
+        .String(text) => (text.clone(), at + 1),
+        .Ident(word) => (word.clone(), at + 1),
+        .QuotedIdent(word) => (word.clone(), at + 1),
+        .Int(number) => (std.text.show(number), at + 1),
+        .Float(number) => (std.text.show(number), at + 1),
+        .Symbol(61) => aggregate_read_option_value(tokens, at + 1, close)?,
+        _ => fail .Syntax { message: "expected aggregate option value", position: tokens[at].start },
+    }
+}
+
+fn aggregate_parse_type_list(tokens: [Token], open: u64, close: u64, mut direct: Vec<u32>, mut ordered: Vec<u32>) -> bool fails { SqlError } {
+    let ordered_set = false
+    let cursor = open + 1
+    while cursor < close {
+        let token_word = match tokens[cursor].kind {
+            .Ident(word) => word.clone(),
+            _ => "",
+        }
+        if token_word == "order" && cursor + 1 < close && tokens[cursor + 1].kind == .Ident("by") {
+            ordered_set = true
+            cursor += 2
+            continue
+        }
+        if token_word == "in" || token_word == "out" || token_word == "inout" || token_word == "variadic" {
+            cursor += 1
+            continue
+        }
+        let mut_oid: u32 = 0
+        let mut_next: u64 = 0
+        let mut_ok = false
+        let first_parse = parse_function_type(tokens, cursor) catch {
+            _ => (0u32, cursor),
+        }
+        let first_next = first_parse.1
+        if first_next > cursor && (first_next == close || tokens[first_next].kind == .Symbol(44) || (tokens[first_next].kind == .Ident("order") && first_next + 1 < close && tokens[first_next + 1].kind == .Ident("by"))) {
+            mut_oid = first_parse.0
+            mut_next = first_next
+            mut_ok = true
+        }
+        if !mut_ok && cursor + 1 < close {
+            let second_parse = parse_function_type(tokens, cursor + 1) catch {
+                _ => (0u32, cursor + 1),
+            }
+            let second_next = second_parse.1
+            if second_next > cursor + 1 && (second_next == close || tokens[second_next].kind == .Symbol(44) || (tokens[second_next].kind == .Ident("order") && second_next + 1 < close && tokens[second_next + 1].kind == .Ident("by"))) {
+                mut_oid = second_parse.0
+                mut_next = second_next
+                mut_ok = true
+            }
+        }
+        if !mut_ok {
+            let raw_name = match tokens[cursor].kind {
+                .Ident(word) => word.clone(),
+                .QuotedIdent(word) => word.clone(),
+                _ => "",
+            }
+            let message = "type \"${raw_name}\" does not exist"
+            fail .Runtime { code: "42704", message }
+        }
+        if ordered_set {
+            ordered.push(mut_oid)
+        } else {
+            direct.push(mut_oid)
+        }
+        cursor = mut_next
+        if cursor < close && tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        if cursor == close {
+            break
+        }
+        if tokens[cursor].kind == .Ident("order") && cursor + 1 < close && tokens[cursor + 1].kind == .Ident("by") {
+            ordered_set = true
+            cursor += 2
+            continue
+        }
+        fail .Syntax { message: "expected comma or ) in aggregate argument list", position: tokens[cursor].start }
+    }
+    ordered_set
+}
+
+fn aggregate_parse_options(tokens: [Token], open: u64, close: u64) -> (str, u32, str, str, str, str, str, Option<str>, bool) fails { SqlError } {
+    let sfunc = ""
+    let state_type: u32 = 0
+    let finalfunc = ""
+    let combinefunc = ""
+    let serialfunc = ""
+    let deserialfunc = ""
+    let initcond: Option<str> = .None
+    let hypothetical = false
+    let cursor = open + 1
+    while cursor < close {
+        let option = match tokens[cursor].kind {
+            .Ident(word) => std.text.ascii_lower_str(word.clone()),
+            .QuotedIdent(word) => std.text.ascii_lower_str(word.clone()),
+            _ => fail .Syntax { message: "expected aggregate option", position: tokens[cursor].start },
+        }
+        cursor += 1
+        if option == "finalfunc_extra" || option == "hypothetical" || option == "mfinalfunc_extra" {
+            if option == "hypothetical" {
+                hypothetical = true
+            }
+            if cursor < close && tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+            }
+            continue
+        }
+        if cursor >= close {
+            fail .Syntax { message: "expected value for aggregate option ${option}", position: tokens[cursor].start }
+        }
+        if tokens[cursor].kind == .Symbol(61) {
+            cursor += 1
+        }
+        if option == "sfunc" || option == "finalfunc" || option == "combinefunc" || option == "serialfunc" || option == "deserialfunc" {
+            let (schema_part, name_part, after_name) = read_qualified_name_parts(tokens, cursor)?
+            let full_name = if schema_part == "" { name_part.clone() } else { qualify_in_schema(schema_part, name_part) }
+            cursor = after_name
+            if option == "sfunc" {
+                sfunc = full_name
+            } else if option == "finalfunc" {
+                finalfunc = full_name
+            } else if option == "combinefunc" {
+                combinefunc = full_name
+            } else if option == "serialfunc" {
+                serialfunc = full_name
+            } else {
+                deserialfunc = full_name
+            }
+        } else if option == "stype" || option == "mstype" {
+            let parsed_type = parse_function_type(tokens, cursor)?
+            if option == "stype" {
+                state_type = parsed_type.0
+            }
+            cursor = parsed_type.1
+        } else if option == "initcond" || option == "minitcond" {
+            let parsed_value = aggregate_read_option_value(tokens, cursor, close)?
+            if option == "initcond" {
+                initcond = .Some(parsed_value.0)
+            }
+            cursor = parsed_value.1
+        } else {
+            // Accept and ignore planner/support options such as SSPACE, PARALLEL, SORTOP, SUPPORT.
+            let parsed_value = aggregate_read_option_value(tokens, cursor, close)?
+            cursor = parsed_value.1
+        }
+        if cursor < close && tokens[cursor].kind == .Symbol(44) {
+            cursor += 1
+            continue
+        }
+        if cursor == close {
+            break
+        }
+        fail .Syntax { message: "expected comma or ) in aggregate options", position: tokens[cursor].start }
+    }
+    (sfunc, state_type, finalfunc, combinefunc, serialfunc, deserialfunc, "", initcond, hypothetical)
+}
+
+fn execute_create_aggregate(mut db: Database, tokens: [Token], sql: str) -> StatementResult fails { SqlError } {
+    let at: u64 = 1
+    let or_replace = false
+    if tokens[at].kind == .Ident("or") {
+        if tokens[at + 1].kind != .Ident("replace") {
+            fail .Syntax { message: "expected REPLACE after OR", position: tokens[at + 1].start }
+        }
+        or_replace = true
+        at += 2
+    }
+    if tokens[at].kind != .Ident("aggregate") {
+        fail .Syntax { message: "expected AGGREGATE", position: tokens[at].start }
+    }
+    at += 1
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after aggregate name", position: tokens[at].start }
+    }
+    let open = at
+    let close = find_matching_paren(tokens, open)?
+    let schema = if schema_raw != "" {
+        let resolved = resolve_schema_alias(db, schema_raw)
+        if !schema_exists(db, resolved) {
+            let message = "schema \"${schema_raw}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        resolved
+    } else {
+        let schemas = search_path_schemas(db)
+        if schemas.len() > 0 { schemas[0].clone() } else { "public".clone() }
+    }
+    require_schema_privilege(db, schema, PRIV_CREATE)?
+    let qualified = qualify_in_schema(schema, raw_name.clone())
+    let direct_oids = Vec.new<u32>()
+    let ordered_oids = Vec.new<u32>()
+    let ordered_set = false
+    let mut_options_open = close + 1
+    let old_style = open + 1 < close && tokens[open + 1].kind == .Ident("basetype")
+    if old_style {
+        let cursor = open + 1
+        while cursor < close {
+            let option = match tokens[cursor].kind {
+                .Ident(word) => std.text.ascii_lower_str(word.clone()),
+                _ => fail .Syntax { message: "expected aggregate option", position: tokens[cursor].start },
+            }
+            cursor += 1
+            if cursor < close && tokens[cursor].kind == .Symbol(61) {
+                cursor += 1
+            }
+            if option == "basetype" {
+                if cursor < close && tokens[cursor].kind == .Symbol(42) {
+                    cursor += 1
+                } else {
+                    let parsed_type = parse_function_type(tokens, cursor)?
+                    direct_oids.push(parsed_type.0)
+                    cursor = parsed_type.1
+                }
+            } else if option == "sfunc" || option == "finalfunc" || option == "combinefunc" || option == "serialfunc" || option == "deserialfunc" || option == "stype" || option == "initcond" || option == "sspace" || option == "parallel" || option == "finalfunc_modify" || option == "finalfunc_extra" || option == "sortho" || option == "sortop" || option == "support" {
+                // Reparse the old-style option stream through the regular option parser later.
+                break
+            } else {
+                let parsed_value = aggregate_read_option_value(tokens, cursor, close)?
+                cursor = parsed_value.1
+            }
+            if cursor < close && tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+            }
+        }
+        // Old-style options are in the same parentheses; find the basetype prefix and skip it.
+        let options_start = at
+        let mut_options_start = open
+        // We will handle old style by constructing a temporary token slice after basetype clause.
+        let basetype_end = open + 1
+        let scan = open + 1
+        let depth: u64 = 0
+        while scan < close {
+            if depth == 0 && tokens[scan].kind == .Symbol(44) {
+                basetype_end = scan + 1
+                break
+            }
+            match tokens[scan].kind {
+                .Symbol(40) | .Symbol(91) => depth += 1,
+                .Symbol(41) | .Symbol(93) => if depth > 0 { depth -= 1 },
+                _ => (),
+            }
+            scan += 1
+        }
+        let _ = options_start
+        let _ = mut_options_start
+        // Use the regular parser over the options after the first comma.
+        let parsed_opts = aggregate_parse_options(tokens, basetype_end - 1, close)?
+        finish_statement(tokens, close + 1)?
+        let sfunc = parsed_opts.0
+        let state_type = parsed_opts.1
+        if sfunc == "" || state_type == 0 {
+            fail .Runtime { code: "42601", message: "aggregate transition function and state type are required" }
+        }
+        let arg_oids = direct_oids
+        let oid = db.next_aggregate_oid
+        db.next_aggregate_oid += 1
+        let mut_sql = ""
+        mut_sql.push(sql.trim())
+        let new_def = AggregateDef {
+            oid
+            name: qualified
+            owner: current_user_oid(db)
+            arg_oids
+            ordered_arg_oids: Vec.new<u32>()
+            state_type
+            sfunc
+            finalfunc: parsed_opts.2
+            initcond: parsed_opts.7
+            combinefunc: parsed_opts.3
+            serialfunc: parsed_opts.4
+            deserialfunc: parsed_opts.5
+            ordered_set: false
+            hypothetical: parsed_opts.8
+            kind: 110
+            create_sql: mut_sql
+        }
+        let existing = find_aggregate_def_exact(db, new_def.name.clone(), new_def.arg_oids)
+        match existing {
+            .Some(index) => {
+                if !or_replace {
+                    let message = "function \"${raw_name}\" already exists with same argument types"
+                    fail .Runtime { code: "42723", message }
+                }
+                db.aggregates[index] = new_def
+            },
+            .None => db.aggregates.push(new_def),
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("CREATE AGGREGATE")
+    }
+    ordered_set = aggregate_parse_type_list(tokens, open, close, mut direct_oids, mut ordered_oids)?
+    at = close + 1
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( for aggregate options", position: tokens[at].start }
+    }
+    let opt_open = at
+    let opt_close = find_matching_paren(tokens, opt_open)?
+    finish_statement(tokens, opt_close + 1)?
+    let parsed_opts = aggregate_parse_options(tokens, opt_open, opt_close)?
+    let sfunc = parsed_opts.0
+    let state_type = parsed_opts.1
+    if sfunc == "" || state_type == 0 {
+        fail .Runtime { code: "42601", message: "aggregate transition function and state type are required" }
+    }
+    let arg_oids = direct_oids
+    let oid = db.next_aggregate_oid
+    db.next_aggregate_oid += 1
+    let mut_sql = ""
+    mut_sql.push(sql.trim())
+    let new_def = AggregateDef {
+        oid
+        name: qualified
+        owner: current_user_oid(db)
+        arg_oids
+        ordered_arg_oids: ordered_oids
+        state_type
+        sfunc
+        finalfunc: parsed_opts.2
+        initcond: parsed_opts.7
+        combinefunc: parsed_opts.3
+        serialfunc: parsed_opts.4
+        deserialfunc: parsed_opts.5
+        ordered_set
+        hypothetical: parsed_opts.8
+        kind: if ordered_set { 111 } else { 110 }
+        create_sql: mut_sql
+    }
+    let existing = find_aggregate_def_exact(db, new_def.name.clone(), new_def.arg_oids)
+    match existing {
+        .Some(index) => {
+            if !or_replace {
+                let message = "function \"${raw_name}\" already exists with same argument types"
+                fail .Runtime { code: "42723", message }
+            }
+            db.aggregates[index] = new_def
+        },
+        .None => db.aggregates.push(new_def),
+    }
+    db.last_statement_wrote = true
+    db.last_statement_temp = false
+    .Command("CREATE AGGREGATE")
+}
+
+fn find_aggregate_def_exact(db: view Database, qualified: str, arg_oids: Vec<u32>) -> Option<u64> {
+    for i in 0..db.aggregates.len() {
+        if db.aggregates[i].name != qualified {
+            continue
+        }
+        if db.aggregates[i].arg_oids.len() != arg_oids.len() {
+            continue
+        }
+        let same = for j in 0..arg_oids.len() {
+            if db.aggregates[i].arg_oids[j] != arg_oids[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn aggregate_owner_check(db: view Database, entry: view AggregateDef) -> () fails { SqlError } {
+    let user_oid = current_user_oid(db)
+    if role_is_superuser(db, user_oid) || user_oid == entry.owner {
+        return
+    }
+    let message = "must be owner of aggregate ${object_basename(entry.name)}"
+    fail .Runtime { code: "42501", message }
+}
+
+fn parse_aggregate_signature(tokens: [Token], open: u64, close: u64) -> (Vec<u32>, Vec<u32>, bool) fails { SqlError } {
+    let arg_oids = Vec.new<u32>()
+    let ordered_oids = Vec.new<u32>()
+    let star = false
+    let in_ordered = false
+    if tokens[open + 1].kind == .Symbol(42) {
+        star = true
+    } else if tokens[open + 1].kind != .Symbol(41) {
+        let cursor = open + 1
+        while cursor < close {
+            let word = match tokens[cursor].kind {
+                .Ident(value) => value.clone(),
+                _ => "",
+            }
+            if word == "in" || word == "out" || word == "inout" || word == "variadic" {
+                cursor += 1
+                continue
+            }
+            if word == "order" && cursor + 1 < close && tokens[cursor + 1].kind == .Ident("by") {
+                in_ordered = true
+                cursor += 2
+                continue
+            }
+            let first_parse = parse_function_type(tokens, cursor) catch {
+                _ => (0u32, cursor),
+            }
+            let mut_oid: u32 = 0
+            let mut_next: u64 = 0
+            let mut_ok = false
+            if first_parse.1 > cursor {
+                let first_next = first_parse.1
+                let first_end = first_next == close || tokens[first_next].kind == .Symbol(44) || (first_next + 1 < close && tokens[first_next].kind == .Ident("order") && tokens[first_next + 1].kind == .Ident("by"))
+                if first_end {
+                    mut_oid = first_parse.0
+                    mut_next = first_next
+                    mut_ok = true
+                }
+            }
+            if !mut_ok && cursor + 1 < close {
+                let second_parse = parse_function_type(tokens, cursor + 1) catch {
+                    _ => (0u32, cursor + 1),
+                }
+                if second_parse.1 > cursor + 1 {
+                    let second_next = second_parse.1
+                    let second_end = second_next == close || tokens[second_next].kind == .Symbol(44) || (second_next + 1 < close && tokens[second_next].kind == .Ident("order") && tokens[second_next + 1].kind == .Ident("by"))
+                    if second_end {
+                        mut_oid = second_parse.0
+                        mut_next = second_next
+                        mut_ok = true
+                    }
+                }
+            }
+            if !mut_ok {
+                let message = "type does not exist"
+                fail .Runtime { code: "42704", message }
+            }
+            if in_ordered {
+                ordered_oids.push(mut_oid)
+            } else {
+                arg_oids.push(mut_oid)
+            }
+            cursor = mut_next
+            if cursor < close && tokens[cursor].kind == .Symbol(44) {
+                cursor += 1
+                continue
+            }
+            if cursor == close {
+                break
+            }
+            if cursor + 1 < close && tokens[cursor].kind == .Ident("order") && tokens[cursor + 1].kind == .Ident("by") {
+                in_ordered = true
+                cursor += 2
+                continue
+            }
+            fail .Syntax { message: "expected comma or ) in aggregate signature", position: tokens[cursor].start }
+        }
+    }
+    (arg_oids, ordered_oids, star)
+}
+
+fn aggregate_find_for_ddl(db: view Database, schema_raw: str, raw_name: str, arg_oids: Vec<u32>, ordered_oids: Vec<u32>, star: bool) -> Vec<u64> {
+    let matches = Vec.new<u64>()
+    let schema = if schema_raw == "" { "" } else { resolve_schema_alias(db, schema_raw) }
+    for i in 0..db.aggregates.len() {
+        let entry_schema = object_schema(db.aggregates[i].name)
+        let entry_name = object_basename(db.aggregates[i].name)
+        if entry_name != raw_name {
+            continue
+        }
+        if schema != "" && entry_schema != schema {
+            continue
+        }
+        if star {
+            matches.push(i)
+            continue
+        }
+        if db.aggregates[i].arg_oids.len() != arg_oids.len() {
+            continue
+        }
+        let same = for j in 0..arg_oids.len() {
+            if db.aggregates[i].arg_oids[j] != arg_oids[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if !same {
+            continue
+        }
+        if db.aggregates[i].ordered_arg_oids.len() != ordered_oids.len() {
+            continue
+        }
+        let same_ordered = for j in 0..ordered_oids.len() {
+            if db.aggregates[i].ordered_arg_oids[j] != ordered_oids[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same_ordered {
+            matches.push(i)
+        }
+    }
+    matches
+}
+
+fn execute_drop_aggregate(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let if_exists = false
+    if tokens[at].kind == .Ident("if") && tokens[at + 1].kind == .Ident("exists") {
+        if_exists = true
+        at += 2
+    }
+    let items = Vec.new<(str, str, Vec<u32>, Vec<u32>, bool)>()
+    loop {
+        let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+        at = after_name
+        if tokens[at].kind != .Symbol(40) {
+            fail .Syntax { message: "expected ( after aggregate name", position: tokens[at].start }
+        }
+        let close = find_matching_paren(tokens, at)?
+        let parsed_sig = parse_aggregate_signature(tokens, at, close)?
+        items.push((schema_raw, raw_name, parsed_sig.0, parsed_sig.1, parsed_sig.2))
+        at = close + 1
+        if tokens[at].kind == .Symbol(44) {
+            at += 1
+            continue
+        }
+        break
+    }
+    if tokens[at].kind == .Ident("cascade") || tokens[at].kind == .Ident("restrict") {
+        at += 1
+    }
+    finish_statement(tokens, at)?
+    for item in items {
+        let schema_raw = item.0
+        let raw_name = item.1
+        let arg_oids = item.2
+        let ordered_oids = item.3
+        let star = item.4
+        let matches = aggregate_find_for_ddl(db, schema_raw, raw_name.clone(), arg_oids, ordered_oids, star)
+        if matches.len() == 0 {
+            if if_exists {
+                continue
+            }
+            let message = "aggregate ${raw_name} does not exist"
+            fail .Runtime { code: "42883", message }
+        }
+        let index_count = matches.len()
+        let idx = index_count
+        while idx > 0 {
+            idx -= 1
+            let target = matches[idx]
+            aggregate_owner_check(db, db.aggregates[target])?
+            let _ = std.Vec.try_remove(mut db.aggregates, target)
+        }
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+    }
+    .Command("DROP AGGREGATE")
+}
+
+fn execute_alter_aggregate(mut db: Database, tokens: [Token]) -> StatementResult fails { SqlError } {
+    let at: u64 = 2
+    let (schema_raw, raw_name, after_name) = read_qualified_name_parts(tokens, at)?
+    at = after_name
+    if tokens[at].kind != .Symbol(40) {
+        fail .Syntax { message: "expected ( after aggregate name", position: tokens[at].start }
+    }
+    let close = find_matching_paren(tokens, at)?
+    let parsed_sig = parse_aggregate_signature(tokens, at, close)?
+    let arg_oids = parsed_sig.0
+    let ordered_oids = parsed_sig.1
+    let star = parsed_sig.2
+    at = close + 1
+    let matches = aggregate_find_for_ddl(db, schema_raw, raw_name.clone(), arg_oids, ordered_oids, star)
+    if matches.len() == 0 {
+        let message = "aggregate ${raw_name} does not exist"
+        fail .Runtime { code: "42883", message }
+    }
+    let index = matches[0]
+    aggregate_owner_check(db, db.aggregates[index])?
+    let action = match tokens[at].kind {
+        .Ident(word) => word.clone(),
+        _ => fail .Syntax { message: "expected ALTER AGGREGATE action", position: tokens[at].start },
+    }
+    if action == "rename" {
+        at += 1
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after RENAME", position: tokens[at].start }
+        }
+        at += 1
+        let (new_name, after_new) = read_name(tokens, at)?
+        finish_statement(tokens, after_new)?
+        let schema = object_schema(db.aggregates[index].name)
+        let qualified = qualify_in_schema(schema, new_name.clone())
+        if find_aggregate_def_exact(db, qualified.clone(), db.aggregates[index].arg_oids.clone()) is .Some(_) {
+            let message = "function \"${new_name}\" already exists with same argument types"
+            fail .Runtime { code: "42723", message }
+        }
+        db.aggregates[index].name = qualified
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER AGGREGATE")
+    }
+    if action == "owner" {
+        at += 1
+        if tokens[at].kind != .Ident("to") {
+            fail .Syntax { message: "expected TO after OWNER", position: tokens[at].start }
+        }
+        at += 1
+        let (role_name, after_role) = read_name(tokens, at)?
+        finish_statement(tokens, after_role)?
+        let role_oid = match role_oid_by_name(db, role_name.clone()) {
+            .Some(oid) => oid,
+            .None => {
+                let message = "role \"${role_name}\" does not exist"
+                fail .Runtime { code: "42704", message }
+            },
+        }
+        db.aggregates[index].owner = role_oid
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER AGGREGATE")
+    }
+    if action == "set" {
+        at += 1
+        if tokens[at].kind != .Ident("schema") {
+            fail .Syntax { message: "expected SCHEMA after SET", position: tokens[at].start }
+        }
+        at += 1
+        let (raw_schema, after_schema) = read_name(tokens, at)?
+        finish_statement(tokens, after_schema)?
+        let new_schema = resolve_schema_alias(db, raw_schema)
+        if !schema_exists(db, new_schema) {
+            let message = "schema \"${raw_schema}\" does not exist"
+            fail .Runtime { code: "3F000", message }
+        }
+        require_schema_privilege(db, new_schema, PRIV_CREATE)?
+        let base = object_basename(db.aggregates[index].name)
+        let qualified = qualify_in_schema(new_schema, base.clone())
+        if find_aggregate_def_exact(db, qualified.clone(), db.aggregates[index].arg_oids.clone()) is .Some(_) {
+            let message = "function \"${base}\" already exists with same argument types"
+            fail .Runtime { code: "42723", message }
+        }
+        db.aggregates[index].name = qualified
+        db.last_statement_wrote = true
+        db.last_statement_temp = false
+        return .Command("ALTER AGGREGATE")
+    }
+    fail .Syntax { message: "unexpected ALTER AGGREGATE action", position: tokens[at].start }
+}
